@@ -1161,10 +1161,14 @@ impl ExecContext {
                                 .push((source, VfsError::IsADirectory { location }));
                             return;
                         }
-                        // Anything else (no permission to take the source
-                        // out of its folder, say) is the answer. Copying
-                        // would replace `dest` and then fail to remove the
-                        // source: half a move.
+                        // Anything else (on one disk, no permission to take
+                        // the source out of its folder, say) is the answer:
+                        // both files stay. Copying would replace `dest` and
+                        // then fail to remove the source, half a move. The
+                        // two answers above do risk that: there the rename
+                        // never got as far as the source folder's
+                        // permissions, so `dest` is replaced as asked, the
+                        // source stays and the failed removal is reported.
                         Err(err) => {
                             self.errors.push((source, err));
                             return;
@@ -2800,6 +2804,37 @@ mod safety_tests {
     }
 
     #[tokio::test]
+    async fn a_folder_is_never_moved_aside_on_a_backend_that_refuses_to_replace() {
+        // Such a backend answers "already exists" for a folder too. Moving
+        // an empty one aside would end in deleting it and reporting success.
+        for inside in [None, Some("inside")] {
+            let dir = tempdir();
+            let temp = dir.join(format!("{PARTIAL_PREFIX}x"));
+            std::fs::write(&temp, b"new").unwrap();
+            let dest = dir.join("dest");
+            std::fs::create_dir(&dest).unwrap();
+            if let Some(name) = inside {
+                std::fs::write(dest.join(name), OLD).unwrap();
+            }
+            let backend = FaultyBackend::new(Fault::None).renames(Renames::NoReplace);
+            let renamed = backend.renamed.clone();
+            let result =
+                place_over(&backend, &Location::local(&temp), &Location::local(&dest)).await;
+            assert!(
+                matches!(result, Err(VfsError::IsADirectory { .. })),
+                "folder holding {inside:?} is refused"
+            );
+            assert!(dest.is_dir(), "folder holding {inside:?} stays");
+            if let Some(name) = inside {
+                assert_eq!(std::fs::read(dest.join(name)).unwrap(), OLD);
+            }
+            assert_eq!(renamed.lock().unwrap().len(), 1, "no aside attempt");
+            assert!(temporaries(&dir).is_empty(), "temp removed");
+            cleanup(dir);
+        }
+    }
+
+    #[tokio::test]
     async fn a_rename_failing_with_no_destination_tries_nothing_else() {
         let dir = tempdir();
         let temp = dir.join(format!("{PARTIAL_PREFIX}x"));
@@ -3536,6 +3571,24 @@ mod safety_tests {
         );
         assert_eq!(read(&dest), OLD, "not half a move");
         assert_eq!(read(&source), NEW);
+        assert!(temporaries(&root.join("dst")).is_empty());
+        cleanup(root);
+    }
+
+    #[tokio::test]
+    async fn across_disks_a_read_only_source_folder_leaves_the_source_and_reports_it() {
+        if running_as_root() {
+            return; // root ignores the folder's mode bits
+        }
+        let (root, source, dest) = move_fixture();
+        let src = root.join("src");
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o555)).unwrap();
+        let backend = FaultyBackend::new(Fault::None).renames(Renames::CrossDevice);
+        let ctx = overwrite_by_rename(backend, &source, &dest).await;
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(ctx.errors.len(), 1, "{:?}", ctx.errors);
+        assert_eq!(read(&dest), NEW, "replaced, as asked");
+        assert_eq!(read(&source), NEW, "the source stays");
         assert!(temporaries(&root.join("dst")).is_empty());
         cleanup(root);
     }
