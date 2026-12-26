@@ -42,6 +42,8 @@ build() {
 package() {
   cd "$_srcdir"
   install -Dm755 "target/release/$pkgname" "$pkgdir/usr/bin/$pkgname"
+  install -Dm644 resources/io.nodetwo.Midgard.Files.desktop \
+    "$pkgdir/usr/share/applications/io.nodetwo.Midgard.Files.desktop"
   install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
   install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
 }

@@ -114,7 +114,7 @@ impl App {
             .unwrap_or_else(Subscription::none);
 
         // Stage 15: the D-Bus activation surface (`org.freedesktop.
-        // FileManager1`/`io.saola.Files1`) — one for the app's whole
+        // FileManager1`/`io.nodetwo.Midgard.Files1`) — one for the app's whole
         // lifetime, the same "keyed by a stable identity, torn down never"
         // posture `mounts` above already takes, just keyed on `Self::
         // activation` (which never changes after `Self::new`) rather than

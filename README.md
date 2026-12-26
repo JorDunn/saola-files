@@ -12,7 +12,7 @@ by config, ink) window with a self-drawn 46 px header, following the
 
 v0.1.0-track. Places sidebar, breadcrumb navigation, list/grid views, full
 file operations with progress and undo, freedesktop trash, thumbnails, SFTP
-remote browsing, and `org.freedesktop.FileManager1`/`io.saola.Files1` D-Bus
+remote browsing, and `org.freedesktop.FileManager1`/`io.nodetwo.Midgard.Files1` D-Bus
 integration (single-instance activation) are all in place. See
 `docs/UPSTREAM-THEME-DEBT.md` for open design questions carried in the
 shared `saola-theme` crate rather than fixed locally.
@@ -49,7 +49,7 @@ saola-files [OPTIONS] [PATH|URI]
 **Single instance.** The first `saola-files` invocation in a session becomes
 the primary instance and serves `org.freedesktop.FileManager1` (the
 freedesktop file-manager activation spec — `ShowItems`/`ShowFolders`/
-`ShowItemProperties`) and `io.saola.Files1` (a bare `Activate()`, for "just
+`ShowItemProperties`) and `io.nodetwo.Midgard.Files1` (a bare `Activate()`, for "just
 raise the window") on the session bus. Every subsequent invocation forwards
 its `PATH|URI`/`--select` to the running instance over D-Bus and exits
 immediately — there is never a second window. This is why a second
@@ -58,9 +58,19 @@ existing window instead of opening another.
 
 ### Desktop entry
 
-The file `resources/io.saola.Files.desktop` is a desktop entry for Files.
-Install it in `~/.local/share/applications/` for one user, or in
-`/usr/share/applications/` for all users on the system.
+The file `resources/io.nodetwo.Midgard.Files.desktop` is a desktop entry for
+Files. The package installs it in `/usr/share/applications/`. For a build from
+source, install it there for all users, or in `~/.local/share/applications/`
+for one user.
+
+The entry was called `io.saola.Files.desktop` before. If that was your default
+file manager, set the default again:
+
+```bash
+xdg-mime default io.nodetwo.Midgard.Files.desktop inode/directory
+```
+
+Remove any copy of the old entry that you installed by hand.
 
 ## Configuration
 

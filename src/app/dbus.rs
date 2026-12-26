@@ -1,5 +1,5 @@
 //! D-Bus activation (Stage 15): handling decoded
-//! `org.freedesktop.FileManager1`/`io.saola.Files1` calls — raise,
+//! `org.freedesktop.FileManager1`/`io.nodetwo.Midgard.Files1` calls — raise,
 //! browse, reveal-and-select, and properties.
 
 use std::ffi::OsString;

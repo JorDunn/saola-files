@@ -3,8 +3,8 @@ technical_nouns:
   - word: file
     inflections: [files]
   - word: resources
-  - word: io.saola.Files.desktop
-  - word: io.saola
+  - word: io.nodetwo.Midgard.Files.desktop
+  - word: io.nodetwo.Midgard
   - word: Files.desktop
   - word: desktop
   - word: Files
