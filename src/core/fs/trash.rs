@@ -471,7 +471,7 @@ fn create_trash_subdirs(files_dir: &Path, info_dir: &Path) -> Result<(), VfsErro
 /// back out of `Path=`, never this on-disk name), only uniqueness does.
 /// Bounded at 1000 attempts, the same "vanishingly unlikely, still has to
 /// return something" ceiling `core::fs::ops::unique_rename_dest`/
-/// `ui::dirview::rename::unique_name` already use.
+/// `ui::dirview::rename::free_names` already use.
 ///
 /// Looks without following symlinks: `Path::exists` calls a dangling link
 /// free. A path that can't be looked at counts as free too, because the

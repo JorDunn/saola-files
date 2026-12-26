@@ -6,10 +6,10 @@
 
 use iced::Task;
 
+use crate::core::fs::create::NewKind;
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::Location;
 
-use super::rename::NewKind;
 use super::{DeleteMode, DirectoryView, Event};
 
 /// The view's own message type, named once here: inside this file plain

@@ -20,12 +20,13 @@
 //! The `impl DirectoryView` block below holds the rename/New Folder/New
 //! File methods and their `Message::Rename*`/`CreateResult` arms.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 
-use futures::SinkExt;
 use iced::Task;
 
 use crate::core::failure::{Failure, Incident, Operation};
+use crate::core::fs::create::{self, NewKind};
 use crate::core::fs::entry::FileEntry;
 use crate::core::vfs::{Location, VfsError};
 use crate::tr;
@@ -76,42 +77,35 @@ impl RenameState {
     }
 }
 
-/// A destination name known not to collide with anything in `existing` —
+/// Names for a new item that nothing in `existing` holds, best first:
 /// `base`, then `base (2)`, `base (3)`, … the same "keep both" numbering
 /// `core::fs::ops::unique_rename_dest` uses for copy conflicts, just
 /// without a "(copy)" segment (there is nothing here to be a copy *of*: a
 /// fresh "New Folder" and a second fresh "New Folder" are two independent
 /// new things, not one file colliding with another).
 ///
-/// Checked against `existing` (the view's already-loaded `entries`) rather
-/// than a fresh `Backend::list`/`metadata` round trip — good enough for
-/// picking an unclaimed starting name; a genuine race (something else
-/// creates the exact same name between this check and the real
-/// `Backend::mkdir`/`write` call) still surfaces as an ordinary
-/// `VfsError::AlreadyExists` the caller words normally, same as any other
-/// backend failure.
-pub fn unique_name(existing: &[FileEntry], base: &str) -> OsString {
-    if !name_taken(existing, base) {
-        return OsString::from(base);
-    }
-    for n in 2..1000u32 {
-        let candidate = tr!("dirview-name-with-counter", base = base, n = n);
-        if !name_taken(existing, &candidate) {
-            return OsString::from(candidate);
-        }
-    }
-    // Every one of 999 candidates is taken — vanishingly unlikely, but the
-    // no-panic rule means this still has to return *something* rather than
-    // unwrap a `None`. The caller's `Backend::mkdir`/`write` call will
-    // simply surface `AlreadyExists`, which is an honest outcome for a
-    // directory that genuinely has a thousand same-prefixed entries.
-    OsString::from(base)
-}
-
-fn name_taken(existing: &[FileEntry], candidate: &str) -> bool {
-    existing
+/// `existing` is the view's loaded listing, which can be out of date, so
+/// these are only candidates: `create::create_first_free` goes through them
+/// until the backend finds one that is really free. Never empty.
+fn free_names(existing: &[FileEntry], base: &str) -> Vec<OsString> {
+    // A set, because a big folder is checked against many candidates.
+    let taken: HashSet<&OsStr> = existing
         .iter()
-        .any(|entry| entry.name == OsStr::new(candidate))
+        .map(|entry| entry.name.as_os_str())
+        .collect();
+    let numbered =
+        (2..1000u32).map(|n| OsString::from(tr!("dirview-name-with-counter", base = base, n = n)));
+    let mut names: Vec<OsString> = std::iter::once(OsString::from(base))
+        .chain(numbered)
+        .filter(|name| !taken.contains(name.as_os_str()))
+        .take(create::MAX_ATTEMPTS)
+        .collect();
+    if names.is_empty() {
+        // Every one of 999 candidates is taken. The backend then refuses
+        // `base`, which is reported as the taken name it is.
+        names.push(OsString::from(base));
+    }
+    names
 }
 
 /// The rename itself: `submit_rename`'s async half. Never replaces: a name
@@ -295,19 +289,19 @@ impl DirectoryView {
         }
     }
 
-    /// `Action::NewFolder`/the context menu's New Folder/New File: picks an
-    /// unclaimed name (`rename::unique_name`) and kicks off the
-    /// `Backend::mkdir`/`write` call. `Message::CreateResult` is what
-    /// reloads the listing and starts renaming the new entry on success.
+    /// `Action::NewFolder`/the context menu's New Folder/New File: offers
+    /// names that look free in the listing (`free_names`) and creates the
+    /// item under the first one that is free on disk.
+    /// `Message::CreateResult` carries the name really used; it reloads the
+    /// listing and starts renaming the new entry on success.
     pub(super) fn create_new(&mut self, kind: NewKind) -> Task<Message> {
         let base = match kind {
             NewKind::Folder => tr!("dirview-new-folder-name"),
             NewKind::File => tr!("dirview-new-file-name"),
         };
-        let name = rename::unique_name(&self.entries, &base);
-        let location = self.location.join(&name);
-        let dir_location = self.location.clone();
-        let name_for_message = name.clone();
+        let names = free_names(&self.entries, &base);
+        let dir = self.location.clone();
+        let dir_for_message = dir.clone();
         // Minted now, when the person asked, not when the result arrives: a
         // slow create (a remote folder) that fails after a later action's
         // failure is older and must not replace that newer notice.
@@ -315,47 +309,23 @@ impl DirectoryView {
 
         Task::perform(
             async move {
-                let Some(backend) = crate::modules::resolve(&location) else {
-                    return Err(VfsError::Other {
-                        message: tr!("error-no-backend", scheme = location.scheme.as_str()),
-                    });
-                };
-                match kind {
-                    NewKind::Folder => backend.mkdir(&location).await,
-                    NewKind::File => {
-                        // An empty file: open the write sink and close it
-                        // immediately without ever sending a chunk —
-                        // `Backend::write` already creates/truncates on
-                        // open (see `modules::local::write`'s
-                        // `fs::File::create`), so a bare open-then-close is
-                        // a genuine empty-file creation, not a partial one.
-                        let mut sink = backend.write(&location).await?;
-                        sink.close().await.map_err(|_| VfsError::Other {
-                            message: tr!("error-create-failed", location = location.to_string()),
-                        })
+                match crate::modules::resolve(&dir) {
+                    Some(backend) => {
+                        create::create_first_free(backend.as_ref(), &dir, names, kind).await
                     }
+                    None => (
+                        OsString::from(base),
+                        Err(VfsError::Other {
+                            message: tr!("error-no-backend", scheme = dir.scheme.as_str()),
+                        }),
+                    ),
                 }
             },
-            move |result| {
-                Message::CreateResult(
-                    incident,
-                    dir_location.clone(),
-                    name_for_message.clone(),
-                    result,
-                )
+            move |(name, result)| {
+                Message::CreateResult(incident, dir_for_message.clone(), name, result)
             },
         )
     }
-}
-
-/// What `DirectoryView::create_new` is creating — kept as a tiny local enum
-/// rather than a `bool` so the call sites (`Action::NewFolder`,
-/// `menu::Message::NewFolderRequested`, `menu::Message::NewFileRequested`) read
-/// as what they mean, not "true or false".
-#[derive(Debug, Clone, Copy)]
-pub(super) enum NewKind {
-    Folder,
-    File,
 }
 
 #[cfg(test)]
@@ -386,23 +356,31 @@ mod tests {
     }
 
     #[test]
-    fn unique_name_returns_the_base_when_nothing_collides() {
+    fn free_names_returns_the_base_when_nothing_collides() {
         let existing = vec![entry("readme.txt")];
-        assert_eq!(unique_name(&existing, "New Folder"), "New Folder");
+        assert_eq!(free_names(&existing, "New Folder")[0], "New Folder");
     }
 
     #[test]
-    fn unique_name_numbers_past_a_collision() {
+    fn free_names_numbers_past_a_collision() {
         let existing = vec![entry("New Folder"), entry("New Folder (2)")];
-        assert_eq!(unique_name(&existing, "New Folder"), "New Folder (3)");
+        assert_eq!(free_names(&existing, "New Folder")[0], "New Folder (3)");
     }
 
     #[test]
-    fn unique_name_fills_a_gap_left_by_a_deleted_middle_candidate() {
+    fn free_names_fills_a_gap_left_by_a_deleted_middle_candidate() {
         let existing = vec![entry("New Folder"), entry("New Folder (3)")];
         // "New Folder (2)" is free even though "(3)" is taken — the
         // numbering always starts back at 2, it doesn't remember history.
-        assert_eq!(unique_name(&existing, "New Folder"), "New Folder (2)");
+        assert_eq!(free_names(&existing, "New Folder")[0], "New Folder (2)");
+    }
+
+    #[test]
+    fn free_names_are_bounded_and_never_empty() {
+        assert_eq!(free_names(&[], "New File").len(), create::MAX_ATTEMPTS);
+        let mut full = vec![entry("New File")];
+        full.extend((2..1000).map(|n| entry(&format!("New File ({n})"))));
+        assert_eq!(free_names(&full, "New File"), ["New File"]);
     }
 
     #[test]
@@ -680,6 +658,96 @@ mod tests {
         assert!(event.is_none());
         assert_eq!(view.location(), &Location::local("/elsewhere"));
         assert!(view.rename_state().is_none());
+    }
+
+    /// A fresh folder on disk for one test.
+    fn scratch(label: &str) -> std::path::PathBuf {
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-{label}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    /// Every message `task` produces, waiting for real disk work.
+    async fn messages(task: Task<Message>) -> Vec<Message> {
+        use futures::StreamExt;
+        use iced_test::runtime::{Action, task};
+        let Some(stream) = task::into_stream(task) else {
+            return Vec::new();
+        };
+        stream
+            .filter_map(|action| async move {
+                match action {
+                    Action::Output(message) => Some(message),
+                    _ => None,
+                }
+            })
+            .collect()
+            .await
+    }
+
+    /// Asks for a new item in a view of `root` that still shows the folder
+    /// as empty, and carries it through to the end. Returns the view and
+    /// where it says the item was created.
+    async fn create_with_an_old_listing(
+        root: &std::path::Path,
+        kind: NewKind,
+    ) -> (DirectoryView, Location) {
+        let here = Location::local(root);
+        let mut view = DirectoryView::new(here.clone(), &config());
+        let _ = view.update(Message::Listed(here, Ok(Vec::new())));
+        let mut created = None;
+        let mut waiting = messages(view.create_new(kind)).await;
+        while let Some(message) = waiting.pop() {
+            let (task, event) = view.update(message);
+            match event {
+                Some(Event::Created(location)) => created = Some(location),
+                Some(Event::Failed(_, _, failures)) => panic!("not created: {failures:?}"),
+                _ => {}
+            }
+            waiting.extend(messages(task).await);
+        }
+        (view, created.expect("something was created"))
+    }
+
+    #[tokio::test]
+    async fn new_file_keeps_a_file_that_appeared_after_the_listing_was_loaded() {
+        let root = scratch("new-file-old-listing");
+        std::fs::write(root.join("New File"), b"precious").unwrap();
+
+        let (view, created) = create_with_an_old_listing(&root, NewKind::File).await;
+
+        assert_eq!(std::fs::read(root.join("New File")).unwrap(), b"precious");
+        // The next free name, and everything afterwards uses that name: the
+        // event the undo entry is made from, the selection, the rename.
+        assert_eq!(created, Location::local(root.join("New File (2)")));
+        assert_eq!(std::fs::read(root.join("New File (2)")).unwrap(), b"");
+        assert!(view.selection.is_selected(OsStr::new("New File (2)")));
+        let rename = view.rename_state().expect("renaming starts");
+        assert_eq!(rename.original, OsString::from("New File (2)"));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn new_folder_takes_the_next_name_when_the_listing_is_old() {
+        let root = scratch("new-folder-old-listing");
+        std::fs::create_dir(root.join("New Folder")).unwrap();
+        std::fs::write(root.join("New Folder/kept"), b"precious").unwrap();
+
+        let (view, created) = create_with_an_old_listing(&root, NewKind::Folder).await;
+
+        assert_eq!(created, Location::local(root.join("New Folder (2)")));
+        assert!(root.join("New Folder (2)").is_dir());
+        assert!(root.join("New Folder/kept").exists());
+        let rename = view.rename_state().expect("renaming starts");
+        assert_eq!(rename.original, OsString::from("New Folder (2)"));
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]

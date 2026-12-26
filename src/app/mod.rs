@@ -1297,6 +1297,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// New File found "New File" taken on disk and made "New File (2)".
+    #[tokio::test]
+    async fn undoing_a_new_file_removes_the_one_created_not_the_one_in_the_way() {
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-undo-new-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("New File"), b"precious").unwrap();
+        std::fs::write(root.join("New File (2)"), b"").unwrap();
+
+        let mut app = app();
+        let created = ui::dirview::Message::CreateResult(
+            core::failure::Incident::mint(),
+            Location::local(&root),
+            "New File (2)".into(),
+            Ok(()),
+        );
+        let mut view =
+            ui::dirview::DirectoryView::new(Location::local(&root), &config::Config::default());
+        let (_, event) = view.update(created);
+        let _ = app.handle_directory_event(app.focused, event.expect("a Created event"));
+
+        let entry = app.undo_stack.pop().expect("an undo entry");
+        assert_eq!(undo::apply(entry).await, Ok(()));
+        assert!(!root.join("New File (2)").exists());
+        assert_eq!(std::fs::read(root.join("New File")).unwrap(), b"precious");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn undo_waits_for_a_running_bulk_rename_and_keeps_its_entry() {
         let mut app = app();
