@@ -312,6 +312,10 @@ impl Backend for SftpBackend {
         }
     }
 
+    async fn is_inside(&self, location: &Location, folder: &Location) -> Result<bool, VfsError> {
+        is_inside_remote(&self.sftp, location, folder).await
+    }
+
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError> {
         let path = wire_path(location);
         self.sftp
@@ -562,6 +566,24 @@ async fn canonical_path(
             VfsError::NotFound { .. } => Ok(None),
             other => Err(other),
         },
+    }
+}
+
+/// `SftpBackend::is_inside`: compares the server's canonical paths by whole
+/// components, so `/a/foobar` is not inside `/a/foo`. As blind as `same_file`
+/// to what the protocol doesn't show: a bind mount on the server, or a server
+/// whose `realpath` doesn't follow symlinks.
+async fn is_inside_remote(
+    sftp: &SftpSession,
+    location: &Location,
+    folder: &Location,
+) -> Result<bool, VfsError> {
+    match (
+        canonical_path(sftp, location).await?,
+        canonical_path(sftp, folder).await?,
+    ) {
+        (Some(location), Some(folder)) => Ok(Path::new(&location).starts_with(folder)),
+        _ => Ok(false),
     }
 }
 
@@ -1675,5 +1697,68 @@ mod tests {
             assert_eq!(says_taken, taken, "{to} {refuses_with:?}: {result:?}");
             assert!(result.is_err());
         }
+    }
+
+    // ── is_inside, against an in-process SFTP server ────────────────────
+
+    /// A server that only resolves paths. `/in` is a symlink to
+    /// `/a/foo/sub`, and `/a/foo/out` one to `/a/foobar`.
+    struct RealpathServer;
+
+    impl russh_sftp::server::Handler for RealpathServer {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+
+        async fn realpath(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Name, StatusCode> {
+            let real = match path.as_str() {
+                "/denied" => return Err(StatusCode::PermissionDenied),
+                "/missing" => return Err(StatusCode::NoSuchFile),
+                "/a/foo/out" => "/a/foobar".to_owned(),
+                other => match other.strip_prefix("/in") {
+                    Some(rest) => format!("/a/foo/sub{rest}"),
+                    None => other.to_owned(),
+                },
+            };
+            Ok(russh_sftp::protocol::Name {
+                id,
+                files: vec![russh_sftp::protocol::File::dummy(real)],
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn is_inside_compares_the_servers_canonical_paths() {
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        russh_sftp::server::run(theirs, RealpathServer).await;
+        let sftp = SftpSession::new(ours).await.unwrap();
+        let at = |path: &str| Location {
+            scheme: SCHEME.to_owned(),
+            authority: Some("host".to_owned()),
+            path: PathBuf::from(path),
+        };
+        for (location, expected) in [
+            ("/a/foo", true),
+            ("/a/foo/sub", true),
+            ("/a/foo/sub/deep", true),
+            ("/in", true),
+            ("/in/deep", true),
+            ("/a/foobar", false),
+            ("/a/foo/out", false),
+            ("/a", false),
+            ("/missing", false),
+        ] {
+            let answer = is_inside_remote(&sftp, &at(location), &at("/a/foo")).await;
+            assert_eq!(answer, Ok(expected), "{location}");
+        }
+        // "Couldn't look" is not "outside".
+        let answer = is_inside_remote(&sftp, &at("/denied"), &at("/a/foo")).await;
+        assert!(matches!(answer, Err(VfsError::PermissionDenied { .. })));
     }
 }
