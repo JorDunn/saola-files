@@ -149,6 +149,10 @@ thumbnail-max-mb = 64
 # Ask before permanently emptying the trash.
 confirm-empty-trash = true
 
+# Ask before deleting files for good: Shift+Delete, and Delete where there
+# is no trash (SFTP). Moving to the trash never asks.
+confirm-permanent-delete = true
+
 # Zero or more custom context-menu actions. `exec` uses desktop-entry field
 # codes (%f = one path, %F = many). Empty mimetypes/schemes means "applies
 # everywhere".
@@ -219,8 +223,8 @@ list view (there is no "next column over").
 | `paste` | `ctrl+v` | Paste |
 | `rename` | `f2` | Rename (one item inline; two or more open the bulk-rename dialog) |
 | `new_folder` | `ctrl+shift+n` | New folder |
-| `delete` | `delete` | Move to Trash or delete |
-| `permanent_delete` | `shift+delete` | Delete permanently |
+| `delete` | `delete` | Move to Trash; where there is no trash, delete permanently (asks first) |
+| `permanent_delete` | `shift+delete` | Delete permanently (asks first) |
 | `undo` | `ctrl+z` | Undo |
 | `properties` | `alt+enter` | Properties |
 | `open_context_menu` | `menu`, `shift+menu`, `shift+f10` | Open context menu |

@@ -209,11 +209,15 @@ impl App {
         // Bulk rename (a modal, so above the other dialogs).
         let with_bulk_rename = self.with_bulk_rename(with_conflict);
 
+        // The permanent-delete question, above everything: it also gets the
+        // keys first (`App::keyboard_target`).
+        let with_confirm_delete = self.with_confirm_delete(with_bulk_rename);
+
         ui::window::view(
             t,
             self.surface,
             tr_static!("window-title"),
-            with_bulk_rename,
+            with_confirm_delete,
             Message::Window,
         )
     }

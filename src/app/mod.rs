@@ -15,6 +15,7 @@
 //! marked `pub(super)`.
 
 mod bulk_rename;
+mod confirm_delete;
 mod connect;
 mod dbus;
 mod failures;
@@ -147,6 +148,8 @@ pub(crate) enum Message {
         Location,
         core::fs::bulk_rename::ApplyReport,
     ),
+    /// The permanent-delete question's buttons (`app::confirm_delete`).
+    ConfirmDelete(ui::dialogs::confirm_delete::Message),
     /// The error notice's buttons, and the way anything reports a failure
     /// into it (`error_notice::Message::Report`; see `failures::failed`).
     ErrorNotice(ui::dialogs::error_notice::Message),
@@ -178,6 +181,9 @@ pub(crate) enum Message {
 pub(crate) enum KeyboardTarget {
     /// The focused `DirectoryView` (which still guards its own popovers).
     FocusedView,
+    /// The permanent-delete question is up: it takes its few keys and
+    /// everything else is dropped.
+    ConfirmDelete,
     /// A modal or the Trash view owns the screen: drop the event.
     Nobody,
     /// The Trash view is showing (no modal) and an error notice is up: the
@@ -192,6 +198,8 @@ pub(crate) enum KeyboardTarget {
 pub(crate) enum KeyRoute {
     /// Hand it to the focused `DirectoryView`.
     View,
+    /// Answer, or move the focus in, the permanent-delete question.
+    ConfirmDelete(ui::dialogs::confirm_delete::Message),
     /// A bare Esc that dismisses the error notice.
     DismissNotice,
     /// Nobody wants it.
@@ -394,6 +402,11 @@ pub(crate) struct App {
     /// The bulk-rename dialog currently showing, if any. A modal: listed
     /// in [`App::keyboard_target`].
     pending_bulk_rename: Option<PendingBulkRename>,
+    /// `files.toml`'s `confirm-permanent-delete` knob.
+    confirm_permanent_delete: bool,
+    /// The permanent-delete question currently showing, if any, holding the
+    /// items it asks about. A modal: listed in [`App::keyboard_target`].
+    pending_delete: Option<ui::dialogs::confirm_delete::ConfirmDelete>,
     /// The failure notice in the footer band, if one is showing. Persists
     /// until dismissed; see `ui::dialogs::error_notice` and `failures`.
     error_notice: ui::dialogs::error_notice::Slot,
@@ -522,6 +535,8 @@ impl App {
             // --- features (alphabetical) ---
             bulk_rename_running: false,
             pending_bulk_rename: None,
+            confirm_permanent_delete: config.confirm_permanent_delete,
+            pending_delete: None,
             error_notice: ui::dialogs::error_notice::Slot::default(),
             free_space: statusbar::FreeSpace::default(),
             incidents: failures::Incidents::default(),
@@ -569,6 +584,7 @@ impl App {
                 KeyRoute::View => {
                     self.update_view(self.focused, ui::dirview::Message::Keyboard(event))
                 }
+                KeyRoute::ConfirmDelete(answer) => self.handle_confirm_delete(answer),
                 KeyRoute::DismissNotice => {
                     self.error_notice.dismiss();
                     Task::none()
@@ -639,6 +655,7 @@ impl App {
             Message::BulkRenameDone(incident, dir, report) => {
                 self.handle_bulk_rename_done(incident, dir, report)
             }
+            Message::ConfirmDelete(inner) => self.handle_confirm_delete(inner),
             Message::ErrorNotice(inner) => self.handle_error_notice(inner),
             Message::FreeSpace(id, location, result) => self.on_free_space(id, location, result),
             Message::RemoteOpen(inner) => self.handle_remote_open(inner),
@@ -675,15 +692,20 @@ impl App {
     /// The single routing decision for raw key events: who gets them?
     ///
     /// Every App-level modal must be listed here (conflict, properties,
-    /// connect, bulk rename). A new dialog that is not
-    /// added lets keys (Delete, Ctrl+Z, ...) fall through to the directory
+    /// connect, bulk rename, the permanent-delete question). A new dialog
+    /// that is not added lets keys (Delete, Ctrl+Z, ...) fall through to the directory
     /// behind its scrim. Popovers (overflow menu, Open with) are NOT listed:
     /// they live inside the focused `DirectoryView`, whose `handle_keyboard`
     /// swallows every key but Esc (which closes them) while one is open.
     /// The empty-trash confirm is inline in the Trash view, covered by
     /// `trash_active`. Modal dialogs have no keyboard handling of their own
-    /// (Esc does nothing today), so `Nobody` keeps that exactly as is.
+    /// (Esc does nothing today), so `Nobody` keeps that exactly as is. The
+    /// one that has is the permanent-delete question (`ConfirmDelete`).
     pub(crate) fn keyboard_target(&self) -> KeyboardTarget {
+        // First, because it is drawn above everything else.
+        if self.pending_delete.is_some() {
+            return KeyboardTarget::ConfirmDelete;
+        }
         let modal_open = self.pending_conflict.is_some()
             || self.pending_properties.is_some()
             || self.pending_connect.is_some()
@@ -705,8 +727,11 @@ impl App {
     /// Esc rule for the error notice. This and `keyboard_target` are the
     /// only places key routing is decided.
     ///
-    /// - A modal (conflict, properties, connect, bulk rename) is open: nothing, Esc
-    ///   included. Nothing reaches behind a modal.
+    /// - The permanent-delete question is open: its own keys go to it
+    ///   (`ui::dialogs::confirm_delete::key_message`), the view hears only
+    ///   that a modifier changed, and the rest is dropped.
+    /// - Another modal (conflict, properties, connect, bulk rename) is open:
+    ///   nothing, Esc included. Nothing reaches behind a modal.
     /// - The Trash view is up: only a bare Esc, and only to dismiss the
     ///   notice (`KeyboardTarget::NoticeOnly`). Every other key is dropped.
     /// - Otherwise the focused view gets the key, except a bare Esc while a
@@ -717,6 +742,14 @@ impl App {
     pub(crate) fn key_route(&self, event: &keyboard::Event) -> KeyRoute {
         let escape = failures::is_bare_escape(event);
         match self.keyboard_target() {
+            // The view still has to see modifiers change: it tracks them for
+            // clicks, and the Shift of Shift+Delete is let go of while the
+            // question is up.
+            KeyboardTarget::ConfirmDelete => match event {
+                keyboard::Event::ModifiersChanged(_) => KeyRoute::View,
+                _ => ui::dialogs::confirm_delete::key_message(event)
+                    .map_or(KeyRoute::Drop, KeyRoute::ConfirmDelete),
+            },
             KeyboardTarget::Nobody => KeyRoute::Drop,
             KeyboardTarget::NoticeOnly if escape => KeyRoute::DismissNotice,
             KeyboardTarget::NoticeOnly => KeyRoute::Drop,
@@ -1061,8 +1094,17 @@ mod tests {
             // Once the batch is done the same request is accepted.
             app.bulk_rename_running = false;
             let _ = app.start_delete(vec![Location::local("/nonexistent/a")], mode);
+            confirm_if_asked(&mut app);
             assert!(app.active_op.is_some_and(|request| request.is_removal()));
         }
+    }
+
+    /// Answers "delete" to the permanent-delete question if it is showing
+    /// (`app::confirm_delete` tests when it is).
+    fn confirm_if_asked(app: &mut App) {
+        let _ = app.update(Message::ConfirmDelete(
+            ui::dialogs::confirm_delete::Message::DeleteRequested,
+        ));
     }
 
     /// A delete op the app believes is running (nothing executes it).
@@ -1086,6 +1128,7 @@ mod tests {
             let mut app = app();
             let sources = vec![Location::local("/nonexistent/a")];
             let _ = app.start_delete(sources.clone(), mode);
+            confirm_if_asked(&mut app);
             let request = app.active_op.as_ref().expect("an op was submitted");
             assert_eq!(request.kind, expected, "for {mode:?}");
             assert_eq!(request.sources, sources);

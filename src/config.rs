@@ -36,6 +36,7 @@
 //! thumbnails = true
 //! thumbnail-max-mb = 64
 //! confirm-empty-trash = true
+//! confirm-permanent-delete = true
 //!
 //! [[action]]
 //! name = "Edit as text"
@@ -163,6 +164,9 @@ pub struct Config {
     pub actions: Vec<CustomAction>,
     pub servers: Vec<SavedServer>,
     // --- features (alphabetical) ---
+    /// Ask before deleting files for good (Shift+Delete, or Delete where
+    /// there is no trash). Moving to the trash never asks.
+    pub confirm_permanent_delete: bool,
     /// Resolved shortcuts: defaults plus the `[keys]` overrides. An `Arc`
     /// because every `DirectoryView` holds a handle and the table is
     /// read-only after load (cloning the `Arc` copies a pointer, not the
@@ -185,6 +189,7 @@ impl Default for Config {
             actions: Vec::new(),
             servers: Vec::new(),
             // --- features (alphabetical) ---
+            confirm_permanent_delete: true,
             keys: Arc::new(Keymap::default()),
         }
     }
@@ -276,6 +281,7 @@ impl Config {
         let actions = read_actions(&body);
         let servers = read_servers(&body);
         // --- features (alphabetical) ---
+        let confirm_permanent_delete = read_confirm_permanent_delete(&body);
         let keys = read_keys(&body);
 
         Ok(Config {
@@ -291,6 +297,7 @@ impl Config {
             actions,
             servers,
             // --- features (alphabetical) ---
+            confirm_permanent_delete,
             keys,
         })
     }
@@ -435,6 +442,12 @@ fn read_actions(body: &Table) -> Vec<CustomAction> {
             })
         })
         .collect()
+}
+
+/// `confirm-permanent-delete`. Only a real `false` turns the question off: a
+/// value of the wrong type warns by name and keeps asking.
+fn read_confirm_permanent_delete(body: &Table) -> bool {
+    read_bool(body, "confirm-permanent-delete").unwrap_or(true)
 }
 
 /// The `[keys] table, resolved against the built-in bindings. Every
@@ -615,6 +628,29 @@ mod tests {
             !Config::parse("confirm-empty-trash = false")
                 .unwrap()
                 .confirm_empty_trash
+        );
+    }
+
+    #[test]
+    fn confirm_permanent_delete_knob() {
+        assert!(Config::parse("").unwrap().confirm_permanent_delete);
+        assert!(
+            !Config::parse("confirm-permanent-delete = false")
+                .unwrap()
+                .confirm_permanent_delete
+        );
+        // A bad value must not switch the question off, nor touch the
+        // neighbouring knob.
+        let config =
+            Config::parse("confirm-permanent-delete = \"no\"\nconfirm-empty-trash = false")
+                .unwrap();
+        assert!(config.confirm_permanent_delete);
+        assert!(!config.confirm_empty_trash);
+        // The two confirmations are separate knobs.
+        assert!(
+            Config::parse("confirm-empty-trash = false")
+                .unwrap()
+                .confirm_permanent_delete
         );
     }
 
