@@ -40,7 +40,7 @@ use super::{DirectoryView, Event, Message};
 /// builds the widget" (`list.rs`/`grid.rs`) and "who issues the focus/
 /// select_all operations" (`DirectoryView::start_rename_named`) — the same
 /// split `breadcrumbs::PATH_INPUT_ID` already has, and for the same reason.
-pub const RENAME_INPUT_ID: &str = "saola-files-rename-input";
+pub const RENAME_INPUT_ID: &str = "skidbladnir-rename-input";
 
 /// Inline-rename UI state: `Some` on `DirectoryView` while a row is
 /// mid-edit.
@@ -186,7 +186,7 @@ impl DirectoryView {
                 (self.load(), Some(Event::Created(created)))
             }
             Err(err) => {
-                eprintln!("saola-files: could not create {name:?} in {dir_location}: {err}");
+                eprintln!("skidbladnir: could not create {name:?} in {dir_location}: {err}");
                 let failure = Failure::new(name, err).into_folder(&dir_location);
                 (
                     Task::none(),

@@ -6,7 +6,7 @@ use iced::Task;
 
 use core::remote;
 use core::vfs::Location;
-use saola_files::{config, core, tr, ui};
+use skidbladnir::{config, core, tr, ui};
 
 use super::{App, Message};
 

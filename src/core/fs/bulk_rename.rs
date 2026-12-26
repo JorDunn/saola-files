@@ -47,7 +47,7 @@
 //! target name is unique and each source name is unique, so the moves form
 //! disjoint chains (`a->b, b->c`: do `b->c` first) and cycles (`a->b, b->a`).
 //! A cycle is broken by parking one item under a temporary name
-//! (`.saola-tmp-N`, chosen so it collides with nothing in the folder or the
+//! (`.midgard-files-tmp-N`, chosen so it collides with nothing in the folder or the
 //! plan), moving the rest, then moving the parked item to its final name.
 //! Every step also checks, right before it runs, that its target is free, so
 //! a name that appears mid-batch is an error, never an overwrite.
@@ -64,7 +64,7 @@
 //! (current name, original name; the undo entry covers exactly these),
 //! [`ApplyReport::parked`] those stranded under a temporary name, and
 //! [`ApplyReport::stuck`] the step that could not be undone. A batch that is
-//! interrupted by the app exiting can likewise leave a `.saola-tmp-N` behind
+//! interrupted by the app exiting can likewise leave a `.midgard-files-tmp-N` behind
 //! with no undo entry; the next batch skips over leftover temp names.
 //!
 //! # Case-only renames
@@ -651,7 +651,7 @@ impl TempNames {
     fn next(&mut self) -> OsString {
         loop {
             self.counter += 1;
-            let candidate = OsString::from(format!(".saola-tmp-{}", self.counter));
+            let candidate = OsString::from(format!(".midgard-files-tmp-{}", self.counter));
             // `insert` returns true when the name was not already present.
             if self.forbidden.insert(candidate.clone()) {
                 return candidate;
@@ -663,7 +663,7 @@ impl TempNames {
 /// Orders `moves` (`(from, to)` name pairs) into steps that never rename
 /// onto a name that is still occupied, parking one item under a temporary
 /// name for each cycle. `taken` is every name currently in the folder (used
-/// only to pick temp names that don't collide, so leftover `.saola-tmp-N`
+/// only to pick temp names that don't collide, so leftover `.midgard-files-tmp-N`
 /// files from an interrupted batch are simply skipped over).
 ///
 /// Requires unique `from`s and unique `to`s, which [`Plan`] validation
@@ -783,7 +783,7 @@ pub struct ApplyReport {
     /// distinct. This is exactly what an undo entry must restore.
     pub moved: Vec<(OsString, OsString)>,
     /// The subset of `moved` that is stranded under a temporary
-    /// `.saola-tmp-N` name (a stopped rollback), as `(temporary name,
+    /// `.midgard-files-tmp-N` name (a stopped rollback), as `(temporary name,
     /// original name)`. The person can't find these on their own: the
     /// failure text must name them.
     pub parked: Vec<(OsString, OsString)>,
@@ -1567,7 +1567,7 @@ mod tests {
         assert_eq!(steps.len(), 3);
         // The temp name is hidden and is gone at the end.
         let temp = &steps[0].to;
-        assert!(temp.as_bytes().starts_with(b".saola-tmp-"));
+        assert!(temp.as_bytes().starts_with(b".midgard-files-tmp-"));
         assert_eq!(&steps[2].from, temp);
     }
 
@@ -1595,9 +1595,9 @@ mod tests {
     fn temp_names_avoid_existing_and_target_names() {
         let moves = pairs(&[("a", "b"), ("b", "a")]);
         // The first two candidates are already taken in the folder.
-        let taken = set(&["a", "b", ".saola-tmp-1", ".saola-tmp-2"]);
+        let taken = set(&["a", "b", ".midgard-files-tmp-1", ".midgard-files-tmp-2"]);
         let steps = schedule(&moves, &taken);
-        assert_eq!(steps[0].to, os(".saola-tmp-3"));
+        assert_eq!(steps[0].to, os(".midgard-files-tmp-3"));
     }
 
     #[test]
@@ -1613,7 +1613,7 @@ mod tests {
         assert_eq!(simulate(&start, &steps), set(&start));
         let temps: HashSet<_> = steps
             .iter()
-            .filter(|s| s.to.as_bytes().starts_with(b".saola-tmp-"))
+            .filter(|s| s.to.as_bytes().starts_with(b".midgard-files-tmp-"))
             .map(|s| s.to.clone())
             .collect();
         assert_eq!(temps.len(), 2);
@@ -1965,16 +1965,16 @@ mod tests {
         assert!(report.failure.is_some());
         assert_nothing_lost(&backend, &start);
         // The original `a` is parked under the temp name, and says so.
-        assert_eq!(report.parked, pairs(&[(".saola-tmp-1", "a")]));
+        assert_eq!(report.parked, pairs(&[(".midgard-files-tmp-1", "a")]));
         assert_eq!(
-            backend.content_of(".saola-tmp-1"),
+            backend.content_of(".midgard-files-tmp-1"),
             Some("content of a".into())
         );
         // The original `b` is at `a`.
         assert_eq!(backend.content_of("a"), Some("content of b".into()));
         let mut moved = report.moved.clone();
         moved.sort();
-        assert_eq!(moved, pairs(&[(".saola-tmp-1", "a"), ("a", "b")]));
+        assert_eq!(moved, pairs(&[(".midgard-files-tmp-1", "a"), ("a", "b")]));
         // No two items are recorded under the same current name.
         let currents: HashSet<_> = report.moved.iter().map(|(c, _)| c.clone()).collect();
         assert_eq!(currents.len(), report.moved.len());
@@ -2008,14 +2008,17 @@ mod tests {
 
     #[tokio::test]
     async fn leftover_temp_names_from_an_interrupted_batch_are_tolerated() {
-        let backend = MemBackend::new(&["a", "b", ".saola-tmp-1", ".saola-tmp-2"], &[]);
+        let backend = MemBackend::new(
+            &["a", "b", ".midgard-files-tmp-1", ".midgard-files-tmp-2"],
+            &[],
+        );
         let report = apply(&backend, &dir(), &pairs(&[("a", "b"), ("b", "a")])).await;
         assert_eq!(report.failure, None);
         assert_eq!(backend.content_of("a"), Some("content of b".into()));
         assert_eq!(backend.content_of("b"), Some("content of a".into()));
         // The leftovers are untouched.
-        assert!(backend.names().contains(&os(".saola-tmp-1")));
-        assert!(backend.names().contains(&os(".saola-tmp-2")));
+        assert!(backend.names().contains(&os(".midgard-files-tmp-1")));
+        assert!(backend.names().contains(&os(".midgard-files-tmp-2")));
     }
 
     #[tokio::test]
@@ -2050,10 +2053,10 @@ mod tests {
         let report = apply(&backend, &dir(), &pairs(&[("a", "b"), ("b", "a")])).await;
         assert!(report.failure.is_some());
         assert_eq!(report.stuck.len(), 1);
-        assert_eq!(report.parked, pairs(&[(".saola-tmp-1", "a")]));
-        assert_eq!(report.moved, pairs(&[(".saola-tmp-1", "a")]));
+        assert_eq!(report.parked, pairs(&[(".midgard-files-tmp-1", "a")]));
+        assert_eq!(report.moved, pairs(&[(".midgard-files-tmp-1", "a")]));
         assert_eq!(
-            backend.content_of(".saola-tmp-1"),
+            backend.content_of(".midgard-files-tmp-1"),
             Some("content of a".into())
         );
         assert_eq!(backend.content_of("b"), Some("content of b".into()));
@@ -2071,16 +2074,19 @@ mod tests {
 
         let outcome = undo(&backend, &dir(), &forward.moved).await;
         let error = outcome.error.expect("the undo did not complete");
-        assert!(error.contains(".saola-tmp-1"), "{error}");
+        assert!(error.contains(".midgard-files-tmp-1"), "{error}");
         assert!(error.contains("“a”"), "{error}");
         assert_nothing_lost(&backend, &start);
         // The retry entry covers exactly the items still away from home:
         // the original a is parked, the original b sits at `a`.
         let mut remaining = outcome.remaining.clone();
         remaining.sort();
-        assert_eq!(remaining, pairs(&[(".saola-tmp-1", "a"), ("a", "b")]));
         assert_eq!(
-            backend.content_of(".saola-tmp-1"),
+            remaining,
+            pairs(&[(".midgard-files-tmp-1", "a"), ("a", "b")])
+        );
+        assert_eq!(
+            backend.content_of(".midgard-files-tmp-1"),
             Some("content of a".into())
         );
         assert_eq!(backend.content_of("a"), Some("content of b".into()));
@@ -2106,7 +2112,7 @@ mod tests {
     fn tempdir() -> std::path::PathBuf {
         let mut dir = std::env::temp_dir();
         dir.push(format!(
-            "saola-files-bulk-rename-test-{}-{}",
+            "skidbladnir-bulk-rename-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

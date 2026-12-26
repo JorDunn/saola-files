@@ -1,4 +1,4 @@
-//! `files.toml` — saola-files' configuration.
+//! `files.toml` — skidbladnir's configuration.
 //!
 //! Follows saola-capture's config conventions exactly (the newest precedent
 //! in the family, decided with Jordan 2026-08-08): TOML, bare top-level
@@ -232,7 +232,7 @@ impl Config {
             Ok(config) => config,
             Err(err) => {
                 eprintln!(
-                    "saola-files: {} is not valid TOML ({err}) — using defaults",
+                    "skidbladnir: {} is not valid TOML ({err}) — using defaults",
                     path.display()
                 );
                 Self::default()
@@ -329,7 +329,7 @@ fn config_dir_from(
 fn match_or_warn<T>(value: &str, knob: &str, parser: fn(&str) -> Option<T>) -> Option<T> {
     let parsed = parser(value);
     if parsed.is_none() {
-        eprintln!("saola-files: files.toml: unrecognized {knob} \"{value}\" — using default");
+        eprintln!("skidbladnir: files.toml: unrecognized {knob} \"{value}\" — using default");
     }
     parsed
 }
@@ -345,7 +345,7 @@ fn read_bool(table: &Table, name: &str) -> Option<bool> {
     let value = table.get(name)?;
     let parsed = value.as_bool();
     if parsed.is_none() {
-        eprintln!("saola-files: files.toml: {name} must be true or false — using default");
+        eprintln!("skidbladnir: files.toml: {name} must be true or false — using default");
     }
     parsed
 }
@@ -356,7 +356,7 @@ fn read_u64(table: &Table, name: &str) -> Option<u64> {
     let value = table.get(name)?;
     let parsed = value.as_integer().and_then(|n| u64::try_from(n).ok());
     if parsed.is_none() {
-        eprintln!("saola-files: files.toml: {name} must be a non-negative integer — using default");
+        eprintln!("skidbladnir: files.toml: {name} must be a non-negative integer — using default");
     }
     parsed
 }
@@ -370,7 +370,7 @@ fn read_entries<'a>(table: &'a Table, section: &str) -> Vec<&'a Table> {
     };
     let Some(array) = value.as_array() else {
         eprintln!(
-            "saola-files: files.toml: {section} must be written as [[{section}]] sections — ignoring"
+            "skidbladnir: files.toml: {section} must be written as [[{section}]] sections — ignoring"
         );
         return Vec::new();
     };
@@ -388,7 +388,7 @@ fn read_str_list(entry: &Table, section: &str, name: &str, field: &str) -> Vec<S
     };
     let Some(array) = value.as_array() else {
         eprintln!(
-            "saola-files: files.toml: [[{section}]] \"{name}\": {field} must be an array of strings — ignoring it"
+            "skidbladnir: files.toml: [[{section}]] \"{name}\": {field} must be an array of strings — ignoring it"
         );
         return Vec::new();
     };
@@ -398,7 +398,7 @@ fn read_str_list(entry: &Table, section: &str, name: &str, field: &str) -> Vec<S
             let member = member.as_str();
             if member.is_none() {
                 eprintln!(
-                    "saola-files: files.toml: [[{section}]] \"{name}\": {field} entries must be strings — skipping one"
+                    "skidbladnir: files.toml: [[{section}]] \"{name}\": {field} entries must be strings — skipping one"
                 );
             }
             member.map(str::to_owned)
@@ -416,14 +416,14 @@ fn read_actions(body: &Table) -> Vec<CustomAction> {
                 Some(name) => name.to_owned(),
                 None => {
                     eprintln!(
-                        "saola-files: files.toml: an [[action]] is missing its name — skipping it"
+                        "skidbladnir: files.toml: an [[action]] is missing its name — skipping it"
                     );
                     return None;
                 }
             };
             let Some(exec) = read_str(entry, "exec") else {
                 eprintln!(
-                    "saola-files: files.toml: [[action]] \"{name}\" has no exec — skipping it"
+                    "skidbladnir: files.toml: [[action]] \"{name}\" has no exec — skipping it"
                 );
                 return None;
             };
@@ -444,7 +444,7 @@ fn read_actions(body: &Table) -> Vec<CustomAction> {
 fn read_keys(body: &Table) -> Arc<Keymap> {
     let (keymap, warnings) = Keymap::from_config(body.get("keys"));
     for warning in warnings {
-        eprintln!("saola-files: files.toml: {warning}");
+        eprintln!("skidbladnir: files.toml: {warning}");
     }
     Arc::new(keymap)
 }
@@ -458,14 +458,14 @@ fn read_servers(body: &Table) -> Vec<SavedServer> {
                 Some(name) => name.to_owned(),
                 None => {
                     eprintln!(
-                        "saola-files: files.toml: a [[server]] is missing its name — skipping it"
+                        "skidbladnir: files.toml: a [[server]] is missing its name — skipping it"
                     );
                     return None;
                 }
             };
             let Some(uri) = read_str(entry, "uri") else {
                 eprintln!(
-                    "saola-files: files.toml: [[server]] \"{name}\" has no uri — skipping it"
+                    "skidbladnir: files.toml: [[server]] \"{name}\" has no uri — skipping it"
                 );
                 return None;
             };

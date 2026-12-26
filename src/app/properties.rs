@@ -7,7 +7,7 @@ use iced::Task;
 use core::fs::entry::FileEntry;
 use core::fs::size;
 use core::vfs::Location;
-use saola_files::{core, modules, ui};
+use skidbladnir::{core, modules, ui};
 
 use super::{App, Message};
 

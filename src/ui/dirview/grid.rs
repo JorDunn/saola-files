@@ -126,7 +126,7 @@ pub(super) fn column_count(width: f32, tile: f32, gap: f32) -> usize {
 /// but unlike those two this is not a guess: `App` builds exactly one
 /// theme, `Theme::saola()`, whose `sizes` field *is* `Sizes::default()`, so
 /// these are the same numbers `view` reads from `&Theme` a few lines below.
-/// If saola-files ever grows runtime theming, this is the call site that
+/// If skidbladnir ever grows runtime theming, this is the call site that
 /// has to start taking a `&Theme` instead.
 pub(super) fn columns_for_scroll(scroll: Option<scrollable::Viewport>) -> usize {
     let sizes = saola_theme::tokens::Sizes::default();

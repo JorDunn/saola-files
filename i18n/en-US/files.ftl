@@ -1,4 +1,4 @@
-# saola-files — English (en-US) message catalogue.
+# skidbladnir — English (en-US) message catalogue.
 #
 # One message per user-visible string in src/ui/ and src/app/. Looked up with
 # `tr!("id")` / `tr!("id", name = value)` (see src/i18n.rs). Rules:

@@ -11,7 +11,7 @@ use core::clipboard_interop;
 use core::failure::{Failure, Incident, Operation};
 use core::fs::{ops, undo};
 use core::vfs::{Caps, Location, VfsError};
-use saola_files::{core, modules, tr, ui};
+use skidbladnir::{core, modules, tr, ui};
 
 use super::failures::{self, failed};
 use super::{App, Message};
@@ -85,7 +85,7 @@ impl App {
                 // stderr keeps the raw line; the window gets the worded
                 // notice (`app::failures`).
                 for (location, err) in &errors {
-                    eprintln!("saola-files: {location}: {err}");
+                    eprintln!("skidbladnir: {location}: {err}");
                 }
                 // Built first so the borrow of `self.active_op` ends before
                 // `report_failures` borrows `self` mutably.
@@ -282,7 +282,7 @@ impl App {
         retry: Option<undo::UndoEntry>,
     ) -> Task<Message> {
         if let Err(err) = result {
-            eprintln!("saola-files: couldn't undo: {err}");
+            eprintln!("skidbladnir: couldn't undo: {err}");
             self.report_failures(
                 incident,
                 Operation::Undo,
@@ -418,7 +418,7 @@ pub(super) fn write_foreign_clipboard(
         move |result| match result {
             Ok(()) => Message::Noop,
             Err(err) => {
-                eprintln!("saola-files: couldn't update the system clipboard: {err}");
+                eprintln!("skidbladnir: couldn't update the system clipboard: {err}");
                 failed(
                     incident,
                     Operation::Clipboard,

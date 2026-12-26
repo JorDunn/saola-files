@@ -7,7 +7,7 @@
 //! # Using it
 //!
 //! ```ignore
-//! use saola_files::tr;
+//! use skidbladnir::tr;
 //!
 //! tr!("menu-copy");                                     // plain message
 //! tr!("conflict-title", name = name.to_string_lossy()); // with arguments
@@ -775,7 +775,7 @@ mod tests {
 
     /// Heuristic for "a human reads this": it has a letter, and either a
     /// space, a leading capital, or a typographic character. Identifiers
-    /// ("inode/directory", "saola-files-rename-input") pass; "Name", "Open
+    /// ("inode/directory", "skidbladnir-rename-input") pass; "Name", "Open
     /// with…" and "No known app" do not.
     fn looks_user_visible(text: &str) -> bool {
         let has_letter = text.chars().any(|c| c.is_alphabetic());
@@ -863,7 +863,7 @@ mod tests {
         }
         for ident in [
             "inode/directory",
-            "saola-files-rename-input",
+            "skidbladnir-rename-input",
             "{}:{}",
             "/",
             "sftp",

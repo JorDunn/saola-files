@@ -490,7 +490,7 @@ fn read_state(path: &Path) -> State {
         Err(err) if err.kind() == io::ErrorKind::NotFound => return State::default(),
         Err(err) => {
             eprintln!(
-                "saola-files: cannot read {} ({err}) — using defaults",
+                "skidbladnir: cannot read {} ({err}) — using defaults",
                 path.display()
             );
             return State::default();
@@ -502,13 +502,13 @@ fn read_state(path: &Path) -> State {
     match parsed {
         Ok((state, warnings)) => {
             for warning in warnings {
-                eprintln!("saola-files: {}: {warning}", path.display());
+                eprintln!("skidbladnir: {}: {warning}", path.display());
             }
             state
         }
         Err(err) => {
             eprintln!(
-                "saola-files: {} is not valid state ({err}) — using defaults",
+                "skidbladnir: {} is not valid state ({err}) — using defaults",
                 path.display()
             );
             State::default()
@@ -557,7 +557,7 @@ mod tests {
         fn new() -> Self {
             static NEXT: AtomicU32 = AtomicU32::new(0);
             let dir = std::env::temp_dir().join(format!(
-                "saola-files-state-test-{}-{}",
+                "skidbladnir-state-test-{}-{}",
                 std::process::id(),
                 NEXT.fetch_add(1, Ordering::Relaxed)
             ));

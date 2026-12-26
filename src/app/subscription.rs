@@ -8,7 +8,7 @@
 
 use iced::Subscription;
 
-use saola_files::{integration, ui};
+use skidbladnir::{integration, ui};
 
 use super::{App, KeyboardTarget, Message, directory_message};
 

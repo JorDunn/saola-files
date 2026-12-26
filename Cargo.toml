@@ -1,10 +1,10 @@
 [package]
-name = "saola-files"
+name = "skidbladnir"
 version = "0.2.0"
 edition = "2024"
-description = "The file manager for the Saola desktop environment"
+description = "Skidbladnir, the file manager for the Midgard desktop environment"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/JorDunn/saola-files"
+repository = "https://github.com/JorDunn/skidbladnir"
 
 [features]
 # Protocol backends are feature-gated modules in `src/modules/` — users

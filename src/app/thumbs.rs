@@ -7,7 +7,7 @@ use std::time::SystemTime;
 use iced::Task;
 
 use core::vfs::Location;
-use saola_files::{core, ui};
+use skidbladnir::{core, ui};
 
 use super::sniff::{can_be_sniffed, has_local_path};
 use super::{App, Message};

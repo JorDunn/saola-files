@@ -8,7 +8,7 @@ use iced::{Task, window};
 
 use core::fs::entry::FileEntry;
 use core::vfs::Location;
-use saola_files::{core, integration, modules, tr, ui};
+use skidbladnir::{core, integration, modules, tr, ui};
 
 use super::properties::resolve_dbus_properties;
 use super::{App, Message, directory_task};

@@ -4400,31 +4400,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "saola-files"
-version = "0.2.0"
-dependencies = [
- "async-trait",
- "bitflags 2.13.1",
- "fluent-bundle",
- "futures",
- "iced",
- "image",
- "inotify",
- "png 0.18.1",
- "regex",
- "russh",
- "russh-sftp",
- "rustix 1.1.4",
- "saola-theme",
- "tokio",
- "toml",
- "unic-langid",
- "wl-clipboard-rs",
- "xdg-mime",
- "zbus",
-]
-
-[[package]]
 name = "saola-theme"
 version = "0.20.0"
 source = "git+https://github.com/JorDunn/saola-theme?tag=saola-theme-v0.20.0#64205bdca0715c81bacd46ac9b4a2e0bb797676d"
@@ -4659,6 +4634,31 @@ name = "siphasher"
 version = "1.0.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8ee5873ec9cce0195efcb7a4e9507a04cd49aec9c83d0389df45b1ef7ba2e649"
+
+[[package]]
+name = "skidbladnir"
+version = "0.2.0"
+dependencies = [
+ "async-trait",
+ "bitflags 2.13.1",
+ "fluent-bundle",
+ "futures",
+ "iced",
+ "image",
+ "inotify",
+ "png 0.18.1",
+ "regex",
+ "russh",
+ "russh-sftp",
+ "rustix 1.1.4",
+ "saola-theme",
+ "tokio",
+ "toml",
+ "unic-langid",
+ "wl-clipboard-rs",
+ "xdg-mime",
+ "zbus",
+]
 
 [[package]]
 name = "skrifa"

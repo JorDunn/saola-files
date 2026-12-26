@@ -156,7 +156,7 @@ pub fn restore(id: &TrashId) -> Result<PathBuf, VfsError> {
         // The item is safely back — an orphaned `.trashinfo` is cosmetic
         // clutter, not a lost file, so this doesn't fail the restore.
         eprintln!(
-            "saola-files: restored {} but couldn't remove its trash record {}: {err}",
+            "skidbladnir: restored {} but couldn't remove its trash record {}: {err}",
             original.display(),
             id.info_path.display()
         );
@@ -255,12 +255,12 @@ fn list_from(home_trash: &Path) -> Result<Vec<TrashedItem>, VfsError> {
             continue;
         }
         let Ok(contents) = fs::read_to_string(&info_path) else {
-            eprintln!("saola-files: couldn't read {}", info_path.display());
+            eprintln!("skidbladnir: couldn't read {}", info_path.display());
             continue;
         };
         let Some(info) = TrashInfo::parse(&contents) else {
             eprintln!(
-                "saola-files: {} isn't a valid .trashinfo file — skipping",
+                "skidbladnir: {} isn't a valid .trashinfo file — skipping",
                 info_path.display()
             );
             continue;
@@ -271,7 +271,7 @@ fn list_from(home_trash: &Path) -> Result<Vec<TrashedItem>, VfsError> {
         let files_path = files_dir.join(stem);
         let Ok(meta) = fs::symlink_metadata(&files_path) else {
             eprintln!(
-                "saola-files: {} has no matching trashed file at {} — skipping",
+                "skidbladnir: {} has no matching trashed file at {} — skipping",
                 info_path.display(),
                 files_path.display()
             );
@@ -303,7 +303,7 @@ fn empty_from(home_trash: &Path) -> Result<(), VfsError> {
             let Ok(entry) = entry else { continue };
             if let Err(err) = remove_path_never_following_symlinks(&entry.path()) {
                 eprintln!(
-                    "saola-files: couldn't remove {} while emptying the trash: {err}",
+                    "skidbladnir: couldn't remove {} while emptying the trash: {err}",
                     entry.path().display()
                 );
             }
@@ -695,7 +695,7 @@ mod tests {
     fn tempdir() -> PathBuf {
         let mut dir = std::env::temp_dir();
         let unique = format!(
-            "saola-files-trash-test-{}-{}",
+            "skidbladnir-trash-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

@@ -113,9 +113,14 @@ dependency rule in `AGENTS.md`):
 
 ## Release notes
 
+-   **Releases are held until the GitHub repository is renamed to
+    `JorDunn/skidbladnir`.** The package's source URL and folder name use that
+    name, so a PKGBUILD made earlier cannot be built. Leave any
+    `chore: release` PR on `main` unmerged until then. Once the repository is
+    renamed, delete this item and set `Repo:` above to the new name.
 -   release-plz runs only on `main`. Each push there that holds a commit for
     the changelog makes it open or update its `chore: release` PR (version
-    bump and changelog). Merging that PR creates the `saola-files-v*` tag and
+    bump and changelog). Merging that PR creates the `v*` tag and
     the GitHub release, and `pkgbuild-release.yml` attaches the PKGBUILD.
     Never bump the version or edit `CHANGELOG.md` by hand.
 -   Jordan merges the `dev` to `main` release PR with a merge commit, and then

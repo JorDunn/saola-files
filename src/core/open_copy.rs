@@ -20,8 +20,8 @@
 //!
 //! # Where copies live
 //!
-//! `$XDG_CACHE_HOME/saola-files/open/<slot>/<original name>` (fallback
-//! `~/.cache/saola-files/open/…`), resolved like `core::thumbs` resolves its
+//! `$XDG_CACHE_HOME/midgard/files/open/<slot>/<original name>` (fallback
+//! `~/.cache/midgard/files/open/…`), resolved like `core::thumbs` resolves its
 //! cache root ([`open_root_from`] takes the environment as arguments; one
 //! thin wrapper reads it). Deliberately **not** `$XDG_RUNTIME_DIR`: that is
 //! usually a small RAM-backed tmpfs shared with the session's sockets, and a
@@ -29,12 +29,12 @@
 //! temp-dir fallback either: with no resolvable cache directory the open is
 //! refused with a worded failure ([`SlotError::NoCacheDir`]).
 //!
-//! Both app directories (`saola-files` and `open`) are mode 0700 and, when
+//! Both app directories (`midgard/files` and `open`) are mode 0700 and, when
 //! they already exist, must be real directories (checked with `lstat`, so a
 //! symlink is a failure), owned by this user, with no group/other bits
 //! ([`is_private_dir`]), or [`create_slot`] refuses and [`sweep_stale`] does
-//! nothing. The cache directory above them is the user's own and is not
-//! policed.
+//! nothing. The folders above them are not policed: `midgard` is shared with
+//! the other Midgard apps, and the cache directory is the user's own.
 //!
 //! A *slot* is a fresh directory per open action (`<pid>-<nanos>-<counter>`,
 //! created exclusively), so two files with the same name never collide and
@@ -177,10 +177,10 @@ pub fn open_root_from(xdg_cache_home: Option<OsString>, home: Option<OsString>) 
     if let Some(xdg) = xdg_cache_home
         && Path::new(&xdg).is_absolute()
     {
-        return Some(PathBuf::from(xdg).join("saola-files").join("open"));
+        return Some(PathBuf::from(xdg).join("midgard/files/open"));
     }
     home.filter(|home| !home.is_empty())
-        .map(|home| PathBuf::from(home).join(".cache/saola-files/open"))
+        .map(|home| PathBuf::from(home).join(".cache/midgard/files/open"))
 }
 
 /// [`open_root_from`] from the real environment: the one thin wrapper.
@@ -234,8 +234,9 @@ static SLOT_COUNTER: AtomicU64 = AtomicU64::new(0);
 /// creating `root` and the app directory above it privately first.
 pub fn create_slot(root: &Path) -> Result<PathBuf, SlotError> {
     let uid = current_uid();
-    // The app's own directory (`…/saola-files`) and `root` itself are both
-    // ours to police; the cache directory above them is the user's own.
+    // The app's own directory (`…/midgard/files`) and `root` itself are both
+    // ours to police; the shared `midgard` folder and the cache directory
+    // above them are not.
     if let Some(ours) = root.parent() {
         ensure_private_dir(ours, uid)?;
     }
@@ -401,7 +402,7 @@ mod tests {
     /// env; this only reads it through `std::env::temp_dir`).
     fn scratch(tag: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
-            "saola-open-copy-{tag}-{}-{}",
+            "skidbladnir-open-copy-{tag}-{}-{}",
             std::process::id(),
             SLOT_COUNTER.fetch_add(1, Ordering::Relaxed)
         ));
@@ -422,7 +423,7 @@ mod tests {
         fs::metadata(path).expect("metadata").permissions().mode() & 0o777
     }
 
-    /// `<base>/saola-files/open` created privately, the way a real root is.
+    /// `<base>/midgard/files/open` created privately, the way a real root is.
     fn private_root(base: &Path) -> PathBuf {
         let root = open_root_from(Some(base.as_os_str().to_owned()), None).expect("root");
         create_slot(&root)
@@ -507,23 +508,23 @@ mod tests {
     fn the_root_is_under_the_cache_dir_and_never_the_runtime_or_temp_dir() {
         assert_eq!(
             open_root_from(Some("/c".into()), Some("/home/me".into())),
-            Some(PathBuf::from("/c/saola-files/open"))
+            Some(PathBuf::from("/c/midgard/files/open"))
         );
         assert_eq!(
             open_root_from(None, Some("/home/me".into())),
-            Some(PathBuf::from("/home/me/.cache/saola-files/open"))
+            Some(PathBuf::from("/home/me/.cache/midgard/files/open"))
         );
         // Empty counts as unset; with nothing at all there is no root and
         // the open is refused rather than falling back to a shared dir.
         assert_eq!(
             open_root_from(Some("".into()), Some("/home/me".into())),
-            Some(PathBuf::from("/home/me/.cache/saola-files/open"))
+            Some(PathBuf::from("/home/me/.cache/midgard/files/open"))
         );
         assert_eq!(open_root_from(Some("".into()), Some("".into())), None);
         // A relative XDG_CACHE_HOME is ignored just like an empty one.
         assert_eq!(
             open_root_from(Some("rel/cache".into()), Some("/home/me".into())),
-            Some(PathBuf::from("/home/me/.cache/saola-files/open"))
+            Some(PathBuf::from("/home/me/.cache/midgard/files/open"))
         );
         assert_eq!(open_root_from(None, None), None);
     }
@@ -536,7 +537,7 @@ mod tests {
         let b = create_slot(&root).expect("second slot");
         assert_ne!(a, b, "two opens never share a directory");
         assert!(a.starts_with(&root) && b.starts_with(&root));
-        for dir in [&a, &b, &root, &base.join("saola-files")] {
+        for dir in [&a, &b, &root, &base.join("midgard/files")] {
             assert_eq!(mode(dir), 0o700, "{dir:?}");
         }
         assert!(is_slot_name(a.file_name().expect("name")));
@@ -544,10 +545,25 @@ mod tests {
     }
 
     #[test]
+    fn a_shared_midgard_folder_with_loose_bits_is_accepted() {
+        let base = scratch("shared");
+        let shared = base.join("midgard");
+        fs::create_dir(&shared).expect("shared");
+        fs::set_permissions(&shared, fs::Permissions::from_mode(0o755)).expect("chmod");
+        let root = open_root_from(Some(base.as_os_str().to_owned()), None).expect("root");
+        let slot = create_slot(&root).expect("slot");
+        for dir in [&shared.join("files"), &root, &slot] {
+            assert_eq!(mode(dir), 0o700, "{dir:?}");
+        }
+        assert_eq!(mode(&shared), 0o755, "another app's folder is left alone");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn an_existing_root_with_group_or_other_bits_is_refused() {
         for loose in [0o755, 0o750, 0o705, 0o770] {
             let base = scratch("loose");
-            let ours = base.join("saola-files");
+            let ours = base.join("midgard/files");
             let root = ours.join("open");
             fs::create_dir_all(&root).expect("root");
             fs::set_permissions(&ours, fs::Permissions::from_mode(0o700)).expect("chmod");
@@ -582,8 +598,8 @@ mod tests {
         let base = scratch("link");
         let target = base.join("elsewhere");
         fs::create_dir(&target).expect("target");
-        let ours = base.join("saola-files");
-        fs::create_dir(&ours).expect("ours");
+        let ours = base.join("midgard/files");
+        fs::create_dir_all(&ours).expect("ours");
         fs::set_permissions(&ours, fs::Permissions::from_mode(0o700)).expect("chmod");
         std::os::unix::fs::symlink(&target, ours.join("open")).expect("symlink");
         assert!(create_slot(&ours.join("open")).is_err());
@@ -695,8 +711,8 @@ mod tests {
         let base = scratch("sweep-root-link");
         let target = victim(&base);
         fs::create_dir(target.join("1-2-3")).expect("slot-shaped child");
-        let ours = base.join("saola-files");
-        fs::create_dir(&ours).expect("ours");
+        let ours = base.join("midgard/files");
+        fs::create_dir_all(&ours).expect("ours");
         fs::set_permissions(&ours, fs::Permissions::from_mode(0o700)).expect("chmod");
         std::os::unix::fs::symlink(&target, ours.join("open")).expect("symlink");
         let removed = sweep_stale(
@@ -717,8 +733,9 @@ mod tests {
         let target = victim(&base);
         fs::create_dir(target.join("open")).expect("open");
         fs::create_dir(target.join("open").join("1-2-3")).expect("slot-shaped child");
-        std::os::unix::fs::symlink(&target, base.join("saola-files")).expect("symlink");
-        let root = base.join("saola-files").join("open");
+        fs::create_dir(base.join("midgard")).expect("midgard");
+        std::os::unix::fs::symlink(&target, base.join("midgard/files")).expect("symlink");
+        let root = base.join("midgard/files/open");
         assert_eq!(
             sweep_stale(&root, backdated_now(), STALE_AFTER, current_uid()),
             0

@@ -50,11 +50,11 @@ use iced::keyboard;
 use iced::widget::column;
 use iced::{Element, Fill, Task};
 
-use saola_files::core::failure::{Failure, Incident, Operation};
-use saola_files::core::fs::ops::{self, OpKind};
-use saola_files::core::vfs::{Location, VfsError};
-use saola_files::ui;
-use saola_files::ui::dialogs::error_notice;
+use skidbladnir::core::failure::{Failure, Incident, Operation};
+use skidbladnir::core::fs::ops::{self, OpKind};
+use skidbladnir::core::vfs::{Location, VfsError};
+use skidbladnir::ui;
+use skidbladnir::ui::dialogs::error_notice;
 
 use super::{App, Message};
 
@@ -175,7 +175,7 @@ impl App {
     /// When it can't be shown it still goes to stderr.
     pub(super) fn report_refusal(&mut self, operation: Operation, failures: Vec<Failure>) {
         if !self.error_notice.report_refusal(operation, failures) {
-            eprintln!("saola-files: {operation:?} refused: another operation is still running");
+            eprintln!("skidbladnir: {operation:?} refused: another operation is still running");
         }
     }
 
@@ -240,9 +240,9 @@ pub(super) mod refusal_checks {
 
     pub(in crate::app) fn app() -> App {
         App::new(
-            saola_files::config::Config::default(),
-            saola_files::cli::Cli::default(),
-            saola_files::core::state::Store::default(),
+            skidbladnir::config::Config::default(),
+            skidbladnir::cli::Cli::default(),
+            skidbladnir::core::state::Store::default(),
         )
         .0
     }
@@ -319,7 +319,7 @@ pub(super) mod refusal_checks {
 mod tests {
     use super::refusal_checks::{app, assert_refusal_never_hides_a_failure};
     use super::*;
-    use saola_files::core::fs::{bulk_rename, undo};
+    use skidbladnir::core::fs::{bulk_rename, undo};
     use ui::dirview::DeleteMode;
 
     #[test]
@@ -439,7 +439,7 @@ mod tests {
         let (op, failures) = op_failures(OpKind::Move, &dest, &[denied("/home/me/a.txt")]);
         assert_eq!(op, Operation::Move);
         assert_eq!(failures.len(), 1);
-        let sentence = saola_files::core::failure::describe(op, &failures[0]);
+        let sentence = skidbladnir::core::failure::describe(op, &failures[0]);
         assert_eq!(
             sentence,
             "Couldn't move “a.txt” to “Docs”: permission denied."

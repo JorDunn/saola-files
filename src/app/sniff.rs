@@ -21,7 +21,7 @@ use iced::futures::StreamExt;
 
 use core::mime::{MimeDb, SNIFF_BYTES};
 use core::vfs::{Caps, Location};
-use saola_files::{core, modules, ui};
+use skidbladnir::{core, modules, ui};
 
 use super::{App, Message};
 
@@ -178,7 +178,7 @@ async fn read_head(location: &Location) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use saola_files::ui::dirview::ThumbCandidate;
+    use skidbladnir::ui::dirview::ThumbCandidate;
     use std::time::Duration;
 
     fn t(secs: u64) -> SystemTime {
@@ -248,7 +248,7 @@ mod tests {
             .unwrap_or_default()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "saola-files-sniff-test-{}-{nanos}",
+            "skidbladnir-sniff-test-{}-{nanos}",
             std::process::id()
         ));
         std::fs::create_dir_all(&dir).unwrap();

@@ -1359,8 +1359,8 @@ async fn stream_into(
 /// `PARTIAL_PREFIX`: the new content of an Overwrite, before it is renamed
 /// over the old file. `REPLACED_PREFIX`: the old file, moved aside only on
 /// a backend whose rename refuses to replace (see [`place_over`]).
-pub const PARTIAL_PREFIX: &str = ".saola-files-partial-";
-pub const REPLACED_PREFIX: &str = ".saola-files-replaced-";
+pub const PARTIAL_PREFIX: &str = ".midgard-files-partial-";
+pub const REPLACED_PREFIX: &str = ".midgard-files-replaced-";
 
 /// How many fresh temporary names [`open_temp_sibling`] tries before
 /// giving up. A clash needs another file to hold this exact pid-time-
@@ -1739,7 +1739,7 @@ mod safety_tests {
             .unwrap()
             .as_nanos();
         let dir = std::env::temp_dir().join(format!(
-            "saola-files-ops-safety-{}-{nanos}-{n}",
+            "skidbladnir-ops-safety-{}-{nanos}-{n}",
             std::process::id()
         ));
         std::fs::create_dir(&dir).unwrap();
@@ -1756,7 +1756,7 @@ mod safety_tests {
             .unwrap()
             .filter_map(Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .filter(|name| name.starts_with(".saola-files-"))
+            .filter(|name| name.starts_with(".midgard-files-"))
             .collect()
     }
 
@@ -2540,7 +2540,7 @@ mod safety_tests {
         let b = temp_name(PARTIAL_PREFIX);
         assert_ne!(a, b);
         let a = a.to_string_lossy();
-        assert!(a.starts_with(".saola-files-partial-"));
+        assert!(a.starts_with(".midgard-files-partial-"));
         assert!(a.len() < 80, "fits any NAME_MAX: {a}");
     }
 
@@ -3015,7 +3015,7 @@ mod tests {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let mut dir = std::env::temp_dir();
         let unique = format!(
-            "saola-files-ops-test-{}-{}-{n}",
+            "skidbladnir-ops-test-{}-{}-{n}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

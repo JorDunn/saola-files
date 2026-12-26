@@ -26,7 +26,7 @@ use crate::ui::dirview::{self, DirectoryView};
 /// "who builds the widget" (here) and "who issues the focus/select_all
 /// operations" (`DirectoryView::apply_action`), so it's `pub` rather than
 /// private to this module.
-pub const PATH_INPUT_ID: &str = "saola-files-breadcrumb-path-input";
+pub const PATH_INPUT_ID: &str = "skidbladnir-breadcrumb-path-input";
 
 /// Renders either the breadcrumb pill trail or (while `state.path_edit()`
 /// is `Some`) the editable field it swaps for.

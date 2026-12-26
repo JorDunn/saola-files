@@ -43,9 +43,9 @@ const WIDTH_FACTOR: f32 = 1.4;
 
 /// Widget ids, so `App` can focus the right field when the dialog opens or
 /// the mode changes.
-pub const FIND_INPUT_ID: &str = "saola-files-bulk-find";
-pub const PREFIX_INPUT_ID: &str = "saola-files-bulk-prefix";
-pub const PATTERN_INPUT_ID: &str = "saola-files-bulk-pattern";
+pub const FIND_INPUT_ID: &str = "skidbladnir-bulk-find";
+pub const PREFIX_INPUT_ID: &str = "skidbladnir-bulk-prefix";
+pub const PATTERN_INPUT_ID: &str = "skidbladnir-bulk-pattern";
 
 /// Which set of controls is showing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

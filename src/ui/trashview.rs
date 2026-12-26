@@ -235,7 +235,7 @@ impl TrashView {
             }
             Message::RestoreResult(_incident, _name, result) => {
                 if let Err(err) = &result {
-                    eprintln!("saola-files: couldn't restore from trash: {err}");
+                    eprintln!("skidbladnir: couldn't restore from trash: {err}");
                 }
                 // Reload either way: success removes the restored row,
                 // failure just re-confirms it's still there — there's no
@@ -261,7 +261,7 @@ impl TrashView {
             }
             Message::EmptyResult(_incident, result) => {
                 if let Err(err) = &result {
-                    eprintln!("saola-files: couldn't empty the trash: {err}");
+                    eprintln!("skidbladnir: couldn't empty the trash: {err}");
                 }
                 self.load()
             }
