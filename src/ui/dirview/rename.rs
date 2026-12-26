@@ -216,6 +216,13 @@ impl DirectoryView {
 
     // ── Stage 8: rename / new folder / new file helpers ─────────────────
 
+    /// Forgets that a just-created entry should start being renamed once it
+    /// is listed. For the owner, while something of its own has the keyboard.
+    /// The entry keeps its default name; F2 renames it later.
+    pub fn drop_pending_rename(&mut self) {
+        self.pending_rename = false;
+    }
+
     /// Starts inline-renaming `name`, if nothing is already being renamed
     /// (defensive — no known call site can currently trigger this while
     /// `self.rename` is already `Some`, but "start a second rename mid-edit"

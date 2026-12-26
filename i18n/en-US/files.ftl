@@ -107,6 +107,16 @@ connect-password-placeholder = Password
 connect-submit = Submit
 connect-skip-key = Skip This Key
 
+## Confirming a permanent delete
+
+confirm-delete-title =
+    { $count ->
+        [one] Delete “{ $name }” permanently?
+       *[other] Delete { $count } items permanently?
+    }
+confirm-delete-body = This cannot be undone. A folder is deleted with everything in it.
+confirm-delete-button = Delete permanently
+
 ## Copy and move progress
 
 progress-copying = Copying… { $done } of { $total }

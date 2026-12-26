@@ -11,7 +11,7 @@
 //!
 //! Style: a dialog is ivory whatever the window's surface, so everything is
 //! drawn on `Surface::Paper` with `style::dialog::surface`, exactly like the
-//! other four modal dialogs. No colour carries severity: a problem row says
+//! other modal dialogs. No colour carries severity: a problem row says
 //! what is wrong in a sentence.
 
 use std::collections::HashSet;
