@@ -23,6 +23,11 @@ git_release_enable = true
 # job's `git describe --match 'saola-files-v*'` baseline lookup depends on it.
 git_tag_name = "{{ package }}-v{{ version }}"
 changelog_update = true
+# Only these commits may start a release. Without this, any change to a packaged
+# file does, README included, and a docs-only merge gets a release PR with an
+# empty changelog entry. Keep it in step with `commit_parsers` below; the last
+# part matches a breaking change of any type.
+release_commits = "^(security|remove|deprecate|feat|fix|perf|refactor|revert)|^\\w+(\\(.*\\))?!"
 
 [changelog]
 header = """
@@ -33,6 +38,23 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 """
+# release-plz's default body, plus one thing: the text of a commit's
+# `BREAKING CHANGE:` footer under its line. The default prints only the
+# subject, so what a user has to change by hand would never reach the
+# changelog or the GitHub release.
+body = """
+
+## [{{ version }}]{% if release_link %}({{ release_link }}){% endif %} - {{ timestamp | date(format="%Y-%m-%d") }}
+{% for group, commits in commits | group_by(attribute="group") %}
+### {{ group | upper_first }}
+
+{% for commit in commits -%}
+- {% if commit.scope %}*({{ commit.scope }})* {% endif %}{% if commit.breaking %}[**breaking**] {% endif %}{{ commit.message }}
+{% if commit.breaking_description and commit.breaking_description != commit.message %}
+{{ "  " }}{{ commit.breaking_description | indent(prefix="  ") }}
+{% endif -%}
+{% endfor -%}
+{% endfor %}"""
 # Map conventional commit types onto Keep a Changelog's categories.
 # Order matters: first match wins.
 commit_parsers = [
