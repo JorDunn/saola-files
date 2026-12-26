@@ -121,6 +121,26 @@ inotify = "0.11"
 # for a crate already in the resolved graph, not a new download.
 png = "0.18"
 
+# Bulk rename's find/replace (`core::fs::bulk_rename`). Surveyed 2026-11-20:
+#
+# 1. **`regex` (chosen)** — pure Rust, linear-time (no catastrophic
+#    backtracking on a user-typed pattern), and its `regex::bytes` API
+#    matches on `&[u8]`: a filename is bytes on Unix, so a non-UTF-8 name is
+#    searched and rewritten with every byte outside the match preserved,
+#    which AGENTS.md's OsString discipline requires. Pure Rust (AGENTS.md's
+#    pure-Rust rule); new to the graph, adding `regex-syntax`,
+#    `regex-automata` and `aho-corasick`, all from the same maintainers.
+# 2. **`fancy-regex`** — adds look-around/backreferences, but backtracks
+#    (a typo could hang the dialog) and only matches `&str`, so it cannot
+#    touch a name that is not valid UTF-8. Ruled out.
+# 3. **Hand-rolled glob/substring only** — covers the literal mode, but the
+#    issue asks for regex and re-implementing one is worse than depending on
+#    the standard crate.
+#
+# Features: the default set (Unicode tables, perf literals) is what makes
+# `\w`/`(?i)` behave on non-ASCII names; the size cost is accepted.
+regex = "1"
+
 # `modules::sftp` (Stage 14, `feature = "sftp"`) — the file manager's one
 # remote protocol backend. Surveyed 2026-08-10, three real candidates:
 #
@@ -287,7 +307,11 @@ rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 # `notification::icon_tile_colored` and 0.17.0 added launcher grid tiles and
 # touch-size tokens (`button::app_tile`, `list_row_touch`, edge-strip sizes);
 # both are additive and unused here. saola-tokens moved 0.9.0 -> 0.10.0 with it.
-saola-theme = { git = "https://github.com/JorDunn/saola-theme", tag = "saola-theme-v0.17.0", version = "0.17.0" }
+# Bumped again 2026-11-20 to v0.20.0 for the window status bar. 0.18.0 added 41
+# Lucide glyphs, 0.19.0 added `widget::status_bar`, `capacity_meter` and
+# `text::meta` (status bar, issue #23), 0.20.0 added `widget::search_field`.
+# All additive; nothing here needed migrating.
+saola-theme = { git = "https://github.com/JorDunn/saola-theme", tag = "saola-theme-v0.20.0", version = "0.20.0" }
 
 # `modules::local`'s `spawn_blocking` calls (Stage 3 — CLAUDE.md: "One
 # async runtime: iced's tokio executor and zbus's tokio integration share

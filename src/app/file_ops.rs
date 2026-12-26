@@ -33,6 +33,11 @@ impl App {
     /// event themselves, only what this builds from it (see
     /// `ui::dialogs::progress`'s module doc comment).
     pub(super) fn handle_op_event(&mut self, event: ops::OpEvent) -> Task<Message> {
+        // A download for opening a remote file is an ordinary copy op, but
+        // its end launches an app instead of finishing a paste.
+        if let Some(task) = self.remote_open_event(&event) {
+            return task;
+        }
         match event {
             ops::OpEvent::Started {
                 files_total,
@@ -209,7 +214,8 @@ impl App {
         sources: Vec<Location>,
         dest_dir: Location,
     ) -> Task<Message> {
-        if self.active_op.is_some() || sources.is_empty() {
+        // A running bulk rename is busy too (same folder, same names).
+        if self.active_op.is_some() || self.bulk_rename_running || sources.is_empty() {
             return Task::none();
         }
         let id = self.op_ids.alloc();
@@ -243,22 +249,47 @@ impl App {
     /// worded to stderr, the same posture every other backend failure in
     /// this file already takes.
     pub(super) fn start_undo(&mut self) -> Task<Message> {
+        // A running bulk rename could pick the same temporary names in the
+        // same folder, so undo waits for it. (Undo has no check against a
+        // running engine op, `active_op`, on main; not added here.) Checked
+        // before popping, so the entry stays on the stack.
+        if self.bulk_rename_running && !self.undo_stack.is_empty() {
+            let busy = VfsError::Other {
+                message: tr!("bulk-rename-busy"),
+            };
+            self.report_new(Operation::Undo, vec![Failure::new(OsString::new(), busy)]);
+            return Task::none();
+        }
         let Some(entry) = self.undo_stack.pop() else {
             return Task::none();
         };
         self.undo_toast = None;
         let incident = self.new_incident();
-        Task::perform(undo::apply(entry), move |result| match result {
-            Ok(()) => Message::Noop,
-            Err(err) => {
-                eprintln!("saola-files: couldn't undo: {err}");
-                failed(
-                    incident,
-                    Operation::Undo,
-                    vec![Failure::new(OsString::new(), err)],
-                )
-            }
+        Task::perform(undo::apply_with_retry(entry), move |(result, retry)| {
+            Message::UndoFinished(incident, result, retry)
         })
+    }
+
+    /// `Message::UndoFinished`: word a failure, and put back the entry for
+    /// whatever a stuck bulk-rename undo left away from its original names.
+    pub(super) fn handle_undo_finished(
+        &mut self,
+        incident: Incident,
+        result: Result<(), String>,
+        retry: Option<undo::UndoEntry>,
+    ) -> Task<Message> {
+        if let Err(err) = result {
+            eprintln!("saola-files: couldn't undo: {err}");
+            self.report_failures(
+                incident,
+                Operation::Undo,
+                vec![Failure::new(OsString::new(), err)],
+            );
+        }
+        if let Some(entry) = retry {
+            self.push_undo(entry);
+        }
+        Task::none()
     }
 
     /// `Event::DeleteRequested`'s handling: submits a trash or delete op to
@@ -269,8 +300,8 @@ impl App {
     /// every item's backend claims `Caps::TRASH` (and is local, since the
     /// freedesktop trash is a local-filesystem concept); otherwise the op is
     /// a permanent delete. (No confirmation is asked on either path today;
-    /// whether permanent delete should ask first is undecided.) Like paste, a second op is refused while one is running (the
-    /// queue is a later task) — here with a worded notice, because a silently
+    /// whether permanent delete should ask first is undecided.) Like paste, a second op is refused while one is running, or while a
+    /// bulk rename is (the queue is a later task) — here with a worded notice, because a silently
     /// ignored Delete press looks like a bug.
     ///
     /// The view is not edited optimistically: the local backend's
@@ -293,7 +324,9 @@ impl App {
                     .is_some_and(|backend| backend.caps().contains(Caps::TRASH)),
             })
             .collect();
-        let busy = self.active_op.is_some();
+        // A running bulk rename is busy too: a delete could take files out from
+        // under the batch.
+        let busy = self.active_op.is_some() || self.bulk_rename_running;
         let kind = match plan_removal(mode, &facts, busy) {
             RemovalPlan::Trash => ops::OpKind::Trash,
             RemovalPlan::Delete => ops::OpKind::Delete,
@@ -337,7 +370,7 @@ pub(super) struct ItemFacts {
 pub(super) enum RemovalPlan {
     Trash,
     Delete,
-    /// Nothing to do, or another op is running.
+    /// Nothing to do, or another op (or a bulk rename) is running.
     Refuse,
 }
 

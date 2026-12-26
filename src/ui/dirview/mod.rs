@@ -52,6 +52,7 @@
 // its parent's private fields, so the struct's fields stay private here;
 // methods one file calls from another are `pub(super)` (visible inside
 // `dirview` only, never to `ui::explorer` or the app).
+mod bulk_rename;
 pub mod context;
 mod cursor;
 mod grid;
@@ -64,6 +65,7 @@ mod pointer;
 mod prefs;
 mod rename;
 mod selection;
+pub mod summary;
 #[cfg(test)]
 mod test_support;
 mod thumbs;
@@ -91,6 +93,8 @@ use crate::ui::right_click::RightClick;
 // `row_icon`/`thumbnail_for` moved to `thumbs.rs`; re-exported here so
 // `list.rs`/`grid.rs` keep importing them as `super::{row_icon, thumbnail_for}`.
 pub(super) use thumbs::{row_icon, thumbnail_for};
+// The bulk-rename dialog is opened with this payload (`Event::BulkRenameRequested`).
+pub use bulk_rename::BulkRenameRequest;
 
 /// Messages this view's `update` consumes. `Listed`/`TargetResolved`
 /// arrive from the backend calls `load`/`open_target`/`open_select` kick
@@ -275,6 +279,10 @@ pub enum Event {
     /// view's (see [`AppAction`]).
     App(AppAction),
     // --- features (alphabetical) ---
+    /// F2 or the menu's "Rename selected…" with two or more items
+    /// selected: open the bulk-rename dialog for them. One selected item
+    /// keeps the inline rename.
+    BulkRenameRequested(BulkRenameRequest),
     /// An operation this view started failed (today: New Folder / New File
     /// could not be created). The owner decides how to show it; see
     /// `ui::dialogs::error_notice`.
@@ -405,6 +413,9 @@ pub struct DirectoryView {
     /// Where the latest right button press landed, held between the
     /// position message and the row/empty message that follows it.
     last_press: Option<iced::Point>,
+    /// The status bar's cached facts (selection totals, refresh stamp);
+    /// see `summary.rs`.
+    summary: summary::Cache,
 }
 
 impl DirectoryView {
@@ -441,6 +452,7 @@ impl DirectoryView {
             listed: false,
             menu_anchor: None,
             last_press: None,
+            summary: summary::Cache::default(),
         }
     }
 
@@ -579,10 +591,14 @@ impl DirectoryView {
     }
 
     pub fn update(&mut self, message: Message) -> (Task<Message>, Option<Event>) {
+        let entries_may_change = summary::may_change_entries(&message);
+        let refresh_signal = summary::is_refresh_signal(&message);
         let result = self.dispatch(message);
         // The one place that notices a popover has closed, however it was
         // closed (about twenty sites clear the flags) — see `context.rs`.
         self.drop_stale_menu_anchor();
+        // The one place the status bar's totals are brought up to date.
+        self.sync_summary(entries_may_change, refresh_signal);
         result
     }
 
