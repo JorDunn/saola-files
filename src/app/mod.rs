@@ -116,9 +116,9 @@ pub(crate) enum Message {
     /// `Message::OpEvent`/`Message::SizeEvent` already establish.
     ConnectEvent(remote::ConnectEvent),
     /// A decoded D-Bus call (Stage 15) — `org.freedesktop.FileManager1`/
-    /// `io.saola.Files1`, bridged from `integration::dbus::subscription`
-    /// exactly like every other worker's events above. See `Self::
-    /// handle_dbus_event`.
+    /// `io.nodetwo.Midgard.Files1`, bridged from
+    /// `integration::dbus::subscription` exactly like every other worker's
+    /// events above. See `Self::handle_dbus_event`.
     Dbus(integration::dbus::Event),
     /// `Self::handle_dbus_event`'s `Event::Properties` arm resolved every
     /// requested location's metadata (Stage 15) — the async half of

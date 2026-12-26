@@ -1,6 +1,6 @@
 //! D-Bus surface (Stage 15): `org.freedesktop.FileManager1` (the
 //! freedesktop convention external tools use to ask "the file manager" to
-//! reveal something) plus `io.saola.Files1` (this app's own tiny
+//! reveal something) plus `io.nodetwo.Midgard.Files1` (this app's own tiny
 //! extension), and the single-instance activation dance that makes
 //! `saola-files <path>` from a second terminal reveal in the *already
 //! running* window instead of opening a second one.
@@ -23,8 +23,8 @@
 //! **Accepted tradeoff**: because the check happens after iced has already
 //! opened the app's window (not before, in `main()`), a *second* launch
 //! that turns out to need forwarding briefly creates a window before this
-//! subscription's worker discovers `io.saola.Files1` is taken and calls
-//! `std::process::exit(0)`. In practice this is a few milliseconds — one
+//! subscription's worker discovers `io.nodetwo.Midgard.Files1` is taken and
+//! calls `std::process::exit(0)`. In practice this is a few milliseconds — one
 //! local D-Bus round trip — and is judged an acceptable cosmetic cost for
 //! never constructing a second async runtime. Flagged here rather than
 //! silently accepted.
@@ -39,13 +39,13 @@
 //!   select) or a folder (browse straight to it) or a properties request,
 //!   so this side never has to guess; see "Deciding items vs. folders"
 //!   below for why that matters.
-//! - `io.saola.Files1` at `/io/saola/Files1` — one method, `Activate()`,
-//!   taking nothing. It exists purely to cover the case `FileManager1`'s
-//!   three methods can't express at all: a bare `saola-files` relaunch
-//!   with no target, which should just bring the window to front.
+//! - `io.nodetwo.Midgard.Files1` at `/io/nodetwo/Midgard/Files1` — one method,
+//!   `Activate()`, taking nothing. It exists purely to cover the case
+//!   `FileManager1`'s three methods can't express at all: a bare `saola-files`
+//!   relaunch with no target, which should just bring the window to front.
 //!
 //! Both are served off the same bridge channel by two small handler
-//! structs ([`FileManager1Handler`], [`SaolaFiles1Handler`]) — not one
+//! structs ([`FileManager1Handler`], [`Files1Handler`]) — not one
 //! struct with two `#[zbus::interface]` impl blocks, which conflicts (each
 //! macro use generates a `zbus::object_server::Interface` impl for the
 //! type it's attached to, and a type can only implement that trait once).
@@ -60,10 +60,10 @@
 //! CLAUDE.md) and then calls the *unambiguous* `ShowItems` or
 //! `ShowFolders` on the primary — reusing the freedesktop-spec methods for
 //! our own internal forwarding instead of inventing a third, ambiguous
-//! `io.saola.Files1` method that would have to duplicate the same probe on
-//! this end. One probe, one place, and it means an *external* caller's
-//! `ShowItems`/`ShowFolders` and our own forwarded CLI target go through
-//! the exact same code path server-side.
+//! `io.nodetwo.Midgard.Files1` method that would have to duplicate the same
+//! probe on this end. One probe, one place, and it means an *external*
+//! caller's `ShowItems`/`ShowFolders` and our own forwarded CLI target go
+//! through the exact same code path server-side.
 //!
 //! # `file://` URIs: percent-encoded, to survive D-Bus's UTF-8-only wire
 //!
@@ -96,7 +96,7 @@
 //! `.allow_name_replacements(..)` nor `.replace_existing_names(..)` is
 //! called — is `AllowReplacement | ReplaceExisting | DoNotQueue`, **not**
 //! "just don't queue." Left alone, that default would let a *third*
-//! `saola-files` launch silently steal `io.saola.Files1` away from an
+//! `saola-files` launch silently steal `io.nodetwo.Midgard.Files1` away from an
 //! already-running primary instead of being told to forward to it —
 //! exactly the single-instance guarantee this whole module exists to
 //! provide. [`try_build`] calls both setters explicitly with `false`; see
@@ -117,14 +117,14 @@ use crate::core::fs::entry::EntryKind;
 use crate::core::vfs::Location;
 use crate::modules;
 
-/// `io.saola.Files1`'s well-known bus name — also this module's
+/// `io.nodetwo.Midgard.Files1`'s well-known bus name — also this module's
 /// single-instance token: whoever owns it is "the" running instance.
 /// Deliberately the same string as the interface it hosts (a common D-Bus
 /// convention); the two constants are kept separate below anyway, since
 /// nothing requires them to match and a future interface added at this
 /// name wouldn't want to rename the bus identity too.
-const SAOLA_NAME: &str = "io.saola.Files1";
-const SAOLA_PATH: &str = "/io/saola/Files1";
+const FILES_NAME: &str = "io.nodetwo.Midgard.Files1";
+const FILES_PATH: &str = "/io/nodetwo/Midgard/Files1";
 
 /// The standard freedesktop file-manager activation name/path — fixed by
 /// the spec, not ours to choose.
@@ -143,8 +143,8 @@ const EVENT_CHANNEL_CAPACITY: usize = 8;
 /// reaches the app only through this bounded channel).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// `io.saola.Files1`'s `Activate`, or any `FileManager1` call whose
-    /// URI list didn't decode to anything usable — bring the window to
+    /// `io.nodetwo.Midgard.Files1`'s `Activate`, or any `FileManager1` call
+    /// whose URI list didn't decode to anything usable — bring the window to
     /// front and do nothing else.
     Raise,
     /// `ShowItems`: reveal this location's parent with it selected.
@@ -179,7 +179,7 @@ impl EventSink for mpsc::Sender<Event> {
 }
 
 /// Serves `org.freedesktop.FileManager1`. A separate type from
-/// [`SaolaFiles1Handler`] below, not two impl blocks on one struct — zbus's
+/// [`Files1Handler`] below, not two impl blocks on one struct — zbus's
 /// `#[zbus::interface]` macro generates one `zbus::object_server::
 /// Interface` impl per annotated block, and two such impls for the same
 /// type conflict (`E0119`); two thin, identically-shaped structs (each
@@ -204,14 +204,15 @@ impl FileManager1Handler {
     }
 }
 
-/// Serves `io.saola.Files1` — see [`FileManager1Handler`]'s doc comment
-/// for why this is a separate type rather than a second impl block on it.
-struct SaolaFiles1Handler {
+/// Serves `io.nodetwo.Midgard.Files1` — see [`FileManager1Handler`]'s doc
+/// comment for why this is a separate type rather than a second impl block on
+/// it.
+struct Files1Handler {
     events: mpsc::Sender<Event>,
 }
 
-#[zbus::interface(name = "io.saola.Files1")]
-impl SaolaFiles1Handler {
+#[zbus::interface(name = "io.nodetwo.Midgard.Files1")]
+impl Files1Handler {
     async fn activate(&self) {
         self.events.clone().emit(Event::Raise);
     }
@@ -333,7 +334,7 @@ fn hex_value(digit: u8) -> Option<u8> {
 }
 
 /// The D-Bus subscription: acquires single-instance ownership of
-/// [`SAOLA_NAME`] and serves both interfaces for the rest of the process's
+/// [`FILES_NAME`] and serves both interfaces for the rest of the process's
 /// life, or — if another instance already owns it — forwards `cli`'s
 /// invocation over D-Bus and ends this process outright, or — if the
 /// session bus can't be reached at all — logs once and idles (CLAUDE.md:
@@ -387,10 +388,10 @@ async fn worker(cli: Cli, tx: mpsc::Sender<Event>) {
 
 /// The outcome of trying to become the primary instance.
 enum Acquired {
-    /// This process now owns [`SAOLA_NAME`] and is serving both
+    /// This process now owns [`FILES_NAME`] and is serving both
     /// interfaces on this connection.
     Primary(zbus::Connection),
-    /// Another process already owns [`SAOLA_NAME`] — forward to it.
+    /// Another process already owns [`FILES_NAME`] — forward to it.
     Taken,
     /// The session bus itself couldn't be reached (no `dbus-daemon`, a
     /// sandboxed/minimal environment).
@@ -402,12 +403,13 @@ async fn acquire(events: mpsc::Sender<Event>) -> Acquired {
         Ok(connection) => {
             // Best-effort, decoupled from the outcome above: also claim
             // the standard `FileManager1` name so external tools that
-            // don't know about `io.saola.Files1` can reach us too.
+            // don't know about `io.nodetwo.Midgard.Files1` can reach us too.
             // `DoNotQueue` only (no replacement flags — same reasoning as
             // `try_build`'s comment) — a failure here (nothing else
             // *should* provide this interface on this desktop, but
             // "should" isn't "does") is silently accepted; the app's own
-            // `io.saola.Files1` surface above is unaffected either way.
+            // `io.nodetwo.Midgard.Files1` surface above is unaffected either
+            // way.
             let _ = connection
                 .request_name_with_flags(FDO_NAME, RequestNameFlags::DoNotQueue.into())
                 .await;
@@ -418,11 +420,11 @@ async fn acquire(events: mpsc::Sender<Event>) -> Acquired {
     }
 }
 
-/// Builds the primary connection: requests [`SAOLA_NAME`] and serves both
+/// Builds the primary connection: requests [`FILES_NAME`] and serves both
 /// interfaces at their respective paths.
 async fn try_build(events: &mpsc::Sender<Event>) -> zbus::Result<zbus::Connection> {
     zbus::connection::Builder::session()?
-        .name(SAOLA_NAME)?
+        .name(FILES_NAME)?
         // See the module doc comment's "verified zbus gotcha" section:
         // left at their defaults, these two flags would let a *later*
         // launch steal this name away from an already-running primary
@@ -432,8 +434,8 @@ async fn try_build(events: &mpsc::Sender<Event>) -> zbus::Result<zbus::Connectio
         .allow_name_replacements(false)
         .replace_existing_names(false)
         .serve_at(
-            SAOLA_PATH,
-            SaolaFiles1Handler {
+            FILES_PATH,
+            Files1Handler {
                 events: events.clone(),
             },
         )?
@@ -448,17 +450,17 @@ async fn try_build(events: &mpsc::Sender<Event>) -> zbus::Result<zbus::Connectio
 }
 
 #[zbus::proxy(
-    interface = "io.saola.Files1",
-    default_service = "io.saola.Files1",
-    default_path = "/io/saola/Files1"
+    interface = "io.nodetwo.Midgard.Files1",
+    default_service = "io.nodetwo.Midgard.Files1",
+    default_path = "/io/nodetwo/Midgard/Files1"
 )]
-trait SaolaFiles1 {
+trait Files1 {
     async fn activate(&self) -> zbus::Result<()>;
 }
 
 #[zbus::proxy(
     interface = "org.freedesktop.FileManager1",
-    default_service = "io.saola.Files1",
+    default_service = "io.nodetwo.Midgard.Files1",
     default_path = "/org/freedesktop/FileManager1"
 )]
 trait FileManager1 {
@@ -467,7 +469,7 @@ trait FileManager1 {
 }
 
 /// The secondary-instance role: connect to the session bus and forward
-/// `cli`'s invocation to whichever process owns [`SAOLA_NAME`], then end
+/// `cli`'s invocation to whichever process owns [`FILES_NAME`], then end
 /// this process. Never returns — every path, including a connection or
 /// call failure, ends in [`std::process::exit`]: there is no window this
 /// process was ever going to show (see the module doc comment's accepted
@@ -483,7 +485,7 @@ async fn forward(cli: Cli) -> ! {
 async fn try_forward(cli: &Cli) -> zbus::Result<()> {
     let connection = zbus::Connection::session().await?;
     match forward_plan(cli).await {
-        ForwardPlan::Activate => SaolaFiles1Proxy::new(&connection).await?.activate().await,
+        ForwardPlan::Activate => Files1Proxy::new(&connection).await?.activate().await,
         ForwardPlan::ShowItems(uri) => {
             FileManager1Proxy::new(&connection)
                 .await?

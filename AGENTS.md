@@ -25,7 +25,7 @@ niri session can be driven directly; opening a window on screen is fine.
 1. Build a scratch directory tree under the session scratchpad (never the
    repo) and launch against it: `target/debug/saola-files <dir>` in a
    background Bash call.
-2. Find the window with `niri msg --json windows` (app-id contains "saola");
+2. Find the window with `niri msg --json windows` (app-id is `io.nodetwo.Midgard.Files`);
    `niri msg action fullscreen-window --id <ID>` makes coordinates
    predictable. `niri msg --json outputs` gives logical size + scale.
 3. Screenshot with `grim shot.png` and **Read the PNG — look at it**; map
