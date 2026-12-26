@@ -201,6 +201,17 @@ undo-bulk-rename-skipped =
        *[other] { $count } items have changed since they were renamed, so they were left as they are (starting with “{ $name }”)
     }
 
+undo-new-file-changed = “{ $name }” is no longer empty and there is no trash here, so it was left alone
+undo-new-file-not-trashed = “{ $name }” couldn't be moved to the trash, so it was left where it is ({ $reason })
+undo-new-folder-not-empty = the folder “{ $name }” isn't empty, so it was left alone
+undo-new-replaced = “{ $name }” is no longer what was created, so it was left alone
+notice-undo-kept-in-trash = “{ $name }” was moved to the trash because it was no longer empty.
+notice-undo-kept-in-trash-many =
+    { $count ->
+        [one] { $count } item was moved to the trash because it was no longer empty.
+       *[other] { $count } items were moved to the trash because they were no longer empty.
+    }
+
 ## Bulk rename dialog
 
 bulk-rename-title =

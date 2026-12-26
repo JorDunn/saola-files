@@ -753,6 +753,7 @@ mod tests {
         let created = dirview::Message::CreateResult(
             core::failure::Incident::mint(),
             dir.clone(),
+            core::fs::create::NewKind::File,
             "made".into(),
             Ok(()),
         );

@@ -109,6 +109,10 @@ pub enum Operation {
     /// "a newer action replaces it". The target is the file's name; the
     /// cause is unused.
     OpenedCopy,
+    /// Not a failure either: undoing New File found contents in the file,
+    /// so it went to the trash instead of just disappearing. The target is
+    /// the file's name; the cause is unused.
+    UndoKeptInTrash,
 }
 
 /// What went wrong.
@@ -385,6 +389,7 @@ pub fn describe(operation: Operation, failure: &Failure) -> String {
         (Operation::EmptyTrash, _) => tr!("failure-empty-trash", reason = reason),
         (Operation::Clipboard, _) => tr!("failure-clipboard", reason = reason),
         (Operation::OpenedCopy, _) => tr!("notice-opened-copy", name = name),
+        (Operation::UndoKeptInTrash, _) => tr!("notice-undo-kept-in-trash", name = name),
     }
 }
 
@@ -439,6 +444,7 @@ fn group_headline(operation: Operation, count: usize) -> String {
         | Operation::EmptyTrash
         | Operation::Clipboard => tr!("failure-summary-other", count = count),
         Operation::OpenedCopy => tr!("notice-opened-copy-many", count = count),
+        Operation::UndoKeptInTrash => tr!("notice-undo-kept-in-trash-many", count = count),
     }
 }
 
