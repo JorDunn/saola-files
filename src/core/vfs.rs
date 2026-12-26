@@ -187,6 +187,12 @@ pub enum VfsError {
     Unsupported {
         operation: String,
     },
+    /// A rename was asked to cross from one filesystem to another, which no
+    /// rename can do; nothing was changed. Its own variant because it is the
+    /// one rename failure a Move answers by copying instead.
+    CrossDevice {
+        message: String,
+    },
     /// Catch-all for I/O errors that don't map onto a more specific
     /// variant above; still human-worded, never a raw `io::Error` dump.
     Other {
@@ -208,6 +214,7 @@ impl fmt::Display for VfsError {
             VfsError::Unsupported { operation } => {
                 write!(f, "This location doesn't support {operation}")
             }
+            VfsError::CrossDevice { message } => write!(f, "{message}"),
             VfsError::Other { message } => write!(f, "{message}"),
         }
     }
@@ -396,6 +403,12 @@ pub trait Backend: Send + Sync {
     /// replaces an existing file silently (`rename(2)`), and SFTP servers
     /// differ. Only for a caller that means to replace `to`; everything
     /// else uses [`Self::rename_noreplace`].
+    ///
+    /// A backend that refuses to replace says so with
+    /// [`VfsError::AlreadyExists`], and one asked to cross filesystems with
+    /// [`VfsError::CrossDevice`] where it can tell. The ops engine acts on
+    /// exactly those two; any other error is a real failure, and it never
+    /// starts moving files aside because of one.
     async fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError>;
 
     /// Rename `from` to `to`, or fail with [`VfsError::AlreadyExists`] and
@@ -932,6 +945,9 @@ mod tests {
             },
             VfsError::Unsupported {
                 operation: "creating links".to_owned(),
+            },
+            VfsError::CrossDevice {
+                message: "that is on another disk".to_owned(),
             },
             VfsError::Other {
                 message: "something else went wrong".to_owned(),

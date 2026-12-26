@@ -134,6 +134,9 @@ fn io_error(location: &Location, err: io::Error) -> VfsError {
         io::ErrorKind::IsADirectory => VfsError::IsADirectory {
             location: location.to_string(),
         },
+        io::ErrorKind::CrossesDevices => VfsError::CrossDevice {
+            message: format!("{location}: {err}"),
+        },
         _ => VfsError::Other {
             message: format!("{location}: {err}"),
         },
@@ -236,8 +239,20 @@ fn rename_blocking(from: &Location, to: &Location) -> Result<(), VfsError> {
 /// [`LocalBackend::rename_noreplace`]: the kernel's atomic no-replace
 /// rename, plus the case-only rename it can't do by itself.
 fn rename_noreplace_blocking(from: &Location, to: &Location) -> Result<(), VfsError> {
-    match rename_noreplace_with(from, to, renameat2_noreplace) {
-        Err(VfsError::AlreadyExists { .. }) if is_same_entry(&from.path, &to.path) => {
+    rename_noreplace_or_respell(from, to, renameat2_noreplace, is_same_entry)
+}
+
+/// [`rename_noreplace_blocking`]'s decision, with the system call and the
+/// same-entry check as parameters: a test can then play a case-insensitive
+/// folder on a disk that has none.
+fn rename_noreplace_or_respell(
+    from: &Location,
+    to: &Location,
+    syscall: impl Fn(&Path, &Path) -> rustix::io::Result<()>,
+    same_entry: impl Fn(&Path, &Path) -> bool,
+) -> Result<(), VfsError> {
+    match rename_noreplace_with(from, to, syscall) {
+        Err(VfsError::AlreadyExists { .. }) if same_entry(&from.path, &to.path) => {
             rename_through_temp(from, to)
         }
         other => other,
@@ -289,12 +304,30 @@ fn rename_noreplace_with(
 /// case-insensitive folder (vfat, or ext4/tmpfs with casefolding) finds
 /// `a` when asked for `A`.
 ///
-/// Both must be the same inode in the same folder, *and* the folder's
-/// listing must not contain `to` spelled exactly. The listing is what tells
-/// this from two hard links to one file, which are two entries: there the
-/// name really is taken. Anything that can't be checked is "no", so the
-/// caller refuses the rename.
+/// Anything that can't be checked is "no", so the caller refuses the rename.
 fn is_same_entry(from: &Path, to: &Path) -> bool {
+    let Some(Ok(entries)) = to.parent().map(fs::read_dir) else {
+        return false;
+    };
+    is_same_entry_among(from, to, entries.map(|entry| entry.map(|e| e.file_name())))
+}
+
+/// [`is_same_entry`] given the names in `to`'s folder. Each check rules out
+/// a taken name that is *not* `from` respelled:
+///
+/// - another folder: `to` can be a different hard link to the same file;
+/// - another inode: `to` respells some other entry (`a` -> `OTHER` next to
+///   `other`);
+/// - `to` listed exactly as spelled: a second hard link in this folder.
+///
+/// The rename that follows is no-replace either way, so a wrong "yes" could
+/// not lose a file. It would send `from` through a temporary name for
+/// nothing, and leave it there if the app were killed at that moment.
+fn is_same_entry_among(
+    from: &Path,
+    to: &Path,
+    mut entries: impl Iterator<Item = io::Result<OsString>>,
+) -> bool {
     use std::os::unix::fs::MetadataExt;
     let (Some(folder), Some(new_name)) = (to.parent(), to.file_name()) else {
         return false;
@@ -308,11 +341,8 @@ fn is_same_entry(from: &Path, to: &Path) -> bool {
     if a.dev() != b.dev() || a.ino() != b.ino() {
         return false;
     }
-    let Ok(mut entries) = fs::read_dir(folder) else {
-        return false;
-    };
     // `all` stops at the first unreadable entry or exact match: both "no".
-    entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() != new_name))
+    entries.all(|entry| entry.is_ok_and(|name| name != new_name))
 }
 
 /// Renames an entry to another spelling of its own name. `rename(2)` can't:
@@ -1642,6 +1672,61 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"other");
         assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
         cleanup(dir);
+    }
+
+    #[test]
+    fn a_taken_name_that_is_the_same_entry_is_respelled() {
+        // An ordinary folder plays a case-insensitive one: the call says
+        // "taken", as the kernel does there for `a` -> `A`.
+        let taken = |_: &Path, _: &Path| Err(rustix::io::Errno::EXIST);
+        let dir = tempdir();
+        let at = |name: &str| Location::local(dir.join(name));
+        std::fs::write(dir.join("a"), b"contents").unwrap();
+        let result = rename_noreplace_or_respell(&at("a"), &at("A"), taken, |_, _| false);
+        assert!(matches!(result, Err(VfsError::AlreadyExists { .. })));
+        assert!(dir.join("a").exists(), "really taken: nothing moved");
+        rename_noreplace_or_respell(&at("a"), &at("A"), taken, |_, _| true).unwrap();
+        assert!(!dir.join("a").exists());
+        assert_eq!(std::fs::read(dir.join("A")).unwrap(), b"contents");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        cleanup(dir);
+    }
+
+    #[test]
+    fn only_a_respelling_of_the_entry_itself_counts_as_the_same_entry() {
+        // The listing is made up, so that a name can exist without being in
+        // it, which only happens in a case-insensitive folder.
+        let dir = tempdir();
+        std::fs::create_dir(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("a"), b"a").unwrap();
+        std::fs::write(dir.join("other"), b"other").unwrap();
+        std::fs::hard_link(dir.join("a"), dir.join("A")).unwrap();
+        std::fs::hard_link(dir.join("a"), dir.join("sub/a")).unwrap();
+        let same = |to: &str, listed: &[&str]| {
+            let names: Vec<_> = listed.iter().map(|n| Ok(OsString::from(n))).collect();
+            is_same_entry_among(&dir.join("a"), &dir.join(to), names.into_iter())
+        };
+        assert!(same("A", &["a", "other"]));
+        assert!(!same("A", &["a", "A", "other"]), "a second hard link");
+        assert!(!same("other", &["a", "OTHER"]), "another file respelled");
+        assert!(!same("sub/a", &["A"]), "a hard link in another folder");
+        let unreadable = [Err(io::Error::other("unreadable"))].into_iter();
+        assert!(!is_same_entry_among(
+            &dir.join("a"),
+            &dir.join("A"),
+            unreadable
+        ));
+        cleanup(dir);
+    }
+
+    #[test]
+    fn a_rename_across_filesystems_says_so() {
+        let result = rename_noreplace_with(
+            &Location::local("/a"),
+            &Location::local("/b"),
+            |_: &Path, _: &Path| Err(rustix::io::Errno::XDEV),
+        );
+        assert!(matches!(result, Err(VfsError::CrossDevice { .. })));
     }
 
     /// Needs a case-insensitive folder, which an ordinary test machine

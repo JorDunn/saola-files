@@ -581,4 +581,18 @@ mod tests {
         }
         cleanup(dir);
     }
+
+    #[tokio::test]
+    async fn undoing_a_move_into_the_same_folder_is_already_done() {
+        let dir = tempdir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, b"contents").unwrap();
+        let here = Location::local(&file);
+        let entry = UndoEntry::Move {
+            pairs: vec![(here.clone(), here)],
+        };
+        assert_eq!(apply(entry).await, Ok(()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"contents");
+        cleanup(dir);
+    }
 }

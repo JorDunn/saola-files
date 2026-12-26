@@ -567,10 +567,25 @@ async fn canonical_path(
 
 /// `SSH_FXP_RENAME`, which is what russh-sftp's `SftpSession::rename` sends
 /// (never the replacing `posix-rename@openssh.com`).
+///
+/// SFTP v3 has no "already exists" status: OpenSSH refuses an existing
+/// target with the catch-all "Failure". So only for that catch-all, and only
+/// if `to` does exist, the answer is [`VfsError::AlreadyExists`]. A refusal
+/// with a status of its own (permission denied) keeps it. The server gives
+/// the same "Failure" for a few other causes, a rename across its own
+/// filesystems among them, and those can't be told apart.
 async fn rename_remote(sftp: &SftpSession, from: &Location, to: &Location) -> Result<(), VfsError> {
-    sftp.rename(wire_path(from), wire_path(to))
-        .await
-        .map_err(|err| sftp_error(from, err))
+    let Err(err) = sftp.rename(wire_path(from), wire_path(to)).await else {
+        return Ok(());
+    };
+    match sftp_error(from, err) {
+        VfsError::Other { .. } if sftp.symlink_metadata(wire_path(to)).await.is_ok() => {
+            Err(VfsError::AlreadyExists {
+                location: to.to_string(),
+            })
+        }
+        other => Err(other),
+    }
 }
 
 /// `SftpBackend::rename_noreplace`: look first (lstat), then rename.
@@ -587,28 +602,21 @@ async fn rename_remote(sftp: &SftpSession, from: &Location, to: &Location) -> Re
 /// the two requests is protected only as far as the server's own rename
 /// refuses it. The protocol offers nothing stronger that works for folders.
 ///
-/// When the server refuses the rename and `to` exists by then, the answer
-/// is `AlreadyExists` rather than OpenSSH's bare "Failure". A case-only
-/// rename on a case-insensitive server is refused too: SFTP has no inode
-/// numbers to tell it from a second file.
+/// A case-only rename on a case-insensitive server is refused too: SFTP has
+/// no inode numbers to tell it from a second file.
 async fn rename_remote_noreplace(
     sftp: &SftpSession,
     from: &Location,
     to: &Location,
 ) -> Result<(), VfsError> {
-    let taken = || VfsError::AlreadyExists {
-        location: to.to_string(),
-    };
     match sftp.symlink_metadata(wire_path(to)).await {
-        Ok(_) => return Err(taken()),
+        Ok(_) => Err(VfsError::AlreadyExists {
+            location: to.to_string(),
+        }),
         Err(err) => match sftp_error(to, err) {
-            VfsError::NotFound { .. } => {}
-            other => return Err(other),
+            VfsError::NotFound { .. } => rename_remote(sftp, from, to).await,
+            other => Err(other),
         },
-    }
-    match rename_remote(sftp, from, to).await {
-        Err(_) if sftp.symlink_metadata(wire_path(to)).await.is_ok() => Err(taken()),
-        other => other,
     }
 }
 
@@ -1517,6 +1525,8 @@ mod tests {
     struct RenameServer {
         names: Arc<Mutex<std::collections::BTreeMap<String, &'static str>>>,
         replaces: bool,
+        /// Every rename is refused with this status.
+        refuses_with: Option<StatusCode>,
         /// A name that appears right after the first lstat.
         plant: Option<(&'static str, &'static str)>,
     }
@@ -1555,6 +1565,9 @@ mod tests {
             oldpath: String,
             newpath: String,
         ) -> Result<russh_sftp::protocol::Status, StatusCode> {
+            if let Some(status) = self.refuses_with {
+                return Err(status);
+            }
             let mut names = lock_mutex(&self.names);
             if names.contains_key(&newpath) && !self.replaces {
                 return Err(StatusCode::Failure);
@@ -1586,6 +1599,7 @@ mod tests {
         let server = RenameServer {
             names: names.clone(),
             replaces,
+            refuses_with: None,
             plant,
         };
         russh_sftp::server::run(theirs, server).await;
@@ -1632,5 +1646,34 @@ mod tests {
             now,
             held(&[("/a", "was a"), ("/b", "was b"), ("/c", "new")])
         );
+    }
+
+    #[tokio::test]
+    async fn a_plain_rename_reports_a_taken_name_only_for_a_real_refusal() {
+        for (to, refuses_with, taken) in [
+            ("/b", None, true),
+            ("/b", Some(StatusCode::PermissionDenied), false),
+            ("/c", Some(StatusCode::Failure), false),
+        ] {
+            let names = [("/a".to_owned(), "was a"), ("/b".to_owned(), "was b")];
+            let (ours, theirs) = tokio::io::duplex(64 * 1024);
+            let server = RenameServer {
+                names: Arc::new(Mutex::new(names.into_iter().collect())),
+                replaces: false,
+                refuses_with,
+                plant: None,
+            };
+            russh_sftp::server::run(theirs, server).await;
+            let sftp = SftpSession::new(ours).await.unwrap();
+            let at = |path: &str| Location {
+                scheme: SCHEME.to_owned(),
+                authority: Some("host".to_owned()),
+                path: PathBuf::from(path),
+            };
+            let result = rename_remote(&sftp, &at("/a"), &at(to)).await;
+            let says_taken = matches!(result, Err(VfsError::AlreadyExists { .. }));
+            assert_eq!(says_taken, taken, "{to} {refuses_with:?}: {result:?}");
+            assert!(result.is_err());
+        }
     }
 }
