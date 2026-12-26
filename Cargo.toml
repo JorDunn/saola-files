@@ -251,6 +251,9 @@ russh-sftp = { version = "2.4", optional = true, default-features = true }
 #    compiled. The feature list (`fs`, `std`) documents what this crate
 #    uses; it does not shrink the build, because cargo unifies rustix's
 #    features across every crate that depends on it.
+#    Added 2026-12-26: `renameat2(2)` with `RENAME_NOREPLACE` for
+#    `Backend::rename_noreplace` (`fs::renameat_with`), also absent from
+#    `std` and covered by the same `fs` feature; same reasons.
 # 2. **`libc::statvfs`** — works, but needs an `unsafe` block and a
 #    zeroed out-struct, against the no-panic/no-surprise posture here.
 # 3. **`nix`** — safe `statvfs` too, but a larger API surface (and a libc

@@ -38,6 +38,7 @@ dirview-column-size = Size
 dirview-column-modified = Date modified
 dirview-rename-placeholder = Name
 dirview-rename-invalid = Enter a valid name
+dirview-rename-taken = That name is taken
 
 # The names a new folder / file is created with, before the user renames it.
 dirview-new-folder-name = New Folder
@@ -126,6 +127,12 @@ copy-replace-stranded = the new copy couldn't be put in place; it is saved as �
 # A Move that can't tell whether the source is the destination file itself
 # (src/core/fs/ops.rs); `$reason` is why the check failed.
 copy-identity-unknown = it couldn't be checked whether this is the same file as the one already there, so it was left where it is ({ $reason })
+# A Move that was told to overwrite, on a server that lost the connection
+# half-way: the moved item is untouched, the old file has a temporary name.
+move-replace-stranded = it couldn't be put in place, so it was left where it is; the file it was replacing is now called “{ $old }”
+# A rename that only changes upper and lower case on a case-insensitive folder
+# goes through a temporary name (src/modules/local.rs) and got stuck there.
+rename-stranded = the new name couldn't be set, and neither could the old one; the item is saved as “{ $temp }”
 copy-replaced-file-kept =the copy is in place, but the file it replaced couldn't be removed and is still there as “{ $old }”
 
 ## Opening a file that has no local path (a downloaded read-only copy)

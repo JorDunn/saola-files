@@ -175,7 +175,7 @@ pub enum Message {
     RenameSubmitted,
     /// Escape: abandon the inline rename without touching the backend.
     RenameCancelled,
-    /// The `Backend::rename` call `Message::RenameSubmitted` kicks off.
+    /// The rename `Message::RenameSubmitted` kicks off.
     /// `location` is the directory it was issued against — guarded against
     /// staleness exactly like `Message::Listed`'s (a navigation racing
     /// ahead of a slow rename drops the stale result rather than mutating

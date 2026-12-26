@@ -10,7 +10,7 @@
 //! `typeahead`'s own internal state machine did.
 //!
 //! Renaming itself is deliberately **not** routed through
-//! `core::fs::ops`'s engine: it's one `Backend::rename` call, already
+//! `core::fs::ops`'s engine: it's one `Backend::rename_noreplace` call, already
 //! `async` and already cheap (same-directory, no streaming, no conflict
 //! prompt — a name collision just surfaces as an inline error and leaves
 //! the field open to retry, see `mod.rs`'s `Message::RenameResult`). Wiring
@@ -48,7 +48,7 @@ pub const RENAME_INPUT_ID: &str = "skidbladnir-rename-input";
 pub struct RenameState {
     /// The entry's name *before* editing — what `Message::RenameSubmitted`
     /// compares the typed text against (typing the same name back is a
-    /// no-op, not a rename) and what the eventual `Backend::rename` call's
+    /// no-op, not a rename) and what the eventual `Backend::rename_noreplace` call's
     /// `from` half is built from. Never touched again after
     /// `RenameState::new` — renaming what a stale index would have pointed
     /// at is exactly what this avoids: the target is fixed by name at the
@@ -57,7 +57,7 @@ pub struct RenameState {
     pub original: OsString,
     /// The live `text_input` buffer.
     pub buffer: String,
-    /// Set after a failed `Backend::rename` (a name collision, permission
+    /// Set after a failed rename (a name collision, permission
     /// denial, …) — the row stays in edit mode so the typed name isn't
     /// lost, and the message is worded inline rather than in a modal
     /// (CLAUDE.md's capability-honest posture: EACCES is a normal
@@ -114,6 +114,18 @@ fn name_taken(existing: &[FileEntry], candidate: &str) -> bool {
         .any(|entry| entry.name == OsStr::new(candidate))
 }
 
+/// The rename itself: `submit_rename`'s async half. Never replaces: a name
+/// that is taken comes back as [`VfsError::AlreadyExists`], checked by the
+/// backend against the folder as it is now, not against this view's listing.
+async fn rename_item(from: &Location, to: &Location) -> Result<(), VfsError> {
+    let Some(backend) = crate::modules::resolve(from) else {
+        return Err(VfsError::Other {
+            message: tr!("error-no-backend", scheme = from.scheme.as_str()),
+        });
+    };
+    backend.rename_noreplace(from, to).await
+}
+
 impl DirectoryView {
     /// `update`'s `Message::RenameChanged` arm, moved here verbatim.
     pub(super) fn on_rename_changed(&mut self, value: String) -> (Task<Message>, Option<Event>) {
@@ -157,7 +169,13 @@ impl DirectoryView {
             }
             Err(err) => {
                 if let Some(state) = self.rename.as_mut() {
-                    state.error = Some(err.to_string());
+                    // Short on purpose: the field's error has room for a
+                    // few words, and the usual "<path> already exists"
+                    // would be cut off before it says what is wrong.
+                    state.error = Some(match err {
+                        VfsError::AlreadyExists { .. } => tr!("dirview-rename-taken"),
+                        other => other.to_string(),
+                    });
                 }
                 (Task::none(), None)
             }
@@ -219,7 +237,7 @@ impl DirectoryView {
 
     /// `Message::RenameSubmitted`'s handling: validates the typed name,
     /// and — if it's both non-empty and actually different from the
-    /// original — kicks off the `Backend::rename` call. An empty/`.`/`..`/
+    /// original — kicks off the rename ([`rename_item`]). An empty/`.`/`..`/
     /// path-separator-containing name re-opens the field with an inline
     /// error instead of ever reaching the backend (those would either be
     /// silently meaningless or, for `/`, attempt to rename into a
@@ -250,14 +268,7 @@ impl DirectoryView {
         self.rename = Some(state);
 
         Task::perform(
-            async move {
-                let Some(backend) = crate::modules::resolve(&from) else {
-                    return Err(VfsError::Other {
-                        message: tr!("error-no-backend", scheme = from.scheme.as_str()),
-                    });
-                };
-                backend.rename(&from, &to).await
-            },
+            async move { rename_item(&from, &to).await },
             move |result| Message::RenameResult(dir_location.clone(), old_name.clone(), result),
         )
     }
@@ -662,5 +673,41 @@ mod tests {
         assert!(event.is_none());
         assert_eq!(view.location(), &Location::local("/elsewhere"));
         assert!(view.rename_state().is_none());
+    }
+
+    #[tokio::test]
+    async fn renaming_onto_a_taken_name_keeps_both_files_and_says_so() {
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-inline-rename-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        std::fs::write(root.join("a"), b"contents of a").unwrap();
+        std::fs::write(root.join("b"), b"contents of b").unwrap();
+
+        let here = Location::local(&root);
+        let result = rename_item(&here.join("a"), &here.join("b")).await;
+        assert_eq!(std::fs::read(root.join("b")).unwrap(), b"contents of b");
+        assert_eq!(std::fs::read(root.join("a")).unwrap(), b"contents of a");
+
+        // What the field shows for exactly that result.
+        let mut view = DirectoryView::new(here.clone(), &config());
+        let _ = view.update(Message::Listed(
+            here.clone(),
+            Ok(vec![file("a"), file("b")]),
+        ));
+        let _ = view.apply_action_for_test(Action::MoveCursorDown);
+        let _ = view.apply_action_for_test(Action::Rename);
+        let _ = view.update(Message::RenameChanged("b".to_owned()));
+        let (_, event) = view.update(Message::RenameResult(here, OsString::from("a"), result));
+        assert!(event.is_none());
+        let state = view.rename_state().expect("the field stays open");
+        assert_eq!(state.buffer, "b", "the typed name is kept");
+        assert_eq!(state.error.as_deref(), Some("That name is taken"));
+        let _ = std::fs::remove_dir_all(root);
     }
 }

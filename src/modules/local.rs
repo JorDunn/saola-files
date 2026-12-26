@@ -233,6 +233,116 @@ fn rename_blocking(from: &Location, to: &Location) -> Result<(), VfsError> {
     fs::rename(&from.path, &to.path).map_err(|err| io_error(from, err))
 }
 
+/// [`LocalBackend::rename_noreplace`]: the kernel's atomic no-replace
+/// rename, plus the case-only rename it can't do by itself.
+fn rename_noreplace_blocking(from: &Location, to: &Location) -> Result<(), VfsError> {
+    match rename_noreplace_with(from, to, renameat2_noreplace) {
+        Err(VfsError::AlreadyExists { .. }) if is_same_entry(&from.path, &to.path) => {
+            rename_through_temp(from, to)
+        }
+        other => other,
+    }
+}
+
+/// `renameat2(2)` with `RENAME_NOREPLACE` via rustix (a direct syscall, no
+/// libc): the kernel checks and renames in one step.
+fn renameat2_noreplace(from: &Path, to: &Path) -> rustix::io::Result<()> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE)
+}
+
+/// Renames through `syscall`, or through a checked fallback where that call
+/// isn't available: `ENOSYS` (an old kernel, some FUSE filesystems),
+/// `EINVAL` (a filesystem that doesn't know the flag, such as NFS) and
+/// `EOPNOTSUPP`. `syscall` is a parameter so a test can play such a
+/// filesystem.
+///
+/// **The fallback is not atomic.** It looks (without following a symlink)
+/// and then calls `rename(2)`, which replaces: a file another program
+/// creates at `to` in the microseconds between the two is lost. Nothing
+/// that was there when we looked can be. `EINVAL` also means "a folder into
+/// itself"; the fallback's `rename` then refuses it the same way.
+fn rename_noreplace_with(
+    from: &Location,
+    to: &Location,
+    syscall: impl Fn(&Path, &Path) -> rustix::io::Result<()>,
+) -> Result<(), VfsError> {
+    use rustix::io::Errno;
+    let taken = || VfsError::AlreadyExists {
+        location: to.to_string(),
+    };
+    match syscall(&from.path, &to.path) {
+        Ok(()) => Ok(()),
+        Err(Errno::EXIST) => Err(taken()),
+        Err(Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) => {
+            match fs::symlink_metadata(&to.path) {
+                Ok(_) => Err(taken()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => rename_blocking(from, to),
+                Err(err) => Err(io_error(to, err)),
+            }
+        }
+        Err(errno) => Err(io_error(from, io::Error::from(errno))),
+    }
+}
+
+/// Whether `to` is just another spelling of the directory entry `from`: a
+/// case-insensitive folder (vfat, or ext4/tmpfs with casefolding) finds
+/// `a` when asked for `A`.
+///
+/// Both must be the same inode in the same folder, *and* the folder's
+/// listing must not contain `to` spelled exactly. The listing is what tells
+/// this from two hard links to one file, which are two entries: there the
+/// name really is taken. Anything that can't be checked is "no", so the
+/// caller refuses the rename.
+fn is_same_entry(from: &Path, to: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let (Some(folder), Some(new_name)) = (to.parent(), to.file_name()) else {
+        return false;
+    };
+    if from.parent() != Some(folder) {
+        return false;
+    }
+    let (Ok(a), Ok(b)) = (fs::symlink_metadata(from), fs::symlink_metadata(to)) else {
+        return false;
+    };
+    if a.dev() != b.dev() || a.ino() != b.ino() {
+        return false;
+    }
+    let Ok(mut entries) = fs::read_dir(folder) else {
+        return false;
+    };
+    // `all` stops at the first unreadable entry or exact match: both "no".
+    entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() != new_name))
+}
+
+/// Renames an entry to another spelling of its own name. `rename(2)` can't:
+/// source and target are one inode, so it reports success and does nothing.
+/// So the entry goes to a temporary name first, which frees both spellings.
+/// Both steps are no-replace. If the second fails the first is undone; if
+/// that fails too, the error names the temporary file. (A crash between the
+/// two steps leaves the item under the temporary name, contents intact.)
+fn rename_through_temp(from: &Location, to: &Location) -> Result<(), VfsError> {
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or(0);
+    let temp = Location::local(from.path.with_file_name(format!(
+        ".midgard-files-renaming-{:x}-{nanos:x}",
+        std::process::id()
+    )));
+    let step = |a: &Location, b: &Location| rename_noreplace_with(a, b, renameat2_noreplace);
+    step(from, &temp)?;
+    let Err(err) = step(&temp, to) else {
+        return Ok(());
+    };
+    if step(&temp, from).is_ok() {
+        return Err(err);
+    }
+    Err(VfsError::Other {
+        message: crate::tr!("rename-stranded", temp = temp.to_string()),
+    })
+}
+
 /// Non-recursive: removes an empty directory or a single file/symlink. A
 /// recursive delete (and trash integration) belongs to the ops engine in
 /// a later stage, not this trait method.
@@ -594,6 +704,11 @@ impl Backend for LocalBackend {
     async fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
         let (f, t) = (from.clone(), to.clone());
         run_blocking(from, move || rename_blocking(&f, &t)).await
+    }
+
+    async fn rename_noreplace(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        let (f, t) = (from.clone(), to.clone());
+        run_blocking(from, move || rename_noreplace_blocking(&f, &t)).await
     }
 
     async fn remove(&self, location: &Location) -> Result<(), VfsError> {
@@ -1416,6 +1531,154 @@ mod tests {
         // No polling: `close` resolved, so the bytes are there.
         assert_eq!(std::fs::read(&path).unwrap(), vec![1, 2, 3, 4]);
         cleanup(dir);
+    }
+
+    // ── rename_noreplace ─────────────────────────────────────────────────
+
+    /// Everything that can hold a name, made at `path`.
+    fn occupy(path: &Path, how: &str) {
+        let source = path.with_file_name("source");
+        match how {
+            "file" => std::fs::write(path, b"already here").unwrap(),
+            "empty folder" => std::fs::create_dir(path).unwrap(),
+            "symlink" => std::os::unix::fs::symlink(source, path).unwrap(),
+            "dangling symlink" => std::os::unix::fs::symlink("gone", path).unwrap(),
+            "hard link to the source" => std::fs::hard_link(source, path).unwrap(),
+            other => panic!("unknown {other}"),
+        }
+    }
+
+    /// Runs `rename` against every kind of occupied target and a free one.
+    fn assert_never_replaces(rename: impl Fn(&Location, &Location) -> Result<(), VfsError>) {
+        use std::os::unix::fs::MetadataExt;
+        for how in [
+            "file",
+            "empty folder",
+            "symlink",
+            "dangling symlink",
+            "hard link to the source",
+        ] {
+            let dir = tempdir();
+            let (from, to) = (dir.join("source"), dir.join("target"));
+            std::fs::write(&from, b"the source").unwrap();
+            occupy(&to, how);
+            let before = std::fs::symlink_metadata(&to).unwrap().ino();
+            let result = rename(&Location::local(&from), &Location::local(&to));
+            assert_eq!(
+                result,
+                Err(VfsError::AlreadyExists {
+                    location: to.display().to_string()
+                }),
+                "{how}"
+            );
+            assert_eq!(std::fs::read(&from).unwrap(), b"the source", "{how}");
+            let after = std::fs::symlink_metadata(&to).unwrap().ino();
+            assert_eq!(before, after, "{how}: the target is the same entry");
+            cleanup(dir);
+        }
+        let dir = tempdir();
+        let (from, to) = (dir.join("source"), dir.join("target"));
+        std::fs::write(&from, b"the source").unwrap();
+        let (from, to) = (Location::local(&from), Location::local(&to));
+        // Onto itself: taken, and still there.
+        assert!(matches!(
+            rename(&from, &from),
+            Err(VfsError::AlreadyExists { .. })
+        ));
+        assert_eq!(rename(&from, &to), Ok(()));
+        assert_eq!(std::fs::read(&to.path).unwrap(), b"the source");
+        assert!(!from.path.exists());
+        // A source that isn't there is named as such.
+        assert!(matches!(
+            rename(&from, &from.parent().unwrap().join("free")),
+            Err(VfsError::NotFound { .. })
+        ));
+        cleanup(dir);
+    }
+
+    #[test]
+    fn rename_noreplace_refuses_everything_that_holds_the_name() {
+        assert_never_replaces(rename_noreplace_blocking);
+    }
+
+    #[test]
+    fn the_checked_fallback_refuses_everything_that_holds_the_name() {
+        use rustix::io::Errno;
+        for errno in [Errno::INVAL, Errno::NOSYS, Errno::OPNOTSUPP] {
+            assert_never_replaces(|from, to| {
+                rename_noreplace_with(from, to, |_: &Path, _: &Path| Err(errno))
+            });
+        }
+    }
+
+    #[test]
+    fn another_failure_is_returned_and_never_falls_back_to_a_plain_rename() {
+        let dir = tempdir();
+        std::fs::write(dir.join("a"), b"a").unwrap();
+        let result = rename_noreplace_with(
+            &Location::local(dir.join("a")),
+            &Location::local(dir.join("b")),
+            |_: &Path, _: &Path| Err(rustix::io::Errno::XDEV),
+        );
+        assert!(result.is_err());
+        assert!(dir.join("a").exists() && !dir.join("b").exists());
+        cleanup(dir);
+    }
+
+    #[test]
+    fn a_rename_through_a_temporary_name_leaves_only_the_new_name() {
+        let dir = tempdir();
+        let at = |name: &str| Location::local(dir.join(name));
+        std::fs::write(dir.join("a"), b"contents").unwrap();
+        rename_through_temp(&at("a"), &at("A")).unwrap();
+        assert_eq!(std::fs::read(dir.join("A")).unwrap(), b"contents");
+        // The new name taken after all: refused, and `A` is back in place.
+        std::fs::write(dir.join("b"), b"other").unwrap();
+        assert!(matches!(
+            rename_through_temp(&at("A"), &at("b")),
+            Err(VfsError::AlreadyExists { .. })
+        ));
+        assert_eq!(std::fs::read(dir.join("A")).unwrap(), b"contents");
+        assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"other");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        cleanup(dir);
+    }
+
+    /// Needs a case-insensitive folder, which an ordinary test machine
+    /// doesn't have. Run it by hand, in a private mount namespace:
+    ///
+    /// ```sh
+    /// unshare -Urm sh -c 'mount -t tmpfs -o casefold tmpfs /mnt &&
+    ///   mkdir /mnt/ci && chattr +F /mnt/ci &&
+    ///   SKIDBLADNIR_TEST_CASEFOLD_DIR=/mnt/ci cargo test --lib -- --ignored case_only'
+    /// ```
+    #[test]
+    #[ignore = "needs a case-insensitive folder, see its comment"]
+    fn a_case_only_rename_works_on_a_case_insensitive_folder() {
+        let dir = std::path::PathBuf::from(std::env::var_os("SKIDBLADNIR_TEST_CASEFOLD_DIR").unwrap());
+        let names = || {
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name())
+                .collect();
+            names.sort();
+            names
+        };
+        let at = |name: &str| Location::local(dir.join(name));
+        std::fs::write(dir.join("notes"), b"contents").unwrap();
+        std::fs::write(dir.join("other"), b"other").unwrap();
+        assert!(dir.join("NOTES").exists(), "the folder ignores case");
+
+        rename_noreplace_blocking(&at("notes"), &at("Notes")).unwrap();
+        assert_eq!(names(), ["Notes", "other"]);
+        assert_eq!(std::fs::read(dir.join("Notes")).unwrap(), b"contents");
+        // Another file under a different spelling is still another file.
+        assert!(matches!(
+            rename_noreplace_blocking(&at("Notes"), &at("OTHER")),
+            Err(VfsError::AlreadyExists { .. })
+        ));
+        assert_eq!(names(), ["Notes", "other"]);
+        assert_eq!(std::fs::read(dir.join("other")).unwrap(), b"other");
     }
 
     #[tokio::test]

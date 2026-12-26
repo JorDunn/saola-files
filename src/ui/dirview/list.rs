@@ -698,8 +698,9 @@ mod tests {
 
     #[test]
     fn a_long_rename_error_elides_inside_the_date_column() {
-        // The real message a colliding rename produces: `VfsError::
-        // AlreadyExists`'s `Display` is "{location} already exists", and
+        // A message made of a path, such as `VfsError::AlreadyExists` (a
+        // colliding rename now says "That name is taken" instead, for the
+        // reason shown here): its `Display` is "{location} already exists", and
         // `location` is a whole absolute path (`modules::local::io_error`
         // words it against the `from` `Location`). At 24 units that's 23
         // characters of path plus the single `…` — the reader sees where
@@ -720,6 +721,8 @@ mod tests {
         // `submit_rename`'s own locally-worded rejection is short enough to
         // survive whole — no stray ellipsis on the common case.
         assert_eq!(cut("Enter a valid name"), "Enter a valid name");
+        // So is the taken-name message, in full.
+        assert_eq!(cut("That name is taken"), "That name is taken");
         // And the date this cell normally shows (a fixed 16 characters
         // from `format_system_time`) is comfortably inside the same budget,
         // which is why `renaming_row` doesn't bother truncating it.
