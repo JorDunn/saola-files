@@ -971,6 +971,39 @@ mod tests {
     }
 
     #[test]
+    fn a_restore_or_undo_blocked_by_a_taken_name_says_so() {
+        use ui::trashview::Message as Trash;
+        let taken = core::vfs::VfsError::AlreadyExists {
+            location: "/home/a.txt".to_owned(),
+        };
+        let mut app = app();
+        let incident = core::failure::Incident::mint();
+        app.report_trash_failure(&Trash::RestoreResult(
+            incident,
+            "a.txt".into(),
+            Err(taken.clone()),
+        ));
+        assert_eq!(
+            app.error_notice
+                .notice()
+                .expect("a notice")
+                .summary()
+                .headline,
+            "Couldn't restore “a.txt” from the trash: something with that name already exists."
+        );
+        let incident = core::failure::Incident::mint();
+        let _ = app.handle_undo_finished(incident, Err(taken.to_string()), None);
+        assert_eq!(
+            app.error_notice
+                .notice()
+                .expect("a notice")
+                .summary()
+                .headline,
+            "Couldn't undo that: /home/a.txt already exists."
+        );
+    }
+
+    #[test]
     fn a_failed_empty_reports_under_its_own_incident() {
         use ui::trashview::Message as Trash;
         let mut app = app();

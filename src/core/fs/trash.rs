@@ -51,7 +51,8 @@ use std::path::{Path, PathBuf};
 
 use crate::core::fs::entry::EntryKind;
 use crate::core::places::{decode_percent, encode_percent};
-use crate::core::vfs::VfsError;
+use crate::core::vfs::{Location, VfsError};
+use crate::modules::local::rename_noreplace_blocking;
 
 /// Trash-dir subdirectory names, per spec.
 const FILES: &str = "files";
@@ -124,10 +125,19 @@ pub fn trash(path: &Path) -> Result<TrashId, VfsError> {
 
 /// The exact inverse of [`trash`] — moves the item back to its original
 /// location and removes the `.trashinfo` sidecar. Fails without touching
-/// anything if the original parent directory no longer exists (nothing to
-/// restore into — this module never recreates directories on a caller's
-/// behalf, the same "ask, don't assume" posture `core::fs::ops` takes for
-/// conflicts).
+/// anything if:
+///
+/// - something has taken the old name since, whatever it is
+///   ([`VfsError::AlreadyExists`], naming the original location);
+/// - the original parent directory no longer exists (nothing to restore
+///   into — this module never recreates directories on a caller's behalf,
+///   the same "ask, don't assume" posture `core::fs::ops` takes for
+///   conflicts);
+/// - the original folder is now on another filesystem than the trash
+///   ([`VfsError::CrossDevice`]).
+///
+/// The sidecar goes last, so a failure between the two steps leaves a
+/// restored item and a stale record, never an item without a record.
 pub fn restore(id: &TrashId) -> Result<PathBuf, VfsError> {
     let contents = fs::read_to_string(&id.info_path).map_err(|err| path_err(&id.info_path, err))?;
     let info = TrashInfo::parse(&contents).ok_or_else(|| VfsError::Other {
@@ -151,7 +161,7 @@ pub fn restore(id: &TrashId) -> Result<PathBuf, VfsError> {
         });
     }
 
-    fs::rename(&id.files_path, &original).map_err(|err| path_err(&id.files_path, err))?;
+    move_noreplace(&id.files_path, &original)?;
     if let Err(err) = fs::remove_file(&id.info_path) {
         // The item is safely back — an orphaned `.trashinfo` is cosmetic
         // clutter, not a lost file, so this doesn't fail the restore.
@@ -205,7 +215,12 @@ pub fn delete_permanently(path: &Path) -> Result<(), VfsError> {
 /// via the public [`trash`] wrapper, which CLAUDE.md's "never
 /// `std::env::set_var` in a test" rule rules out redirecting.
 pub(crate) fn trash_into(path: &Path, home_trash: &Path) -> Result<TrashId, VfsError> {
-    let target = resolve_trash_target(path, home_trash)?;
+    trash_to(path, resolve_trash_target(path, home_trash)?)
+}
+
+/// [`trash_into`] once the trash directory is known, so a test can play
+/// another disk's trash.
+fn trash_to(path: &Path, target: TrashTarget) -> Result<TrashId, VfsError> {
     let name = path.file_name().ok_or_else(|| VfsError::Other {
         message: format!("{} has no file name to trash", path.display()),
     })?;
@@ -220,21 +235,38 @@ pub(crate) fn trash_into(path: &Path, home_trash: &Path) -> Result<TrashId, VfsE
         "[Trash Info]\nPath={encoded_path}\nDeletionDate={}\n",
         format_deletion_date_now()
     );
-
-    write_new_file(&info_path, contents.as_bytes()).map_err(|err| path_err(&info_path, err))?;
-
-    if let Err(err) = fs::rename(path, &files_path) {
-        // Roll back the sidecar we just wrote — see the doc comment on
-        // `trash` for why this ordering keeps a failed trash a true no-op.
-        let _ = fs::remove_file(&info_path);
-        return Err(path_err(path, err));
-    }
+    move_into_slot(path, &files_path, &info_path, &contents)?;
 
     Ok(TrashId {
         info_path,
         files_path,
         topdir: target.topdir,
     })
+}
+
+/// Writes the record, then moves `path` to `files_path`. If the move fails
+/// the record is taken back; see [`trash`] for why this ordering keeps a
+/// failed trash a true no-op.
+fn move_into_slot(
+    path: &Path,
+    files_path: &Path,
+    info_path: &Path,
+    contents: &str,
+) -> Result<(), VfsError> {
+    write_new_file(info_path, contents.as_bytes()).map_err(|err| path_err(info_path, err))?;
+    if let Err(err) = move_noreplace(path, files_path) {
+        let _ = fs::remove_file(info_path);
+        return Err(err);
+    }
+    Ok(())
+}
+
+/// Every move into or out of the trash: the local backend's no-replace
+/// rename (its guarantees, and the filesystems where they are weaker, are
+/// on `Backend::rename_noreplace`). Called directly rather than through the
+/// async trait because everything here is blocking code.
+fn move_noreplace(from: &Path, to: &Path) -> Result<(), VfsError> {
+    rename_noreplace_blocking(&Location::local(from), &Location::local(to))
 }
 
 fn list_from(home_trash: &Path) -> Result<Vec<TrashedItem>, VfsError> {
@@ -440,6 +472,11 @@ fn create_trash_subdirs(files_dir: &Path, info_dir: &Path) -> Result<(), VfsErro
 /// Bounded at 1000 attempts, the same "vanishingly unlikely, still has to
 /// return something" ceiling `core::fs::ops::unique_rename_dest`/
 /// `ui::dirview::rename::free_names` already use.
+///
+/// Looks without following symlinks: `Path::exists` calls a dangling link
+/// free. A path that can't be looked at counts as free too, because the
+/// steps that use the slot never replace anything and report the real error
+/// (a name too long for its `.trashinfo`, say).
 fn pick_unique_slot(
     files_dir: &Path,
     info_dir: &Path,
@@ -455,7 +492,8 @@ fn pick_unique_slot(
         info_name.push(".");
         info_name.push(TRASHINFO_SUFFIX);
         let info_path = info_dir.join(info_name);
-        if !files_path.exists() && !info_path.exists() {
+        let taken = |path: &Path| fs::symlink_metadata(path).is_ok();
+        if !taken(&files_path) && !taken(&info_path) {
             return Ok((files_path, info_path));
         }
     }
@@ -1004,8 +1042,269 @@ mod tests {
         let result = restore(&id);
         assert!(result.is_err());
         assert!(id.files_path().exists(), "the trashed copy is untouched");
+        assert!(id.info_path.exists(), "and so is its record");
+        assert!(!source_dir.exists(), "the folder is not recreated");
 
         cleanup(home_trash.parent().unwrap().to_path_buf());
+    }
+
+    // ── restore never replaces what took the old name since (#148) ──────
+
+    /// One line per entry at and under `path`: inode, then contents, link
+    /// target or folder. Equal before and after means nothing was touched.
+    fn snapshot(path: &Path) -> Vec<String> {
+        let meta = std::fs::symlink_metadata(path).unwrap();
+        let what = if meta.is_symlink() {
+            format!("link to {:?}", std::fs::read_link(path).unwrap())
+        } else if meta.is_dir() {
+            "folder".to_owned()
+        } else {
+            format!("file {:?}", std::fs::read(path).unwrap())
+        };
+        let mut lines = vec![format!("{} {what}", meta.ino())];
+        if meta.is_dir() {
+            let mut children: Vec<_> = std::fs::read_dir(path)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .collect();
+            children.sort();
+            lines.extend(children.iter().flat_map(|child| snapshot(child)));
+        }
+        lines
+    }
+
+    const KINDS: [&str; 5] = [
+        "file",
+        "folder",
+        "empty folder",
+        "symlink",
+        "dangling symlink",
+    ];
+
+    /// Makes a `kind` at `path`; files say `text`. A working symlink points
+    /// at the folder `path` is in.
+    fn make(path: &Path, kind: &str, text: &str) {
+        match kind {
+            "file" => std::fs::write(path, text).unwrap(),
+            "folder" => {
+                std::fs::create_dir(path).unwrap();
+                std::fs::write(path.join("inner"), text).unwrap();
+            }
+            "empty folder" => std::fs::create_dir(path).unwrap(),
+            "symlink" => std::os::unix::fs::symlink(path.parent().unwrap(), path).unwrap(),
+            "dangling symlink" => std::os::unix::fs::symlink("gone", path).unwrap(),
+            other => panic!("unknown {other}"),
+        }
+    }
+
+    #[test]
+    fn restore_keeps_whatever_took_the_old_name_and_leaves_the_item_in_the_trash() {
+        for trashed in KINDS {
+            for newer in KINDS {
+                let case = format!("{trashed} under a newer {newer}");
+                let root = tempdir();
+                let source_dir = root.join("home");
+                std::fs::create_dir(&source_dir).unwrap();
+                let path = source_dir.join("name");
+                make(&path, trashed, "old");
+                let item = snapshot(&path);
+                let id = trash_into(&path, &root.join("Trash")).unwrap();
+                let record = std::fs::read(&id.info_path).unwrap();
+                make(&path, newer, "new");
+                let taken = snapshot(&path);
+
+                assert_eq!(
+                    restore(&id),
+                    Err(VfsError::AlreadyExists {
+                        location: path.display().to_string()
+                    }),
+                    "{case}"
+                );
+                assert_eq!(snapshot(&path), taken, "{case}");
+                assert_eq!(snapshot(id.files_path()), item, "{case}");
+                assert_eq!(std::fs::read(&id.info_path).unwrap(), record, "{case}");
+                assert_eq!(list_from(&root.join("Trash")).unwrap().len(), 1, "{case}");
+
+                // Once the name is free again, the same item restores.
+                remove_path_never_following_symlinks(&path).unwrap();
+                assert_eq!(restore(&id).as_ref(), Ok(&path), "{case}");
+                assert_eq!(snapshot(&path), item, "{case}");
+                assert!(!id.info_path.exists(), "{case}");
+                cleanup(root);
+            }
+        }
+    }
+
+    #[test]
+    fn a_blocked_restore_does_not_hold_up_the_other_items() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let paths = ["a", "b", "c"].map(|name| root.join(name));
+        let ids = paths.each_ref().map(|path| {
+            std::fs::write(path, b"old").unwrap();
+            trash_into(path, &home_trash).unwrap()
+        });
+        std::fs::write(&paths[1], b"new").unwrap();
+
+        let results = ids.each_ref().map(|id| restore(id).is_ok());
+        assert_eq!(results, [true, false, true]);
+        let contents = paths.each_ref().map(|path| std::fs::read(path).unwrap());
+        assert_eq!(contents, [b"old", b"new", b"old"]);
+        let left = list_from(&home_trash).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, ids[1]);
+        cleanup(root);
+    }
+
+    #[test]
+    fn restore_from_another_disks_trash_never_replaces_either() {
+        // A temp folder plays the other disk's top folder, as in the
+        // `resolve_topdir_trash` tests; its records hold relative paths.
+        let topdir = tempdir();
+        let path = topdir.join("name");
+        std::fs::write(&path, b"old").unwrap();
+        let target = resolve_topdir_trash(&topdir, 1000).unwrap();
+        let id = trash_to(&path, target).unwrap();
+        let record = std::fs::read_to_string(&id.info_path).unwrap();
+        assert!(record.contains("Path=name\n"), "{record}");
+        std::fs::write(&path, b"new").unwrap();
+
+        assert!(matches!(restore(&id), Err(VfsError::AlreadyExists { .. })));
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read(id.files_path()).unwrap(), b"old");
+        assert_eq!(std::fs::read_to_string(&id.info_path).unwrap(), record);
+
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(restore(&id).as_ref(), Ok(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        cleanup(topdir);
+    }
+
+    #[test]
+    fn restore_onto_another_filesystem_is_refused_and_keeps_the_item() {
+        // The original folder can end up on another disk than the trash (a
+        // disk mounted over it since). Needs a second filesystem: /dev/shm
+        // is one on an ordinary Linux machine.
+        let root = tempdir();
+        let away = Path::new("/dev/shm").join(root.file_name().unwrap());
+        let here = std::fs::metadata(&root).unwrap().dev();
+        if !std::fs::metadata("/dev/shm").is_ok_and(|meta| meta.dev() != here)
+            || std::fs::create_dir(&away).is_err()
+        {
+            eprintln!("skipped: no second filesystem at /dev/shm");
+            cleanup(root);
+            return;
+        }
+        let path = root.join("name");
+        std::fs::write(&path, b"old").unwrap();
+        let id = trash_into(&path, &root.join("Trash")).unwrap();
+        let record = format!("[Trash Info]\nPath={}\n", away.join("name").display());
+        std::fs::write(&id.info_path, &record).unwrap();
+
+        let result = restore(&id);
+        let arrived = away.join("name").exists();
+        cleanup(away);
+        assert!(
+            matches!(result, Err(VfsError::CrossDevice { .. })),
+            "{result:?}"
+        );
+        assert!(!arrived);
+        assert_eq!(std::fs::read(id.files_path()).unwrap(), b"old");
+        assert_eq!(std::fs::read_to_string(&id.info_path).unwrap(), record);
+        cleanup(root);
+    }
+
+    #[test]
+    fn a_leftover_record_after_a_restore_is_harmless() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let path = root.join("name");
+        std::fs::write(&path, b"old").unwrap();
+        let id = trash_into(&path, &home_trash).unwrap();
+        // A read-only `info` folder: the item can move, its record can't go.
+        let info_dir = home_trash.join(INFO);
+        let mode = |bits| {
+            std::fs::set_permissions(&info_dir, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode(0o555);
+        let restored = restore(&id);
+        mode(0o755);
+        assert_eq!(restored.as_ref(), Ok(&path), "the item is back");
+        if !id.info_path.exists() {
+            cleanup(root); // running as root, which ignores mode bits
+            return;
+        }
+        // Not listed, and restoring the same item again changes nothing.
+        assert!(list_from(&home_trash).unwrap().is_empty());
+        assert!(restore(&id).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"old");
+        // The next item of that name gets a record of its own.
+        let next = trash_into(&path, &home_trash).unwrap();
+        assert_ne!(next.info_path, id.info_path);
+        assert_eq!(restore(&next).as_ref(), Ok(&path));
+        cleanup(root);
+    }
+
+    // ── trashing never replaces what is already in the trash ────────────
+
+    #[test]
+    fn trash_into_keeps_a_dangling_link_of_the_same_name() {
+        for trashed in KINDS {
+            let root = tempdir();
+            let home_trash = root.join("Trash");
+            let path = root.join("name");
+            make(&path, "dangling symlink", "");
+            let link = snapshot(&path);
+            let first = trash_into(&path, &home_trash).unwrap();
+            // Without its record (another program, a crash) only the link
+            // itself shows that the name is taken.
+            std::fs::remove_file(&first.info_path).unwrap();
+
+            make(&path, trashed, "newer");
+            let item = snapshot(&path);
+            let second = trash_into(&path, &home_trash).unwrap();
+            assert_ne!(first.files_path, second.files_path, "{trashed}");
+            assert_eq!(snapshot(first.files_path()), link, "{trashed}");
+            assert_eq!(snapshot(second.files_path()), item, "{trashed}");
+            cleanup(root);
+        }
+    }
+
+    #[test]
+    fn pick_unique_slot_counts_a_dangling_link_as_taken_in_either_folder() {
+        for (taken_dir, taken_name) in [(FILES, "a"), (INFO, "a.trashinfo")] {
+            let root = tempdir();
+            let (files_dir, info_dir) = (root.join(FILES), root.join(INFO));
+            std::fs::create_dir(&files_dir).unwrap();
+            std::fs::create_dir(&info_dir).unwrap();
+            make(
+                &root.join(taken_dir).join(taken_name),
+                "dangling symlink",
+                "",
+            );
+            let (files_path, info_path) =
+                pick_unique_slot(&files_dir, &info_dir, OsStr::new("a")).unwrap();
+            assert_eq!(files_path, files_dir.join("a.1"), "{taken_dir}");
+            assert_eq!(info_path, info_dir.join("a.1.trashinfo"), "{taken_dir}");
+            cleanup(root);
+        }
+    }
+
+    #[test]
+    fn a_trash_name_taken_at_the_last_moment_is_refused_and_leaves_no_record() {
+        let root = tempdir();
+        let (path, files_path) = (root.join("name"), root.join("slot"));
+        let info_path = root.join("slot.trashinfo");
+        std::fs::write(&path, b"mine").unwrap();
+        std::fs::write(&files_path, b"another program's").unwrap();
+
+        let result = move_into_slot(&path, &files_path, &info_path, "record");
+        assert!(matches!(result, Err(VfsError::AlreadyExists { .. })));
+        assert_eq!(std::fs::read(&path).unwrap(), b"mine");
+        assert_eq!(std::fs::read(&files_path).unwrap(), b"another program's");
+        assert!(!info_path.exists(), "the record is taken back");
+        cleanup(root);
     }
 
     // ── list_from / empty_from ──────────────────────────────────────────

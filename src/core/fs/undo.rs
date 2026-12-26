@@ -96,7 +96,9 @@ pub enum UndoEntry {
     /// [`UndoEntry::label`]'s wording; `restore` itself re-derives the
     /// real original path from the `.trashinfo` sidecar `id` points at,
     /// so `original` here is display-only and never fed back into the
-    /// actual restore call.
+    /// actual restore call. Like the renames above, it never replaces: if
+    /// something has taken the old name since, the undo fails with "already
+    /// exists" and the item stays in the trash.
     Trash { id: TrashId, original: Location },
     /// A freshly created folder/file (Ctrl+Shift+N / the context menu's
     /// New Folder/New File): undoing is `Backend::remove` on exactly where
@@ -594,5 +596,67 @@ mod tests {
         assert_eq!(apply(entry).await, Ok(()));
         assert_eq!(std::fs::read(&file).unwrap(), b"contents");
         cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn undoing_a_delete_keeps_whatever_took_the_old_name() {
+        use std::os::unix::fs::symlink;
+        // (what was deleted, what took its name since)
+        type Make = fn(&std::path::Path);
+        let cases: [(&str, Make, Make); 4] = [
+            (
+                "file",
+                |p| std::fs::write(p, "old").unwrap(),
+                |p| std::fs::write(p, "new").unwrap(),
+            ),
+            (
+                "folder",
+                |p| std::fs::create_dir_all(p.join("old")).unwrap(),
+                |p| std::fs::create_dir(p).unwrap(),
+            ),
+            (
+                "symlink",
+                |p| symlink("/", p).unwrap(),
+                |p| std::fs::write(p, "new").unwrap(),
+            ),
+            (
+                "dangling symlink",
+                |p| symlink("old", p).unwrap(),
+                |p| symlink("new", p).unwrap(),
+            ),
+        ];
+        // The inode number: the same entry is still there, not a lookalike.
+        let entry_at = |path: &std::path::Path| {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::symlink_metadata(path).map(|meta| meta.ino()).ok()
+        };
+        for (what, make_old, make_new) in cases {
+            let dir = tempdir();
+            let path = dir.join("name");
+            make_old(&path);
+            let id = crate::core::fs::trash::trash_into(&path, &dir.join("Trash")).unwrap();
+            let in_trash = id.files_path().to_path_buf();
+            make_new(&path);
+            let (old, new) = (entry_at(&in_trash), entry_at(&path));
+
+            let result = apply(UndoEntry::Trash {
+                id: id.clone(),
+                original: Location::local(&path),
+            })
+            .await;
+            assert_eq!(entry_at(&path), new, "{what}");
+            assert_eq!(entry_at(&in_trash), old, "{what}");
+            let taken = format!("{} already exists", path.display());
+            assert_eq!(result, Err(taken), "{what}");
+            // Its record is intact too: it restores once the name is free.
+            std::fs::rename(&path, dir.join("moved away")).unwrap();
+            assert_eq!(
+                crate::core::fs::trash::restore(&id).as_ref(),
+                Ok(&path),
+                "{what}"
+            );
+            assert_eq!(entry_at(&path), old, "{what}");
+            cleanup(dir);
+        }
     }
 }
