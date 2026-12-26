@@ -515,6 +515,35 @@ fn same_inode(a: &Location, b: &Location) -> Result<bool, VfsError> {
     }
 }
 
+/// [`LocalBackend::is_inside`]'s check: resolves `location` to its real path
+/// and compares each folder on the way up with `folder` by device and inode.
+/// The real path sees through symlinks. The inodes see through what it keeps:
+/// a bind mount of `folder`, or another spelling of it on a case-insensitive
+/// disk. (A bind mount of something *inside* `folder` is missed: above the
+/// mount point its path has nothing to do with `folder`.)
+fn is_inside_blocking(location: &Location, folder: &Location) -> Result<bool, VfsError> {
+    use std::os::unix::fs::MetadataExt;
+    let or_missing = |at: &Location, err: io::Error| match err.kind() {
+        io::ErrorKind::NotFound => Ok(false),
+        _ => Err(io_error(at, err)),
+    };
+    let wanted = match fs::metadata(&folder.path) {
+        Ok(meta) => (meta.dev(), meta.ino()),
+        Err(err) => return or_missing(folder, err),
+    };
+    let real = match fs::canonicalize(&location.path) {
+        Ok(real) => real,
+        Err(err) => return or_missing(location, err),
+    };
+    for ancestor in real.ancestors() {
+        let meta = fs::metadata(ancestor).map_err(|err| io_error(location, err))?;
+        if (meta.dev(), meta.ino()) == wanted {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
 /// The [`WriteSink`] `LocalBackend::write` returns.
 ///
 /// Wraps the raw `mpsc::Sender<Vec<u8>>` fed to the detached blocking
@@ -724,6 +753,11 @@ impl Backend for LocalBackend {
         }
         let (a_owned, b_owned) = (a.clone(), b.clone());
         run_blocking(a, move || same_inode(&a_owned, &b_owned)).await
+    }
+
+    async fn is_inside(&self, location: &Location, folder: &Location) -> Result<bool, VfsError> {
+        let (inner, outer) = (location.clone(), folder.clone());
+        run_blocking(location, move || is_inside_blocking(&inner, &outer)).await
     }
 
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError> {
@@ -1792,6 +1826,42 @@ mod tests {
         // A symlink loop can't be examined: an error, not a guess.
         std::os::unix::fs::symlink(dir.join("loop"), dir.join("loop")).unwrap();
         assert!(b.same_file(&at("file"), &at("loop")).await.is_err());
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn is_inside_goes_by_where_a_folder_really_is() {
+        let dir = tempdir();
+        std::fs::create_dir_all(dir.join("foo/sub/deep")).unwrap();
+        std::fs::create_dir(dir.join("foobar")).unwrap();
+        let link = |to: &str, at: &str| {
+            std::os::unix::fs::symlink(dir.join(to), dir.join(at)).unwrap();
+        };
+        link("foo/sub", "in");
+        link("foobar", "foo/out");
+        link("foo", "alias");
+        link("loop", "loop");
+        let at = |name: &str| Location::local(dir.join(name));
+        let b = backend();
+        for (location, expected) in [
+            ("foo", true),
+            ("foo/sub/deep", true),
+            ("in", true),
+            ("in/deep", true),
+            ("alias/sub", true),
+            ("foobar", false),
+            ("foo/out", false),
+            ("foo/..", false),
+            ("missing", false),
+        ] {
+            for folder in ["foo", "alias"] {
+                let answer = b.is_inside(&at(location), &at(folder)).await;
+                assert_eq!(answer, Ok(expected), "{location} in {folder}");
+            }
+        }
+        assert_eq!(b.is_inside(&at("foo"), &at("missing")).await, Ok(false));
+        assert!(b.is_inside(&at("loop"), &at("foo")).await.is_err());
+        assert!(b.is_inside(&at("foo"), &at("loop")).await.is_err());
         cleanup(dir);
     }
 

@@ -137,6 +137,12 @@ copy-replace-stranded = the new copy couldn't be put in place; it is saved as �
 # A Move that can't tell whether the source is the destination file itself
 # (src/core/fs/ops.rs); `$reason` is why the check failed.
 copy-identity-unknown = it couldn't be checked whether this is the same file as the one already there, so it was left where it is ({ $reason })
+# A folder pasted into itself or into a folder inside it (src/core/fs/ops.rs).
+copy-into-itself = a folder can't be copied into itself
+move-into-itself = a folder can't be moved into itself
+# The same, when it can't be told whether the destination is inside the
+# folder; `$reason` is why the check failed.
+copy-into-itself-unknown = it couldn't be checked whether the destination is inside this folder, so it was left where it is ({ $reason })
 # A rename that only changes upper and lower case on a case-insensitive folder
 # goes through a temporary name (src/modules/local.rs) and got stuck there.
 rename-stranded = the new name couldn't be set, and neither could the old one; the item is saved as “{ $temp }”

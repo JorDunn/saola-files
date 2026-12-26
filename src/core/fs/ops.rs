@@ -55,6 +55,15 @@
 //! same safe copy as a Copy's Overwrite ([`replace_file`]); any other
 //! failure is reported with both files untouched.
 //!
+//! **A folder is never copied or moved into itself**, or into a folder inside
+//! it: the copy would keep finding, and copying, what it had just written.
+//! Two checks, both asking [`Backend::is_inside`] so that a symlink leading
+//! back is seen. `execute` drops such a source, with a worded failure, before
+//! anything is written; the other sources go on. `ExecContext::copy_dir`
+//! checks again before it merges into something that already exists, the one
+//! other way back into the source. (A fast-path Move needs no check: a rename
+//! into itself is an error that changes nothing, and lands in the first.)
+//!
 //! **Deletes and trashing** ([`OpKind::Trash`], [`OpKind::Delete`]) run
 //! through the same engine, so they get the same progress strip, Cancel and
 //! failure reporting as copy and move. They have no destination: the
@@ -412,14 +421,15 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
         return;
     }
 
-    let Some(dest_backend) = crate::modules::resolve(&request.dest_dir) else {
+    let dest_dir = request.dest_dir;
+    let Some(dest_backend) = crate::modules::resolve(&dest_dir) else {
         let err = VfsError::Other {
-            message: format!("no backend for scheme \"{}\"", request.dest_dir.scheme),
+            message: format!("no backend for scheme \"{}\"", dest_dir.scheme),
         };
         send_event(
             &mut tx,
             OpEvent::Finished {
-                errors: vec![(request.dest_dir.clone(), err)],
+                errors: vec![(dest_dir.clone(), err)],
                 omitted: 0,
             },
         )
@@ -427,7 +437,17 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
         return;
     };
 
-    let (files_total, bytes_total) = count_totals(&remaining).await;
+    // Before the scan and the first write: folders going into themselves.
+    let mut errors = Vec::new();
+    let mut accepted = Vec::with_capacity(remaining.len());
+    for source in remaining {
+        match refuse_into_itself(dest_backend.as_ref(), is_move, &source, &dest_dir).await {
+            Some(err) => errors.push((source, err)),
+            None => accepted.push(source),
+        }
+    }
+
+    let (files_total, bytes_total) = count_totals(&accepted).await;
     if !send_event(
         &mut tx,
         OpEvent::Started {
@@ -448,22 +468,24 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
         bytes_done: 0,
         remembered: None,
         is_move,
-        rename_moves: false, // set per source below
-        errors: Vec::new(),
+        root: dest_dir.clone(), // set per source below
+        rename_moves: false,    // set per source below
+        errors,
         cancelled: false,
     };
 
-    for source in remaining {
+    for source in accepted {
         if ctx.cancelled {
             break;
         }
         ctx.rename_moves = is_move
-            && same_backend(&source, &request.dest_dir)
+            && same_backend(&source, &dest_dir)
             && ctx.dest_backend.caps().contains(Caps::RENAME_IN_PLACE);
         let Some(name) = source.path.file_name().map(OsString::from) else {
             continue;
         };
-        let dest = request.dest_dir.join(&name);
+        let dest = dest_dir.join(&name);
+        ctx.root = source.clone();
         ctx.copy_item(source, dest).await;
     }
 
@@ -904,6 +926,8 @@ struct ExecContext {
     /// conflict in this op reuses it without prompting again.
     remembered: Option<ConflictChoice>,
     is_move: bool,
+    /// The top-level source being copied or moved right now.
+    root: Location,
     /// A Move whose source lives on `dest_backend`, which can rename: each
     /// item is renamed where possible and copied only if that fails (across
     /// filesystems, say). Always `false` for a Copy.
@@ -997,6 +1021,12 @@ impl ExecContext {
                 return;
             }
         } else if let Some(kind) = existing_kind {
+            // What is there may lead back into the folder being copied (a
+            // symlink, usually).
+            if let Err(err) = self.check_merge(&source, &dest).await {
+                self.errors.push((source, err));
+                return;
+            }
             // About to merge into what is there. A Move removes its source
             // folder at the end, so first make sure that is not the very
             // folder it is merging into (reached through a symlink): that
@@ -1058,6 +1088,29 @@ impl ExecContext {
             && let Err(err) = source_backend.remove(&source).await
         {
             self.errors.push((source, err));
+        }
+    }
+
+    /// Refuses to merge the folder `source` into the existing `dest` when
+    /// that is inside the top-level folder being copied ([`Self::root`]).
+    /// The whole of it, not just `source`: writing into a part that is still
+    /// to be read would copy those files again.
+    ///
+    /// Merging a folder with itself is let through: that is what pasting it
+    /// where it already is comes to, and it adds no folders, so it ends.
+    async fn check_merge(&self, source: &Location, dest: &Location) -> Result<(), VfsError> {
+        if !same_backend(&self.root, dest) {
+            return Ok(());
+        }
+        let backend = self.dest_backend.as_ref();
+        let refused = match backend.is_inside(dest, &self.root).await {
+            Ok(true) => backend.same_file(source, dest).await.map(|same| !same),
+            other => other,
+        };
+        match refused {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(into_itself(self.is_move)),
+            Err(err) => Err(into_itself_unknown(&err)),
         }
     }
 
@@ -1367,6 +1420,48 @@ impl ExecContext {
 fn identity_unknown(err: &VfsError) -> VfsError {
     VfsError::Other {
         message: crate::tr!("copy-identity-unknown", reason = err.to_string()),
+    }
+}
+
+/// Why `source` can't go into `dest_dir`, if it is a folder and `dest_dir` is
+/// that folder or lies inside it, or if that can't be told. A symlink to a
+/// folder is not a folder here: the engine never walks into one.
+async fn refuse_into_itself(
+    dest_backend: &dyn Backend,
+    is_move: bool,
+    source: &Location,
+    dest_dir: &Location,
+) -> Option<VfsError> {
+    if !same_backend(source, dest_dir) {
+        return None;
+    }
+    // A source that can't be examined is reported by the copy itself.
+    let entry = dest_backend.metadata(source).await.ok()?;
+    if entry.kind != EntryKind::Directory {
+        return None;
+    }
+    match dest_backend.is_inside(dest_dir, source).await {
+        Ok(false) => None,
+        Ok(true) => Some(into_itself(is_move)),
+        Err(err) => Some(into_itself_unknown(&err)),
+    }
+}
+
+/// The error for a folder that would be copied or moved into itself.
+fn into_itself(is_move: bool) -> VfsError {
+    VfsError::Other {
+        message: if is_move {
+            crate::tr!("move-into-itself")
+        } else {
+            crate::tr!("copy-into-itself")
+        },
+    }
+}
+
+/// The error for a folder that might be going into itself: it can't be told.
+fn into_itself_unknown(err: &VfsError) -> VfsError {
+    VfsError::Other {
+        message: crate::tr!("copy-into-itself-unknown", reason = err.to_string()),
     }
 }
 
@@ -2111,6 +2206,14 @@ mod safety_tests {
             }
             self.inner.same_file(a, b).await
         }
+        async fn is_inside(&self, l: &Location, folder: &Location) -> Result<bool, VfsError> {
+            if self.identity_fails {
+                return Err(VfsError::Unavailable {
+                    message: "the connection to the server was lost".to_owned(),
+                });
+            }
+            self.inner.is_inside(l, folder).await
+        }
         async fn mkdir(&self, l: &Location) -> Result<(), VfsError> {
             self.inner.mkdir(l).await
         }
@@ -2204,7 +2307,8 @@ mod safety_tests {
             bytes_done: 0,
             remembered: Some(choice),
             is_move,
-            rename_moves: false, // the copy path; the rename tests set it
+            root: Location::local("/nowhere"), // the merge tests set it
+            rename_moves: false,               // the copy path; the rename tests set it
             errors: Vec::new(),
             cancelled: false,
         };
@@ -3591,6 +3695,292 @@ mod safety_tests {
         assert_eq!(read(&source), NEW, "the source stays");
         assert!(temporaries(&root.join("dst")).is_empty());
         cleanup(root);
+    }
+
+    // ── a folder is never copied or moved into itself ────────────────────
+
+    /// Levels of 200-byte folder names above [`nest_fixture`]'s root.
+    const PADDING_LEVELS: usize = 17;
+
+    /// `kind` of `sources` into `dest_dir` through [`run`], every conflict
+    /// answered `choice`. Returns the number of prompts and the errors.
+    async fn paste(
+        kind: OpKind,
+        sources: &[&Path],
+        dest_dir: &Path,
+        choice: ConflictChoice,
+    ) -> (usize, Vec<(Location, VfsError)>) {
+        let request = OpRequest::new(
+            OpIdSource::default().alloc(),
+            kind,
+            sources.iter().map(|path| Location::local(*path)).collect(),
+            Location::local(dest_dir),
+        );
+        let mut stream = run(&request);
+        let mut prompts = 0;
+        while let Some(event) = stream.next().await {
+            match event {
+                OpEvent::Conflict { mut reply, .. } => {
+                    prompts += 1;
+                    let decision = ConflictDecision {
+                        choice,
+                        apply_to_all: false,
+                    };
+                    reply.try_send(decision).unwrap();
+                }
+                OpEvent::Finished { errors, .. } => return (prompts, errors),
+                OpEvent::Cancelled => panic!("nobody cancelled"),
+                _ => {}
+            }
+        }
+        panic!("the op never finished");
+    }
+
+    /// Every path under `root` with its file content, links not followed.
+    fn snapshot(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut found = Vec::new();
+        let mut folders = vec![root.to_path_buf()];
+        while let Some(folder) = folders.pop() {
+            for entry in std::fs::read_dir(folder).unwrap() {
+                let path = entry.unwrap().path();
+                let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+                found.push((path.clone(), kind.is_file().then(|| read(&path))));
+                if kind.is_dir() {
+                    folders.push(path);
+                }
+            }
+        }
+        found.sort();
+        found
+    }
+
+    /// `src/the-folder/{f, sub/deep/g}` and an empty `dst`. Returns the root
+    /// and the folder. Remove it with [`cleanup_nest`].
+    ///
+    /// The root's own path is long, so that a copy running away into itself
+    /// hits the path length limit within a hundred levels. From a short path
+    /// it overflows the stack first (some 300 levels in a debug build), which
+    /// aborts every test in the process.
+    fn nest_fixture() -> (PathBuf, PathBuf) {
+        let mut root = tempdir();
+        root.extend(std::iter::repeat_n("p".repeat(200), PADDING_LEVELS));
+        let folder = root.join("src/the-folder");
+        std::fs::create_dir_all(folder.join("sub/deep")).unwrap();
+        std::fs::create_dir(root.join("dst")).unwrap();
+        std::fs::write(folder.join("f"), OLD).unwrap();
+        std::fs::write(folder.join("sub/deep/g"), OLD).unwrap();
+        (root, folder)
+    }
+
+    fn cleanup_nest(root: PathBuf) {
+        cleanup(root.ancestors().nth(PADDING_LEVELS).unwrap().to_path_buf());
+    }
+
+    /// The one error is `source` refused as going into itself.
+    fn assert_refused(errors: &[(Location, VfsError)], source: &Path, what: &str) {
+        assert_eq!(errors.len(), 1, "{what}: {errors:?}");
+        assert_eq!(errors[0].0, Location::local(source), "{what}");
+        let reason = errors[0].1.to_string();
+        assert!(reason.contains("into itself"), "{what}: {reason}");
+    }
+
+    #[tokio::test]
+    async fn a_folder_is_never_copied_or_moved_into_itself() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            for into in ["", "sub", "sub/deep", "link", "link/deep", "sub/../sub"] {
+                let (root, folder) = nest_fixture();
+                // A link outside the folder that leads into it: no part of
+                // the destination's own spelling names the folder.
+                std::os::unix::fs::symlink(folder.join("sub"), root.join("link")).unwrap();
+                let dest_dir = if into.starts_with("link") {
+                    root.join(into)
+                } else {
+                    folder.join(into)
+                };
+                let before = snapshot(&root);
+                let choice = ConflictChoice::Overwrite;
+                let (prompts, errors) = paste(kind, &[&folder], &dest_dir, choice).await;
+                let what = format!("{kind:?} into {into:?}");
+                assert_refused(&errors, &folder, &what);
+                assert_eq!(prompts, 0, "{what}: nothing to ask");
+                assert_eq!(snapshot(&root), before, "{what}: nothing written");
+                cleanup_nest(root);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn only_the_folder_going_into_itself_is_refused_and_the_rest_proceed() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let (root, folder) = nest_fixture();
+            let (file, other) = (root.join("src/file"), root.join("src/other"));
+            std::fs::write(&file, NEW).unwrap();
+            std::fs::create_dir(&other).unwrap();
+            std::fs::write(other.join("inside"), NEW).unwrap();
+            let dest_dir = folder.join("sub");
+            let sources = [file.as_path(), &folder, &other];
+            let (_, errors) = paste(kind, &sources, &dest_dir, ConflictChoice::Skip).await;
+            assert_refused(&errors, &folder, &format!("{kind:?}"));
+            assert_eq!(read(dest_dir.join("file")), NEW);
+            assert_eq!(read(dest_dir.join("other/inside")), NEW);
+            assert!(!present(dest_dir.join("the-folder")));
+            assert_eq!(present(&file), kind == OpKind::Copy);
+            assert_eq!(present(&other), kind == OpKind::Copy);
+            assert_eq!(read(folder.join("f")), OLD);
+            cleanup_nest(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_destination_that_only_looks_inside_the_folder_is_allowed() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            for through_link in [false, true] {
+                let root = tempdir();
+                let foo = root.join("foo");
+                std::fs::create_dir(&foo).unwrap();
+                std::fs::write(foo.join("f"), NEW).unwrap();
+                // `foobar` shares a prefix with `foo`. `foo/out` is spelled
+                // inside `foo`, but leads out of it.
+                let real = root.join("foobar");
+                std::fs::create_dir(&real).unwrap();
+                let dest_dir = if through_link {
+                    std::os::unix::fs::symlink(&real, foo.join("out")).unwrap();
+                    foo.join("out")
+                } else {
+                    real.clone()
+                };
+                let (_, errors) = paste(kind, &[&foo], &dest_dir, ConflictChoice::Skip).await;
+                let refused = errors
+                    .iter()
+                    .any(|(_, err)| err.to_string().contains("itself"));
+                assert!(!refused, "{kind:?} {through_link}: {errors:?}");
+                assert_eq!(read(real.join("foo/f")), NEW);
+                cleanup(root);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pasting_a_folder_where_it_already_is_offers_keep_both() {
+        // Directly, and through a link to its parent.
+        for through_link in [false, true] {
+            let (root, folder) = nest_fixture();
+            std::os::unix::fs::symlink(root.join("src"), root.join("link")).unwrap();
+            let into = root.join(if through_link { "link" } else { "src" });
+            let choice = ConflictChoice::RenameCopy;
+            let (prompts, errors) = paste(OpKind::Copy, &[&folder], &into, choice).await;
+            assert!(errors.is_empty(), "{errors:?}");
+            // The folder merges with itself, so each file in it asks.
+            assert_eq!(prompts, 2);
+            for name in ["f", "f (copy)", "sub/deep/g", "sub/deep/g (copy)"] {
+                assert_eq!(read(folder.join(name)), OLD, "{name}");
+            }
+            cleanup_nest(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn merging_through_a_link_back_into_the_folder_is_refused() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            // `dst/the-folder` is itself the link; or it is a real folder and
+            // `sub` in it is the link, back to the folder or into it.
+            for (link_at, leads_to) in [
+                ("", "sub"),
+                ("", "sub/deep"),
+                ("sub", ""),
+                ("sub", "sub/deep"),
+            ] {
+                let (root, folder) = nest_fixture();
+                let merged = root.join("dst").join("the-folder");
+                if !link_at.is_empty() {
+                    std::fs::create_dir(&merged).unwrap();
+                }
+                let link = merged.join(link_at);
+                let link = link.components().collect::<PathBuf>(); // no trailing slash
+                std::os::unix::fs::symlink(folder.join(leads_to), &link).unwrap();
+                let before = snapshot(&folder.join("sub"));
+                let choice = ConflictChoice::Overwrite;
+                let (prompts, errors) = paste(kind, &[&folder], &root.join("dst"), choice).await;
+                let what = format!("{kind:?}, link at {link_at:?} to {leads_to:?}");
+                assert_eq!(prompts, 1, "{what}: the link holds the name");
+                let refused = folder.join(link_at).components().collect::<PathBuf>();
+                let itself = |(at, err): &&(Location, VfsError)| {
+                    at.path == refused && err.to_string().contains("into itself")
+                };
+                assert_eq!(
+                    errors.iter().filter(itself).count(),
+                    1,
+                    "{what}: {errors:?}"
+                );
+                assert_eq!(snapshot(&folder.join("sub")), before, "{what}");
+                assert!(
+                    !present(folder.join("g")) && !present(folder.join("deep")),
+                    "{what}"
+                );
+                if !link_at.is_empty() {
+                    assert_eq!(read(merged.join("f")), OLD, "{what}: the rest proceeds");
+                }
+                cleanup_nest(root);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_to_a_folder_above_is_not_a_folder_going_into_itself() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let (root, folder) = nest_fixture();
+            let link = root.join("up");
+            std::os::unix::fs::symlink(&folder, &link).unwrap();
+            let dest_dir = folder.join("sub");
+            let (_, errors) = paste(kind, &[&link], &dest_dir, ConflictChoice::Skip).await;
+            let refused = errors
+                .iter()
+                .any(|(_, err)| err.to_string().contains("itself"));
+            assert!(!refused, "{errors:?}");
+            if kind == OpKind::Move {
+                assert!(errors.is_empty(), "{errors:?}");
+                assert_eq!(std::fs::read_link(dest_dir.join("up")).unwrap(), folder);
+            }
+            cleanup_nest(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_whose_destination_cannot_be_checked_is_refused() {
+        // End to end: a symlink loop can't be examined.
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let (root, folder) = nest_fixture();
+            let looped = root.join("loop");
+            std::os::unix::fs::symlink(&looped, &looped).unwrap();
+            let before = snapshot(&root);
+            let (_, errors) = paste(kind, &[&folder], &looped, ConflictChoice::Overwrite).await;
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert!(errors[0].1.to_string().contains("couldn't be checked"));
+            assert_eq!(snapshot(&root), before);
+            cleanup_nest(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_merge_that_cannot_be_checked_writes_nothing() {
+        for is_move in [false, true] {
+            let root = folder_fixture();
+            let before = snapshot(&root);
+            let mut backend = FaultyBackend::new(Fault::None);
+            backend.identity_fails = true;
+            let choice = ConflictChoice::Overwrite;
+            let (mut ctx, _rx) = context(Box::new(backend), is_move, choice, no_cancel());
+            let (source, dest) = (root.join("src/d"), root.join("dst/d"));
+            ctx.root = Location::local(&source);
+            ctx.copy_item(Location::local(&source), Location::local(&dest))
+                .await;
+            assert_eq!(ctx.errors.len(), 1, "{:?}", ctx.errors);
+            let reason = ctx.errors[0].1.to_string();
+            assert!(reason.contains("couldn't be checked"), "{reason}");
+            assert!(reason.contains("connection"), "says why: {reason}");
+            assert_eq!(snapshot(&root), before);
+            cleanup(root);
+        }
     }
 }
 

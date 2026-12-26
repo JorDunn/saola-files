@@ -397,6 +397,26 @@ pub trait Backend: Send + Sync {
         Ok(a == b)
     }
 
+    /// Whether `location` is `folder` itself or lies anywhere inside it
+    /// (both on this backend), so that copying `folder` there would copy it
+    /// into itself.
+    ///
+    /// It is about where the folder really is, not how its path is spelled:
+    /// a symlink outside `folder` that leads into it is inside, and one
+    /// inside that leads out of it is not. Local compares device and inode
+    /// with each real parent folder; SFTP compares the server's canonical
+    /// paths. The default compares the spelling, component by component
+    /// (`/a/foobar` is not inside `/a/foo`).
+    ///
+    /// `Ok(false)` when either doesn't exist, `Err` when it can't be told,
+    /// as for [`Self::same_file`]. The ops engine then refuses the folder:
+    /// a copy into itself would never end.
+    async fn is_inside(&self, location: &Location, folder: &Location) -> Result<bool, VfsError> {
+        Ok(location.scheme == folder.scheme
+            && location.authority == folder.authority
+            && location.path.starts_with(&folder.path))
+    }
+
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError>;
 
     /// Rename `from` to `to`, whatever is at `to`: the local backend
@@ -532,6 +552,10 @@ impl Backend for std::sync::Arc<dyn Backend> {
         self.as_ref().same_file(a, b).await
     }
 
+    async fn is_inside(&self, location: &Location, folder: &Location) -> Result<bool, VfsError> {
+        self.as_ref().is_inside(location, folder).await
+    }
+
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError> {
         self.as_ref().mkdir(location).await
     }
@@ -611,6 +635,10 @@ pub enum FakeCall {
     SameFile {
         a: Location,
         b: Location,
+    },
+    IsInside {
+        location: Location,
+        folder: Location,
     },
     RenameNoReplace {
         from: Location,
@@ -747,6 +775,15 @@ impl Backend for FakeBackend {
             b: b.clone(),
         });
         Ok(a == b)
+    }
+
+    /// Recorded, then an answer the trait's default body would not give.
+    async fn is_inside(&self, location: &Location, folder: &Location) -> Result<bool, VfsError> {
+        self.record(FakeCall::IsInside {
+            location: location.clone(),
+            folder: folder.clone(),
+        });
+        Ok(false)
     }
 
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError> {
@@ -1186,6 +1223,35 @@ mod tests {
                 FakeCall::SameFile { a: here, b: there },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn arc_forwarder_forwards_is_inside() {
+        let fake = std::sync::Arc::new(FakeBackend::new());
+        let inner: std::sync::Arc<dyn Backend> = fake.clone();
+        let (location, folder) = (Location::local("/d/f"), Location::local("/d"));
+        // The default body would say `true` and record nothing.
+        let answer = Backend::is_inside(&inner, &location, &folder).await;
+        assert_eq!(answer, Ok(false));
+        assert_eq!(fake.calls(), vec![FakeCall::IsInside { location, folder }]);
+    }
+
+    #[tokio::test]
+    async fn default_is_inside_compares_whole_path_components() {
+        let folder = Location::parse("sftp://host/a/foo");
+        for (location, expected) in [
+            ("sftp://host/a/foo", true),
+            ("sftp://host/a/./foo/sub", true),
+            ("sftp://host/a/foobar", false),
+            ("sftp://host/a", false),
+            ("sftp://other/a/foo/sub", false),
+            ("/a/foo/sub", false),
+        ] {
+            let answer = BareBackend
+                .is_inside(&Location::parse(location), &folder)
+                .await;
+            assert_eq!(answer, Ok(expected), "{location}");
+        }
     }
 
     #[tokio::test]
