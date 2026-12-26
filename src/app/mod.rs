@@ -85,13 +85,6 @@ pub(crate) enum Message {
     /// already builds an `ops::OpRequest` from for the internal-clipboard
     /// case; see `Self::submit_paste_op`, which both paths funnel through.
     ForeignPasteReady(ops::ClipboardOp, Vec<Location>, Location),
-    /// `Self::start_delete`'s trash branch succeeded (Stage 10): `original`
-    /// is where the item was before, `TrashId` is everything
-    /// `core::fs::trash::restore` needs to undo it — see the free function
-    /// `delete_one`'s doc comment. Never fired for a permanent delete
-    /// (nothing to undo) or a failure (worded to stderr instead, same as
-    /// before this stage).
-    Trashed(Location, core::fs::trash::TrashId),
     /// A background thumbnail generation (`core::thumbs::thumbnail_for`)
     /// finished (Stage 11) — `location`/`modified` identify exactly which
     /// request this answers (mirrors `Message::RenameResult`'s staleness-
@@ -130,8 +123,8 @@ pub(crate) enum Message {
     /// `Self::handle_dbus_event`'s `Event::Properties` arm resolved every
     /// requested location's metadata (Stage 15) — the async half of
     /// opening the properties dialog for a D-Bus `ShowItemProperties`
-    /// call, mirroring `delete_one`'s per-location `modules::resolve` +
-    /// `Backend::metadata` pattern. A location that failed to resolve is
+    /// call, one `modules::resolve` + `Backend::metadata` per
+    /// location. A location that failed to resolve is
     /// simply missing from this list (see `resolve_dbus_properties`'s own
     /// doc comment) rather than failing the whole call.
     DbusPropertiesResolved(Vec<(Location, FileEntry)>),
@@ -629,10 +622,6 @@ impl App {
                 };
                 self.submit_paste_op(kind, locations, dest_dir)
             }
-            Message::Trashed(original, id) => {
-                self.push_undo(undo::UndoEntry::Trash { id, original });
-                Task::none()
-            }
             Message::ThumbnailReady(location, modified, handle) => {
                 self.handle_thumbnail_ready(location, modified, handle)
             }
@@ -1054,6 +1043,174 @@ mod tests {
             core::fs::bulk_rename::ApplyReport::default(),
         );
         assert!(!app.bulk_rename_running);
+    }
+
+    #[test]
+    fn a_delete_is_refused_with_a_notice_while_a_bulk_rename_is_running() {
+        for mode in [
+            ui::dirview::DeleteMode::ToTrash,
+            ui::dirview::DeleteMode::Permanent,
+        ] {
+            let mut app = app();
+            app.bulk_rename_running = true;
+            // Nothing runs the op here: only the request would be recorded.
+            let _ = app.start_delete(vec![Location::local("/nonexistent/a")], mode);
+            assert!(app.active_op.is_none(), "no delete starts mid-batch");
+            assert!(app.error_notice.is_showing(), "and it says why");
+
+            // Once the batch is done the same request is accepted.
+            app.bulk_rename_running = false;
+            let _ = app.start_delete(vec![Location::local("/nonexistent/a")], mode);
+            assert!(app.active_op.is_some_and(|request| request.is_removal()));
+        }
+    }
+
+    /// A delete op the app believes is running (nothing executes it).
+    fn running_delete(app: &mut App) -> ops::OpId {
+        let id = app.op_ids.alloc();
+        app.active_op = Some(ops::OpRequest::removal(
+            id,
+            ops::OpKind::Delete,
+            vec![Location::local("/nonexistent/busy")],
+        ));
+        id
+    }
+
+    #[test]
+    fn start_delete_trashes_or_deletes_exactly_as_asked() {
+        // Getting this backwards would delete for good on a plain Delete.
+        for (mode, expected) in [
+            (ui::dirview::DeleteMode::ToTrash, ops::OpKind::Trash),
+            (ui::dirview::DeleteMode::Permanent, ops::OpKind::Delete),
+        ] {
+            let mut app = app();
+            let sources = vec![Location::local("/nonexistent/a")];
+            let _ = app.start_delete(sources.clone(), mode);
+            let request = app.active_op.as_ref().expect("an op was submitted");
+            assert_eq!(request.kind, expected, "for {mode:?}");
+            assert_eq!(request.sources, sources);
+        }
+    }
+
+    #[test]
+    fn a_delete_is_refused_with_a_notice_while_another_op_is_running() {
+        for mode in [
+            ui::dirview::DeleteMode::ToTrash,
+            ui::dirview::DeleteMode::Permanent,
+        ] {
+            let mut app = app();
+            let running = running_delete(&mut app);
+            let _ = app.start_delete(vec![Location::local("/nonexistent/a")], mode);
+            assert_eq!(
+                app.active_op.as_ref().map(|request| request.id),
+                Some(running),
+                "the running op is not replaced"
+            );
+            assert!(app.error_notice.is_showing(), "and it says why");
+        }
+    }
+
+    /// Undoing while a delete runs could put files into the very folder
+    /// being deleted. Every way to ask for an undo has to refuse.
+    #[test]
+    fn undo_waits_for_a_running_op_and_keeps_its_entry() {
+        let entry = undo::UndoEntry::Move {
+            pairs: vec![(
+                Location::local("/nonexistent/busy/a"),
+                Location::local("/nonexistent/a"),
+            )],
+        };
+        type Ask = fn(&mut App);
+        let asks: [(&str, Ask); 2] = [
+            ("the keyboard shortcut", |app| {
+                let id = app.focused;
+                let _ = app.handle_directory_event(id, ui::dirview::Event::UndoRequested);
+            }),
+            ("the toast's button", |app| {
+                let _ = app.update(Message::UndoToast(
+                    ui::dialogs::undo_toast::Message::UndoClicked,
+                ));
+            }),
+        ];
+        for (name, ask) in asks {
+            let mut app = app();
+            app.push_undo(entry.clone());
+            running_delete(&mut app);
+            ask(&mut app);
+            let notice = app.error_notice.notice().expect("a busy notice");
+            assert_eq!(notice.operation(), core::failure::Operation::Undo);
+            assert_eq!(
+                app.undo_stack.pop().as_ref(),
+                Some(&entry),
+                "{name}: the entry must stay on the stack"
+            );
+        }
+    }
+
+    #[test]
+    fn undo_with_nothing_to_undo_is_silent_even_while_an_op_runs() {
+        let mut app = app();
+        running_delete(&mut app);
+        let _ = app.start_undo();
+        assert!(!app.error_notice.is_showing());
+    }
+
+    /// The engine's real `Trashed` events, fed to the app: each must become
+    /// an undo entry that names, and restores, its own item.
+    #[tokio::test]
+    async fn trashed_events_become_undo_entries_that_restore_their_item() {
+        use iced::futures::StreamExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "saola-files-app-trash-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let sources = [root.join("a.txt"), root.join("b.txt")];
+        std::fs::write(&sources[0], b"first").unwrap();
+        std::fs::write(&sources[1], b"second").unwrap();
+
+        let mut app = app();
+        let request = ops::OpRequest::removal(
+            app.op_ids.alloc(),
+            ops::OpKind::Trash,
+            sources.iter().map(Location::local).collect(),
+        )
+        .with_trash_root(root.join("Trash"));
+        app.active_op = Some(request.clone());
+        let mut expected = Vec::new();
+        let mut events = ops::run(&request);
+        while let Some(event) = events.next().await {
+            if let ops::OpEvent::Trashed { original, id } = &event {
+                expected.push(undo::UndoEntry::Trash {
+                    id: id.clone(),
+                    original: original.clone(),
+                });
+            }
+            let _ = app.handle_op_event(event);
+        }
+        assert!(app.active_op.is_none(), "the op finished");
+        assert_eq!(expected.len(), 2);
+        assert!(app.undo_toast.is_some());
+        assert!(!sources[0].exists() && !sources[1].exists());
+
+        // Newest first: b.txt, then a.txt.
+        for (path, content) in [(&sources[1], "second"), (&sources[0], "first")] {
+            let entry = app.undo_stack.pop().expect("one entry per item");
+            assert_eq!(Some(&entry), expected.pop().as_ref());
+            let undo::UndoEntry::Trash { id, original } = entry else {
+                panic!("expected a trash entry");
+            };
+            assert_eq!(original, Location::local(path));
+            assert_eq!(&core::fs::trash::restore(&id).unwrap(), path);
+            assert_eq!(std::fs::read_to_string(path).unwrap(), content);
+        }
+        assert!(app.undo_stack.is_empty());
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

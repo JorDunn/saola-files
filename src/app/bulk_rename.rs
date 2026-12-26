@@ -77,7 +77,7 @@ impl App {
 
     fn report_busy(&mut self, request: &BulkRenameRequest) {
         let name = request.selected.first().cloned().unwrap_or_default();
-        self.report_new(Operation::Rename, vec![busy_failure(name)]);
+        self.report_refusal(Operation::Rename, vec![busy_failure(name)]);
     }
 
     /// `Message::BulkRename`: one control changed, or Apply/Cancel.
@@ -103,7 +103,7 @@ impl App {
                         .first()
                         .map(|(old, _)| old.clone())
                         .unwrap_or_default();
-                    self.report_new(Operation::Rename, vec![busy_failure(name)]);
+                    self.report_refusal(Operation::Rename, vec![busy_failure(name)]);
                     return Task::none();
                 }
                 self.bulk_rename_running = true;

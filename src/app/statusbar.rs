@@ -362,7 +362,10 @@ mod tests {
 
     #[test]
     fn only_the_end_of_an_operation_is_a_free_space_signal() {
-        assert!(op_event_ends_op(&ops::OpEvent::Finished { errors: vec![] }));
+        assert!(op_event_ends_op(&ops::OpEvent::Finished {
+            errors: vec![],
+            omitted: 0
+        }));
         assert!(op_event_ends_op(&ops::OpEvent::Cancelled));
         assert!(!op_event_ends_op(&ops::OpEvent::Progress {
             files_done: 1,

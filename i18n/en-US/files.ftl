@@ -51,6 +51,10 @@ dirview-name-with-counter = { $base } ({ $n })
 error-no-backend = no backend for scheme "{ $scheme }"
 error-create-failed = creating { $location } failed
 error-trash-internal = internal error talking to the trash: { $detail }
+error-op-busy = another file operation is still running
+error-too-deep = this folder is nested too deeply to delete safely, so it was left alone
+error-unsafe-entry-name = a folder entry has a name that cannot be used safely, so it was skipped
+error-unsupported-trash = moving items to the trash
 
 ## Context menu
 
@@ -108,6 +112,10 @@ progress-copying = Copying… { $done } of { $total }
 progress-copying-named = Copying { $name }… { $done } of { $total }
 progress-moving = Moving… { $done } of { $total }
 progress-moving-named = Moving { $name }… { $done } of { $total }
+progress-trashing = Moving to Trash… { $done } of { $total }
+progress-trashing-named = Moving { $name } to Trash… { $done } of { $total }
+progress-deleting = Deleting… { $done } of { $total }
+progress-deleting-named = Deleting { $name }… { $done } of { $total }
 progress-downloading = Downloading… { $done } of { $total }
 progress-downloading-named = Downloading { $name }… { $done } of { $total }
 
@@ -128,7 +136,7 @@ notice-opened-copy-many =
         [one] Opened a read-only copy of { $count } item — changes won't be saved to the server.
        *[other] Opened read-only copies of { $count } items — changes won't be saved to the server.
     }
-open-busy = another copy or download is still running
+open-busy = another file operation is still running
 open-cancelled = the download was cancelled
 open-unsafe-name = its name can't be used as a file name here
 open-terminal-operation = opening a terminal here

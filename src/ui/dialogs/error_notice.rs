@@ -31,6 +31,17 @@
 //! Two unrelated copies ten minutes apart are two incidents, so they never
 //! read as "2 items couldn't be copied".
 //!
+//! # Refusals
+//!
+//! "Another file operation is still running" is a notice too, but nothing
+//! was attempted, so nothing was lost: it must never cost the person a real
+//! failure. [`Slot::report_refusal`] therefore ranks below every failure:
+//!
+//! - it does not count as the newest incident, so the operation still
+//!   running (which started earlier) can report its failures afterwards,
+//!   replacing the refusal, whether or not that was dismissed;
+//! - it never replaces a failure that is already showing.
+//!
 //! # Bounded
 //!
 //! A failed 100k-item delete must not hold or format 100k failures. The
@@ -90,6 +101,8 @@ pub struct Notice {
     /// How many failed in all, including those not stored.
     total: usize,
     expanded: bool,
+    /// Nothing failed; the request was turned down (module docs, Refusals).
+    refusal: bool,
     /// Text for `failures`/`total`, rebuilt only when they change.
     summary: Summary,
 }
@@ -102,6 +115,7 @@ impl Notice {
             failures: Vec::new(),
             total: 0,
             expanded: false,
+            refusal: false,
             summary: Summary {
                 headline: String::new(),
                 details: Vec::new(),
@@ -110,8 +124,10 @@ impl Notice {
     }
 
     /// Counts `failures`, keeps what fits, and rebuilds the text.
-    fn add(&mut self, failures: Vec<Failure>) {
-        self.total = self.total.saturating_add(failures.len());
+    fn add(&mut self, failures: Vec<Failure>, omitted: usize) {
+        self.total = self
+            .total
+            .saturating_add(failures.len().saturating_add(omitted));
         let room = MAX_DETAIL_LINES.saturating_sub(self.failures.len());
         self.failures.extend(failures.into_iter().take(room));
         if let Some(summary) = failure::summarize(self.operation, &self.failures, self.total) {
@@ -172,13 +188,25 @@ impl Slot {
         operation: Operation,
         failures: Vec<Failure>,
     ) -> bool {
+        self.report_omitting(incident, operation, failures, 0)
+    }
+
+    /// [`Self::report`] for an engine that kept only the first few
+    /// failures: `omitted` more failed and are counted in the headline.
+    pub fn report_omitting(
+        &mut self,
+        incident: Incident,
+        operation: Operation,
+        failures: Vec<Failure>,
+        omitted: usize,
+    ) -> bool {
         if failures.is_empty() {
             return false;
         }
         if let Some(notice) = self.notice.as_mut()
             && notice.incident == incident
         {
-            notice.add(failures);
+            notice.add(failures, omitted);
             return true;
         }
         if self.newest.is_some_and(|newest| incident <= newest) {
@@ -186,7 +214,24 @@ impl Slot {
         }
         self.newest = Some(incident);
         let mut notice = Notice::new(incident, operation);
-        notice.add(failures);
+        notice.add(failures, omitted);
+        self.notice = Some(notice);
+        true
+    }
+
+    /// Shows that a request was turned down because something else is
+    /// running (module docs, Refusals). Returns whether it was shown: not
+    /// when `failures` is empty or a real failure is on screen.
+    pub fn report_refusal(&mut self, operation: Operation, failures: Vec<Failure>) -> bool {
+        let failure_showing = self.notice.as_ref().is_some_and(|notice| !notice.refusal);
+        if failures.is_empty() || failure_showing {
+            return false;
+        }
+        // `newest` is deliberately left alone. The incident is only this
+        // notice's identity; nothing else ever reports under it.
+        let mut notice = Notice::new(Incident::mint(), operation);
+        notice.refusal = true;
+        notice.add(failures, 0);
         self.notice = Some(notice);
         true
     }
@@ -348,6 +393,19 @@ mod tests {
     }
 
     #[test]
+    fn omitted_failures_count_toward_the_total() {
+        let mut slot = Slot::default();
+        let incident = Incident::mint();
+        slot.report_omitting(
+            incident,
+            Operation::Delete,
+            vec![failure("a"), failure("b")],
+            98,
+        );
+        assert_eq!(slot.notice().expect("a notice").total(), 100);
+    }
+
+    #[test]
     fn an_empty_report_changes_nothing() {
         let (first, second) = two_incidents();
         let mut slot = Slot::default();
@@ -406,6 +464,51 @@ mod tests {
         assert!(!slot.report(first, Operation::Copy, vec![failure("old")]));
         assert!(!slot.report(second, Operation::Open, vec![failure("late")]));
         assert!(!slot.is_showing());
+    }
+
+    #[test]
+    fn a_refusal_gives_way_to_a_failure_of_something_started_earlier() {
+        for dismissed in [false, true] {
+            let running = Incident::mint();
+            let mut slot = Slot::default();
+            assert!(slot.report_refusal(Operation::Undo, vec![failure("busy")]));
+            if dismissed {
+                slot.dismiss();
+            }
+            assert!(slot.report(running, Operation::Copy, vec![failure("a")]));
+            assert_eq!(slot.notice().map(Notice::incident), Some(running));
+            // A second batch of that incident still joins it.
+            assert!(slot.report(running, Operation::Copy, vec![failure("b")]));
+            assert_eq!(slot.notice().map(Notice::total), Some(2));
+        }
+    }
+
+    #[test]
+    fn a_refusal_never_replaces_a_failure_but_does_replace_a_refusal() {
+        let mut slot = Slot::default();
+        assert!(!slot.report_refusal(Operation::Undo, Vec::new()));
+        assert!(slot.report_refusal(Operation::Undo, vec![failure("x")]));
+        assert!(slot.report_refusal(Operation::Trash, vec![failure("y")]));
+        assert_eq!(slot.notice().map(Notice::operation), Some(Operation::Trash));
+
+        let failed = Incident::mint();
+        slot.report(failed, Operation::Copy, vec![failure("a")]);
+        assert!(!slot.report_refusal(Operation::Undo, vec![failure("z")]));
+        assert_eq!(slot.notice().map(Notice::incident), Some(failed));
+        // Once the person has dismissed the failure, a refusal shows again.
+        slot.dismiss();
+        assert!(slot.report_refusal(Operation::Undo, vec![failure("z")]));
+    }
+
+    #[test]
+    fn a_refusal_does_not_let_a_dismissed_failure_come_back() {
+        let (first, second) = two_incidents();
+        let mut slot = Slot::default();
+        slot.report(second, Operation::Open, vec![failure("a")]);
+        slot.dismiss();
+        slot.report_refusal(Operation::Undo, vec![failure("x")]);
+        assert!(!slot.report(first, Operation::Copy, vec![failure("old")]));
+        assert_eq!(slot.notice().map(Notice::operation), Some(Operation::Undo));
     }
 
     #[test]

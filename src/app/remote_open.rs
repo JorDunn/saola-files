@@ -165,7 +165,11 @@ impl App {
                     .iter()
                     .map(|location| Failure::at(location, Cause::from(tr!("open-busy")))),
             );
-            sources.clear();
+            // One notice for the whole request, as a refusal even when some
+            // names were turned down for another reason: reported as a new
+            // failure it would hide the running operation's own.
+            self.report_refusal(operation, failures);
+            return (split.direct, Task::none());
         }
         self.report_failures(incident, operation, failures);
         if sources.is_empty() {
@@ -215,7 +219,7 @@ impl App {
                 .iter()
                 .map(|location| Failure::at(location, Cause::from(tr!("open-busy"))))
                 .collect();
-            self.report_failures(request.incident, request.launch.operation(), failures);
+            self.report_refusal(request.launch.operation(), failures);
             return remove_slot_task(slot);
         }
         let id = self.op_ids.alloc();
@@ -974,7 +978,10 @@ mod tests {
                 files_total: 1,
                 bytes_total: 1,
             },
-            ops::OpEvent::Finished { errors: Vec::new() },
+            ops::OpEvent::Finished {
+                errors: Vec::new(),
+                omitted: 0,
+            },
             ops::OpEvent::Cancelled,
         ] {
             assert!(app.remote_open_event(&event).is_none());
@@ -992,8 +999,11 @@ mod tests {
             Location::local("/b"),
         ));
         assert!(
-            app.remote_open_event(&ops::OpEvent::Finished { errors: Vec::new() })
-                .is_none()
+            app.remote_open_event(&ops::OpEvent::Finished {
+                errors: Vec::new(),
+                omitted: 0
+            })
+            .is_none()
         );
         assert!(app.pending_open.is_some(), "the open is still waiting");
     }
@@ -1018,7 +1028,10 @@ mod tests {
         assert_eq!(decision.choice, ops::ConflictChoice::Skip);
 
         // When the engine finishes, the open is failed, not launched.
-        let finished = app.remote_open_event(&ops::OpEvent::Finished { errors: Vec::new() });
+        let finished = app.remote_open_event(&ops::OpEvent::Finished {
+            errors: Vec::new(),
+            omitted: 0,
+        });
         assert!(finished.is_some());
         assert!(app.pending_open.is_none() && app.active_op.is_none());
         let notice = app.error_notice.notice().expect("a failure notice");
@@ -1034,11 +1047,44 @@ mod tests {
         };
         let task = app.remote_open_event(&ops::OpEvent::Finished {
             errors: vec![(remote("/srv/note.txt"), err)],
+            omitted: 0,
         });
         assert!(task.is_some());
         let notice = app.error_notice.notice().expect("a notice");
         assert!(notice.summary().headline.contains("note.txt"));
         assert!(app.pending_open.is_none());
+    }
+
+    #[test]
+    fn an_open_refused_at_once_never_hides_a_failure() {
+        super::super::failures::refusal_checks::assert_refusal_never_hides_a_failure(
+            |_| {},
+            |app| {
+                let launch = Launch::Custom("/nonexistent/program %f".to_owned());
+                let _ = app.divert_remote(vec![remote("/srv/note.txt")], launch);
+            },
+        );
+    }
+
+    #[test]
+    fn an_open_refused_after_preparing_never_hides_a_failure() {
+        super::super::failures::refusal_checks::assert_refusal_never_hides_a_failure(
+            |_| {},
+            |app| {
+                let request = OpenRequest {
+                    incident: Incident::mint(),
+                    launch: Launch::Default,
+                    sources: vec![remote("/srv/note.txt")],
+                };
+                let prepared = Prepared {
+                    slot: PathBuf::from("/nonexistent/slot"),
+                    sizes: vec![Some(3)],
+                };
+                // The returned task (removing the slot) is never run.
+                let _ = app.remote_open_prepared(request, Ok(prepared));
+                assert!(app.pending_open.is_none(), "the open was refused");
+            },
+        );
     }
 
     #[test]

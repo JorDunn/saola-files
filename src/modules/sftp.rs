@@ -158,8 +158,8 @@ impl Backend for SftpBackend {
         // No `WATCH`: SFTP has no server-push change notification; the UI
         // falls back to refresh-on-navigate + F5 (CLAUDE.md).
         // No `TRASH`: no server-side recycle bin to move into —
-        // `main.rs::delete_one`'s permanent-delete branch is what a
-        // non-`TRASH` backend gets, worded as such.
+        // a delete here is a permanent `OpKind::Delete`
+        // (`app::file_ops::plan_removal`), worded as such.
         // No `LOCAL_PATH`: files live on the remote host; "open" downloads
         // to a read-only temp copy (`core::open_copy`,
         // `app::remote_open`), with a caveat.
@@ -190,8 +190,12 @@ impl Backend for SftpBackend {
             .map_err(|err| sftp_error(location, err))?;
         Ok(entries
             .filter(|entry| {
-                let name = entry.file_name();
-                name != "." && name != ".."
+                // Drops ".", "..", empty names and names with a "/": none
+                // is a real child, and each is dangerous to join onto a
+                // path (see `core::fs::ops::is_unsafe_entry_name`).
+                !crate::core::fs::ops::is_unsafe_entry_name(std::ffi::OsStr::new(
+                    &entry.file_name(),
+                ))
             })
             .map(|entry| entry_from_metadata(OsString::from(entry.file_name()), &entry.metadata()))
             .collect())

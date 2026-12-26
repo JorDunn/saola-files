@@ -96,8 +96,8 @@ impl App {
 }
 
 /// `Self::handle_dbus_event`'s `Event::Properties` async half (Stage 15):
-/// resolves every requested location's metadata, mirroring `delete_one`'s
-/// per-location `modules::resolve` + `Backend::metadata` pattern. A
+/// resolves every requested location's metadata, one
+/// `modules::resolve` + `Backend::metadata` per location. A
 /// location with no backend, or whose `metadata` call fails (removed
 /// between the D-Bus call and this resolving, permission denied, a
 /// dropped remote session), is simply omitted from the result rather than
