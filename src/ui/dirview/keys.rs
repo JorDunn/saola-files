@@ -5,10 +5,10 @@
 use iced::{Task, keyboard};
 
 use crate::config::View;
+use crate::core::fs::create::NewKind;
 use crate::keymap::Action;
 use crate::ui::breadcrumbs;
 
-use super::rename::NewKind;
 use super::{DeleteMode, DirectoryView, Event, Message};
 
 /// Cursor rows a single PageUp/PageDown moves — a fixed placeholder rather

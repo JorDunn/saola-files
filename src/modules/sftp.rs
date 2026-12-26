@@ -140,7 +140,10 @@ pub struct SftpBackend {
     /// this way (rather than `#[allow(dead_code)]`) is self-documenting
     /// about why a field with no accessor still earns its place in the
     /// struct.
-    _session: Arc<client::Handle<ClientHandler>>,
+    ///
+    /// `dyn Any` because nothing here uses its type, which lets a test put
+    /// an SFTP session without SSH underneath into a real backend.
+    _session: Arc<dyn std::any::Any + Send + Sync>,
     sftp: Arc<SftpSession>,
     /// Whether the server offers `statvfs@openssh.com`, probed once in
     /// [`connect`]. Decides [`Caps::STATFS`]; `caps()` is synchronous, so
@@ -267,11 +270,21 @@ impl Backend for SftpBackend {
         options: WriteOptions,
     ) -> Result<WriteSink, VfsError> {
         let path = wire_path(location);
-        let file = self
+        let opened = self
             .sftp
             .open_with_flags_and_attributes(path, open_flags(options), open_attrs(options))
-            .await
-            .map_err(|err| sftp_error(location, err))?;
+            .await;
+        let file = match opened {
+            Ok(file) => file,
+            Err(err) => {
+                let err = sftp_error(location, err);
+                return Err(if options.create_new {
+                    taken_or(&self.sftp, location, err).await
+                } else {
+                    err
+                });
+            }
+        };
 
         let (tx, mut rx) = mpsc::channel::<Vec<u8>>(CHANNEL_CAPACITY);
         let loc = location.clone();
@@ -313,11 +326,10 @@ impl Backend for SftpBackend {
     }
 
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError> {
-        let path = wire_path(location);
-        self.sftp
-            .create_dir(path)
-            .await
-            .map_err(|err| sftp_error(location, err))
+        match self.sftp.create_dir(wire_path(location)).await {
+            Ok(()) => Ok(()),
+            Err(err) => Err(taken_or(&self.sftp, location, sftp_error(location, err)).await),
+        }
     }
 
     async fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
@@ -565,26 +577,34 @@ async fn canonical_path(
     }
 }
 
+/// What a refusal to create something at `to` means.
+///
+/// SFTP v3 has no "already exists" status: OpenSSH refuses a taken name
+/// with the catch-all "Failure". So only for that catch-all, and only if
+/// something is at `to` (lstat, so a dangling symlink counts), the answer is
+/// [`VfsError::AlreadyExists`]. A refusal with a status of its own
+/// (permission denied) keeps it.
+async fn taken_or(sftp: &SftpSession, to: &Location, err: VfsError) -> VfsError {
+    match err {
+        VfsError::Other { .. } if sftp.symlink_metadata(wire_path(to)).await.is_ok() => {
+            VfsError::AlreadyExists {
+                location: to.to_string(),
+            }
+        }
+        other => other,
+    }
+}
+
 /// `SSH_FXP_RENAME`, which is what russh-sftp's `SftpSession::rename` sends
 /// (never the replacing `posix-rename@openssh.com`).
 ///
-/// SFTP v3 has no "already exists" status: OpenSSH refuses an existing
-/// target with the catch-all "Failure". So only for that catch-all, and only
-/// if `to` does exist, the answer is [`VfsError::AlreadyExists`]. A refusal
-/// with a status of its own (permission denied) keeps it. The server gives
-/// the same "Failure" for a few other causes, a rename across its own
-/// filesystems among them, and those can't be told apart.
+/// A taken `to` is recognised by [`taken_or`]. The server gives the same
+/// "Failure" for a few other causes, a rename across its own filesystems
+/// among them, and with something at `to` those can't be told apart.
 async fn rename_remote(sftp: &SftpSession, from: &Location, to: &Location) -> Result<(), VfsError> {
-    let Err(err) = sftp.rename(wire_path(from), wire_path(to)).await else {
-        return Ok(());
-    };
-    match sftp_error(from, err) {
-        VfsError::Other { .. } if sftp.symlink_metadata(wire_path(to)).await.is_ok() => {
-            Err(VfsError::AlreadyExists {
-                location: to.to_string(),
-            })
-        }
-        other => Err(other),
+    match sftp.rename(wire_path(from), wire_path(to)).await {
+        Ok(()) => Ok(()),
+        Err(err) => Err(taken_or(sftp, to, sftp_error(from, err)).await),
     }
 }
 
@@ -1127,6 +1147,7 @@ pub(crate) async fn connect(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::fs::create::{NewKind, create_first_free};
 
     // ── `parse_authority` — pure, no environment/network reads ──────────
 
@@ -1674,6 +1695,182 @@ mod tests {
             let says_taken = matches!(result, Err(VfsError::AlreadyExists { .. }));
             assert_eq!(says_taken, taken, "{to} {refuses_with:?}: {result:?}");
             assert!(result.is_err());
+        }
+    }
+
+    // ── exclusive create, against an in-process SFTP server ─────────────
+
+    #[derive(Debug, Clone, PartialEq)]
+    enum Node {
+        File(&'static str),
+        Folder,
+        Link(&'static str),
+    }
+
+    type Nodes = std::collections::BTreeMap<String, Node>;
+
+    /// A server that creates files and folders the way OpenSSH's does: a
+    /// taken name gets the catch-all "Failure", and an open without
+    /// `EXCLUDE` empties the file or follows the link.
+    struct CreateServer {
+        nodes: Arc<Mutex<Nodes>>,
+        /// Every create is refused with this status.
+        refuses_with: Option<StatusCode>,
+    }
+
+    fn ok_status(id: u32) -> russh_sftp::protocol::Status {
+        russh_sftp::protocol::Status {
+            id,
+            status_code: StatusCode::Ok,
+            error_message: String::new(),
+            language_tag: String::new(),
+        }
+    }
+
+    impl russh_sftp::server::Handler for CreateServer {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+
+        async fn open(
+            &mut self,
+            id: u32,
+            filename: String,
+            pflags: OpenFlags,
+            _attrs: FileAttributes,
+        ) -> Result<russh_sftp::protocol::Handle, StatusCode> {
+            if let Some(status) = self.refuses_with {
+                return Err(status);
+            }
+            let mut nodes = lock_mutex(&self.nodes);
+            let mut written = filename.clone();
+            match nodes.get(&filename) {
+                Some(_) if pflags.contains(OpenFlags::EXCLUDE) => return Err(StatusCode::Failure),
+                Some(Node::Folder) => return Err(StatusCode::Failure),
+                Some(Node::Link(target)) => written = (*target).to_owned(),
+                _ => {}
+            }
+            nodes.insert(written, Node::File(""));
+            Ok(russh_sftp::protocol::Handle {
+                id,
+                handle: filename,
+            })
+        }
+
+        async fn close(
+            &mut self,
+            id: u32,
+            _handle: String,
+        ) -> Result<russh_sftp::protocol::Status, StatusCode> {
+            Ok(ok_status(id))
+        }
+
+        async fn mkdir(
+            &mut self,
+            id: u32,
+            path: String,
+            _attrs: FileAttributes,
+        ) -> Result<russh_sftp::protocol::Status, StatusCode> {
+            if let Some(status) = self.refuses_with {
+                return Err(status);
+            }
+            let mut nodes = lock_mutex(&self.nodes);
+            if nodes.contains_key(&path) {
+                return Err(StatusCode::Failure);
+            }
+            nodes.insert(path, Node::Folder);
+            Ok(ok_status(id))
+        }
+
+        async fn lstat(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
+            lock_mutex(&self.nodes)
+                .contains_key(&path)
+                .then(|| russh_sftp::protocol::Attrs {
+                    id,
+                    attrs: FileAttributes::empty(),
+                })
+                .ok_or(StatusCode::NoSuchFile)
+        }
+    }
+
+    /// Offers `names` in `/d` to New File or New Folder on a server holding
+    /// one of everything. Returns the outcome and what the server holds
+    /// before and after.
+    async fn create_on_server(
+        names: &[&str],
+        kind: NewKind,
+        refuses_with: Option<StatusCode>,
+    ) -> ((OsString, Result<(), VfsError>), Nodes, Nodes) {
+        let before: Nodes = [
+            ("/d/file", Node::File("precious")),
+            ("/d/folder", Node::Folder),
+            ("/d/target", Node::File("behind the link")),
+            ("/d/link", Node::Link("/d/target")),
+            ("/d/dangling", Node::Link("/d/nowhere")),
+        ]
+        .into_iter()
+        .map(|(path, node)| (path.to_owned(), node))
+        .collect();
+        let nodes = Arc::new(Mutex::new(before.clone()));
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        let server = CreateServer {
+            nodes: nodes.clone(),
+            refuses_with,
+        };
+        russh_sftp::server::run(theirs, server).await;
+        let backend = SftpBackend {
+            _session: Arc::new(()),
+            sftp: Arc::new(SftpSession::new(ours).await.unwrap()),
+            statfs: false,
+        };
+        let dir = Location {
+            scheme: SCHEME.to_owned(),
+            authority: Some("host".to_owned()),
+            path: PathBuf::from("/d"),
+        };
+        let names = names.iter().map(OsString::from).collect();
+        let outcome = create_first_free(&backend, &dir, names, kind).await;
+        let after = lock_mutex(&nodes).clone();
+        (outcome, before, after)
+    }
+
+    #[tokio::test]
+    async fn a_new_item_never_touches_whatever_holds_a_name_on_the_server() {
+        for (kind, made) in [
+            (NewKind::File, Node::File("")),
+            (NewKind::Folder, Node::Folder),
+        ] {
+            let offered = ["file", "folder", "link", "dangling", "free", "unused"];
+            let (outcome, before, after) = create_on_server(&offered, kind, None).await;
+            assert_eq!(outcome, ("free".into(), Ok(())));
+            let mut expected = before;
+            expected.insert("/d/free".to_owned(), made);
+            assert_eq!(after, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_refused_for_another_reason_is_not_called_a_taken_name() {
+        for kind in [NewKind::File, NewKind::Folder] {
+            // The catch-all on a free name, and a clear reason on a taken one.
+            for (name, status) in [
+                ("free", StatusCode::Failure),
+                ("file", StatusCode::PermissionDenied),
+            ] {
+                let ((_, result), before, after) =
+                    create_on_server(&[name], kind, Some(status)).await;
+                match status {
+                    StatusCode::Failure => assert!(matches!(result, Err(VfsError::Other { .. }))),
+                    _ => assert!(matches!(result, Err(VfsError::PermissionDenied { .. }))),
+                }
+                assert_eq!(after, before);
+            }
         }
     }
 }

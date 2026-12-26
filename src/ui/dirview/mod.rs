@@ -181,8 +181,8 @@ pub enum Message {
     /// ahead of a slow rename drops the stale result rather than mutating
     /// a directory that's no longer on screen).
     RenameResult(Location, OsString, Result<(), VfsError>),
-    /// The `Backend::mkdir`/`write` call `create_new` kicks off for a New
-    /// Folder/New File. Same staleness guard as `RenameResult`; on success
+    /// What `create_new` made for a New Folder/New File, under the name
+    /// really used (the listing's first free one can be taken on disk). Same staleness guard as `RenameResult`; on success
     /// the view reloads and — via `pending_select`/`pending_rename` — both
     /// selects and starts renaming the freshly created entry, so the human
     /// can type its real name immediately instead of "New Folder" then a
