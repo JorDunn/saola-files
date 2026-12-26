@@ -147,7 +147,7 @@ documented exception).
   warning + defaults, still start; one bad knob → warn on that knob only.
   The window's ground is one of those knobs — `surface = "paper"|"ink"`,
   default paper, resolved to a `saola_theme::Surface` once on `App` and
-  threaded through window/explorer; popovers, the undo toast and the four
+  threaded through window/explorer; popovers, the undo toast and the
   modal dialogs never follow it (their surfaces are spec-pinned).
 - **Signal, never poll:** inotify for local watching; backends that can't
   signal declare it via `Caps` and the UI refreshes on navigate instead.

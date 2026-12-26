@@ -40,9 +40,10 @@ impl App {
             // `App::update` routes `Message::Keyboard` to the focused view.
             // `NoticeOnly` listens too, but `App::key_route` drops every key
             // except a bare Esc.
-            KeyboardTarget::FocusedView | KeyboardTarget::NoticeOnly => {
-                iced::keyboard::listen().map(Message::Keyboard)
-            }
+            // `ConfirmDelete` listens for the question's own few keys.
+            KeyboardTarget::FocusedView
+            | KeyboardTarget::ConfirmDelete
+            | KeyboardTarget::NoticeOnly => iced::keyboard::listen().map(Message::Keyboard),
             KeyboardTarget::Nobody => Subscription::none(),
         };
 

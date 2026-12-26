@@ -1,7 +1,7 @@
 //! `App::view`: the window's composition — explorer body or Trash
 //! browser, the ops/undo footer strip, any feature layers, and the modal
-//! dialogs layered over it (properties, connect, conflict, in that
-//! stacking order).
+//! dialogs layered over it (properties, connect, conflict, bulk
+//! rename, permanent-delete question, in that stacking order).
 //!
 //! A feature that draws over the window body adds a `fn <feature>_layer(
 //! &self) -> Option<Element<'_, Message>>` in its own `src/app/<feature>.rs`
@@ -209,11 +209,15 @@ impl App {
         // Bulk rename (a modal, so above the other dialogs).
         let with_bulk_rename = self.with_bulk_rename(with_conflict);
 
+        // The permanent-delete question, above everything: it also gets the
+        // keys first (`App::keyboard_target`).
+        let with_confirm_delete = self.with_confirm_delete(with_bulk_rename);
+
         ui::window::view(
             t,
             self.surface,
             tr_static!("window-title"),
-            with_bulk_rename,
+            with_confirm_delete,
             Message::Window,
         )
     }

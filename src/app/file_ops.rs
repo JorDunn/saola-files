@@ -255,7 +255,7 @@ impl App {
         // during a bulk rename could pick the same temporary names. Checked
         // before popping, so the entry stays on the stack for a later try.
         // Every undo request (shortcut, toast button) comes through here.
-        let busy = self.active_op.is_some() || self.bulk_rename_running;
+        let busy = self.removal_busy();
         if busy && !self.undo_stack.is_empty() {
             let busy = VfsError::Other {
                 message: tr!("error-op-busy"),
@@ -302,10 +302,15 @@ impl App {
     /// Capability-honest: items are trashed only when `mode` allows it and
     /// every item's backend claims `Caps::TRASH` (and is local, since the
     /// freedesktop trash is a local-filesystem concept); otherwise the op is
-    /// a permanent delete. (No confirmation is asked on either path today;
-    /// whether permanent delete should ask first is undecided.) Like paste, a second op is refused while one is running, or while a
-    /// bulk rename is (the queue is a later task) — here with a worded notice, because a silently
-    /// ignored Delete press looks like a bug.
+    /// a permanent delete, which asks first (`confirm_delete.rs`) unless
+    /// `confirm-permanent-delete` is off. Like paste, a second op is refused
+    /// while one is running, or while a bulk rename is (the queue is a later
+    /// task) — here with a worded notice, because a silently ignored Delete
+    /// press looks like a bug.
+    ///
+    /// Every delete request comes through here. One that arrives while the
+    /// question is up is dropped: nothing acts behind it, and the items it
+    /// asks about must not change under the person reading it.
     ///
     /// The view is not edited optimistically: the local backend's
     /// `Caps::WATCH` stream reports the removals and the rows follow (see
@@ -319,6 +324,9 @@ impl App {
         locations: Vec<Location>,
         mode: ui::dirview::DeleteMode,
     ) -> Task<Message> {
+        if self.pending_delete.is_some() {
+            return Task::none();
+        }
         let facts: Vec<ItemFacts> = locations
             .iter()
             .map(|location| ItemFacts {
@@ -329,9 +337,12 @@ impl App {
             .collect();
         // A running bulk rename is busy too: a delete could take files out from
         // under the batch.
-        let busy = self.active_op.is_some() || self.bulk_rename_running;
+        let busy = self.removal_busy();
         let kind = match plan_removal(mode, &facts, busy) {
             RemovalPlan::Trash => ops::OpKind::Trash,
+            RemovalPlan::Delete if self.confirm_permanent_delete => {
+                return self.ask_to_delete(locations);
+            }
             RemovalPlan::Delete => ops::OpKind::Delete,
             RemovalPlan::Refuse => {
                 if busy && !locations.is_empty() {
@@ -339,24 +350,40 @@ impl App {
                         RemovalPlan::Trash => Operation::Trash,
                         _ => Operation::Delete,
                     };
-                    let busy = VfsError::Other {
-                        message: tr!("error-op-busy"),
-                    };
-                    let failures = locations
-                        .iter()
-                        .map(|location| Failure::at(location, busy.clone()))
-                        .collect();
-                    self.report_refusal(operation, failures);
+                    self.refuse_removal(operation, &locations);
                 }
                 return Task::none();
             }
         };
+        self.submit_removal(kind, locations);
+        Task::none()
+    }
 
+    /// Whether something that moves or removes files is already running, so
+    /// a removal or an undo has to be turned down.
+    pub(super) fn removal_busy(&self) -> bool {
+        self.active_op.is_some() || self.bulk_rename_running
+    }
+
+    /// The worded notice for a removal turned down by [`Self::removal_busy`].
+    pub(super) fn refuse_removal(&mut self, operation: Operation, locations: &[Location]) {
+        let busy = VfsError::Other {
+            message: tr!("error-op-busy"),
+        };
+        let failures = locations
+            .iter()
+            .map(|location| Failure::at(location, busy.clone()))
+            .collect();
+        self.report_refusal(operation, failures);
+    }
+
+    /// Hands a trash or delete to the ops engine. The caller has already
+    /// checked [`Self::removal_busy`] and, for a delete, has its answer.
+    pub(super) fn submit_removal(&mut self, kind: ops::OpKind, locations: Vec<Location>) {
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
         self.active_op_had_conflict = false;
         self.active_op = Some(ops::OpRequest::removal(id, kind, locations));
-        Task::none()
     }
 }
 
@@ -368,7 +395,7 @@ pub(super) struct ItemFacts {
     pub(super) has_trash: bool,
 }
 
-/// What `App::start_delete` will do.
+/// What `App::start_delete` will do (a `Delete` may ask first).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum RemovalPlan {
     Trash,

@@ -247,12 +247,12 @@ pub(super) mod refusal_checks {
         .0
     }
 
-    /// A permanent delete of `busy.txt`, submitted the real way so it has
-    /// its own incident. Nothing executes it here.
+    /// A permanent delete of `busy.txt`, already confirmed and submitted the
+    /// real way so it has its own incident. Nothing executes it here.
     pub(in crate::app) fn start_op(app: &mut App) {
-        let _ = app.start_delete(
+        app.submit_removal(
+            OpKind::Delete,
             vec![Location::local("/nonexistent/busy.txt")],
-            ui::dirview::DeleteMode::Permanent,
         );
         assert!(app.active_op.is_some(), "the op was accepted");
     }
