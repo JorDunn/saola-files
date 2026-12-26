@@ -15,6 +15,7 @@ pub mod fresh_pointer;
 pub mod header;
 pub mod menu_placement;
 pub mod menus;
+pub mod pinned_footer;
 pub mod right_click;
 pub mod sidebar;
 pub mod statusbar;

@@ -16,6 +16,7 @@ use iced::{Event, Pixels, Point, Rectangle, Size, Task, Vector, keyboard, mouse,
 use iced_test::Selector;
 use iced_test::runtime::user_interface::{Cache, UserInterface};
 use iced_test::runtime::{Action, task};
+use iced_test::selector::Candidate;
 
 use super::{App, Message};
 
@@ -172,6 +173,25 @@ impl Screen {
         self.with_ui(|ui, renderer| ui.operate(renderer, &mut black_box(&mut find)));
         match find.finish() {
             Outcome::Some(Some(found)) => found.visible_bounds(),
+            _ => None,
+        }
+    }
+
+    /// Where the first text starting with `prefix` is drawn, inside the
+    /// window. For text whose exact wording depends on the layout.
+    pub(super) fn find_starting(&mut self, prefix: &str) -> Option<Rectangle> {
+        let prefix = prefix.to_owned();
+        let mut find = Selector::find(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Text {
+                content,
+                visible_bounds,
+                ..
+            } if content.starts_with(&prefix) => visible_bounds,
+            _ => None,
+        });
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut black_box(&mut find)));
+        match find.finish() {
+            Outcome::Some(found) => found,
             _ => None,
         }
     }

@@ -23,7 +23,7 @@ use std::ffi::OsStr;
 use iced::keyboard;
 use iced::keyboard::key::Named;
 use iced::widget::text::Wrapping;
-use iced::widget::{Space, button, column, container, row, text};
+use iced::widget::{Space, button, container, row, text};
 use iced::{Center, Element, Fill, Length};
 use saola_theme::icon::{self, Icon};
 use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, overflow, style, widget};
@@ -32,9 +32,11 @@ use crate::core::vfs::Location;
 use crate::tr;
 use crate::ui::display_name;
 use crate::ui::fresh_pointer::FreshPointer;
+use crate::ui::pinned_footer::PinnedFooter;
 
-/// Roughly how many lines of the title the name may take. More would push
-/// the buttons out of a small window.
+/// Roughly how many lines of the title the name may take, so that the whole
+/// question can normally be read in a small window. The buttons don't rely
+/// on it; see [`PinnedFooter`].
 const NAME_LINES: f32 = 1.5;
 
 /// Which button Enter presses.
@@ -183,10 +185,18 @@ pub fn view<'a>(t: &'a Theme, dialog: &'a ConfirmDelete) -> Element<'a, Message>
         .color(t.on_paper.secondary.into_iced())
         .width(Fill);
 
-    let content = column![title, body, footer(t, dialog.focus)]
-        .spacing(t.sizes.popover_padding / 2.0)
-        .width(Length::Fixed(t.sizes.dialog_width));
-    container(content)
+    // If the window is too small for all of it, the title gives way first,
+    // then the warning, and the buttons never do. How tall the text is
+    // depends on the installed fonts, so this can't be settled by limiting
+    // the name alone.
+    let spacing = t.sizes.popover_padding / 2.0;
+    let words = PinnedFooter::new(
+        container(title).clip(true),
+        container(body).clip(true),
+        spacing,
+    );
+    let content = PinnedFooter::new(words, footer(t, dialog.focus), spacing);
+    container(container(content).width(Length::Fixed(t.sizes.dialog_width)))
         .style(style::dialog::surface(t))
         .padding(t.sizes.popover_padding)
         .into()

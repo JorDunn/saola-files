@@ -807,22 +807,59 @@ mod tests {
         assert!(!listens(&app));
     }
 
+    const BODY: &str = "This cannot be undone. A folder is deleted with everything in it.";
+
+    /// Asks about `names` in a small window and checks that the buttons and
+    /// the warning are drawn at the height they have in a roomy one, so no
+    /// part of them is cut off. Returns the height left to the title.
+    fn check_small_window(names: &[&str], change_theme: impl Fn(&mut App)) -> f32 {
+        let ask_in = |names: &[&str], height: f32| {
+            let mut app = app();
+            change_theme(&mut app);
+            show_selected(&mut app, &remote("/srv"), names);
+            let mut screen = Screen::new(app, 500.0, height);
+            screen.press(Named::Delete, NONE);
+            screen
+        };
+        let mut roomy = ask_in(&["a"], 4000.0);
+        let mut small = ask_in(names, 320.0);
+        for text in ["Cancel", DELETE_BUTTON, BODY] {
+            let whole = roomy.find(text).expect("a roomy window shows it");
+            let bounds = small
+                .find(text)
+                .unwrap_or_else(|| panic!("{text:?} is out of view for {names:?}"));
+            assert!(
+                (bounds.height - whole.height).abs() < 0.1,
+                "{text:?} is cut: {bounds:?}, whole {whole:?}"
+            );
+            assert!(bounds.y + bounds.height <= 320.0, "{text:?}: {bounds:?}");
+        }
+        let title = small.find_starting("Delete ").expect("the title");
+        title.height
+    }
+
     #[test]
     fn both_buttons_stay_on_screen_whatever_the_name() {
+        // iced's line height is a multiple of the font size, not a property
+        // of the font.
+        let line = iced::widget::text::LineHeight::default()
+            .to_absolute(app().theme.typography.size.dialog_title.into())
+            .0;
         // The longest names a disk allows, wide and narrow, with and
         // without anywhere to break the line.
         for name in ["W".repeat(255), "設".repeat(85), "ab ".repeat(85)] {
-            let mut app = app();
-            show_selected(&mut app, &remote("/srv"), &[&name]);
-            let mut screen = Screen::new(app, 500.0, 320.0);
-            screen.press(Named::Delete, NONE);
-            for button in ["Cancel", DELETE_BUTTON] {
-                let bounds = screen.find(button).unwrap_or_else(|| {
-                    panic!("{button} is out of view for {}…", &name[..3]);
-                });
-                assert!(bounds.y + bounds.height <= 320.0, "{button}: {bounds:?}");
-                assert!(bounds.height >= 10.0, "{button} is cut: {bounds:?}");
-            }
+            let title = check_small_window(&[&name], |_| {});
+            assert!(title + 0.1 >= 2.0 * line, "the name can be read: {title}");
         }
+    }
+
+    /// Which fonts are installed decides how many lines the title takes, so
+    /// this makes it far too tall for the window with any of them.
+    #[test]
+    fn a_title_too_tall_for_the_window_gives_way_to_the_rest() {
+        let title = check_small_window(&["some name.txt"], |app| {
+            app.theme.typography.size.dialog_title *= 4.0;
+        });
+        assert!(title > 0.0, "some of it still shows");
     }
 }
