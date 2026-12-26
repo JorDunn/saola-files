@@ -249,13 +249,16 @@ impl App {
     /// worded to stderr, the same posture every other backend failure in
     /// this file already takes.
     pub(super) fn start_undo(&mut self) -> Task<Message> {
-        // A running bulk rename could pick the same temporary names in the
-        // same folder, so undo waits for it. (Undo has no check against a
-        // running engine op, `active_op`, on main; not added here.) Checked
-        // before popping, so the entry stays on the stack.
-        if self.bulk_rename_running && !self.undo_stack.is_empty() {
+        // Undo moves files, so it waits for whatever else is moving or
+        // removing them. An undo during a delete could put a file into the
+        // folder being deleted, or swap names so the wrong file goes; one
+        // during a bulk rename could pick the same temporary names. Checked
+        // before popping, so the entry stays on the stack for a later try.
+        // Every undo request (shortcut, toast button) comes through here.
+        let busy = self.active_op.is_some() || self.bulk_rename_running;
+        if busy && !self.undo_stack.is_empty() {
             let busy = VfsError::Other {
-                message: tr!("bulk-rename-busy"),
+                message: tr!("error-op-busy"),
             };
             self.report_new(Operation::Undo, vec![Failure::new(OsString::new(), busy)]);
             return Task::none();
