@@ -24,22 +24,33 @@ use iced::{Element, Event, Length, Rectangle, Size, mouse, touch};
 
 pub struct FreshPointer<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
+    item: u64,
 }
 
 impl<'a, Message, Theme, Renderer> FreshPointer<'a, Message, Theme, Renderer> {
     pub fn new(content: impl Into<Element<'a, Message, Theme, Renderer>>) -> Self {
         Self {
             content: content.into(),
+            item: 0,
         }
+    }
+
+    /// Says which item of a changing list the child acts on. iced can hand
+    /// one row's state to another when the list changes; with this, a child
+    /// that now acts on a different item starts over.
+    pub fn for_item(mut self, item: u64) -> Self {
+        self.item = item;
+        self
     }
 }
 
 /// Kept by iced between views and dropped with the dialog, so every new
 /// dialog starts unarmed.
-#[derive(Default)]
 struct State {
     /// The pointer has been seen away from the child.
     armed: bool,
+    /// What the child acts on; see [`FreshPointer::for_item`].
+    item: u64,
 }
 
 /// Whether the pointer is over `bounds`. `land` because a layer above may
@@ -58,7 +69,10 @@ where
     }
 
     fn state(&self) -> widget::tree::State {
-        widget::tree::State::new(State::default())
+        widget::tree::State::new(State {
+            armed: false,
+            item: self.item,
+        })
     }
 
     fn children(&self) -> Vec<Tree> {
@@ -66,6 +80,16 @@ where
     }
 
     fn diff(&self, tree: &mut Tree) {
+        let state = tree.state.downcast_mut::<State>();
+        if state.item != self.item {
+            *state = State {
+                armed: false,
+                item: self.item,
+            };
+            // Drops a press that was meant for the other item.
+            tree.children = self.children();
+            return;
+        }
         tree.diff_children(std::slice::from_ref(&self.content));
     }
 

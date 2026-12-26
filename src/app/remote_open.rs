@@ -159,20 +159,18 @@ impl App {
         }
 
         let busy = self.active_op.is_some() || self.pending_open.is_some();
-        if busy && !sources.is_empty() {
-            failures.extend(
-                sources
-                    .iter()
-                    .map(|location| Failure::at(location, Cause::from(tr!("open-busy")))),
-            );
-            // One notice for the whole request, as a refusal even when some
-            // names were turned down for another reason: reported as a new
-            // failure it would hide the running operation's own.
-            self.report_refusal(operation, failures);
-            return (split.direct, Task::none());
-        }
         self.report_failures(incident, operation, failures);
         if sources.is_empty() {
+            return (split.direct, Task::none());
+        }
+        if busy {
+            // Apart from the failures above: a later refusal replaces this
+            // notice, and must not take a real failure with it.
+            let refused = sources
+                .iter()
+                .map(|location| Failure::at(location, Cause::from(tr!("open-busy"))))
+                .collect();
+            self.report_refusal(operation, refused);
             return (split.direct, Task::none());
         }
 
@@ -451,8 +449,8 @@ impl App {
         let nothing_launched = launched == 0;
         if failures.is_empty() {
             // The caveat: one entry per copy, so several read "Opened
-            // read-only copies of 3 items". It stays until dismissed or a
-            // newer action replaces it, like any notice.
+            // read-only copies of 3 items". It stays until it is dismissed
+            // or another open replaces it.
             let caveats = request
                 .sources
                 .iter()
@@ -1088,6 +1086,20 @@ mod tests {
                 assert!(app.pending_open.is_none(), "the open was refused");
             },
         );
+    }
+
+    /// One open of two files: one can't be opened at all, the other only has
+    /// to wait. Neither answer may stand in for the other.
+    #[test]
+    fn an_open_with_a_failure_and_a_refusal_shows_both() {
+        let mut screen = crate::app::test_support::Screen::new(app(), 1100.0, 720.0);
+        super::super::failures::refusal_checks::start_op(&mut screen.app);
+        let _ = screen.app.divert_remote(
+            vec![remote("/"), remote("/srv/note.txt")],
+            Launch::Custom("/nonexistent/program %f".to_owned()),
+        );
+        assert!(screen.find_starting("Couldn't run “fake://").is_some());
+        assert!(screen.find_starting("Couldn't run “note.txt”").is_some());
     }
 
     #[test]

@@ -47,8 +47,8 @@ use crate::tr;
 
 /// One user-visible incident: a single user action (or one engine
 /// operation) and everything that failed inside it. Failures aggregate into
-/// one notice only when they share an `Incident`, and a failure from an
-/// older incident never displaces a newer notice.
+/// one notice only when they share an `Incident`; every other failure gets
+/// a notice of its own.
 ///
 /// Ordered: a later-minted incident compares greater. Mint one with
 /// [`Incident::mint`] when the action *starts* and carry it (it is `Copy`)
@@ -105,8 +105,8 @@ pub enum Operation {
     /// Not a failure: the "this is a read-only copy" caveat shown after a
     /// file without a local path (SFTP, ...) was downloaded and opened.
     /// It rides the failure notice because that band already gives a
-    /// message an incident, a dismiss button, Esc, long-name truncation and
-    /// "a newer action replaces it". The target is the file's name; the
+    /// message an incident, a dismiss button, Esc and long-name truncation.
+    /// Only a newer caveat replaces it. The target is the file's name; the
     /// cause is unused.
     OpenedCopy,
 }
