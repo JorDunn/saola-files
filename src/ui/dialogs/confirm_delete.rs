@@ -18,16 +18,24 @@
 //! Enter presses the focused button. Every other key does nothing, and so
 //! does a key that is merely still held down ([`key_message`]).
 
+use std::ffi::OsStr;
+
 use iced::keyboard;
 use iced::keyboard::key::Named;
 use iced::widget::text::Wrapping;
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Center, Element, Fill, Length};
 use saola_theme::icon::{self, Icon};
-use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style, widget};
+use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, overflow, style, widget};
 
 use crate::core::vfs::Location;
 use crate::tr;
+use crate::ui::display_name;
+use crate::ui::fresh_pointer::FreshPointer;
+
+/// Roughly how many lines of the title the name may take. More would push
+/// the buttons out of a small window.
+const NAME_LINES: f32 = 1.5;
 
 /// Which button Enter presses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -107,15 +115,18 @@ impl ConfirmDelete {
     }
 
     /// "Delete “a.txt” permanently?" for one item, a count for more.
-    fn title(&self) -> String {
+    /// The name is made readable and cut in the middle to `name_units`, so
+    /// no name can garble the question or push the buttons out of view.
+    fn title(&self, name_units: usize) -> String {
         let name = self
             .locations
             .first()
             .map(|location| match location.path.file_name() {
-                Some(name) => name.to_string_lossy().into_owned(),
-                None => location.to_string(),
+                Some(name) => display_name::readable(name),
+                None => display_name::readable(OsStr::new(&location.to_string())),
             })
             .unwrap_or_default();
+        let name = display_name::elide_middle(&name, name_units);
         tr!(
             "confirm-delete-title",
             count = self.locations.len(),
@@ -155,9 +166,12 @@ pub fn key_message(event: &keyboard::Event) -> Option<Message> {
 
 pub fn view<'a>(t: &'a Theme, dialog: &'a ConfirmDelete) -> Element<'a, Message> {
     // `WordOrGlyph`: a long name without spaces wraps instead of running out
-    // of the card. The name is what the person is deciding on, so it is
-    // never elided here.
-    let title = text(dialog.title())
+    // of the card.
+    let name_units = overflow::unit_budget(
+        t.sizes.dialog_width * NAME_LINES,
+        t.typography.size.dialog_title,
+    );
+    let title = text(dialog.title(name_units))
         .size(t.typography.size.dialog_title)
         .font(convert::display_font(t))
         .color(t.on_paper.primary.into_iced())
@@ -222,9 +236,15 @@ fn footer<'a>(t: &'a Theme, focus: Focus) -> Element<'a, Message> {
     widget::footer_strip(
         t,
         Surface::Paper,
-        row![cancel, Space::new().width(Fill), delete]
-            .width(Fill)
-            .align_y(Center),
+        row![
+            cancel,
+            Space::new().width(Fill),
+            // The second half of a double-click on the menu's Delete row must
+            // not land here unseen.
+            FreshPointer::new(delete)
+        ]
+        .width(Fill)
+        .align_y(Center),
     )
 }
 
@@ -260,14 +280,26 @@ mod tests {
     #[test]
     fn one_item_is_named_and_more_are_counted() {
         assert_eq!(
-            question(&["a b.txt"]).title(),
+            question(&["a b.txt"]).title(50),
             "Delete “a b.txt” permanently?"
         );
         assert_eq!(
-            question(&["a", "b", "c"]).title(),
+            question(&["a", "b", "c"]).title(50),
             "Delete 3 items permanently?"
         );
         assert!(tr!("confirm-delete-body").contains("cannot be undone"));
+    }
+
+    #[test]
+    fn a_hostile_or_endless_name_cannot_garble_the_question() {
+        assert_eq!(
+            question(&["cod\u{202E}exe\n.txt"]).title(50),
+            "Delete “cod\u{FFFD}exe\u{FFFD}.txt” permanently?"
+        );
+        assert_eq!(
+            question(&["abcdefghij.txt"]).title(9),
+            "Delete “abcd….txt” permanently?"
+        );
     }
 
     #[test]

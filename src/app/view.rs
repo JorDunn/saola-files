@@ -1,7 +1,7 @@
 //! `App::view`: the window's composition — explorer body or Trash
 //! browser, the ops/undo footer strip, any feature layers, and the modal
-//! dialogs layered over it (properties, connect, conflict, in that
-//! stacking order).
+//! dialogs layered over it (properties, connect, conflict, bulk
+//! rename, permanent-delete question, in that stacking order).
 //!
 //! A feature that draws over the window body adds a `fn <feature>_layer(
 //! &self) -> Option<Element<'_, Message>>` in its own `src/app/<feature>.rs`

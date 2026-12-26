@@ -67,7 +67,7 @@ const DEFAULT_THUMBNAIL_MAX_MB: u64 = 64;
 /// The knob moves the window chrome and everything anchored to it (header,
 /// sidebar, toolbar, listing). It deliberately does **not** move the
 /// popovers/context menus (always ink), the undo toast (always ink) or the
-/// four modal dialog cards (always ivory) — those surfaces are pinned by
+/// modal dialog cards (always ivory) — those surfaces are pinned by
 /// the style guide, not by taste.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WindowSurface {

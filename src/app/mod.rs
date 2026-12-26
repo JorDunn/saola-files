@@ -27,6 +27,8 @@ mod session;
 mod sniff;
 mod statusbar;
 mod subscription;
+#[cfg(test)]
+mod test_support;
 mod thumbs;
 mod view;
 
@@ -214,7 +216,7 @@ pub(crate) struct App {
     /// per-surface state" posture `trash_view` and `DirectoryView::new`
     /// already take for their own config-derived fields. Threaded down
     /// through `ui::window`/`ui::explorer` to everything anchored to the
-    /// window; the popovers, the undo toast and the four modal dialogs
+    /// window; the popovers, the undo toast and the modal dialogs
     /// never see it (their surfaces are pinned by the style guide).
     surface: Surface,
     /// Every open directory view, each paired with its id (the tabs
@@ -675,6 +677,12 @@ impl App {
         let Some(view) = ui::explorer::find_mut(&mut self.views, id) else {
             return Task::none();
         };
+        // A New Folder reply can land while the permanent-delete question is
+        // up. The new entry is listed, but its rename box must not take the
+        // keyboard from the question.
+        if self.pending_delete.is_some() {
+            view.drop_pending_rename();
+        }
         let epoch_before = view.refresh_epoch();
         let (task, event) = view.update(message);
         // A listing or watch batch landed: the free space may have changed.

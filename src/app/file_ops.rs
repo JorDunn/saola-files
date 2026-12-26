@@ -255,7 +255,7 @@ impl App {
         // during a bulk rename could pick the same temporary names. Checked
         // before popping, so the entry stays on the stack for a later try.
         // Every undo request (shortcut, toast button) comes through here.
-        let busy = self.active_op.is_some() || self.bulk_rename_running;
+        let busy = self.removal_busy();
         if busy && !self.undo_stack.is_empty() {
             let busy = VfsError::Other {
                 message: tr!("error-op-busy"),
@@ -360,7 +360,7 @@ impl App {
     }
 
     /// Whether something that moves or removes files is already running, so
-    /// a removal has to be turned down.
+    /// a removal or an undo has to be turned down.
     pub(super) fn removal_busy(&self) -> bool {
         self.active_op.is_some() || self.bulk_rename_running
     }

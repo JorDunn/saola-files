@@ -127,7 +127,7 @@ terminal = "alacritty"
 # Which ground the *window* draws on: "paper" (ivory, default) or "ink".
 # Moves the window chrome, header, sidebar, toolbar and listing. Does NOT
 # move popovers/context menus (always ink), the undo toast (always ink), or
-# the four modal dialog cards (always ivory) — those are pinned by the
+# the modal dialog cards (always ivory) — those are pinned by the
 # style guide, not by this knob.
 surface = "paper"
 

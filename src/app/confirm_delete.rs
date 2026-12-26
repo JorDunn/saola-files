@@ -70,8 +70,12 @@ impl App {
         &'a self,
         below: iced::Element<'a, Message>,
     ) -> iced::Element<'a, Message> {
+        // Still a stack when closed. iced matches widget state to the tree by
+        // shape, so going from a bare `below` to a stack would throw away
+        // everything the window remembers, such as how far the list is
+        // scrolled.
         let Some(pending) = &self.pending_delete else {
-            return below;
+            return iced::widget::stack![below].into();
         };
         let t = &self.theme;
         let scrim = iced::widget::opaque(
@@ -579,5 +583,246 @@ mod tests {
             &app.theme,
             app.pending_delete.as_ref().expect("the question"),
         );
+    }
+
+    // --- the real window, clicked and typed into ---
+
+    use iced::{Point, mouse};
+
+    use crate::app::test_support::Screen;
+
+    /// A folder without a trash, its rows selected, in a window.
+    fn screen(names: &[&str]) -> Screen {
+        let mut app = app();
+        show_selected(&mut app, &remote("/srv"), names);
+        Screen::new(app, 1100.0, 720.0)
+    }
+
+    const DELETE_BUTTON: &str = "Delete permanently";
+
+    #[test]
+    fn the_buttons_on_screen_do_what_they_say() {
+        let mut screen = screen(&["a"]);
+        assert_eq!(screen.find(DELETE_BUTTON), None);
+        screen.press(Named::Delete, NONE);
+        assert!(screen.find("Delete “a” permanently?").is_some(), "drawn");
+        screen.click("Cancel");
+        assert!(screen.app.pending_delete.is_none());
+        assert!(screen.app.active_op.is_none(), "Cancel deletes nothing");
+
+        screen.press(Named::Delete, NONE);
+        screen.click(DELETE_BUTTON);
+        assert!(screen.app.pending_delete.is_none());
+        let request = screen.app.active_op.as_ref().expect("the delete started");
+        assert_eq!(request.kind, ops::OpKind::Delete);
+    }
+
+    #[test]
+    fn a_double_click_on_the_menus_delete_row_only_asks() {
+        // Places to open the menu so that some put its Delete row under the
+        // dialog's delete button. The count proves the test still has teeth
+        // if the layout moves.
+        let mut landed_on_delete = 0;
+        for y in (165..=305).step_by(10) {
+            let mut screen = screen(&["a", "b", "c", "d", "e", "f", "g", "h"]);
+            screen.move_to(Point::new(560.0, y as f32));
+            screen.click_here(mouse::Button::Right);
+            let row = screen
+                .find("Delete")
+                .expect("the menu's Delete row")
+                .center();
+            screen.move_to(row);
+            screen.click_here(mouse::Button::Left);
+            assert!(screen.app.pending_delete.is_some(), "y {y}: asked");
+            let button = screen.find(DELETE_BUTTON).expect("the button");
+            if button.contains(row) {
+                landed_on_delete += 1;
+            }
+            screen.click_here(mouse::Button::Left);
+            screen.click_here(mouse::Button::Left);
+            assert!(screen.app.active_op.is_none(), "y {y}: nothing deleted");
+        }
+        assert!(landed_on_delete > 0, "no position tested the case");
+    }
+
+    #[test]
+    fn a_click_counts_once_the_pointer_has_been_off_the_button() {
+        let mut screen = screen(&["a"]);
+        screen.press(Named::Delete, NONE);
+        let button = screen.find(DELETE_BUTTON).expect("the button").center();
+        screen.press(Named::Escape, NONE);
+
+        // The question appears under a pointer that is already there.
+        screen.move_to(button);
+        screen.press(Named::Delete, NONE);
+        screen.click_here(mouse::Button::Left);
+        // A shaky hand on the button is still the same click.
+        screen.move_to(button + iced::Vector::new(2.0, 1.0));
+        screen.click_here(mouse::Button::Left);
+        assert!(screen.app.pending_delete.is_some(), "still asking");
+        assert!(screen.app.active_op.is_none());
+
+        screen.move_to(Point::new(5.0, 5.0));
+        screen.move_to(button);
+        screen.click_here(mouse::Button::Left);
+        assert!(screen.app.active_op.is_some(), "a deliberate click");
+
+        // The keyboard is never held back by where the pointer is.
+        let mut screen = self::screen(&["a"]);
+        screen.move_to(button);
+        screen.press(Named::Delete, NONE);
+        screen.press(Named::Tab, NONE);
+        screen.press(Named::Enter, NONE);
+        assert!(screen.app.active_op.is_some());
+    }
+
+    #[test]
+    fn the_backdrop_lets_no_click_through() {
+        let mut screen = screen(&["a", "b"]);
+        let row = screen.find("b").expect("a row").center();
+        screen.press(Named::Delete, NONE);
+        screen.move_to(row);
+        for button in [
+            mouse::Button::Left,
+            mouse::Button::Right,
+            mouse::Button::Middle,
+        ] {
+            screen.click_here(button);
+        }
+        assert!(screen.app.pending_delete.is_some());
+        assert_eq!(selected(&screen.app), ["a", "b"]);
+        assert!(!screen.app.focused_view().expect("a view").menu_open());
+    }
+
+    #[test]
+    fn asking_and_cancelling_leaves_the_list_where_it_was() {
+        let names: Vec<String> = (0..80).map(|n| format!("file-{n:02}")).collect();
+        let names: Vec<&str> = names.iter().map(String::as_str).collect();
+        let mut screen = screen(&names);
+        screen.move_to(Point::new(600.0, 400.0));
+        screen.event(iced::Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -600.0 },
+        }));
+        let before = screen.scroll_offsets();
+        assert!(before.iter().any(|y| *y > 0.0), "scrolled: {before:?}");
+        screen.press(Named::Delete, NONE);
+        assert!(screen.app.pending_delete.is_some());
+        assert_eq!(screen.scroll_offsets(), before, "while asking");
+        screen.press(Named::Escape, NONE);
+        assert_eq!(screen.scroll_offsets(), before, "after Cancel");
+    }
+
+    /// Opens the path editor, with the keyboard focus in it.
+    fn edit_path(screen: &mut Screen) {
+        let id = screen.app.focused;
+        screen.update(directory_message((
+            id,
+            dirview::Message::Action(Action::EditPath),
+        )));
+        assert!(screen.focused_field().is_some(), "the editor has the focus");
+    }
+
+    #[test]
+    fn an_open_path_editor_does_not_keep_the_keys() {
+        let mut screen = screen(&["a"]);
+        edit_path(&mut screen);
+        // The header's menu can open over the editor.
+        let id = screen.app.focused;
+        for message in [menu::Message::Open, menu::Message::DeleteRequested] {
+            screen.update(directory_message((id, dirview::Message::Menu(message))));
+        }
+        assert!(screen.app.pending_delete.is_some());
+        assert_eq!(screen.focused_field(), None);
+        screen.press(Named::Escape, NONE);
+        assert!(screen.app.pending_delete.is_none(), "one Escape closes it");
+    }
+
+    /// New Folder on a slow server, then Shift+Delete: the reply would start
+    /// renaming the new folder behind the question.
+    #[test]
+    fn no_rename_starts_behind_the_question() {
+        let entry = |name: &str| core::fs::entry::FileEntry {
+            name: name.into(),
+            kind: core::fs::entry::EntryKind::File,
+            size: 1,
+            modified: None,
+            is_symlink: false,
+            mode: None,
+        };
+        let dir = remote("/srv");
+        let created = dirview::Message::CreateResult(
+            core::failure::Incident::mint(),
+            dir.clone(),
+            "made".into(),
+            Ok(()),
+        );
+        let listed = dirview::Message::Listed(dir, Ok(vec![entry("a"), entry("made")]));
+        // Both replies late, or only the second one.
+        for create_first in [false, true] {
+            let mut screen = screen(&["a"]);
+            let id = screen.app.focused;
+            let mut late = vec![created.clone(), listed.clone()];
+            if create_first {
+                screen.update(directory_message((id, late.remove(0))));
+            }
+            screen.press(Named::Delete, Modifiers::SHIFT);
+            assert!(screen.app.pending_delete.is_some());
+            for message in late {
+                screen.update(directory_message((id, message)));
+            }
+            assert_eq!(screen.focused_field(), None);
+            let view = screen.app.focused_view().expect("a view");
+            assert!(view.rename_state().is_none());
+            screen.press(Named::Escape, NONE);
+            assert!(screen.app.pending_delete.is_none(), "one Escape closes it");
+        }
+    }
+
+    #[test]
+    fn the_keyboard_is_listened_to_while_asking() {
+        use iced_test::futures::subscription::{Hasher, into_recipes};
+        use std::hash::Hasher as _;
+
+        // iced tells subscriptions apart by this hash, so an equal one means
+        // the same stream mapped to the same message.
+        fn hashes(subscription: iced::Subscription<Message>) -> Vec<u64> {
+            into_recipes(subscription)
+                .iter()
+                .map(|recipe| {
+                    let mut state = Hasher::default();
+                    recipe.hash(&mut state);
+                    state.finish()
+                })
+                .collect()
+        }
+        let keyboard = hashes(iced::keyboard::listen().map(Message::Keyboard));
+        let listens = |app: &App| hashes(app.subscription()).contains(&keyboard[0]);
+
+        let mut app = app();
+        ask(&mut app);
+        assert!(listens(&app));
+        // The check can tell: the Trash view does turn the keyboard off.
+        app.pending_delete = None;
+        app.trash_active = true;
+        assert!(!listens(&app));
+    }
+
+    #[test]
+    fn both_buttons_stay_on_screen_whatever_the_name() {
+        // The longest names a disk allows, wide and narrow, with and
+        // without anywhere to break the line.
+        for name in ["W".repeat(255), "設".repeat(85), "ab ".repeat(85)] {
+            let mut app = app();
+            show_selected(&mut app, &remote("/srv"), &[&name]);
+            let mut screen = Screen::new(app, 500.0, 320.0);
+            screen.press(Named::Delete, NONE);
+            for button in ["Cancel", DELETE_BUTTON] {
+                let bounds = screen.find(button).unwrap_or_else(|| {
+                    panic!("{button} is out of view for {}…", &name[..3]);
+                });
+                assert!(bounds.y + bounds.height <= 320.0, "{button}: {bounds:?}");
+                assert!(bounds.height >= 10.0, "{button} is cut: {bounds:?}");
+            }
+        }
     }
 }

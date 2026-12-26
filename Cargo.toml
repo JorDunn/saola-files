@@ -406,6 +406,16 @@ xdg-mime = "0.4"
 zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [dev-dependencies]
+# Headless clicks and keys on the real `App::view` (`app/test_support.rs`):
+# what a dialog's buttons send, what its backdrop lets through and which
+# field has the focus can't be seen from `update` alone. Surveyed
+# 2026-12-26: iced's own test crate, the same 0.14 release as `iced` (the
+# two move together), pure Rust. A hand-rolled harness needs the same
+# `iced_runtime` and `iced_selector` crates this re-exports; driving a
+# nested compositor is slower and needs a GPU session, so it stays the live
+# check. Test-only: nothing here reaches the built app.
+iced_test = "0.14"
+
 # `modules::local`'s unit tests call `LocalBackend` methods directly (not
 # through `iced::Task`), so they need *some* live Tokio runtime for
 # `tokio::task::spawn_blocking` to run on — outside `iced::application`,
