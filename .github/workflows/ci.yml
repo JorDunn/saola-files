@@ -2,7 +2,8 @@ name: CI
 
 on:
   push:
-    branches: [main]
+    # dev is the integration branch: each commit merged into it gets a status.
+    branches: [main, dev]
   pull_request:
     # `edited` re-runs CI when a PR is retitled, so `pr-title` checks the
     # current title. It also fires on body edits and re-runs every job; the
@@ -21,7 +22,7 @@ jobs:
   # The PR title becomes the squash commit, and release-plz derives the
   # version bump and changelog from it, so it must be a Conventional Commit.
   # Runs on every pull_request event of this workflow (never left pending);
-  # on push to main it is skipped, where it is not required.
+  # on push to main or dev it is skipped, where it is not required.
   pr-title:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest

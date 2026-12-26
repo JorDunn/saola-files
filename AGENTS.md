@@ -41,7 +41,7 @@ Never use `slurp` (blocks waiting for a human). Two windows with the same
 app-id means a stale instance survived — kill both and relaunch.
 
 The live check is **serialized**: one niri session, one pointer. Only the
-orchestrator runs it, on `main` after merge — never a parallel task agent.
+orchestrator runs it, on `dev` after merge — never a parallel task agent.
 Screenshots stay in the local scratchpad; the repo is public, so issues and
 PRs carry worded results only.
 
@@ -78,11 +78,17 @@ documented exception).
 ## Task workflow
 
 - **The board is the plan.** Work is GitHub issues on the "Saola" user
-  Project (https://github.com/users/JorDunn/projects/2): epics are
-  milestones with sub-issues, ordering is "blocked by" links. PLAN.md is
+  Project (https://github.com/users/JorDunn/projects/2): epics are parent
+  issues with sub-issues, ordering is "blocked by" links. PLAN.md is
   retired and gitignored — don't recreate it.
-- One task = one issue = one branch `task/<issue>-<slug>` = one PR. Never
-  push to `main`; PRs land by squash merge only.
+- `dev` is the integration branch and `main` the release branch. One task =
+  one issue = one branch `task/<issue>-<slug>` cut from `dev` = one PR into
+  `dev`, landed by squash merge. Never push to `dev` or `main`; `main`
+  takes the release PR from `dev` (a merge commit) and release-plz's
+  `chore: release` PR.
+- `needs-human` waits on the maintainer and is never dispatched;
+  `blocked:external` waits on an outside crate; `lock:*` and `area:*` are
+  listed in `docs/DISPATCH.md`.
 - The PR title is the Conventional Commit: it becomes the squash commit and
   the changelog line, and CI's `pr-title` check enforces it. The body has
   `Closes #<n>` and the notes the next task needs; a `BREAKING CHANGE:`
@@ -90,6 +96,9 @@ documented exception).
 - Never hand-edit the version or CHANGELOG.md (release-plz owns both).
 - The toolchain is pinned: `rust-toolchain.toml` and the workflows'
   `toolchain:` inputs move together, by PR.
+- The workflows are this repo's own, not the `github-actions` skill's
+  managed files: don't run its sync over them. CI runs every check on every
+  PR, those into `dev` included.
 - Dispatching, review and merge mechanics: `docs/DISPATCH.md`.
 
 ## Design language (binding)
@@ -176,9 +185,15 @@ documented exception).
   own repository outside the Saola project; this repo carries a brief under
   `docs/external-crates/` and a `blocked:external` task, and the feature
   waits for the crate.
-- **Releases:** Conventional Commits; release-plz opens the release PR;
-  never hand-edit the version or CHANGELOG.md. Tags are
-  `saola-files-vX.Y.Z`.
+  **One exception** (approved by Jordan, 2026-12-26): `rusqlite` with its
+  `bundled` feature, only through `midgard-config`'s `state` feature, for the
+  app's own state database (#124). It is the shared Midgard state store and
+  lets two running copies write without losing changes. The cost is a C
+  compiler at build time. It is no precedent for protocols, codecs or
+  decoders.
+- **Releases:** Conventional Commits; release-plz opens the release PR from
+  `main`, and merging it tags and publishes. Never hand-edit the version or
+  CHANGELOG.md. Tags are `saola-files-vX.Y.Z`.
 
 ## Merge-safe conventions
 
