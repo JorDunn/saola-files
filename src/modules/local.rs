@@ -1655,7 +1655,8 @@ mod tests {
     #[test]
     #[ignore = "needs a case-insensitive folder, see its comment"]
     fn a_case_only_rename_works_on_a_case_insensitive_folder() {
-        let dir = std::path::PathBuf::from(std::env::var_os("SKIDBLADNIR_TEST_CASEFOLD_DIR").unwrap());
+        let dir =
+            std::path::PathBuf::from(std::env::var_os("SKIDBLADNIR_TEST_CASEFOLD_DIR").unwrap());
         let names = || {
             let mut names: Vec<_> = std::fs::read_dir(&dir)
                 .unwrap()
