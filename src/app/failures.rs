@@ -17,6 +17,9 @@
 //!   failures)` mints and reports in one step.
 //! - From `&mut self` code that already holds an incident:
 //!   `self.report_failures(incident, operation, failures)`.
+//! - To turn a request down because another operation is running:
+//!   `self.report_refusal(operation, failures)`, never `report_new`, which
+//!   would hide the running operation's own failures when it ends.
 //!
 //! Failures sharing an incident aggregate into one notice; a newer incident
 //! replaces it; an older one is dropped (see `ui::dialogs::error_notice`).
@@ -166,6 +169,16 @@ impl App {
         self.report_failures(Incident::mint(), operation, failures);
     }
 
+    /// Says that a request was turned down because another operation is
+    /// running. It never hides a real failure: neither one on screen now,
+    /// nor one the running operation reports later (`Slot::report_refusal`).
+    /// When it can't be shown it still goes to stderr.
+    pub(super) fn report_refusal(&mut self, operation: Operation, failures: Vec<Failure>) {
+        if !self.error_notice.report_refusal(operation, failures) {
+            eprintln!("saola-files: {operation:?} refused: another operation is still running");
+        }
+    }
+
     /// Called with a trash-browser message *before* the browser handles it:
     /// a failed restore or empty becomes a notice under the incident the
     /// request carried (minted when it was made, so a late failure from an
@@ -219,9 +232,197 @@ impl App {
     }
 }
 
+/// Shared by the tests of every "another operation is running" refusal,
+/// here and in the features' own files.
+#[cfg(test)]
+pub(super) mod refusal_checks {
+    use super::*;
+
+    pub(in crate::app) fn app() -> App {
+        App::new(
+            saola_files::config::Config::default(),
+            saola_files::cli::Cli::default(),
+            saola_files::core::state::Store::default(),
+        )
+        .0
+    }
+
+    /// A permanent delete of `busy.txt`, submitted the real way so it has
+    /// its own incident. Nothing executes it here.
+    pub(in crate::app) fn start_op(app: &mut App) {
+        let _ = app.start_delete(
+            vec![Location::local("/nonexistent/busy.txt")],
+            ui::dirview::DeleteMode::Permanent,
+        );
+        assert!(app.active_op.is_some(), "the op was accepted");
+    }
+
+    /// The running op ends, unable to delete `busy.txt`.
+    pub(in crate::app) fn fail_op(app: &mut App) {
+        let location = Location::local("/nonexistent/busy.txt");
+        let err = VfsError::PermissionDenied {
+            location: location.to_string(),
+        };
+        let _ = app.handle_op_event(ops::OpEvent::Finished {
+            errors: vec![(location, err)],
+            omitted: 0,
+        });
+    }
+
+    pub(in crate::app) fn assert_shows_op_failure(app: &App, when: &str) {
+        let notice = app
+            .error_notice
+            .notice()
+            .unwrap_or_else(|| panic!("{when}: the op's failure is not shown at all"));
+        assert_eq!(notice.operation(), Operation::Delete, "{when}");
+        assert_eq!(notice.total(), 1, "{when}");
+        let headline = &notice.summary().headline;
+        assert!(headline.contains("busy.txt"), "{when}: got {headline:?}");
+    }
+
+    /// `refuse` asks for something while an op runs. However the person
+    /// deals with that refusal, the op's own failure must still be shown,
+    /// and a failure already on screen must not be wiped by the refusal.
+    pub(in crate::app) fn assert_refusal_never_hides_a_failure(
+        prepare: impl Fn(&mut App),
+        refuse: impl Fn(&mut App),
+    ) {
+        for dismissed in [false, true] {
+            let mut app = app();
+            prepare(&mut app);
+            start_op(&mut app);
+            refuse(&mut app);
+            assert!(app.error_notice.is_showing(), "the refusal is worded");
+            if dismissed {
+                let _ = app.handle_error_notice(error_notice::Message::Dismiss);
+            }
+            fail_op(&mut app);
+            assert_shows_op_failure(&app, &format!("refusal dismissed: {dismissed}"));
+        }
+
+        // An earlier op's failure is on screen while a second op runs.
+        let mut app = app();
+        prepare(&mut app);
+        start_op(&mut app);
+        fail_op(&mut app);
+        let _ = app.submit_paste_op(
+            OpKind::Copy,
+            vec![Location::local("/nonexistent/other")],
+            Location::local("/nonexistent"),
+        );
+        refuse(&mut app);
+        assert_shows_op_failure(&app, "refusal over a showing failure");
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use super::refusal_checks::{app, assert_refusal_never_hides_a_failure};
     use super::*;
+    use saola_files::core::fs::{bulk_rename, undo};
+    use ui::dirview::DeleteMode;
+
+    #[test]
+    fn a_refused_undo_never_hides_a_failure() {
+        assert_refusal_never_hides_a_failure(
+            |app| {
+                app.push_undo(undo::UndoEntry::New {
+                    created: Location::local("/nonexistent/x"),
+                });
+            },
+            |app| {
+                let _ = app.start_undo();
+            },
+        );
+    }
+
+    #[test]
+    fn a_refused_trash_never_hides_a_failure() {
+        assert_refusal_never_hides_a_failure(
+            |_| {},
+            |app| {
+                let _ =
+                    app.start_delete(vec![Location::local("/nonexistent/y")], DeleteMode::ToTrash);
+            },
+        );
+    }
+
+    #[test]
+    fn a_refused_delete_never_hides_a_failure() {
+        assert_refusal_never_hides_a_failure(
+            |_| {},
+            |app| {
+                let _ = app.start_delete(
+                    vec![Location::local("/nonexistent/y")],
+                    DeleteMode::Permanent,
+                );
+            },
+        );
+    }
+
+    fn bulk_request() -> ui::dirview::BulkRenameRequest {
+        ui::dirview::BulkRenameRequest {
+            dir: Location::local("/nonexistent"),
+            selected: vec!["a".into(), "b".into()],
+            others: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_refused_bulk_rename_dialog_never_hides_a_failure() {
+        assert_refusal_never_hides_a_failure(
+            |_| {},
+            |app| {
+                let _ = app.open_bulk_rename(bulk_request());
+                assert!(app.pending_bulk_rename.is_none());
+            },
+        );
+    }
+
+    #[test]
+    fn a_refused_bulk_rename_apply_never_hides_a_failure() {
+        use ui::dialogs::bulk_rename::{Message as Dialog, Mode};
+        assert_refusal_never_hides_a_failure(
+            // The dialog is already open when the op starts.
+            |app| {
+                let _ = app.open_bulk_rename(bulk_request());
+                for message in [
+                    Dialog::ModeSelected(Mode::Numbering),
+                    Dialog::PatternChanged("new {n}".to_owned()),
+                ] {
+                    let _ = app.handle_bulk_rename_message(message);
+                }
+            },
+            |app| {
+                let _ = app.handle_bulk_rename_message(Dialog::ApplyRequested);
+                assert!(app.pending_bulk_rename.is_none(), "Apply went through");
+                assert!(!app.bulk_rename_running, "and was refused");
+            },
+        );
+    }
+
+    #[test]
+    fn a_delete_refused_by_a_bulk_rename_does_not_hide_the_renames_failure() {
+        let mut app = app();
+        app.bulk_rename_running = true;
+        let batch = app.new_incident();
+        let _ = app.start_delete(vec![Location::local("/nonexistent/y")], DeleteMode::ToTrash);
+        assert!(app.error_notice.is_showing());
+        let _ = app.handle_bulk_rename_done(
+            batch,
+            Location::local("/nonexistent"),
+            bulk_rename::ApplyReport {
+                failure: Some(bulk_rename::StepFailure {
+                    name: "c".into(),
+                    target: "C".into(),
+                    error: denied("/nonexistent/c").1,
+                }),
+                ..Default::default()
+            },
+        );
+        let notice = app.error_notice.notice().expect("a notice");
+        assert_eq!(notice.operation(), Operation::Rename);
+    }
 
     fn denied(path: &str) -> (Location, VfsError) {
         (

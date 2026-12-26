@@ -260,7 +260,7 @@ impl App {
             let busy = VfsError::Other {
                 message: tr!("error-op-busy"),
             };
-            self.report_new(Operation::Undo, vec![Failure::new(OsString::new(), busy)]);
+            self.report_refusal(Operation::Undo, vec![Failure::new(OsString::new(), busy)]);
             return Task::none();
         }
         let Some(entry) = self.undo_stack.pop() else {
@@ -346,7 +346,7 @@ impl App {
                         .iter()
                         .map(|location| Failure::at(location, busy.clone()))
                         .collect();
-                    self.report_new(operation, failures);
+                    self.report_refusal(operation, failures);
                 }
                 return Task::none();
             }
