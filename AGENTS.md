@@ -185,6 +185,12 @@ documented exception).
   own repository outside the Saola project; this repo carries a brief under
   `docs/external-crates/` and a `blocked:external` task, and the feature
   waits for the crate.
+  **One exception** (approved by Jordan, 2026-12-26): `rusqlite` with its
+  `bundled` feature, only through `midgard-config`'s `state` feature, for the
+  app's own state database (#124). It is the shared Midgard state store and
+  lets two running copies write without losing changes. The cost is a C
+  compiler at build time. It is no precedent for protocols, codecs or
+  decoders.
 - **Releases:** Conventional Commits; release-plz opens the release PR from
   `main`, and merging it tags and publishes. Never hand-edit the version or
   CHANGELOG.md. Tags are `saola-files-vX.Y.Z`.
