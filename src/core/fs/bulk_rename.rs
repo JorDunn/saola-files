@@ -49,7 +49,7 @@
 //! A cycle is broken by parking one item under a temporary name
 //! (`.midgard-files-tmp-N`, chosen so it collides with nothing in the folder or the
 //! plan), moving the rest, then moving the parked item to its final name.
-//! Every step also checks, right before it runs, that its target is free, so
+//! Every step is also a no-replace rename ([`Backend::rename_noreplace`]), so
 //! a name that appears mid-batch is an error, never an overwrite.
 //!
 //! # Partial failure
@@ -71,8 +71,8 @@
 //!
 //! Names are compared byte for byte, so `a.txt` -> `A.txt` is an ordinary
 //! rename on a case-sensitive filesystem. On a case-insensitive one the
-//! backend decides: if it refuses, the step fails and the whole batch rolls
-//! back with the backend's own error. Not special-cased (out of scope).
+//! backend decides: the local one renames it, SFTP refuses, and then the
+//! step fails and the whole batch rolls back with the backend's own error.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
@@ -795,25 +795,12 @@ pub struct ApplyReport {
 }
 
 /// Renames `step.from` to `step.to` in `dir`, refusing to land on a name
-/// that exists (`rename(2)` would silently replace it).
-///
-/// **Residual risk: check-then-rename is not atomic.** A file created at
-/// `step.to` in the window between the `metadata` check and the `rename`
-/// is replaced on the local backend (`rename(2)` overwrites). Plain SFTP v3
-/// `rename` refuses an existing regular file, but servers vary. An atomic
-/// no-replace rename (`renameat2` with `RENAME_NOREPLACE`) is not available
-/// through the `Backend` trait today, and the trait is not changed here.
-/// The check narrows the window to a few microseconds; it does not close it.
+/// that exists. How strong that is depends on the backend (atomic on a
+/// local disk): see [`Backend::rename_noreplace`].
 async fn rename_step(backend: &dyn Backend, dir: &Location, step: &Step) -> Result<(), VfsError> {
-    let to = dir.join(&step.to);
-    // Only a successful stat means "occupied". NotFound is the expected
-    // answer; any other error is left for `rename` to report in its own words.
-    if backend.metadata(&to).await.is_ok() {
-        return Err(VfsError::AlreadyExists {
-            location: to.to_string(),
-        });
-    }
-    backend.rename(&dir.join(&step.from), &to).await
+    backend
+        .rename_noreplace(&dir.join(&step.from), &dir.join(&step.to))
+        .await
 }
 
 /// Checks the plan against the folder as it is *now* (it may have changed

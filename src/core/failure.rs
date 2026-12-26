@@ -248,6 +248,7 @@ pub fn reason(cause: &Cause) -> Reason {
             VfsError::IsADirectory { .. } => Reason::IsAFolder,
             VfsError::Unavailable { .. } => Reason::Disconnected,
             VfsError::Unsupported { operation } => Reason::Unsupported(operation.clone()),
+            VfsError::CrossDevice { .. } => Reason::CrossDevice,
             VfsError::Other { message } => classify_other(message),
         },
     }
@@ -488,6 +489,12 @@ mod tests {
                     operation: "creating links".to_owned(),
                 },
                 Reason::Unsupported("creating links".to_owned()),
+            ),
+            (
+                VfsError::CrossDevice {
+                    message: "x".to_owned(),
+                },
+                Reason::CrossDevice,
             ),
             (other("odd"), Reason::Other("odd".to_owned())),
         ];

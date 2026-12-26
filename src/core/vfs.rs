@@ -187,6 +187,12 @@ pub enum VfsError {
     Unsupported {
         operation: String,
     },
+    /// A rename was asked to cross from one filesystem to another, which no
+    /// rename can do; nothing was changed. Its own variant because it is the
+    /// one rename failure a Move answers by copying instead.
+    CrossDevice {
+        message: String,
+    },
     /// Catch-all for I/O errors that don't map onto a more specific
     /// variant above; still human-worded, never a raw `io::Error` dump.
     Other {
@@ -208,6 +214,7 @@ impl fmt::Display for VfsError {
             VfsError::Unsupported { operation } => {
                 write!(f, "This location doesn't support {operation}")
             }
+            VfsError::CrossDevice { message } => write!(f, "{message}"),
             VfsError::Other { message } => write!(f, "{message}"),
         }
     }
@@ -392,7 +399,43 @@ pub trait Backend: Send + Sync {
 
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError>;
 
+    /// Rename `from` to `to`, whatever is at `to`: the local backend
+    /// replaces an existing file silently (`rename(2)`), and SFTP servers
+    /// differ. Only for a caller that means to replace `to`; everything
+    /// else uses [`Self::rename_noreplace`].
+    ///
+    /// A backend that refuses to replace says so with
+    /// [`VfsError::AlreadyExists`], and one asked to cross filesystems with
+    /// [`VfsError::CrossDevice`] where it can tell. The ops engine acts on
+    /// exactly those two; any other error is a real failure, and it never
+    /// starts moving files aside because of one.
     async fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError>;
+
+    /// Rename `from` to `to`, or fail with [`VfsError::AlreadyExists`] and
+    /// change nothing if anything is at `to`: a file, a folder (an empty
+    /// one too), a symlink (a dangling one too), another hard link to
+    /// `from`, or `from` itself.
+    ///
+    /// The one exception is a name that only *looks* taken: on a
+    /// case-insensitive folder `a` -> `A` finds `a` under the new name. The
+    /// local backend recognises that and renames.
+    ///
+    /// How strong the promise is depends on the backend. Local: atomic
+    /// (`renameat2` with `RENAME_NOREPLACE`), except on a filesystem
+    /// without that call. There, on SFTP and in this default body, it is a
+    /// *check and then a rename*: something created at `to` between the two
+    /// steps can still be replaced, if the backend's `rename` replaces. As
+    /// in [`Self::write_with`], only a definite [`VfsError::NotFound`]
+    /// counts as free; "couldn't look" is returned as the error it is.
+    async fn rename_noreplace(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        match self.metadata(to).await {
+            Ok(_) => Err(VfsError::AlreadyExists {
+                location: to.to_string(),
+            }),
+            Err(VfsError::NotFound { .. }) => self.rename(from, to).await,
+            Err(err) => Err(err),
+        }
+    }
 
     async fn remove(&self, location: &Location) -> Result<(), VfsError>;
 
@@ -497,6 +540,10 @@ impl Backend for std::sync::Arc<dyn Backend> {
         self.as_ref().rename(from, to).await
     }
 
+    async fn rename_noreplace(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        self.as_ref().rename_noreplace(from, to).await
+    }
+
     async fn remove(&self, location: &Location) -> Result<(), VfsError> {
         self.as_ref().remove(location).await
     }
@@ -564,6 +611,10 @@ pub enum FakeCall {
     SameFile {
         a: Location,
         b: Location,
+    },
+    RenameNoReplace {
+        from: Location,
+        to: Location,
     },
 }
 
@@ -708,6 +759,21 @@ impl Backend for FakeBackend {
         Err(VfsError::Other {
             message: format!("FakeBackend can't rename {from}"),
         })
+    }
+
+    /// Recorded, then the trait's rule: a seeded name is taken, a free one
+    /// gets `rename`'s refusal.
+    async fn rename_noreplace(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        self.record(FakeCall::RenameNoReplace {
+            from: from.clone(),
+            to: to.clone(),
+        });
+        if self.metadata(to).await.is_ok() {
+            return Err(VfsError::AlreadyExists {
+                location: to.to_string(),
+            });
+        }
+        self.rename(from, to).await
     }
 
     async fn remove(&self, location: &Location) -> Result<(), VfsError> {
@@ -879,6 +945,9 @@ mod tests {
             },
             VfsError::Unsupported {
                 operation: "creating links".to_owned(),
+            },
+            VfsError::CrossDevice {
+                message: "that is on another disk".to_owned(),
             },
             VfsError::Other {
                 message: "something else went wrong".to_owned(),
@@ -1117,6 +1186,45 @@ mod tests {
                 FakeCall::SameFile { a: here, b: there },
             ]
         );
+    }
+
+    #[tokio::test]
+    async fn arc_forwarder_forwards_rename_noreplace() {
+        let fake = std::sync::Arc::new(
+            FakeBackend::new().with_dir("/d", vec![entry("g", EntryKind::File)]),
+        );
+        let inner: std::sync::Arc<dyn Backend> = fake.clone();
+        let (from, to) = (Location::local("/d/f"), Location::local("/d/g"));
+        // A missing forwarder would run the default check-then-rename body,
+        // losing a backend's atomic version, and record nothing here.
+        assert!(matches!(
+            Backend::rename_noreplace(&inner, &from, &to).await,
+            Err(VfsError::AlreadyExists { .. })
+        ));
+        assert_eq!(fake.calls(), vec![FakeCall::RenameNoReplace { from, to }]);
+    }
+
+    #[tokio::test]
+    async fn default_rename_noreplace_renames_only_onto_a_definitely_free_name() {
+        // `OneFileBackend::rename` always succeeds, so any error is the check's.
+        let from = Location::local("/from");
+        let rename = |to: &'static str| {
+            let from = from.clone();
+            async move {
+                OneFileBackend
+                    .rename_noreplace(&from, &Location::local(to))
+                    .await
+            }
+        };
+        assert_eq!(rename("/free").await, Ok(()));
+        assert!(matches!(
+            rename("/taken").await,
+            Err(VfsError::AlreadyExists { .. })
+        ));
+        assert!(matches!(
+            rename("/denied").await,
+            Err(VfsError::PermissionDenied { .. })
+        ));
     }
 
     #[tokio::test]

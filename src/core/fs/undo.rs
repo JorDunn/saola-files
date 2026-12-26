@@ -23,7 +23,7 @@
 //! `from`/`to` must share a backend (scheme + authority) *and* that
 //! backend must claim [`Caps::RENAME_IN_PLACE`]. This mirrors
 //! `core::fs::ops`'s own same-backend-rename fast path exactly (see that
-//! module's doc comment) — undo's `Backend::rename` call *is* that fast
+//! module's doc comment) — undo's no-replace rename *is* that fast
 //! path, run in reverse, so a backend that can't do it forward (falling
 //! back to a streamed copy+delete instead) can't be trusted to do it
 //! backward either. Only the local backend claims `RENAME_IN_PLACE` as of
@@ -63,7 +63,7 @@ pub enum UndoEntry {
     /// pairs for every top-level source the op actually moved. Only ever
     /// built when the whole op hit zero conflicts and every pair passed
     /// [`can_undo_rename`] — see the module doc comment. Undoing renames
-    /// every pair back, `to -> from`, via a direct `Backend::rename` — the
+    /// every pair back, `to -> from`, via `Backend::rename_noreplace` — the
     /// exact reverse of the same-backend fast path `core::fs::ops` itself
     /// would have taken forming this op in the first place.
     Move { pairs: Vec<(Location, Location)> },
@@ -140,7 +140,7 @@ fn display_name(location: &Location) -> String {
         .unwrap_or_else(|| location.to_string())
 }
 
-/// True when a `Backend::rename(to, from)` call is a trustworthy way to
+/// True when a `Backend::rename_noreplace(to, from)` call is a trustworthy way to
 /// invert a `from -> to` move/rename: same backend (scheme + authority —
 /// `core::fs::ops::same_backend`'s own check, not duplicated as a `pub`
 /// item there purely because this module has no other reason to depend on
@@ -275,17 +275,24 @@ async fn undo_bulk_rename(
     }
 }
 
-/// `Backend::rename(from, to)`, worded as a plain `String` error — every
+/// Puts `from` back at `to`, worded as a plain `String` error — every
 /// `UndoEntry` variant's inversion bottoms out in either this or
 /// [`remove_one`], both of which resolve a fresh backend per call
 /// (backends are cheap to construct — `modules::resolve`'s own doc
 /// comment) rather than threading one through from the push site.
+///
+/// Never replaces: if something has taken the old name since, the undo
+/// fails with "already exists" and both files stay where they are. Equal
+/// locations (a Move pasted back into its own folder) are already done.
 async fn rename_back(from: &Location, to: &Location) -> Result<(), String> {
+    if from == to {
+        return Ok(());
+    }
     let Some(backend) = crate::modules::resolve(from) else {
         return Err(format!("no backend for scheme \"{}\"", from.scheme));
     };
     backend
-        .rename(from, to)
+        .rename_noreplace(from, to)
         .await
         .map_err(|err| err.to_string())
 }
@@ -545,6 +552,47 @@ mod tests {
         };
         let result = apply(entry).await;
         assert!(result.is_err());
+        cleanup(dir);
+    }
+
+    // ── an undo never replaces what took the old name since (#122) ─────
+
+    #[tokio::test]
+    async fn undoing_a_rename_or_move_keeps_a_file_that_took_the_old_name() {
+        let dir = tempdir();
+        let (old, new) = (dir.join("old.txt"), dir.join("new.txt"));
+        let (from, to) = (Location::local(&old), Location::local(&new));
+        for entry in [
+            UndoEntry::Rename {
+                from: from.clone(),
+                to: to.clone(),
+            },
+            UndoEntry::Move {
+                pairs: vec![(from, to)],
+            },
+        ] {
+            std::fs::write(&new, b"the renamed file").unwrap();
+            std::fs::write(&old, b"a newer file").unwrap();
+            let result = apply(entry).await;
+            assert_eq!(std::fs::read(&old).unwrap(), b"a newer file");
+            assert_eq!(std::fs::read(&new).unwrap(), b"the renamed file");
+            let error = result.expect_err("the problem is reported");
+            assert!(error.contains("already exists"), "{error}");
+        }
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn undoing_a_move_into_the_same_folder_is_already_done() {
+        let dir = tempdir();
+        let file = dir.join("f.txt");
+        std::fs::write(&file, b"contents").unwrap();
+        let here = Location::local(&file);
+        let entry = UndoEntry::Move {
+            pairs: vec![(here.clone(), here)],
+        };
+        assert_eq!(apply(entry).await, Ok(()));
+        assert_eq!(std::fs::read(&file).unwrap(), b"contents");
         cleanup(dir);
     }
 }
