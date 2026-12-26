@@ -237,8 +237,9 @@ fn rename_blocking(from: &Location, to: &Location) -> Result<(), VfsError> {
 }
 
 /// [`LocalBackend::rename_noreplace`]: the kernel's atomic no-replace
-/// rename, plus the case-only rename it can't do by itself.
-fn rename_noreplace_blocking(from: &Location, to: &Location) -> Result<(), VfsError> {
+/// rename, plus the case-only rename it can't do by itself. `core::fs::trash`
+/// calls it directly, being blocking code itself.
+pub(crate) fn rename_noreplace_blocking(from: &Location, to: &Location) -> Result<(), VfsError> {
     rename_noreplace_or_respell(from, to, renameat2_noreplace, is_same_entry)
 }
 
