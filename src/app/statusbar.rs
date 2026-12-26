@@ -35,9 +35,9 @@
 use iced::widget::column;
 use iced::{Element, Fill, Task};
 
-use saola_files::core::fs::ops;
-use saola_files::core::vfs::{Caps, FsStats, Location, VfsError};
-use saola_files::{modules, ui};
+use skidbladnir::core::fs::ops;
+use skidbladnir::core::vfs::{Caps, FsStats, Location, VfsError};
+use skidbladnir::{modules, ui};
 
 use ui::explorer::ViewId;
 

@@ -1,4 +1,4 @@
-//! saola-files — the file manager for the Saola desktop environment.
+//! skidbladnir — the file manager for the Midgard desktop environment.
 //!
 //! Current scope (through Stage 10): the application shell (Stage 1), CLI
 //! parsing and `files.toml` loading (Stage 2), real directory browsing
@@ -8,7 +8,7 @@
 //! progress and conflict prompts (Stage 8), Trash (Stage 9), and now a
 //! session undo stack plus foreign (Wayland) clipboard interop (Stage 10).
 //!
-//! This binary is a thin shell over the `saola_files` library crate
+//! This binary is a thin shell over the `skidbladnir` library crate
 //! (`src/lib.rs`) — see that file's docs for why the split exists.
 
 mod app;
@@ -17,20 +17,20 @@ use iced::{Size, window};
 use saola_theme::{Theme, convert};
 
 use app::App;
-use saola_files::core::state;
-use saola_files::{cli, config};
+use skidbladnir::core::state;
+use skidbladnir::{cli, config};
 
 fn main() -> iced::Result {
     let invocation = match cli::parse(std::env::args_os().skip(1)) {
         Ok(invocation) => invocation,
         Err(message) => {
-            eprintln!("saola-files: {message}\n\n{}", cli::USAGE);
+            eprintln!("skidbladnir: {message}\n\n{}", cli::USAGE);
             std::process::exit(2);
         }
     };
     let args = match invocation {
         cli::Invocation::Version => {
-            println!("saola-files {}", env!("CARGO_PKG_VERSION"));
+            println!("skidbladnir {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
         cli::Invocation::Help => {

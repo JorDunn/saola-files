@@ -99,7 +99,7 @@ impl DirectoryView {
         (view, task)
     }
 
-    /// Open a CLI positional target (`saola-files PATH`). `PATH` may name
+    /// Open a CLI positional target (`skidbladnir PATH`). `PATH` may name
     /// either a directory (browse it) or a file (reveal it in its
     /// parent) — telling those apart means asking the backend, never
     /// `std::fs` directly (CLAUDE.md: all file access goes through a

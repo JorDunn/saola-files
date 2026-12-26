@@ -5,10 +5,10 @@
 //! CLI verbs). The grammar:
 //!
 //! ```text
-//! saola-files [OPTIONS] [PATH|URI]
+//! skidbladnir [OPTIONS] [PATH|URI]
 //!
 //!   PATH|URI            directory: browse it; file: reveal it (open the
-//!                       parent with the file selected) — `saola-files
+//!                       parent with the file selected) — `skidbladnir
 //!                       /some/file` is a universal "reveal" command
 //!   --select <PATH>     reveal PATH (same as passing a file positional)
 //!   --config-dir <DIR>  read files.toml from DIR instead of the standard
@@ -57,7 +57,7 @@ pub struct Cli {
 }
 
 pub const USAGE: &str = "\
-Usage: saola-files [OPTIONS] [PATH|URI]
+Usage: skidbladnir [OPTIONS] [PATH|URI]
 
   PATH|URI            directory: browse it; file: reveal it in its parent
   --select <PATH>     reveal PATH (open its parent with it selected)

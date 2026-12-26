@@ -312,7 +312,7 @@ mod tests {
     fn tempdir() -> PathBuf {
         let mut dir = std::env::temp_dir();
         let unique = format!(
-            "saola-files-undo-test-{}-{}",
+            "skidbladnir-undo-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

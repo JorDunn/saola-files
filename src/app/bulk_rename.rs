@@ -21,14 +21,14 @@ use std::ffi::OsString;
 
 use iced::Task;
 
-use saola_files::core::failure::{Failure, Incident, Operation};
-use saola_files::core::fs::bulk_rename::{self, ApplyReport};
-use saola_files::core::fs::undo;
-use saola_files::core::vfs::{Caps, Location, VfsError};
-use saola_files::keymap::Action;
-use saola_files::ui::dialogs::bulk_rename as dialog;
-use saola_files::ui::dirview::BulkRenameRequest;
-use saola_files::{modules, tr, ui};
+use skidbladnir::core::failure::{Failure, Incident, Operation};
+use skidbladnir::core::fs::bulk_rename::{self, ApplyReport};
+use skidbladnir::core::fs::undo;
+use skidbladnir::core::vfs::{Caps, Location, VfsError};
+use skidbladnir::keymap::Action;
+use skidbladnir::ui::dialogs::bulk_rename as dialog;
+use skidbladnir::ui::dirview::BulkRenameRequest;
+use skidbladnir::{modules, tr, ui};
 
 use super::{App, Message};
 
@@ -136,7 +136,7 @@ impl App {
         let failures = failures_of(&report);
         if !failures.is_empty() {
             eprintln!(
-                "saola-files: bulk rename stopped: {:?}",
+                "skidbladnir: bulk rename stopped: {:?}",
                 report.failure.as_ref().map(|f| &f.error)
             );
             self.report_failures(incident, Operation::Rename, failures);
@@ -255,7 +255,7 @@ async fn run(dir: Location, moves: Vec<(OsString, OsString)>) -> ApplyReport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use saola_files::core::fs::bulk_rename::StepFailure;
+    use skidbladnir::core::fs::bulk_rename::StepFailure;
 
     #[test]
     fn failures_name_the_item_and_its_target_and_include_rollback_trouble() {
@@ -282,15 +282,15 @@ mod tests {
     #[test]
     fn an_item_parked_under_a_temp_name_is_named_in_the_failure_text() {
         let report = ApplyReport {
-            moved: vec![(OsString::from(".saola-tmp-1"), OsString::from("a"))],
-            parked: vec![(OsString::from(".saola-tmp-1"), OsString::from("a"))],
+            moved: vec![(OsString::from(".midgard-files-tmp-1"), OsString::from("a"))],
+            parked: vec![(OsString::from(".midgard-files-tmp-1"), OsString::from("a"))],
             ..ApplyReport::default()
         };
         let failures = failures_of(&report);
         assert_eq!(failures.len(), 1);
-        let sentence = saola_files::core::failure::describe(Operation::Rename, &failures[0]);
+        let sentence = skidbladnir::core::failure::describe(Operation::Rename, &failures[0]);
         assert!(sentence.contains("“a”"), "{sentence}");
-        assert!(sentence.contains(".saola-tmp-1"), "{sentence}");
+        assert!(sentence.contains(".midgard-files-tmp-1"), "{sentence}");
     }
 
     #[test]

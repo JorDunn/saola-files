@@ -1,4 +1,4 @@
-# saola-files — agent instructions
+# skidbladnir — agent instructions
 
 GUI file manager for Saola, a Linux desktop environment built in Rust
 (iced 0.14 + zbus) targeting the niri Wayland compositor. This is the DE's
@@ -23,7 +23,7 @@ When a change needs proof in the running app (not just tests), Jordan's live
 niri session can be driven directly; opening a window on screen is fine.
 
 1. Build a scratch directory tree under the session scratchpad (never the
-   repo) and launch against it: `target/debug/saola-files <dir>` in a
+   repo) and launch against it: `target/debug/skidbladnir <dir>` in a
    background Bash call.
 2. Find the window with `niri msg --json windows` (app-id is `io.nodetwo.Midgard.Files`);
    `niri msg action fullscreen-window --id <ID>` makes coordinates
@@ -193,7 +193,8 @@ documented exception).
   decoders.
 - **Releases:** Conventional Commits; release-plz opens the release PR from
   `main`, and merging it tags and publishes. Never hand-edit the version or
-  CHANGELOG.md. Tags are `saola-files-vX.Y.Z`.
+  CHANGELOG.md. Tags are `vX.Y.Z` (releases made as `saola-files` are tagged
+  `saola-files-vX.Y.Z`).
 
 ## Merge-safe conventions
 

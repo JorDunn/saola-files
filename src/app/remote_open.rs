@@ -49,7 +49,7 @@ use core::fs::entry::EntryKind;
 use core::fs::ops;
 use core::open_copy::{self, OpenPlan, SealedCopy};
 use core::vfs::{Backend, Caps, Location, VfsError};
-use saola_files::{core, modules, tr, ui};
+use skidbladnir::{core, modules, tr, ui};
 
 use super::{App, Message};
 
@@ -150,7 +150,7 @@ impl App {
                 if !core::mime::needs_sniff(&by_name)
                     && self.apps_db.default_for(&by_name).is_none()
                 {
-                    eprintln!("saola-files: no app is associated with {by_name} for {location}");
+                    eprintln!("skidbladnir: no app is associated with {by_name} for {location}");
                     failures.push(Failure::at(&location, Cause::NoDefaultApp));
                     continue;
                 }
@@ -290,7 +290,7 @@ impl App {
                 }
                 if !errors.is_empty() {
                     for (location, err) in errors {
-                        eprintln!("saola-files: downloading {location}: {err}");
+                        eprintln!("skidbladnir: downloading {location}: {err}");
                     }
                     let failures = errors
                         .iter()
@@ -404,14 +404,14 @@ impl App {
                 for (source, copy) in request.sources.iter().zip(&copies) {
                     let mimetype = self.copy_mimetype(copy);
                     let Some(entry) = self.apps_db.default_for(&mimetype) else {
-                        eprintln!("saola-files: no app is associated with {mimetype} for {source}");
+                        eprintln!("skidbladnir: no app is associated with {mimetype} for {source}");
                         failures.push(Failure::at(source, Cause::NoDefaultApp));
                         continue;
                     };
                     match core::apps::open(entry, std::slice::from_ref(&copy.path), &terminal) {
                         Ok(()) => launched += 1,
                         Err(err) => {
-                            eprintln!("saola-files: could not open {source}: {err}");
+                            eprintln!("skidbladnir: could not open {source}: {err}");
                             failures.push(Failure::at(source, Cause::launch(&err)));
                         }
                     }
@@ -440,7 +440,7 @@ impl App {
                     match core::apps::spawn_argv(program, args) {
                         Ok(()) => launched += 1,
                         Err(err) => {
-                            eprintln!("saola-files: custom action \"{exec}\" failed: {err}");
+                            eprintln!("skidbladnir: custom action \"{exec}\" failed: {err}");
                             failures.push(Failure::new(program.clone(), Cause::launch(&err)));
                         }
                     }
@@ -673,8 +673,8 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use saola_files::core::fs::entry::FileEntry;
-    use saola_files::core::vfs::FakeBackend;
+    use skidbladnir::core::fs::entry::FileEntry;
+    use skidbladnir::core::vfs::FakeBackend;
 
     fn remote(path: &str) -> Location {
         Location {
@@ -707,8 +707,11 @@ mod tests {
 
     fn scratch_root(tag: &str) -> PathBuf {
         std::env::temp_dir()
-            .join(format!("saola-remote-open-{tag}-{}", std::process::id()))
-            .join("saola-files")
+            .join(format!(
+                "skidbladnir-remote-open-{tag}-{}",
+                std::process::id()
+            ))
+            .join("files")
             .join("open")
     }
 
@@ -749,7 +752,7 @@ mod tests {
             .expect("runtime")
     }
 
-    /// The scratch tree's top (parent of `saola-files`), for cleanup.
+    /// The scratch tree's top (parent of `files`), for cleanup.
     fn scratch_top(root: &Path) -> PathBuf {
         root.parent()
             .and_then(Path::parent)
@@ -876,7 +879,7 @@ mod tests {
             Some(Box::new(
                 FakeBackend::new()
                     .with_caps(Caps::STATFS)
-                    .with_stats(saola_files::core::vfs::FsStats {
+                    .with_stats(skidbladnir::core::vfs::FsStats {
                         total: 100,
                         free: 2,
                         available: 2,
@@ -931,9 +934,9 @@ mod tests {
 
     fn app() -> App {
         App::new(
-            saola_files::config::Config::default(),
-            saola_files::cli::Cli::default(),
-            saola_files::core::state::Store::default(),
+            skidbladnir::config::Config::default(),
+            skidbladnir::cli::Cli::default(),
+            skidbladnir::core::state::Store::default(),
         )
         .0
     }
@@ -1098,7 +1101,7 @@ mod tests {
         let request = OpenRequest {
             incident: Incident::mint(),
             // Runs a program that does not exist, so the launch fails.
-            launch: Launch::Custom("/nonexistent/saola-test-program %f".to_owned()),
+            launch: Launch::Custom("/nonexistent/skidbladnir-test-program %f".to_owned()),
             sources: vec![remote("/srv/note.txt")],
         };
         let unused = app.launch_and_report(request, slot.clone(), Ok(sealed));
@@ -1145,7 +1148,7 @@ mod tests {
             Some(Box::new(
                 FakeBackend::new()
                     .with_caps(Caps::STATFS)
-                    .with_stats(saola_files::core::vfs::FsStats {
+                    .with_stats(skidbladnir::core::vfs::FsStats {
                         total: u64::MAX,
                         free: u64::MAX - 1,
                         available: u64::MAX - 1,

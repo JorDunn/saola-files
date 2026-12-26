@@ -1,8 +1,8 @@
-# saola-files
+# skidbladnir
 
-The file manager for [Saola](https://github.com/JorDunn/saola-theme), a Linux
-desktop environment built in Rust (iced 0.14 + zbus) targeting the niri
-Wayland compositor.
+Skidbladnir, the file manager for
+[Midgard](https://github.com/JorDunn/libmidgard), a Linux desktop environment
+built in Rust (iced 0.14 + zbus) targeting the niri Wayland compositor.
 
 An ordinary toplevel window — the first in the DE — drawn as an ivory (or,
 by config, ink) window with a self-drawn 46 px header, following the
@@ -32,10 +32,10 @@ always compiled in; `sftp` is a default feature and can be dropped with
 ## Running
 
 ```bash
-saola-files [OPTIONS] [PATH|URI]
+skidbladnir [OPTIONS] [PATH|URI]
 
   PATH|URI            directory: browse it; file: reveal it in its parent
-                       — `saola-files /some/file` is a universal "reveal"
+                       — `skidbladnir /some/file` is a universal "reveal"
                        command, and a `scheme://` URI opens that backend
                        directly (e.g. an `sftp://` location already saved
                        under `[[server]]`, see below)
@@ -46,14 +46,17 @@ saola-files [OPTIONS] [PATH|URI]
   -h, --help          print usage and exit
 ```
 
-**Single instance.** The first `saola-files` invocation in a session becomes
+`midgard-files` is an alias: a symlink to `skidbladnir` that the package
+installs. Other programs that start the file manager should use it.
+
+**Single instance.** The first `skidbladnir` invocation in a session becomes
 the primary instance and serves `org.freedesktop.FileManager1` (the
 freedesktop file-manager activation spec — `ShowItems`/`ShowFolders`/
 `ShowItemProperties`) and `io.nodetwo.Midgard.Files1` (a bare `Activate()`, for "just
 raise the window") on the session bus. Every subsequent invocation forwards
 its `PATH|URI`/`--select` to the running instance over D-Bus and exits
 immediately — there is never a second window. This is why a second
-`saola-files ~/Downloads` while one is already open just re-navigates the
+`skidbladnir ~/Downloads` while one is already open just re-navigates the
 existing window instead of opening another.
 
 ### Desktop entry
@@ -71,6 +74,30 @@ xdg-mime default io.nodetwo.Midgard.Files.desktop inode/directory
 ```
 
 Remove any copy of the old entry that you installed by hand.
+
+## Coming from saola-files
+
+The app was called `saola-files`. Nothing reads the old names, so change these
+by hand:
+
+- **Package.** The package is `skidbladnir`. When `makepkg -si` asks to remove
+  `saola-files`, answer yes. After a `cargo install`, run
+  `cargo uninstall saola-files` and install again.
+- **Commands.** In your niri config, key bindings and scripts, change
+  `saola-files` to `skidbladnir` or `midgard-files`.
+- **Desktop entry.** If you installed it by hand, copy the new file over the
+  old one: it starts `skidbladnir`.
+- **Cache.** Opened copies of remote files are now in
+  `~/.cache/midgard/files/`, and failed thumbnails are recorded under
+  `~/.cache/thumbnails/fail/midgard-files/`. The old folders are no longer
+  cleaned up. Delete them:
+
+  ```bash
+  chmod -R u+w ~/.cache/saola-files && rm -rf ~/.cache/saola-files
+  rm -rf ~/.cache/thumbnails/fail/saola-files
+  ```
+
+Settings and saved state stay where they are.
 
 ## Configuration
 

@@ -10,7 +10,7 @@
 
 use iced::{Element, Fill};
 
-use saola_files::{core, tr_static, ui};
+use skidbladnir::{core, tr_static, ui};
 
 use super::{App, Message};
 

@@ -56,10 +56,10 @@ use std::collections::HashMap;
 
 use iced::{Size, Subscription, Task, window};
 
-use saola_files::core::state::{FolderPrefs, Store, WindowSize, location_from_key, location_key};
-use saola_files::core::vfs::Location;
-use saola_files::ui::dirview::DirectoryView;
-use saola_files::ui::explorer::{self, ViewId};
+use skidbladnir::core::state::{FolderPrefs, Store, WindowSize, location_from_key, location_key};
+use skidbladnir::core::vfs::Location;
+use skidbladnir::ui::dirview::DirectoryView;
+use skidbladnir::ui::explorer::{self, ViewId};
 
 use super::{App, Message as AppMessage};
 
@@ -266,7 +266,7 @@ impl Session {
             Err(err) => {
                 if !self.write_warned {
                     self.write_warned = true;
-                    eprintln!("saola-files: could not save window and folder state ({err})");
+                    eprintln!("skidbladnir: could not save window and folder state ({err})");
                 }
             }
         }
@@ -329,9 +329,9 @@ impl App {
 mod tests {
     use std::path::{Path, PathBuf};
 
-    use saola_files::config::{Config, SortKey, View};
-    use saola_files::ui::dirview::Message as ViewMessage;
-    use saola_files::ui::explorer::ViewIdSource;
+    use skidbladnir::config::{Config, SortKey, View};
+    use skidbladnir::ui::dirview::Message as ViewMessage;
+    use skidbladnir::ui::explorer::ViewIdSource;
 
     use super::*;
 
@@ -341,7 +341,7 @@ mod tests {
     impl Scratch {
         fn new(name: &str) -> Self {
             let dir = std::env::temp_dir()
-                .join(format!("saola-files-session-{}-{name}", std::process::id()));
+                .join(format!("skidbladnir-session-{}-{name}", std::process::id()));
             std::fs::create_dir_all(&dir).expect("create scratch dir");
             Scratch(dir)
         }
@@ -535,7 +535,7 @@ mod tests {
         let (mut view, _task) = DirectoryView::open(dead.clone(), &Config::default());
         assert_eq!(session.view_updated(id, &mut view), None, "still loading");
 
-        let err = saola_files::core::vfs::VfsError::Other {
+        let err = skidbladnir::core::vfs::VfsError::Other {
             message: "gone".to_owned(),
         };
         let _ = view.update(ViewMessage::Listed(dead, Err(err)));

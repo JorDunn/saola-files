@@ -1,6 +1,6 @@
 //! Window chrome for the app's single toplevel window.
 //!
-//! saola-files is the first *ordinary* window in the Saola desktop — every
+//! skidbladnir is the first *ordinary* window in the Saola desktop — every
 //! sibling app is a layer-shell surface — and niri draws no server-side
 //! decorations, so all chrome is ours. **Stage 12 (saola-theme 0.7
 //! adoption):** the geometry and layout this module used to own directly

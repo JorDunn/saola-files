@@ -126,9 +126,9 @@ impl MimeDb {
         let inner = panic::catch_unwind(AssertUnwindSafe(SharedMimeInfo::new)).unwrap_or_else(
             |_| {
                 eprintln!(
-                    "saola-files: could not locate a MIME database (no $XDG_DATA_HOME or $HOME) — mimetype guesses will be generic"
+                    "skidbladnir: could not locate a MIME database (no $XDG_DATA_HOME or $HOME) — mimetype guesses will be generic"
                 );
-                SharedMimeInfo::new_for_directory("/nonexistent-saola-files-mime-fallback")
+                SharedMimeInfo::new_for_directory("/nonexistent-skidbladnir-mime-fallback")
             },
         );
         MimeDb {

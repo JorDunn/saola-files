@@ -40,8 +40,8 @@ use saola_theme::{Surface, Theme};
 use core::fs::entry::FileEntry;
 use core::fs::{ops, size, undo};
 use core::vfs::Location;
-use saola_files::keymap::AppAction;
-use saola_files::{cli, config, core, integration, ui};
+use skidbladnir::keymap::AppAction;
+use skidbladnir::{cli, config, core, integration, ui};
 use ui::explorer::{ViewId, ViewIdSource};
 
 use core::remote;
@@ -1162,7 +1162,7 @@ mod tests {
         use iced::futures::StreamExt;
 
         let root = std::env::temp_dir().join(format!(
-            "saola-files-app-trash-{}-{}",
+            "skidbladnir-app-trash-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -1233,7 +1233,7 @@ mod tests {
         let mut app = app();
         let retry = undo::UndoEntry::BulkRename {
             dir: Location::local("/tmp"),
-            moves: vec![(".saola-tmp-1".into(), "a".into())],
+            moves: vec![(".midgard-files-tmp-1".into(), "a".into())],
         };
         let _ = app.handle_undo_finished(
             core::failure::Incident::mint(),

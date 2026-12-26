@@ -278,7 +278,7 @@ impl Backend for SftpBackend {
         let join = tokio::spawn(async move {
             let result = write_remote(file, &mut rx, options.sync).await;
             if let Err(err) = &result {
-                eprintln!("saola-files: write to {loc} failed: {err}");
+                eprintln!("skidbladnir: write to {loc} failed: {err}");
             }
             result
         });

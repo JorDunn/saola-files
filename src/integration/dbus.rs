@@ -2,7 +2,7 @@
 //! freedesktop convention external tools use to ask "the file manager" to
 //! reveal something) plus `io.nodetwo.Midgard.Files1` (this app's own tiny
 //! extension), and the single-instance activation dance that makes
-//! `saola-files <path>` from a second terminal reveal in the *already
+//! `skidbladnir <path>` from a second terminal reveal in the *already
 //! running* window instead of opening a second one.
 //!
 //! # Architecture: everything lives in one `Subscription`
@@ -41,7 +41,7 @@
 //!   below for why that matters.
 //! - `io.nodetwo.Midgard.Files1` at `/io/nodetwo/Midgard/Files1` — one method,
 //!   `Activate()`, taking nothing. It exists purely to cover the case
-//!   `FileManager1`'s three methods can't express at all: a bare `saola-files`
+//!   `FileManager1`'s three methods can't express at all: a bare `skidbladnir`
 //!   relaunch with no target, which should just bring the window to front.
 //!
 //! Both are served off the same bridge channel by two small handler
@@ -96,7 +96,7 @@
 //! `.allow_name_replacements(..)` nor `.replace_existing_names(..)` is
 //! called — is `AllowReplacement | ReplaceExisting | DoNotQueue`, **not**
 //! "just don't queue." Left alone, that default would let a *third*
-//! `saola-files` launch silently steal `io.nodetwo.Midgard.Files1` away from an
+//! `skidbladnir` launch silently steal `io.nodetwo.Midgard.Files1` away from an
 //! already-running primary instead of being told to forward to it —
 //! exactly the single-instance guarantee this whole module exists to
 //! provide. [`try_build`] calls both setters explicitly with `false`; see
@@ -380,7 +380,7 @@ async fn worker(cli: Cli, tx: mpsc::Sender<Event>) {
             forward(cli).await;
         }
         Acquired::Unavailable => {
-            eprintln!("saola-files: session bus unavailable — D-Bus integration disabled");
+            eprintln!("skidbladnir: session bus unavailable — D-Bus integration disabled");
             std::future::pending::<()>().await;
         }
     }
@@ -477,7 +477,7 @@ trait FileManager1 {
 /// come to front), so there is nothing sensible left to fall back to.
 async fn forward(cli: Cli) -> ! {
     if let Err(err) = try_forward(&cli).await {
-        eprintln!("saola-files: couldn't reach the running instance: {err}");
+        eprintln!("skidbladnir: couldn't reach the running instance: {err}");
     }
     std::process::exit(0)
 }
@@ -561,7 +561,7 @@ async fn probe_is_dir(path: &Path) -> bool {
 /// Resolves `path` against this process's own working directory when it
 /// isn't already absolute. Load-bearing specifically for forwarding: the
 /// *receiving* instance almost certainly has a different `cwd` than this
-/// (about-to-exit) process, so a relative CLI argument (`saola-files
+/// (about-to-exit) process, so a relative CLI argument (`skidbladnir
 /// ./notes.txt`) must be made absolute *before* it crosses the D-Bus call
 /// — resolving it on the far side would resolve against the wrong
 /// directory entirely. Falls back to the unresolved path on error (no

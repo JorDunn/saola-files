@@ -627,7 +627,7 @@ impl Default for Keymap {
         // A test proves the defaults are clean, so this loop never runs;
         // it exists so a bad row could never be silent.
         for warning in warnings {
-            eprintln!("saola-files: built-in keymap: {warning}");
+            eprintln!("skidbladnir: built-in keymap: {warning}");
         }
         keymap
     }

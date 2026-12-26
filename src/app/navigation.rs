@@ -10,7 +10,7 @@ use iced::Task;
 use core::failure::{Cause, Failure, Operation};
 use core::fs::{ops, undo};
 use core::vfs::{Location, VfsError};
-use saola_files::{core, tr, ui};
+use skidbladnir::{core, tr, ui};
 use ui::explorer::ViewId;
 
 use super::file_ops::write_foreign_clipboard;
@@ -96,7 +96,7 @@ impl App {
             }
             ui::dirview::Event::OpenWith(locations, desktop_id) => {
                 let Some(entry) = self.apps_db.entry(&desktop_id).cloned() else {
-                    eprintln!("saola-files: {desktop_id} is no longer installed");
+                    eprintln!("skidbladnir: {desktop_id} is no longer installed");
                     // The app's name is gone with its launcher entry, so the
                     // desktop id stands in for it.
                     let failures = locations
@@ -114,7 +114,7 @@ impl App {
                 let terminal = core::apps::resolve_terminal_from_env(self.terminal.as_deref());
                 let paths: Vec<PathBuf> = locations.iter().map(|l| l.path.clone()).collect();
                 if let Err(err) = core::apps::open(&entry, &paths, &terminal) {
-                    eprintln!("saola-files: could not open with {}: {err}", entry.name);
+                    eprintln!("skidbladnir: could not open with {}: {err}", entry.name);
                     let failures = locations
                         .iter()
                         .map(|l| Failure::at(l, Cause::launch(&err)).to(entry.name.as_str()))
@@ -141,7 +141,7 @@ impl App {
                 let terminal = core::apps::resolve_terminal_from_env(self.terminal.as_deref());
                 if let Err(err) = core::apps::open_terminal_here(&terminal, is_dir, &location.path)
                 {
-                    eprintln!("saola-files: could not open a terminal at {location}: {err}");
+                    eprintln!("skidbladnir: could not open a terminal at {location}: {err}");
                     // The terminal opens *in* a folder: name the folder, not
                     // a file inside it.
                     let folder = if is_dir {
@@ -167,7 +167,7 @@ impl App {
                         continue;
                     };
                     if let Err(err) = core::apps::spawn_argv(program, args) {
-                        eprintln!("saola-files: custom action \"{exec}\" failed: {err}");
+                        eprintln!("skidbladnir: custom action \"{exec}\" failed: {err}");
                         failures.push(Failure::new(program.clone(), Cause::launch(&err)));
                     }
                 }
@@ -246,7 +246,7 @@ impl App {
                 None => self.mime_db.guess(name, None),
             };
             let Some(entry) = self.apps_db.default_for(&mimetype) else {
-                eprintln!("saola-files: no app is associated with {mimetype} for {location}");
+                eprintln!("skidbladnir: no app is associated with {mimetype} for {location}");
                 failures.push(Failure::at(location, Cause::NoDefaultApp));
                 continue;
             };
@@ -254,7 +254,7 @@ impl App {
             if let Err(err) =
                 core::apps::open(entry, std::slice::from_ref(&location.path), &terminal)
             {
-                eprintln!("saola-files: could not open {location}: {err}");
+                eprintln!("skidbladnir: could not open {location}: {err}");
                 failures.push(Failure::at(location, Cause::launch(&err)));
             }
         }

@@ -755,7 +755,7 @@ mod tests {
     fn tempdir() -> PathBuf {
         let mut dir = std::env::temp_dir();
         let unique = format!(
-            "saola-files-apps-test-{}-{}",
+            "skidbladnir-apps-test-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -888,8 +888,8 @@ mod tests {
     #[test]
     fn missing_directories_degrade_to_an_empty_db_not_an_error() {
         let db = AppsDb::build(
-            &[PathBuf::from("/nonexistent-saola-files-config")],
-            &[PathBuf::from("/nonexistent-saola-files-data")],
+            &[PathBuf::from("/nonexistent-skidbladnir-config")],
+            &[PathBuf::from("/nonexistent-skidbladnir-data")],
         );
         assert!(db.default_for("text/plain").is_none());
         assert!(db.candidates_for("text/plain").is_empty());

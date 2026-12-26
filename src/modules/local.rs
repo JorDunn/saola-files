@@ -193,7 +193,7 @@ fn list_blocking(location: &Location) -> Result<Vec<FileEntry>, VfsError> {
             Err(err) => {
                 // One unreadable entry (e.g. a race with a concurrent
                 // delete) doesn't sink the whole listing.
-                eprintln!("saola-files: skipping an entry in {location}: {err}");
+                eprintln!("skidbladnir: skipping an entry in {location}: {err}");
                 continue;
             }
         };
@@ -204,7 +204,7 @@ fn list_blocking(location: &Location) -> Result<Vec<FileEntry>, VfsError> {
             Ok(meta) => meta,
             Err(err) => {
                 eprintln!(
-                    "saola-files: skipping {:?} in {location}: {err}",
+                    "skidbladnir: skipping {:?} in {location}: {err}",
                     item.file_name()
                 );
                 continue;
@@ -566,7 +566,7 @@ impl Backend for LocalBackend {
         let join = tokio::task::spawn_blocking(move || {
             let result = write_chunks(file, &mut rx, options.sync);
             if let Err(err) = &result {
-                eprintln!("saola-files: write to {loc} failed: {err}");
+                eprintln!("skidbladnir: write to {loc} failed: {err}");
             }
             result
         });
@@ -635,7 +635,7 @@ impl Backend for LocalBackend {
         let inotify = match Inotify::init() {
             Ok(inotify) => inotify,
             Err(err) => {
-                eprintln!("saola-files: could not start watching {location}: {err}");
+                eprintln!("skidbladnir: could not start watching {location}: {err}");
                 return None;
             }
         };
@@ -653,14 +653,14 @@ impl Backend for LocalBackend {
             | WatchMask::DELETE_SELF
             | WatchMask::MOVE_SELF;
         if let Err(err) = inotify.watches().add(&location.path, mask) {
-            eprintln!("saola-files: could not watch {location}: {err}");
+            eprintln!("skidbladnir: could not watch {location}: {err}");
             return None;
         }
 
         let stream = match inotify.into_event_stream(vec![0u8; WATCH_BUFFER_BYTES]) {
             Ok(stream) => stream,
             Err(err) => {
-                eprintln!("saola-files: could not start an inotify stream for {location}: {err}");
+                eprintln!("skidbladnir: could not start an inotify stream for {location}: {err}");
                 return None;
             }
         };
@@ -737,7 +737,7 @@ async fn process_watch_stream(mut events: EventStream<Vec<u8>>, mut tx: mpsc::Se
         let event = match result {
             Ok(event) => event,
             Err(err) => {
-                eprintln!("saola-files: inotify read error: {err}");
+                eprintln!("skidbladnir: inotify read error: {err}");
                 continue;
             }
         };
@@ -870,7 +870,7 @@ mod tests {
 
     #[tokio::test]
     async fn missing_directory_is_not_found() {
-        let missing = Location::local("/nonexistent/saola-files-test-dir");
+        let missing = Location::local("/nonexistent/skidbladnir-test-dir");
         let result = backend().list(&missing).await;
         assert!(matches!(result, Err(VfsError::NotFound { .. })));
     }
@@ -916,7 +916,7 @@ mod tests {
         // stream that would just sit there never producing anything —
         // same "degrade to None" posture as any other unavailable
         // capability.
-        let missing = Location::local("/nonexistent/saola-files-test-dir");
+        let missing = Location::local("/nonexistent/skidbladnir-test-dir");
         assert!(backend().watch(&missing).is_none());
     }
 
@@ -1231,7 +1231,7 @@ mod tests {
         let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut dir = std::env::temp_dir();
         let unique = format!(
-            "saola-files-test-{}-{}-{n}",
+            "skidbladnir-test-{}-{}-{n}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

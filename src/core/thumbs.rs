@@ -63,7 +63,7 @@
 //!
 //! **Fail cache.** When a thumbnailer returns `Err`, a 1x1 PNG with the same
 //! `Thumb::URI`/`Thumb::MTime` chunks is written to
-//! `thumbnails/fail/saola-files/<md5>.png`. While URI and mtime match, the
+//! `thumbnails/fail/midgard-files/<md5>.png`. While URI and mtime match, the
 //! file is not decoded again (across restarts); a changed mtime retries once.
 //! A type no thumbnailer claims leaves no marker.
 //!
@@ -367,9 +367,9 @@ pub fn cache_path(cache_root: &Path, uri: &str, size: ThumbSize) -> PathBuf {
 /// Directory under `fail/` that this app owns, per the spec's
 /// `fail/<application-name>/` layout: other thumbnailers keep their own
 /// failures, so one app giving up on a file never hides it from another.
-const FAIL_APP_DIR: &str = "saola-files";
+const FAIL_APP_DIR: &str = "midgard-files";
 
-/// `cache_root/fail/saola-files/<md5-of-uri>.png`, the spec's marker that
+/// `cache_root/fail/midgard-files/<md5-of-uri>.png`, the spec's marker that
 /// "this app could not thumbnail this file". Not per-size: a file that
 /// cannot be decoded cannot be decoded at any size.
 pub fn fail_path(cache_root: &Path, uri: &str) -> PathBuf {
@@ -887,7 +887,7 @@ fn generate_blocking(
                 && let Err(err) = write_fail_marker(root, &uri, &mtime)
             {
                 eprintln!(
-                    "saola-files: could not record a thumbnail failure for {}: {err}",
+                    "skidbladnir: could not record a thumbnail failure for {}: {err}",
                     request.location
                 );
             }
@@ -899,7 +899,7 @@ fn generate_blocking(
         && let Err(err) = write_cache_atomic(root, &uri, &mtime, request.size, &rgba)
     {
         eprintln!(
-            "saola-files: could not cache a thumbnail for {}: {err}",
+            "skidbladnir: could not cache a thumbnail for {}: {err}",
             request.location
         );
     }
@@ -950,7 +950,7 @@ mod tests {
     fn tempdir() -> PathBuf {
         let mut dir = std::env::temp_dir();
         let unique = format!(
-            "saola-files-thumbs-test-{}-{}",
+            "skidbladnir-thumbs-test-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
@@ -1308,13 +1308,13 @@ mod tests {
     }
 
     #[test]
-    fn fail_path_lives_under_fail_saola_files() {
+    fn fail_path_lives_under_fail_midgard_files() {
         let root = Path::new("/cache/thumbnails");
         let uri = "file:///a/b.png";
         assert_eq!(
             fail_path(root, uri),
             root.join("fail")
-                .join("saola-files")
+                .join("midgard-files")
                 .join(format!("{}.png", md5::hex_digest(uri.as_bytes())))
         );
     }
@@ -1475,7 +1475,7 @@ mod tests {
         let mode = |p: PathBuf| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode(root.clone()), 0o755, "pre-existing root untouched");
         assert_eq!(mode(root.join("fail")), 0o700);
-        assert_eq!(mode(root.join("fail/saola-files")), 0o700);
+        assert_eq!(mode(root.join("fail/midgard-files")), 0o700);
         assert_eq!(mode(root.join("large")), 0o700);
         cleanup(dir);
     }
