@@ -4,10 +4,11 @@
 
 use iced::Task;
 
+use core::failure::Failure;
 use core::fs::entry::FileEntry;
 use core::fs::size;
-use core::vfs::Location;
-use skidbladnir::{core, modules, ui};
+use core::vfs::{Location, VfsError};
+use skidbladnir::{core, modules, tr, ui};
 
 use super::{App, Message};
 
@@ -97,23 +98,24 @@ impl App {
 
 /// `Self::handle_dbus_event`'s `Event::Properties` async half (Stage 15):
 /// resolves every requested location's metadata, one
-/// `modules::resolve` + `Backend::metadata` per location. A
-/// location with no backend, or whose `metadata` call fails (removed
-/// between the D-Bus call and this resolving, permission denied, a
-/// dropped remote session), is simply omitted from the result rather than
-/// failing every other item in the same call — `Self::open_properties`
-/// already treats an empty list as a no-op, so a `ShowItemProperties` call
-/// naming only bad paths quietly does nothing instead of erroring.
+/// `modules::resolve` + `Backend::metadata` per location. A location that
+/// can't be read (gone, permission denied, a server not connected) comes back
+/// as a failure for the person to read, and the others are still shown.
 pub(super) async fn resolve_dbus_properties(
     locations: Vec<Location>,
-) -> Vec<(Location, FileEntry)> {
+) -> (Vec<(Location, FileEntry)>, Vec<Failure>) {
     let mut items = Vec::with_capacity(locations.len());
+    let mut failures = Vec::new();
     for location in locations {
-        if let Some(backend) = modules::resolve(&location)
-            && let Ok(entry) = backend.metadata(&location).await
-        {
-            items.push((location, entry));
+        let Some(backend) = modules::resolve(&location) else {
+            let message = tr!("show-reason-not-connected");
+            failures.push(Failure::at(&location, VfsError::Other { message }));
+            continue;
+        };
+        match backend.metadata(&location).await {
+            Ok(entry) => items.push((location, entry)),
+            Err(err) => failures.push(Failure::at(&location, err)),
         }
     }
-    items
+    (items, failures)
 }

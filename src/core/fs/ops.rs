@@ -22,6 +22,17 @@
 //! the `Arc<AtomicBool>` has no meaningful hash and the `id` alone is
 //! already a stronger identity than the rest of the fields combined.
 //!
+//! **What a cancelled op reports** is worked out from what was done, never
+//! from the flag alone: [`OpEvent::Cancelled`] only when something was left
+//! undone. A Cancel that arrives when the last item is already being finished
+//! changes nothing, and the op ends in [`OpEvent::Finished`]. So the flag is
+//! looked at only where there is work still to do.
+//!
+//! One phase finishes whatever the flag says. A folder moved by copying (to
+//! another disk, say) loses its originals once all of it is copied
+//! (`ExecContext::remove_moved`); stopping half-way would leave two partial
+//! trees. Other sources after it are still cancelled.
+//!
 //! **Conflict prompts** use the capacity-1 reply-channel pattern CLAUDE.md
 //! names (capture's `DaemonEvent::BeginRegion`/`RegionOutcome` — see that
 //! file's doc comment): `execute` builds a fresh one-shot-shaped
@@ -64,6 +75,17 @@
 //! other way back into the source. (A fast-path Move needs no check: a rename
 //! into itself is an error that changes nothing, and lands in the first.)
 //!
+//! **Trees that are too deep.** The scan before a copy, move or delete refuses
+//! a source nested deeper than [`MAX_WALK_DEPTH`], or with paths too long for
+//! the system, before anything changes. Meeting the depth limit later (the
+//! tree grew, or a server lies) ends that source with the same error. (A
+//! server's own limit on paths is not known here, so a delete there can meet
+//! it part way: that item is reported and the rest is deleted.) A Move
+//! that copies a folder removes nothing from it until all of it is copied,
+//! so its source is still whole then. (On one disk, items it could rename
+//! have already moved, each in one piece.) No walk here calls itself: depth
+//! costs memory, not stack.
+//!
 //! **Deletes and trashing** ([`OpKind::Trash`], [`OpKind::Delete`]) run
 //! through the same engine, so they get the same progress strip, Cancel and
 //! failure reporting as copy and move. They have no destination: the
@@ -81,7 +103,7 @@
 //!   deletes the link and leaves the directory alone.
 //! - A failing item is recorded and the walk carries on; a directory whose
 //!   contents did not all go is left alone (its error is already recorded).
-//!   Cancel stops before the next item and reports nothing as failed.
+//!   Cancel stops before the next removal and reports nothing as failed.
 //!
 //! **What this stage does not build.** No queue of multiple concurrent
 //! ops — `ui::dialogs::progress`'s "ops strip" shows at most one running
@@ -93,18 +115,18 @@
 //! here is the internal `{op, locations}` model CLAUDE.md calls
 //! authoritative.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::channel::mpsc;
-use futures::future::BoxFuture;
 use futures::sink::SinkExt;
 use futures::stream::{BoxStream, StreamExt};
 
-use crate::core::fs::entry::EntryKind;
+use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::fs::trash::{self, TrashId};
+use crate::core::fs::{MAX_WALK_DEPTH, PATH_MAX};
 use crate::core::vfs::{Backend, Caps, Location, VfsError, WriteOptions};
 
 /// Chunk size the engine re-batches a backend's own read-stream chunks
@@ -262,7 +284,7 @@ pub struct ConflictDecision {
 #[derive(Debug, Clone)]
 pub enum OpEvent {
     /// The totals a progress bar needs — from a best-effort pre-scan (see
-    /// `count_totals`'s doc comment on why it's allowed to undercount).
+    /// `count_tree`'s doc comment on why it's allowed to undercount).
     Started {
         files_total: usize,
         bytes_total: u64,
@@ -272,6 +294,15 @@ pub enum OpEvent {
     /// Cumulative totals so far — the UI replaces its whole progress
     /// readout with this, never accumulates deltas itself.
     Progress { files_done: usize, bytes_done: u64 },
+    /// A Move has copied a folder and is removing the originals, `done` of
+    /// `total` so far. The next [`OpEvent::Progress`] ends this phase.
+    /// `more` says whether other sources wait behind this one, which is all
+    /// a Cancel can still stop.
+    Removing {
+        done: usize,
+        total: usize,
+        more: bool,
+    },
     /// A trash op moved `original` into the trash; `id` is what restores it.
     /// The app turns this into an undo entry.
     Trashed { original: Location, id: TrashId },
@@ -301,6 +332,9 @@ pub enum OpEvent {
     /// worse than stopping. Only when nothing had failed by then; otherwise
     /// it ends in `Finished`, so the errors are not lost.
     Cancelled,
+    /// Sent just before `Finished` when the cancel did leave something
+    /// undone, so the app can say so beside the errors.
+    CancelledWithErrors,
 }
 
 /// Runs `request` and returns its event stream. Spawns a detached tokio
@@ -311,8 +345,55 @@ pub enum OpEvent {
 /// `request.cancel` flag does that, checked at the next chunk boundary.
 pub fn run(request: &OpRequest) -> BoxStream<'static, OpEvent> {
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
-    tokio::spawn(execute(request.clone(), tx));
-    rx.boxed()
+    let resolve = Arc::new(crate::modules::resolve);
+    tokio::spawn(execute(request.clone(), tx, resolve));
+    always_ending(rx.boxed(), request.sources.clone())
+}
+
+/// [`run`] with the backends handed in, for a backend module's tests.
+#[cfg(all(test, feature = "sftp"))]
+pub(crate) fn run_with(
+    request: &OpRequest,
+    resolve: impl Fn(&Location) -> Option<Box<dyn Backend>> + Send + Sync + 'static,
+) -> BoxStream<'static, OpEvent> {
+    let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+    tokio::spawn(execute(request.clone(), tx, Arc::new(resolve)));
+    always_ending(rx.boxed(), request.sources.clone())
+}
+
+/// `events`, with a last event added if they stop without one. That happens
+/// only when the task sending them panicked; without this the app would wait
+/// for the operation for ever and refuse all other file work.
+fn always_ending(
+    events: BoxStream<'static, OpEvent>,
+    sources: Vec<Location>,
+) -> BoxStream<'static, OpEvent> {
+    // `unfold` hands its state from one step to the next; returning `None`
+    // ends the stream.
+    futures::stream::unfold(
+        (events, sources, false),
+        |(mut events, sources, ended)| async move {
+            if ended {
+                return None;
+            }
+            if let Some(event) = events.next().await {
+                let ended = matches!(event, OpEvent::Finished { .. } | OpEvent::Cancelled);
+                return Some((event, (events, sources, ended)));
+            }
+            // Every source is reported: which ones were done is not known,
+            // so none may be offered for undo.
+            let stopped = VfsError::Other {
+                message: crate::tr!("op-stopped"),
+            };
+            let errors = sources
+                .into_iter()
+                .map(|source| (source, stopped.clone()))
+                .collect();
+            let last = OpEvent::Finished { errors, omitted: 0 };
+            Some((last, (events, Vec::new(), true)))
+        },
+    )
+    .boxed()
 }
 
 // ── The in-app clipboard ────────────────────────────────────────────────
@@ -380,9 +461,13 @@ fn same_backend(a: &Location, b: &Location) -> bool {
     a.scheme == b.scheme && a.authority == b.authority
 }
 
-async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
+/// Finds the backend for a location. `run` passes `modules::resolve`; a test
+/// passes one that hands back its own backend.
+type Resolve = Arc<dyn Fn(&Location) -> Option<Box<dyn Backend>> + Send + Sync>;
+
+async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Resolve) {
     if request.is_removal() {
-        execute_removal(request, tx, &crate::modules::resolve).await;
+        execute_removal(request, tx, &|location: &Location| resolve(location)).await;
         return;
     }
     let is_move = request.kind == OpKind::Move;
@@ -397,7 +482,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
                 continue;
             }
             let fast = same_backend(&source, &request.dest_dir)
-                .then(|| crate::modules::resolve(&request.dest_dir))
+                .then(|| resolve(&request.dest_dir))
                 .flatten()
                 .filter(|backend| backend.caps().contains(Caps::RENAME_IN_PLACE));
             let Some(backend) = fast else {
@@ -432,9 +517,9 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
     }
 
     let dest_dir = request.dest_dir;
-    let Some(dest_backend) = crate::modules::resolve(&dest_dir) else {
+    let Some(dest_backend) = resolve(&dest_dir) else {
         let err = VfsError::Other {
-            message: format!("no backend for scheme \"{}\"", dest_dir.scheme),
+            message: crate::tr!("error-no-backend", scheme = dest_dir.scheme.as_str()),
         };
         send_event(
             &mut tx,
@@ -447,17 +532,28 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
         return;
     };
 
-    // Before the scan and the first write: folders going into themselves.
+    // Before the first write: folders going into themselves, and trees
+    // beyond what can be walked.
     let mut errors = Vec::new();
+    let (mut files_total, mut bytes_total) = (0, 0);
     let mut accepted = Vec::with_capacity(remaining.len());
     for source in remaining {
         match refuse_into_itself(dest_backend.as_ref(), is_move, &source, &dest_dir).await {
             Some(err) => errors.push((source, err)),
-            None => accepted.push(source),
+            None => {
+                let dest = source.path.file_name().map(|name| dest_dir.join(name));
+                match count_tree(&resolve, &source, dest.as_ref(), &request.cancel).await {
+                    Ok(size) => {
+                        files_total += size.files;
+                        bytes_total += size.bytes;
+                        accepted.push(source);
+                    }
+                    Err(err) => errors.push((source, err)),
+                }
+            }
         }
     }
 
-    let (files_total, bytes_total) = count_totals(&accepted).await;
     if !send_event(
         &mut tx,
         OpEvent::Started {
@@ -471,6 +567,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
     }
 
     let mut ctx = ExecContext {
+        resolve,
         cancel: request.cancel,
         tx,
         dest_backend,
@@ -480,14 +577,21 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
         is_move,
         root: dest_dir.clone(), // set per source below
         rename_moves: false,    // set per source below
+        open: Vec::new(),
+        moved: Vec::new(),
+        more_sources: false,
+        before: None,
         errors,
         cancelled: false,
     };
 
+    let mut waiting = accepted.len();
     for source in accepted {
         if ctx.cancelled {
             break;
         }
+        waiting -= 1;
+        ctx.more_sources = waiting > 0;
         ctx.rename_moves = is_move
             && same_backend(&source, &dest_dir)
             && ctx.dest_backend.caps().contains(Caps::RENAME_IN_PLACE);
@@ -502,6 +606,9 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
     if ctx.cancelled && ctx.errors.is_empty() {
         send_event(&mut ctx.tx, OpEvent::Cancelled).await;
     } else {
+        if ctx.cancelled {
+            send_event(&mut ctx.tx, OpEvent::CancelledWithErrors).await;
+        }
         send_event(
             &mut ctx.tx,
             OpEvent::Finished {
@@ -522,16 +629,6 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
 /// undeletable files cannot grow memory, event clones or log lines without
 /// bound.
 const MAX_KEPT_FAILURES: usize = 32;
-
-/// How deep the walk and the pre-scan will go. Both recurse through boxed
-/// futures, and polling a chain of nested futures uses real stack: roughly
-/// a few hundred bytes to a kilobyte per level in a debug build, on a tokio
-/// worker thread whose stack is 2 MiB. 512 levels stays well inside that,
-/// and is far deeper than real trees (a path is limited to 4096 bytes, and
-/// even `node_modules` rarely passes 50 levels). A hostile server serving
-/// an endless `a/a/a/...` chain must hit a worded failure, not a stack
-/// overflow that aborts the process.
-const MAX_WALK_DEPTH: usize = 512;
 
 /// True for a directory-entry name that must never be joined onto a path:
 /// empty (re-enters the same directory forever), `.` / `..` (escape or
@@ -623,8 +720,8 @@ impl RemovalState {
 
 /// Runs a trash or delete request. `resolve` finds the backend for a
 /// location: production passes `modules::resolve`; tests pass a closure
-/// that hands back an in-memory backend (the seam that lets the recursion
-/// be tested without a real remote).
+/// that hands back an in-memory backend (the seam that lets the walk be
+/// tested without a real remote).
 ///
 /// Teaching note: `R: Fn(..) + Sync` lets us borrow the closure across
 /// `.await` points inside a task tokio may move between threads; sharing a
@@ -666,18 +763,28 @@ where
         return; // nobody is listening
     }
 
-    // Delete pre-scans so the strip can say "N of M"; like `count_totals`
-    // the scan may undercount, which only makes the bar read optimistic.
+    // Delete pre-scans so the strip can say "N of M" (it may undercount,
+    // which only makes the bar read optimistic), and to refuse a tree beyond
+    // the limits while it is still whole.
+    let mut sources = request.sources;
     if request.kind == OpKind::Delete {
         let mut total = 0usize;
-        for source in &request.sources {
-            if let Some(backend) = resolve(source) {
-                total +=
-                    count_removal_items(backend.as_ref(), source.clone(), None, &request.cancel, 0)
-                        .await;
+        let mut accepted = Vec::with_capacity(sources.len());
+        for source in sources {
+            if let Some(backend) = resolve(&source) {
+                match count_removal_items(backend.as_ref(), source.clone(), &request.cancel).await {
+                    Ok(items) => total += items,
+                    Err(err) => {
+                        state.fail(source, err);
+                        continue;
+                    }
+                }
             }
+            accepted.push(source);
         }
-        if !state.is_cancelled()
+        sources = accepted;
+        // Only a look: nothing is left undone yet.
+        if !state.cancel.load(Ordering::Relaxed)
             && !send_event(
                 &mut state.tx,
                 OpEvent::Started {
@@ -691,7 +798,7 @@ where
         }
     }
 
-    for source in request.sources {
+    for source in sources {
         if state.is_cancelled() {
             break;
         }
@@ -710,13 +817,16 @@ where
                 )
                 .await
             }
-            _ => remove_tree(&mut state, backend.as_ref(), source, None, 0).await,
+            _ => remove_tree(&mut state, backend.as_ref(), source).await,
         }
     }
 
     if state.cancelled && state.failure_count() == 0 {
         send_event(&mut state.tx, OpEvent::Cancelled).await;
     } else {
+        if state.cancelled {
+            send_event(&mut state.tx, OpEvent::CancelledWithErrors).await;
+        }
         let (errors, omitted) = (state.errors, state.omitted);
         send_event(&mut state.tx, OpEvent::Finished { errors, omitted }).await;
     }
@@ -781,11 +891,11 @@ fn is_real_directory(entry: &crate::core::fs::entry::FileEntry) -> bool {
     entry.kind == EntryKind::Directory && !entry.is_symlink
 }
 
-/// Removes `location` and everything under it, depth first. `listed_as_dir`
-/// is what the parent's listing said (`None` for a top-level source): only a
-/// hint. It is never trusted to descend, because a listing can be stale (the
-/// entry was swapped for a symlink since) or come from a server that reports
-/// followed attributes. Immediately before listing a directory, the walk
+/// Removes `source` and everything under it, depth first. What a parent's
+/// listing says about a child is only a hint. It is never trusted to
+/// descend, because a listing can be stale (the entry was swapped for a
+/// symlink since) or come from a server that reports followed attributes.
+/// Immediately before listing a directory, the walk
 /// asks `backend.metadata` (lstat) and descends **only if that says real
 /// directory, not symlink**; otherwise the entry is removed as a single
 /// item (unlinked, if it is a link). That check is the whole defence against
@@ -800,133 +910,160 @@ fn is_real_directory(entry: &crate::core::fs::entry::FileEntry) -> bool {
 /// (`trash::delete_permanently` walked paths the same way). Closing it needs
 /// fd-relative descent (`openat` / `unlinkat`), which the `Backend` trait
 /// does not offer.
-fn remove_tree<'a>(
-    state: &'a mut RemovalState,
-    backend: &'a dyn Backend,
-    location: Location,
-    listed_as_dir: Option<bool>,
-    depth: usize,
-) -> BoxFuture<'a, ()> {
-    // Async fns cannot call themselves directly; boxing the future is the
-    // standard workaround (same as `copy_item`).
-    Box::pin(async move {
-        if state.is_cancelled() {
-            return;
-        }
-        // A parent that listed this as a non-directory needs no lookup: it
-        // is removed as one item, and a backend's `remove` itself refuses a
-        // non-empty directory rather than recursing.
-        let descend = if listed_as_dir == Some(false) {
-            false
-        } else {
-            match backend.metadata(&location).await {
-                Ok(entry) => is_real_directory(&entry),
-                Err(err) => {
-                    state.fail(location, err);
-                    return;
-                }
+async fn remove_tree(state: &mut RemovalState, backend: &dyn Backend, source: Location) {
+    // The folders the walk is inside, outermost first. A list instead of a
+    // function that calls itself, so depth costs memory and not stack.
+    let mut open: Vec<OpenRemoval> = Vec::new();
+    let mut next = Some((source.clone(), None));
+    // Cancel is looked at only where something is about to be done, so one
+    // that arrives after the last removal changes nothing.
+    loop {
+        if let Some((location, listed_as_dir)) = next.take() {
+            if state.is_cancelled() {
+                return;
             }
-        };
-
-        if descend {
-            if depth >= MAX_WALK_DEPTH {
-                // Leave this directory (and so every ancestor, which now
-                // has a surviving child) alone, and say why.
-                state.fail(
-                    location,
-                    VfsError::Other {
-                        message: crate::tr!("error-too-deep"),
-                    },
-                );
+            // A parent that listed this as a non-directory needs no lookup:
+            // it is removed as one item, and a backend's `remove` itself
+            // refuses a non-empty directory rather than recursing.
+            let descend = if listed_as_dir == Some(false) {
+                false
+            } else {
+                match backend.metadata(&location).await {
+                    Ok(entry) => is_real_directory(&entry),
+                    Err(err) => {
+                        state.fail(location, err);
+                        continue;
+                    }
+                }
+            };
+            if !descend {
+                remove_item(state, backend, location).await;
+                continue;
+            }
+            if open.len() >= MAX_WALK_DEPTH {
+                // The scan saw a shallower tree. Every folder on the way
+                // here has a surviving child now, and the rest may be as
+                // endless, so this source ends here.
+                state.fail(source, VfsError::TooDeep);
                 return;
             }
             let failures_before = state.failure_count();
-            let children = match backend.list(&location).await {
-                Ok(children) => children,
-                Err(err) => {
-                    state.fail(location, err);
-                    return;
-                }
-            };
-            for child in children {
-                if state.is_cancelled() {
-                    return;
-                }
-                if is_unsafe_entry_name(&child.name) {
-                    state.fail_unsafe_name(&location);
-                    continue;
-                }
-                let child_location = location.join(&child.name);
-                let as_dir = child.kind == EntryKind::Directory;
-                remove_tree(state, backend, child_location, Some(as_dir), depth + 1).await;
+            match backend.list(&location).await {
+                Ok(children) => open.push(OpenRemoval {
+                    location,
+                    children: children.into_iter(),
+                    failures_before,
+                }),
+                Err(err) => state.fail(location, err),
             }
-            // If something inside could not go, removing the directory
-            // would only fail again with a misleading "not empty".
-            if state.is_cancelled() || state.failure_count() != failures_before {
-                return;
-            }
+            continue;
         }
 
-        state.started(&location);
-        match backend.remove(&location).await {
-            Ok(()) => state.item_done(),
-            Err(err) => state.fail(location, err),
+        let Some(folder) = open.last_mut() else {
+            return; // the source itself is dealt with
+        };
+        if let Some(child) = folder.children.next() {
+            if is_unsafe_entry_name(&child.name) {
+                state.fail_unsafe_name(&folder.location);
+            } else {
+                let as_dir = child.kind == EntryKind::Directory;
+                next = Some((folder.location.join(&child.name), Some(as_dir)));
+            }
+        } else if let Some(done) = open.pop()
+            // If something inside could not go, removing the directory
+            // would only fail again with a misleading "not empty".
+            && state.failure_count() == done.failures_before
+            && !state.is_cancelled()
+        {
+            remove_item(state, backend, done.location).await;
         }
-    })
+    }
+}
+
+/// A folder [`remove_tree`] is inside.
+struct OpenRemoval {
+    location: Location,
+    /// What is still to be removed from it.
+    children: std::vec::IntoIter<FileEntry>,
+    failures_before: usize,
+}
+
+/// Removes one file, link or empty folder.
+async fn remove_item(state: &mut RemovalState, backend: &dyn Backend, location: Location) {
+    state.started(&location);
+    match backend.remove(&location).await {
+        Ok(()) => state.item_done(),
+        Err(err) => state.fail(location, err),
+    }
 }
 
 /// Counts what [`remove_tree`] would remove (directories included), for the
 /// progress total. Follows the same rules: descends only after an lstat
 /// says real directory, skips unsafe names (the walk reports them), stops
-/// at cancel, and ignores errors like [`count_one`].
-fn count_removal_items<'a>(
-    backend: &'a dyn Backend,
-    location: Location,
-    listed_as_dir: Option<bool>,
-    cancel: &'a AtomicBool,
-    depth: usize,
-) -> BoxFuture<'a, usize> {
-    Box::pin(async move {
+/// at cancel, and ignores errors like [`count_tree`]. The two it does not
+/// ignore are the limits ([`is_limit`]), found here before anything is gone.
+/// A local path that is too long is seen from its length, so a file with one
+/// is found without looking at the file.
+async fn count_removal_items(
+    backend: &dyn Backend,
+    source: Location,
+    cancel: &AtomicBool,
+) -> Result<usize, VfsError> {
+    let mut total = 0;
+    // Still to be looked at: where, what the parent's listing said, and how
+    // many folders it is inside.
+    let mut pending = vec![(source, None, 0)];
+    while let Some((location, listed_as_dir, depth)) = pending.pop() {
         if cancel.load(Ordering::Relaxed) {
-            return 0;
+            break;
+        }
+        if location.is_local() && location.path.as_os_str().len() >= PATH_MAX {
+            return Err(VfsError::PathTooLong);
         }
         let descend = if listed_as_dir == Some(false) {
             false
         } else {
             match backend.metadata(&location).await {
                 Ok(entry) => is_real_directory(&entry),
-                Err(_) => return 0,
+                Err(err) if is_limit(&err) => return Err(err),
+                Err(_) => continue,
             }
         };
-        let mut total = 1;
-        // Past the limit the walk reports the directory as a failure, so
-        // there is nothing more to count.
-        if descend && depth < MAX_WALK_DEPTH {
-            let Ok(children) = backend.list(&location).await else {
-                return total;
-            };
-            for child in children {
-                if is_unsafe_entry_name(&child.name) {
-                    continue;
-                }
-                total += count_removal_items(
-                    backend,
-                    location.join(&child.name),
-                    Some(child.kind == EntryKind::Directory),
-                    cancel,
-                    depth + 1,
-                )
-                .await;
-            }
+        total += 1;
+        if !descend {
+            continue;
         }
-        total
-    })
+        if depth >= MAX_WALK_DEPTH {
+            return Err(VfsError::TooDeep);
+        }
+        match backend.list(&location).await {
+            Ok(children) => pending.extend(
+                children
+                    .into_iter()
+                    .filter(|child| !is_unsafe_entry_name(&child.name))
+                    .map(|child| {
+                        let as_dir = child.kind == EntryKind::Directory;
+                        (location.join(&child.name), Some(as_dir), depth + 1)
+                    }),
+            ),
+            Err(err) if is_limit(&err) => return Err(err),
+            Err(_) => {}
+        }
+    }
+    Ok(total)
 }
 
-/// Mutable state threaded through one op's recursive walk —
+/// Whether `err` says that a tree is beyond what any walk here handles, as
+/// opposed to one item in it that can't be read.
+fn is_limit(err: &VfsError) -> bool {
+    matches!(err, VfsError::TooDeep | VfsError::PathTooLong)
+}
+
+/// Mutable state threaded through one op's walk —
 /// `ExecContext::copy_item` bundles what would otherwise be seven-plus
 /// parameters into one `&mut self`.
 struct ExecContext {
+    resolve: Resolve,
     cancel: Arc<AtomicBool>,
     tx: mpsc::Sender<OpEvent>,
     dest_backend: Box<dyn Backend>,
@@ -942,11 +1079,35 @@ struct ExecContext {
     /// item is renamed where possible and copied only if that fails (across
     /// filesystems, say). Always `false` for a Copy.
     rename_moves: bool,
+    /// The folders being copied right now, outermost first.
+    open: Vec<OpenFolder>,
+    /// What a Move has copied out of the folder it is working through, to be
+    /// removed when all of it is done ([`Self::remove_moved`]).
+    moved: Vec<Moved>,
+    /// Whether sources wait behind the current one.
+    more_sources: bool,
+    /// The file being copied, as it was before it was read.
+    before: Option<FileEntry>,
     errors: Vec<(Location, VfsError)>,
-    /// Set the moment `cancel` is observed (or a must-deliver event finds
-    /// nobody listening) — every remaining recursive call becomes a no-op
-    /// check-and-return rather than a second cancellation source.
+    /// Set when something is left undone because `cancel` was seen (or a
+    /// must-deliver event found nobody listening). Nothing more is done after
+    /// that, and the op ends in [`OpEvent::Cancelled`].
     cancelled: bool,
+}
+
+/// A folder a copy or move is inside.
+struct OpenFolder {
+    source: Location,
+    dest: Location,
+    /// What is still to be copied from it.
+    children: std::vec::IntoIter<FileEntry>,
+}
+
+/// Something a Move has copied and still has to remove.
+struct Moved {
+    source: Location,
+    /// A file as it was before it was copied; `None` for a folder.
+    before: Option<FileEntry>,
 }
 
 impl ExecContext {
@@ -960,50 +1121,115 @@ impl ExecContext {
         self.cancelled
     }
 
-    /// Copies (or, for a directory, recursively merges) `source` into
-    /// `dest`. Boxed because async fns can't recurse directly — the
-    /// standard "self-referential future" workaround, same shape
-    /// `modules::local`'s own doc comments point at for similar cases.
-    fn copy_item(&mut self, source: Location, dest: Location) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            if self.is_cancelled() {
-                return;
+    /// Copies `source` to `dest`; a folder with everything in it.
+    ///
+    /// [`Self::copy_one`] does one item, and puts a folder it entered on
+    /// `self.open`. The loop here takes the next child from the innermost
+    /// one. A list instead of a function that calls itself, so depth costs
+    /// memory and not stack.
+    async fn copy_item(&mut self, source: Location, dest: Location) {
+        let errors_before = self.errors.len();
+        self.copy_one(source, dest).await;
+        // `copy_one` looks at `cancel`, so it is seen only if something is
+        // still to be copied.
+        while !self.cancelled
+            && let Some(folder) = self.open.last_mut()
+        {
+            if let Some(child) = folder.children.next() {
+                let source = folder.source.join(&child.name);
+                let dest = folder.dest.join(&child.name);
+                self.copy_one(source, dest).await;
+            } else if let Some(done) = self.open.pop()
+                && self.is_move
+            {
+                self.moved.push(Moved {
+                    source: done.source,
+                    before: None,
+                });
             }
-
-            let Some(source_backend) = crate::modules::resolve(&source) else {
-                self.errors.push((
-                    source.clone(),
-                    VfsError::Other {
-                        message: format!("no backend for scheme \"{}\"", source.scheme),
-                    },
-                ));
-                return;
-            };
-
-            let meta = match source_backend.metadata(&source).await {
-                Ok(meta) => meta,
-                Err(err) => {
-                    self.errors.push((source, err));
-                    return;
-                }
-            };
-
-            // Succeeds only when nothing holds the name; anything else is
-            // for the conflict rules below.
-            if self.move_by_rename(&source, &dest).await {
-                return;
-            }
-
-            if meta.kind == EntryKind::Directory {
-                self.copy_dir(source, dest, source_backend.as_ref()).await;
-            } else {
-                let size = meta.size;
-                self.copy_file(source_backend.as_ref(), source, dest, size)
-                    .await;
-            }
-        })
+        }
+        self.open.clear();
+        self.remove_moved(errors_before).await;
     }
 
+    /// Ends the Move of a folder: removes what was copied from the source,
+    /// each folder after what was in it. Only now, because a walk that hit
+    /// the depth limit half-way must leave the source whole. One cancelled
+    /// while copying leaves it whole too. A Cancel from here on is not looked
+    /// at: the copy is complete, and stopping would leave half of each.
+    ///
+    /// Only what was copied is removed. What is no longer that stays, and is
+    /// reported. `Backend::remove` on a folder that isn't empty (something in
+    /// it was skipped, failed or is new) fails, which is reported and harms
+    /// nothing.
+    async fn remove_moved(&mut self, errors_before: usize) {
+        let moved = std::mem::take(&mut self.moved);
+        let too_deep = self
+            .errors
+            .iter()
+            .skip(errors_before)
+            .any(|(_, err)| *err == VfsError::TooDeep);
+        if self.cancelled || too_deep || moved.is_empty() {
+            return;
+        }
+        let total = moved.len();
+        for (done, Moved { source, before }) in moved.into_iter().enumerate() {
+            let more = self.more_sources;
+            try_send_event(&mut self.tx, OpEvent::Removing { done, total, more });
+            let removed = match (self.resolve)(&source) {
+                Some(backend) => remove_unchanged(backend.as_ref(), &source, before).await,
+                None => Err(no_backend(&source)),
+            };
+            if let Err(err) = removed {
+                self.errors.push((source, err));
+            }
+        }
+        self.emit_progress();
+    }
+
+    /// Copies one file, or prepares one folder and enters it.
+    async fn copy_one(&mut self, source: Location, dest: Location) {
+        if self.is_cancelled() {
+            return;
+        }
+
+        let Some(source_backend) = (self.resolve)(&source) else {
+            let err = no_backend(&source);
+            self.errors.push((source, err));
+            return;
+        };
+
+        let meta = match source_backend.metadata(&source).await {
+            Ok(meta) => meta,
+            Err(err) => {
+                self.errors.push((source, err));
+                return;
+            }
+        };
+
+        // Succeeds only when nothing holds the name; anything else is
+        // for the conflict rules below.
+        if self.move_by_rename(&source, &dest).await {
+            return;
+        }
+
+        if meta.kind != EntryKind::Directory {
+            let size = meta.size;
+            self.before = Some(meta);
+            self.copy_file(source_backend.as_ref(), source, dest, size)
+                .await;
+        } else if self.open.len() < MAX_WALK_DEPTH {
+            self.copy_dir(source, dest, source_backend.as_ref()).await;
+        } else {
+            // The scan saw a shallower tree. What is left may be endless, so
+            // this source ends here, reported as a whole: it is not complete.
+            self.errors.push((self.root.clone(), VfsError::TooDeep));
+            self.open.clear();
+        }
+    }
+
+    /// Finds or makes the folder that `source` goes into and enters it: puts
+    /// it on `self.open`.
     async fn copy_dir(&mut self, source: Location, dest: Location, source_backend: &dyn Backend) {
         // An existing directory of the same name is a merge, never a
         // conflict — pasting a folder into a destination that already has
@@ -1079,26 +1305,11 @@ impl ExecContext {
                 return;
             }
         };
-        for child in children {
-            if self.is_cancelled() {
-                return;
-            }
-            let child_source = source.join(&child.name);
-            let child_dest = final_dest.join(&child.name);
-            self.copy_item(child_source, child_dest).await;
-        }
-
-        // Best-effort: `Backend::remove` on a non-empty directory (some
-        // children were skipped by a conflict decision, so the source
-        // tree isn't fully vacated) fails, which is recorded as a soft,
-        // non-fatal error rather than aborting the op — the destination
-        // side is already correct either way.
-        if self.is_move
-            && !self.cancelled
-            && let Err(err) = source_backend.remove(&source).await
-        {
-            self.errors.push((source, err));
-        }
+        self.open.push(OpenFolder {
+            source,
+            dest: final_dest,
+            children: children.into_iter(),
+        });
     }
 
     /// Refuses to merge the folder `source` into the existing `dest` when
@@ -1309,7 +1520,11 @@ impl ExecContext {
     /// Counts everything under `location` as done, for a folder settled in
     /// one step (the total from the pre-scan counted its files one by one).
     async fn count_tree_done(&mut self, location: &Location) {
-        count_one(location, &mut self.files_done, &mut self.bytes_done).await;
+        // Past a limit nothing was counted, and the bar just stays behind.
+        if let Ok(size) = count_tree(&self.resolve, location, None, &self.cancel).await {
+            self.files_done += size.files;
+            self.bytes_done += size.bytes;
+        }
         self.emit_progress();
     }
 
@@ -1324,7 +1539,8 @@ impl ExecContext {
     /// Books the result of one file's copy. Only a finished copy (written,
     /// closed, synced where asked, and in place) lets a Move remove its
     /// source, and only when `remove_source` says the source is not the
-    /// copy's own original.
+    /// copy's own original. Inside a folder that waits until the whole folder
+    /// is done ([`Self::remove_moved`]).
     async fn finish_file(
         &mut self,
         source_backend: &dyn Backend,
@@ -1335,8 +1551,11 @@ impl ExecContext {
         let leftover = match outcome {
             Ok(CopyOutcome::Done) => None,
             Ok(CopyOutcome::DoneLeavingOldFile(err)) => Some(err),
-            Ok(CopyOutcome::Cancelled) => {
+            Ok(CopyOutcome::Cancelled(leftover)) => {
                 self.cancelled = true;
+                if let Some(err) = leftover {
+                    self.errors.push((source, err));
+                }
                 return;
             }
             Err(err) => {
@@ -1349,10 +1568,13 @@ impl ExecContext {
         if let Some(err) = leftover {
             self.errors.push((source.clone(), err));
         }
-        if self.is_move
-            && remove_source
-            && let Err(err) = source_backend.remove(&source).await
-        {
+        if !self.is_move || !remove_source {
+            return;
+        }
+        if !self.open.is_empty() {
+            let before = self.before.take();
+            self.moved.push(Moved { source, before });
+        } else if let Err(err) = source_backend.remove(&source).await {
             self.errors.push((source, err));
         }
     }
@@ -1425,6 +1647,37 @@ impl ExecContext {
     }
 }
 
+/// Removes `source` after it was copied, unless it is no longer what was
+/// copied: a file that changed since `before` was read, or (with no `before`)
+/// a folder that something else has taken the place of.
+async fn remove_unchanged(
+    backend: &dyn Backend,
+    source: &Location,
+    before: Option<FileEntry>,
+) -> Result<(), VfsError> {
+    let now = backend.metadata(source).await?;
+    let unchanged = match before {
+        Some(before) => {
+            (now.kind, now.size, now.modified) == (before.kind, before.size, before.modified)
+        }
+        // `remove` takes a file or link as readily as an empty folder.
+        None => is_real_directory(&now),
+    };
+    if !unchanged {
+        return Err(VfsError::Other {
+            message: crate::tr!("move-source-changed"),
+        });
+    }
+    backend.remove(source).await
+}
+
+/// The error for a location no backend serves.
+fn no_backend(location: &Location) -> VfsError {
+    VfsError::Other {
+        message: crate::tr!("error-no-backend", scheme = location.scheme.as_str()),
+    }
+}
+
 /// The error for a Move that can't tell whether source and destination are
 /// one and the same, and so might remove the only copy.
 fn identity_unknown(err: &VfsError) -> VfsError {
@@ -1482,7 +1735,9 @@ enum CopyOutcome {
     /// name (only on a backend whose rename refuses to replace; see
     /// [`place_over`]). Reported, never silent.
     DoneLeavingOldFile(VfsError),
-    Cancelled,
+    /// Stopped with nothing put in place. Holds what to report if the
+    /// partial file could not be removed.
+    Cancelled(Option<VfsError>),
 }
 
 /// The running op's progress plumbing a byte copy updates: the cancel
@@ -1528,15 +1783,20 @@ async fn stream_into(
     transfer: &mut Transfer<'_>,
 ) -> Result<CopyOutcome, VfsError> {
     let write_err = |dest: &Location| VfsError::Other {
-        message: format!("writing {dest} failed"),
+        message: crate::tr!("vfs-write-failed", location = dest.to_string()),
     };
 
     let mut buffer: Vec<u8> = Vec::with_capacity(COPY_CHUNK_BYTES);
     loop {
         if transfer.cancel.load(Ordering::Relaxed) {
             let _ = write.close().await;
-            let _ = dest_backend.remove(dest).await;
-            return Ok(CopyOutcome::Cancelled);
+            let leftover = dest_backend.remove(dest).await.err().map(|err| {
+                eprintln!("skidbladnir: couldn't remove {dest} after a cancel: {err}");
+                VfsError::Other {
+                    message: crate::tr!("cancel-partial-left", name = file_name_of(dest)),
+                }
+            });
+            return Ok(CopyOutcome::Cancelled(leftover));
         }
         match read.next().await {
             Some(Ok(chunk)) => {
@@ -1625,8 +1885,10 @@ fn temp_name(prefix: &str) -> OsString {
 /// location and its open sink.
 ///
 /// "Taken" is either `AlreadyExists` or any failure after which the name
-/// turns out to exist: OpenSSH answers an `EXCLUDE` clash with a generic
-/// failure, not a specific status, so the error kind alone can't tell.
+/// turns out to exist. SFTP's backend turns OpenSSH's generic failure for an
+/// `EXCLUDE` clash into `AlreadyExists` itself, but a server that answers a
+/// clash with another status would still slip through, so the name is looked
+/// at too.
 ///
 /// Any other failure is returned as is. In particular a folder that isn't
 /// writable fails here even when the file itself is: replacing a file
@@ -1700,8 +1962,9 @@ async fn replace_file(
     let read = source_backend.read(source).await?;
     let (temp, write) =
         open_temp_sibling(dest_backend, dest, &mut || temp_name(PARTIAL_PREFIX)).await?;
-    if let CopyOutcome::Cancelled = stream_into(read, write, dest_backend, &temp, transfer).await? {
-        return Ok(CopyOutcome::Cancelled);
+    let streamed = stream_into(read, write, dest_backend, &temp, transfer).await?;
+    if let CopyOutcome::Cancelled(_) = streamed {
+        return Ok(streamed);
     }
     // Set-id bits are dropped (`0o777`): the kernel clears them when a
     // file is written in place, so carrying them onto new content would
@@ -1837,11 +2100,19 @@ async fn abort_write(
 async fn unique_rename_dest(dest_backend: &dyn Backend, dest: &Location) -> Location {
     let (stem, extension) = split_extension(&dest.path);
     for n in 1..1000u32 {
-        let candidate_name = if n == 1 {
-            format!("{stem} (copy){extension}")
+        // The catalogue holds the wording and its order, but takes text
+        // only, so markers stand in for the name's bytes.
+        let pattern = if n == 1 {
+            crate::tr!("copy-name", stem = STEM_MARK, extension = EXTENSION_MARK)
         } else {
-            format!("{stem} (copy {n}){extension}")
+            crate::tr!(
+                "copy-name-numbered",
+                stem = STEM_MARK,
+                n = n.to_string(),
+                extension = EXTENSION_MARK
+            )
         };
+        let candidate_name = fill_name(&pattern, &stem, &extension);
         let Some(parent) = dest.parent() else {
             break;
         };
@@ -1853,64 +2124,112 @@ async fn unique_rename_dest(dest_backend: &dyn Backend, dest: &Location) -> Loca
     dest.clone()
 }
 
+/// Stand-ins for the stem and the extension in a "copy" name pattern:
+/// control characters, which no catalogue wording holds.
+const STEM_MARK: &str = "\x01";
+const EXTENSION_MARK: &str = "\x02";
+
+/// Builds a file name from `pattern`, putting the exact bytes of `stem` and
+/// `extension` where their marks are. A name need not be valid UTF-8, so it
+/// must never pass through a `String` on its way to disk.
+fn fill_name(pattern: &str, stem: &OsStr, extension: &OsStr) -> OsString {
+    let mut name = OsString::new();
+    for piece in pattern.split_inclusive(['\u{1}', '\u{2}']) {
+        if let Some(text) = piece.strip_suffix(STEM_MARK) {
+            name.push(text);
+            name.push(stem);
+        } else if let Some(text) = piece.strip_suffix(EXTENSION_MARK) {
+            name.push(text);
+            name.push(extension);
+        } else {
+            name.push(piece);
+        }
+    }
+    name
+}
+
 /// Splits a file name's stem from its extension (including the leading
 /// `.`), the way a human expects "report.tar.gz" ->
 /// ("report.tar", ".gz") — only the *last* dot counts, so a dotfile with
 /// no other dot (".bashrc") is treated as having no extension (stem
 /// ".bashrc", extension "") rather than an empty stem, matching every
-/// mainstream file manager's "keep both" naming.
-fn split_extension(path: &std::path::Path) -> (String, String) {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    match name.rfind('.') {
-        Some(0) | None => (name, String::new()),
-        Some(index) => (name[..index].to_owned(), name[index..].to_owned()),
-    }
+/// mainstream file manager's "keep both" naming. Splits the raw bytes, so a
+/// name that is not valid UTF-8 comes through unchanged.
+fn split_extension(path: &std::path::Path) -> (OsString, OsString) {
+    use std::os::unix::ffi::OsStrExt;
+    let name = path.file_name().unwrap_or_default().as_bytes();
+    let dot = match name.iter().rposition(|&byte| byte == b'.') {
+        Some(0) | None => name.len(),
+        Some(dot) => dot,
+    };
+    let (stem, extension) = name.split_at(dot);
+    let owned = |bytes| OsStr::from_bytes(bytes).to_owned();
+    (owned(stem), owned(extension))
 }
 
-/// Best-effort recursive pre-scan purely for [`OpEvent::Started`]'s
-/// progress-bar denominator. Deliberately tolerant of errors mid-walk (a
-/// permission-denied subdirectory just stops counting *that* branch,
-/// rather than failing the whole op before it even starts) — an
-/// undercounted total makes the progress bar read slightly optimistic
-/// (100% arrives a hair before the last item finishes) rather than blocking
-/// the copy on a scan that isn't itself doing any of the real work.
-async fn count_totals(sources: &[Location]) -> (usize, u64) {
-    let mut files = 0usize;
-    let mut bytes = 0u64;
-    for source in sources {
-        count_one(source, &mut files, &mut bytes).await;
-    }
-    (files, bytes)
-}
-
-fn count_one<'a>(
-    source: &'a Location,
-    files: &'a mut usize,
-    bytes: &'a mut u64,
-) -> BoxFuture<'a, ()> {
-    Box::pin(async move {
-        let Some(backend) = crate::modules::resolve(source) else {
-            return;
-        };
-        let Ok(meta) = backend.metadata(source).await else {
-            return;
-        };
-        if meta.kind == EntryKind::Directory {
-            let Ok(children) = backend.list(source).await else {
-                return;
-            };
-            for child in children {
-                let child_source = source.join(&child.name);
-                count_one(&child_source, files, bytes).await;
-            }
-        } else {
-            *files += 1;
-            *bytes += meta.size;
+/// The scan before a copy or move: how many files and bytes `source` holds.
+///
+/// `Err` when it can't be walked to the end, found here while nothing has
+/// changed yet: folders nested deeper than [`MAX_WALK_DEPTH`], or a path too
+/// long for the system, here or (when that is local) at `dest`. Anything
+/// else that can't be read is left out, which only makes the progress bar
+/// read slightly optimistic; the copy itself reports it.
+async fn count_tree(
+    resolve: &Resolve,
+    source: &Location,
+    dest: Option<&Location>,
+    cancel: &AtomicBool,
+) -> Result<TreeSize, VfsError> {
+    let mut size = TreeSize::default();
+    let Some(backend) = resolve(source) else {
+        return Ok(size);
+    };
+    let length = |location: &Location| location.path.as_os_str().len();
+    let grows_by = dest
+        .filter(|dest| dest.is_local())
+        .map(|dest| (length(source), length(dest)));
+    // Still to be looked at, and how many folders it is inside.
+    let mut pending = vec![(source.clone(), 0)];
+    while let Some((location, depth)) = pending.pop() {
+        if cancel.load(Ordering::Relaxed) {
+            break;
         }
-    })
+        if let Some((from, to)) = grows_by
+            && length(&location).saturating_sub(from) + to >= PATH_MAX
+        {
+            return Err(VfsError::PathTooLong);
+        }
+        let meta = match backend.metadata(&location).await {
+            Ok(meta) => meta,
+            Err(err) if is_limit(&err) => return Err(err),
+            Err(_) => continue,
+        };
+        if meta.kind != EntryKind::Directory {
+            size.files += 1;
+            size.bytes += meta.size;
+            continue;
+        }
+        if depth >= MAX_WALK_DEPTH {
+            return Err(VfsError::TooDeep);
+        }
+        match backend.list(&location).await {
+            Ok(children) => pending.extend(
+                children
+                    .iter()
+                    .map(|child| (location.join(&child.name), depth + 1)),
+            ),
+            Err(err) if is_limit(&err) => return Err(err),
+            Err(_) => {}
+        }
+    }
+    Ok(size)
+}
+
+/// What [`count_tree`] counted.
+#[derive(Default)]
+struct TreeSize {
+    files: usize,
+    bytes: u64,
 }
 
 /// Delivers `event`, retrying through a full channel rather than dropping
@@ -1945,6 +2264,11 @@ async fn send_event(tx: &mut mpsc::Sender<OpEvent>, event: OpEvent) -> bool {
 fn try_send_event(tx: &mut mpsc::Sender<OpEvent>, event: OpEvent) {
     let _ = tx.try_send(event);
 }
+
+#[cfg(test)]
+mod cancel_tests;
+#[cfg(test)]
+pub(in crate::core::fs) mod depth_tests;
 
 /// Data-safety tests for Overwrite, same-file copies, failed and cancelled
 /// writes and Move's source removal (issue #119). Every assertion is on
@@ -2310,6 +2634,7 @@ mod safety_tests {
     ) -> (ExecContext, mpsc::Receiver<OpEvent>) {
         let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
         let ctx = ExecContext {
+            resolve: Arc::new(crate::modules::resolve),
             cancel,
             tx,
             dest_backend,
@@ -2319,6 +2644,10 @@ mod safety_tests {
             is_move,
             root: Location::local("/nowhere"), // the merge tests set it
             rename_moves: false,               // the copy path; the rename tests set it
+            open: Vec::new(),
+            moved: Vec::new(),
+            more_sources: false,
+            before: None,
             errors: Vec::new(),
             cancelled: false,
         };
@@ -3769,8 +4098,7 @@ mod safety_tests {
     ///
     /// The root's own path is long, so that a copy running away into itself
     /// hits the path length limit within a hundred levels. From a short path
-    /// it overflows the stack first (some 300 levels in a debug build), which
-    /// aborts every test in the process.
+    /// it would go on to the depth limit.
     fn nest_fixture() -> (PathBuf, PathBuf) {
         let mut root = tempdir();
         root.extend(std::iter::repeat_n("p".repeat(200), PADDING_LEVELS));
@@ -4070,11 +4398,11 @@ mod tests {
     fn split_extension_finds_the_last_dot() {
         assert_eq!(
             split_extension(std::path::Path::new("report.tar.gz")),
-            ("report.tar".to_owned(), ".gz".to_owned())
+            ("report.tar".into(), ".gz".into())
         );
         assert_eq!(
             split_extension(std::path::Path::new("readme")),
-            ("readme".to_owned(), String::new())
+            ("readme".into(), OsString::new())
         );
     }
 
@@ -4082,8 +4410,148 @@ mod tests {
     fn split_extension_treats_a_leading_dot_as_no_extension() {
         assert_eq!(
             split_extension(std::path::Path::new(".bashrc")),
-            (".bashrc".to_owned(), String::new())
+            (".bashrc".into(), OsString::new())
         );
+    }
+
+    /// The stem and extension every valid UTF-8 name had before the split
+    /// moved from text to bytes (issue #151). These must not change.
+    #[test]
+    fn split_extension_keeps_its_results_for_utf8_names() {
+        for (path, stem, extension) in [
+            ("/d/report.pdf", "report", ".pdf"),
+            ("/d/readme", "readme", ""),
+            ("/d/.bashrc", ".bashrc", ""),
+            ("/d/.config.toml", ".config", ".toml"),
+            ("/d/..hidden", ".", ".hidden"),
+            ("/d/a.b.c.d", "a.b.c", ".d"),
+            ("/d/trailing.", "trailing", "."),
+            ("/d/report (copy).pdf", "report (copy)", ".pdf"),
+            ("/d/report (copy 2)", "report (copy 2)", ""),
+            ("/d/a.tar.gz", "a.tar", ".gz"),
+            ("/d/folder", "folder", ""),
+            ("/d/v1.2", "v1", ".2"),
+            ("/d/folder/", "folder", ""),
+            ("/d/😀.🎉", "😀", ".🎉"),
+            ("/d/café 😀", "café 😀", ""),
+            ("/", "", ""),
+        ] {
+            let (got_stem, got_extension) = split_extension(std::path::Path::new(path));
+            assert_eq!(got_stem, *stem, "stem of {path}");
+            assert_eq!(got_extension, *extension, "extension of {path}");
+        }
+    }
+
+    /// A test folder that goes away also when its test fails.
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs `kind` on `source` into `into`, answering "Keep both".
+    async fn keep_both(kind: OpKind, source: &Path, into: &Path) -> Vec<OpEvent> {
+        let request = OpRequest::new(
+            OpIdSource::default().alloc(),
+            kind,
+            vec![Location::local(source)],
+            Location::local(into),
+        );
+        drain_answering_conflicts_with(
+            run(&request),
+            ConflictDecision {
+                choice: ConflictChoice::RenameCopy,
+                apply_to_all: false,
+            },
+        )
+        .await
+    }
+
+    /// Every file in `dir` as (name bytes, contents), sorted by name.
+    fn files_by_name_bytes(dir: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let contents = std::fs::read(entry.path()).unwrap();
+                (entry.file_name().into_vec(), contents)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[tokio::test]
+    async fn keep_both_keeps_the_bytes_of_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        // (name, first copy, second copy): the odd byte in the stem, then
+        // in the extension.
+        let cases: [[&[u8]; 3]; 2] = [
+            [b"x\xFF.txt", b"x\xFF (copy).txt", b"x\xFF (copy 2).txt"],
+            [b"x.t\xFF", b"x (copy).t\xFF", b"x (copy 2).t\xFF"],
+        ];
+        for kind in [OpKind::Copy, OpKind::Move] {
+            for [name, first, second] in cases {
+                let src = Scratch(tempdir());
+                let dst = Scratch(tempdir());
+                let file = std::ffi::OsStr::from_bytes(name);
+                let source = src.0.join(file);
+                std::fs::write(dst.0.join(file), b"already there").unwrap();
+
+                for contents in [b"one", b"two"] {
+                    std::fs::write(&source, contents).unwrap();
+                    let events = keep_both(kind, &source, &dst.0).await;
+                    assert!(
+                        matches!(events.last(), Some(OpEvent::Finished { errors, .. }) if errors.is_empty())
+                    );
+                    assert_eq!(source.exists(), kind == OpKind::Copy, "{kind:?}");
+                }
+
+                let mut expected = vec![
+                    (name.to_vec(), b"already there".to_vec()),
+                    (first.to_vec(), b"one".to_vec()),
+                    (second.to_vec(), b"two".to_vec()),
+                ];
+                expected.sort();
+                assert_eq!(files_by_name_bytes(&dst.0), expected, "{kind:?}");
+            }
+        }
+    }
+
+    /// The suffix can push a name past the 255 bytes a file name may have.
+    /// Nothing is shortened: the file is refused and both sides stay.
+    #[tokio::test]
+    async fn keep_both_refuses_a_name_the_suffix_would_make_too_long() {
+        use std::os::unix::ffi::OsStrExt;
+        for odd_byte in [b'x', 0xFF] {
+            for kind in [OpKind::Copy, OpKind::Move] {
+                let src = Scratch(tempdir());
+                let dst = Scratch(tempdir());
+                let mut name = vec![b'n'; 250];
+                name[0] = odd_byte;
+                let file = std::ffi::OsStr::from_bytes(&name);
+                std::fs::write(src.0.join(file), b"new").unwrap();
+                std::fs::write(dst.0.join(file), b"already there").unwrap();
+
+                let events = keep_both(kind, &src.0.join(file), &dst.0).await;
+
+                assert!(
+                    matches!(events.last(), Some(OpEvent::Finished { errors, .. }) if errors.len() == 1),
+                    "{kind:?}"
+                );
+                assert_eq!(
+                    files_by_name_bytes(&src.0),
+                    [(name.clone(), b"new".to_vec())]
+                );
+                assert_eq!(
+                    files_by_name_bytes(&dst.0),
+                    [(name.clone(), b"already there".to_vec())]
+                );
+            }
+        }
     }
 
     // ── Integration tests: real LocalBackend I/O over temp dirs ─────────

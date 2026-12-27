@@ -29,6 +29,22 @@ impl DirectoryView {
         self.menu_open || self.open_with_open || self.rename.is_some() || self.path_edit.is_some()
     }
 
+    /// Gives an open rename field or path editor the focus back, with the
+    /// cursor after what was typed. Opening a menu over it took the focus.
+    pub(super) fn refocus_field(&self) -> Task<Message> {
+        let id = if self.rename.is_some() {
+            super::rename::RENAME_INPUT_ID
+        } else if self.path_edit.is_some() {
+            breadcrumbs::PATH_INPUT_ID
+        } else {
+            return Task::none();
+        };
+        Task::batch([
+            iced::widget::operation::focus(id),
+            iced::widget::operation::move_cursor_to_end(id),
+        ])
+    }
+
     // ── keyboard/action handling ────────────────────────────────────────
 
     pub(super) fn handle_keyboard(
@@ -36,7 +52,12 @@ impl DirectoryView {
         event: keyboard::Event,
     ) -> (Task<Message>, Option<Event>) {
         match event {
-            keyboard::Event::KeyPressed { key, modifiers, .. } => {
+            keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat,
+                ..
+            } => {
                 // While the context menu/Open-with popover is open, the
                 // global keyboard subscription must not also drive row
                 // cursor/selection actions underneath it — same posture as
@@ -51,6 +72,7 @@ impl DirectoryView {
                     {
                         self.menu_open = false;
                         self.open_with_open = false;
+                        return (self.refocus_field(), None);
                     }
                     return (Task::none(), None);
                 }
@@ -89,11 +111,11 @@ impl DirectoryView {
                     return (Task::none(), None);
                 }
                 match self.keymap.resolve(&key, modifiers) {
+                    // A held shortcut asks for one new folder, not one for
+                    // every repeat.
+                    Some(Action::NewFolder) if repeat => (Task::none(), None),
                     Some(action) => self.apply_action(action),
-                    None => {
-                        self.try_type_ahead(&key, modifiers);
-                        (Task::none(), None)
-                    }
+                    None => (self.try_type_ahead(&key, modifiers), None),
                 }
             }
             keyboard::Event::ModifiersChanged(modifiers) => {
@@ -109,18 +131,22 @@ impl DirectoryView {
     /// matches. Ctrl/Alt/Logo combinations are left alone here (they're
     /// either already an `Action`, or genuinely not this module's
     /// business — e.g. a future global shortcut).
-    fn try_type_ahead(&mut self, key: &iced::keyboard::Key, modifiers: keyboard::Modifiers) {
+    fn try_type_ahead(
+        &mut self,
+        key: &iced::keyboard::Key,
+        modifiers: keyboard::Modifiers,
+    ) -> Task<Message> {
         if modifiers.control() || modifiers.alt() || modifiers.logo() {
-            return;
+            return Task::none();
         }
         let iced::keyboard::Key::Character(text) = key else {
-            return;
+            return Task::none();
         };
         let Some(ch) = text.as_str().chars().next() else {
-            return;
+            return Task::none();
         };
         if !ch.is_alphanumeric() {
-            return;
+            return Task::none();
         }
 
         let names = self
@@ -128,88 +154,94 @@ impl DirectoryView {
             .iter()
             .filter_map(|&i| self.entries.get(i).map(|entry| entry.name.as_os_str()));
         let Some(index) = self.type_ahead.feed(ch, std::time::Instant::now(), names) else {
-            return;
+            return Task::none();
         };
         if let Some(name) = self.entry_at(index).map(|entry| entry.name.clone()) {
             self.selection.click(index, name);
+            return self.reveal_cursor();
         }
+        Task::none()
     }
 
     pub(super) fn apply_action(&mut self, action: Action) -> (Task<Message>, Option<Event>) {
         match action {
             Action::MoveCursorUp => {
                 self.move_cursor(-self.row_step());
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             Action::MoveCursorDown => {
                 self.move_cursor(self.row_step());
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             // A no-op in list view (there is no "column"); grid view steps
             // one tile left/right within the current row.
             Action::MoveCursorLeft => {
                 if self.view_mode == View::Grid {
                     self.move_cursor(-1);
+                    return (self.reveal_cursor(), None);
                 }
                 (Task::none(), None)
             }
             Action::MoveCursorRight => {
                 if self.view_mode == View::Grid {
                     self.move_cursor(1);
+                    return (self.reveal_cursor(), None);
                 }
                 (Task::none(), None)
             }
             Action::MoveCursorHome => {
                 self.move_cursor_to(0);
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             Action::MoveCursorEnd => {
                 self.move_cursor_to(self.visible.len().saturating_sub(1));
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             Action::MoveCursorPageUp => {
                 self.move_cursor(-PAGE_ROWS * self.row_step());
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             Action::MoveCursorPageDown => {
                 self.move_cursor(PAGE_ROWS * self.row_step());
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             Action::ExtendSelectionUp => {
                 self.extend_cursor(-self.row_step());
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             Action::ExtendSelectionDown => {
                 self.extend_cursor(self.row_step());
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             Action::ExtendSelectionLeft => {
                 if self.view_mode == View::Grid {
                     self.extend_cursor(-1);
+                    return (self.reveal_cursor(), None);
                 }
                 (Task::none(), None)
             }
             Action::ExtendSelectionRight => {
                 if self.view_mode == View::Grid {
                     self.extend_cursor(1);
+                    return (self.reveal_cursor(), None);
                 }
                 (Task::none(), None)
             }
             Action::ExtendSelectionHome => {
                 self.extend_to(0);
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             Action::ExtendSelectionEnd => {
                 self.extend_to(self.visible.len().saturating_sub(1));
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             Action::ExtendSelectionPageUp => {
                 self.extend_cursor(-PAGE_ROWS * self.row_step());
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             Action::ExtendSelectionPageDown => {
                 self.extend_cursor(PAGE_ROWS * self.row_step());
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             Action::ToggleCursorSelected => {
                 if let Some(cursor) = self.selection.cursor()
@@ -217,7 +249,7 @@ impl DirectoryView {
                 {
                     self.selection.toggle_click(cursor, name);
                 }
-                (Task::none(), None)
+                (self.reveal_cursor(), None)
             }
             Action::SelectAll => {
                 let names = self
@@ -251,6 +283,8 @@ impl DirectoryView {
             }
             Action::EditPath => {
                 self.path_edit = Some(self.location.to_string());
+                // See `start_rename_named`.
+                self.rename = None;
                 self.type_ahead.clear();
                 (
                     Task::batch([
@@ -291,7 +325,7 @@ impl DirectoryView {
                     (Task::none(), self.bulk_rename_event())
                 }
             }
-            Action::NewFolder => (self.create_new(NewKind::Folder), None),
+            Action::NewFolder => (Task::none(), Some(Event::CreateRequested(NewKind::Folder))),
 
             // ── Stage 9: trash / permanent delete ─────────────────────────
             Action::Delete => {
@@ -411,10 +445,10 @@ mod tests {
         cfg.view = View::Grid;
         let mut view = DirectoryView::new(Location::local("/home"), &cfg);
         // No scroll viewport has been reported in a headless test, so the
-        // step is whatever `columns_for_scroll` falls back to — asked here
+        // step is whatever `columns_for_width` falls back to — asked here
         // rather than assumed, so this test keeps testing *stepping by a
         // row* even after a token change moves how wide a row is.
-        let columns = grid::columns_for_scroll(None);
+        let columns = grid::columns_for_width(None);
         let names: Vec<_> = (0..(columns * 2))
             .map(|i| file(&format!("f{i:02}")))
             .collect();

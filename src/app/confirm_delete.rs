@@ -10,16 +10,18 @@
 //! of exactly those. Neither the items nor the trash-or-delete choice is
 //! worked out again, so a changed selection, another folder or a second
 //! request can't alter the answer. The one thing checked again is whether
-//! another operation has started meanwhile, which refuses the delete.
+//! other file work has started meanwhile, which refuses the delete, even if
+//! it has also ended: the names may now stand for other files.
 //!
 //! The dialog is a modal: it is listed in `App::keyboard_target`, above
 //! every other one because it is drawn above them.
 
 use iced::Task;
 
-use skidbladnir::core::failure::Operation;
+use skidbladnir::core::failure::{Failure, Operation};
 use skidbladnir::core::fs::ops::OpKind;
-use skidbladnir::core::vfs::Location;
+use skidbladnir::core::vfs::{Location, VfsError};
+use skidbladnir::tr;
 use skidbladnir::ui::dialogs::confirm_delete as dialog;
 
 use super::{App, Message};
@@ -28,6 +30,7 @@ impl App {
     /// Opens the question for `locations`. Nothing is deleted here.
     pub(super) fn ask_to_delete(&mut self, locations: Vec<Location>) -> Task<Message> {
         self.pending_delete = Some(dialog::ConfirmDelete::new(locations));
+        self.file_work.delete_asked_at = self.file_work.started();
         // A path editor left open behind the dialog would still hold the
         // widget focus and take Enter and Escape before the question sees
         // them. Focusing an id no widget has takes the focus from all.
@@ -53,8 +56,17 @@ impl App {
             let locations = pending.into_locations();
             // Something can have started since the question opened (a paste
             // from another app that was still being read, say).
-            if self.removal_busy() {
-                self.refuse_removal(Operation::Delete, &locations);
+            if self.file_work_busy() {
+                self.refuse_busy(Operation::Delete, &locations);
+            } else if self.file_work.started() != self.file_work.delete_asked_at {
+                let changed = VfsError::Other {
+                    message: tr!("confirm-delete-files-changed"),
+                };
+                let failures = locations
+                    .iter()
+                    .map(|location| Failure::at(location, changed.clone()))
+                    .collect();
+                self.report_refusal(Operation::Delete, failures);
             } else {
                 self.submit_removal(OpKind::Delete, locations);
             }
@@ -63,9 +75,7 @@ impl App {
     }
 
     /// The question, stacked over `below` when it is open. The scrim doesn't
-    /// close it on a click. It is `opaque`, not a `mouse_area` with only a
-    /// left press: that would let a right-click through, and a context menu
-    /// could open behind the question.
+    /// close it on a click.
     pub(super) fn with_confirm_delete<'a>(
         &'a self,
         below: iced::Element<'a, Message>,
@@ -78,15 +88,7 @@ impl App {
             return iced::widget::stack![below].into();
         };
         let t = &self.theme;
-        let scrim = iced::widget::opaque(
-            iced::widget::container(iced::widget::Space::new())
-                .style(saola_theme::style::container::scrim(
-                    t,
-                    saola_theme::style::container::ScrimKind::Modal,
-                ))
-                .width(iced::Fill)
-                .height(iced::Fill),
-        );
+        let scrim = skidbladnir::ui::shield::scrim(t, None);
         let card = iced::widget::container(dialog::view(t, pending).map(Message::ConfirmDelete))
             .width(iced::Fill)
             .height(iced::Fill)
@@ -351,20 +353,21 @@ mod tests {
 
     #[test]
     fn a_delete_confirmed_while_something_else_runs_is_refused() {
-        let starts: [(&str, Route); 2] = [
+        type Start = fn(&mut App) -> Task<Message>;
+        let starts: [(&str, Start); 2] = [
             ("a paste", |app| {
-                let _ = app.submit_paste_op(
+                app.submit_paste_op(
                     ops::OpKind::Copy,
                     vec![Location::local("/nonexistent/other")],
                     Location::local("/nonexistent"),
-                );
+                )
             }),
-            ("a bulk rename", |app| app.bulk_rename_running = true),
+            ("a bulk rename", crate::app::test_support::other_work),
         ];
         for (name, start) in starts {
             let mut app = app();
             ask(&mut app);
-            start(&mut app);
+            let _work = start(&mut app);
             let running = app.active_op.as_ref().map(|request| request.id);
             answer(&mut app, dialog::Message::DeleteRequested);
             assert_eq!(
@@ -796,7 +799,7 @@ mod tests {
                 })
                 .collect()
         }
-        let keyboard = hashes(iced::keyboard::listen().map(Message::Keyboard));
+        let keyboard = hashes(crate::app::escape::keyboard_subscription());
         let listens = |app: &App| hashes(app.subscription()).contains(&keyboard[0]);
 
         let mut app = app();

@@ -17,6 +17,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 
+use iced::widget::text::Wrapping;
 use iced::widget::{Space, button, checkbox, column, container, row, scrollable, text, text_input};
 use iced::{Center, Element, Fill, Length};
 use saola_theme::icon::{self, Icon};
@@ -26,6 +27,7 @@ use crate::core::fs::bulk_rename::{
     self, CaseKind, Invalid, Plan, Scope, Settings, SettingsError, Status, Transform,
 };
 use crate::ui::dirview::BulkRenameRequest;
+use crate::ui::pinned_footer::PinnedFooter;
 use crate::{tr, tr_static};
 
 /// How many preview rows are drawn. A selection can run to thousands of
@@ -82,6 +84,17 @@ pub enum Outcome {
     Cancel,
     /// Run these `(old, new)` renames in the dialog's folder.
     Apply(Vec<(OsString, OsString)>),
+}
+
+/// Why the owner did not start the renames of [`Outcome::Apply`]. The dialog
+/// stays open and says so itself, because it covers the window's notices.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refusal {
+    /// Other file work is running.
+    Busy,
+    /// Files were changed since the dialog opened, so its names may stand
+    /// for other files now. Only opening it again helps.
+    FilesChanged,
 }
 
 /// The dialog's state: the request it was opened with, the controls, and the
@@ -258,6 +271,14 @@ fn settings_error_text(error: &SettingsError) -> String {
     }
 }
 
+/// Why nothing was renamed, and what to do now.
+fn refusal_text(refusal: Refusal) -> String {
+    match refusal {
+        Refusal::Busy => tr!("bulk-rename-refused-busy"),
+        Refusal::FilesChanged => tr!("bulk-rename-refused-files-changed"),
+    }
+}
+
 /// The one line under the preview: what is wrong, or what will happen.
 fn status_line(dialog: &BulkRename) -> String {
     if let Some(error) = &dialog.plan.error {
@@ -283,7 +304,15 @@ fn status_line(dialog: &BulkRename) -> String {
 // ── View ───────────────────────────────────────────────────────────────────
 
 /// Renders the dialog card. `App::view` supplies the scrim and centring.
-pub fn view<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
+/// `refusal` is why the last Apply did not start, while that still holds.
+///
+/// In a window too small for all of it, the controls and the preview scroll;
+/// the status or refusal and, above all, the buttons stay on screen.
+pub fn view<'a>(
+    t: &'a Theme,
+    dialog: &'a BulkRename,
+    refusal: Option<Refusal>,
+) -> Element<'a, Message> {
     let title = text(tr!(
         "bulk-rename-title",
         count = dialog.request.selected.len()
@@ -318,17 +347,27 @@ pub fn view<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
         .text_size(t.typography.size.secondary)
         .font(convert::ui_font_regular(t));
 
-    let content = column![
+    let spacing = t.sizes.popover_padding / 2.0;
+    let top = column![
         title,
         tabs,
         controls(t, dialog),
         keep_extension,
         preview(t, dialog),
-        status(t, dialog),
-        footer(t, dialog),
     ]
-    .spacing(t.sizes.popover_padding / 2.0)
-    .width(Length::Fixed(t.sizes.dialog_width * WIDTH_FACTOR));
+    .spacing(spacing)
+    .width(Fill);
+    // With `spacing` the bar takes its own room, but only when there is one.
+    let top = scrollable(top)
+        .spacing(t.sizes.gap_tight)
+        .style(style::scrollable::rest(t, Surface::Paper));
+    let bottom = PinnedFooter::new(
+        container(status(t, dialog, refusal)).clip(true),
+        footer(t, dialog),
+        spacing,
+    );
+    let content = container(PinnedFooter::new(top, bottom, spacing))
+        .width(Length::Fixed(t.sizes.dialog_width * WIDTH_FACTOR));
 
     container(content)
         .style(style::dialog::surface(t))
@@ -595,11 +634,20 @@ fn preview_row<'a>(t: &'a Theme, data: &'a bulk_rename::Row) -> Element<'a, Mess
     lines.into()
 }
 
-fn status<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
-    text(status_line(dialog))
+fn status<'a>(
+    t: &'a Theme,
+    dialog: &'a BulkRename,
+    refusal: Option<Refusal>,
+) -> Element<'a, Message> {
+    let (words, color) = match refusal {
+        Some(refusal) => (refusal_text(refusal), t.on_paper.primary),
+        None => (status_line(dialog), t.on_paper.secondary),
+    };
+    text(words)
         .size(t.typography.size.secondary)
         .font(convert::ui_font_regular(t))
-        .color(t.on_paper.secondary.into_iced())
+        .color(color.into_iced())
+        .wrapping(Wrapping::WordOrGlyph)
         .width(Fill)
         .into()
 }
@@ -796,7 +844,7 @@ mod tests {
         let mut dialog = BulkRename::new(request(&["a.txt", "b.txt"], &["c.txt"]));
         for mode in [Mode::FindReplace, Mode::Affix, Mode::Numbering, Mode::Case] {
             typed(&mut dialog, vec![Message::ModeSelected(mode)]);
-            let _ = view(&t, &dialog);
+            let _ = view(&t, &dialog, None);
         }
     }
 }

@@ -23,3 +23,5 @@ pub mod integration;
 pub mod keymap;
 pub mod modules;
 pub mod ui;
+#[cfg(test)]
+mod wording_tests;

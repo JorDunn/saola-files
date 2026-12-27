@@ -122,6 +122,12 @@ impl Cache {
     pub(super) fn mark_visible_changed(&mut self) {
         self.visible_changed = true;
     }
+
+    /// The view left the folder: its counts are not the next folder's.
+    pub(super) fn forget_listing(&mut self) {
+        self.mark_visible_changed();
+        self.listed_at = None;
+    }
 }
 
 /// Messages after which the free space may have changed: a listing landed
@@ -133,6 +139,7 @@ pub(super) fn is_refresh_signal(message: &Message) -> bool {
             | Message::TargetResolved(..)
             | Message::Watch(..)
             | Message::WatchRefreshed(..)
+            | Message::WatchedIn(..)
     )
 }
 

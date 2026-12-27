@@ -11,10 +11,11 @@
 //! columns" rule.
 
 use iced::widget::{
-    Space, button, column, container, mouse_area, row, scrollable, text, text_input,
+    Space, button, column, container, mouse_area, row, scrollable, sensor, text, text_input,
 };
 use iced::{Element, Fill, Length};
 use saola_theme::icon::{self, Icon};
+use saola_theme::tokens::Sizes;
 use saola_theme::{ColorExt, Surface, Theme, convert, style};
 
 use crate::config::SortKey;
@@ -25,6 +26,7 @@ use crate::core::thumbs::ThumbCache;
 use crate::tr_static;
 
 use super::rename::RENAME_INPUT_ID;
+use super::rows::drawn_rows;
 use super::{DirectoryView, Message, row_icon, thumbnail_for};
 
 /// Extra rows rendered above/below the on-screen slice so a fast scroll
@@ -32,8 +34,8 @@ use super::{DirectoryView, Message, row_icon, thumbnail_for};
 /// updates the range.
 const OVERSCAN_ROWS: usize = 4;
 
-/// How many rows to render before the first `Scrolled` event arrives
-/// (nothing has reported a viewport height yet).
+/// How many rows count as drawn before the listing has reported its height
+/// (only the thumbnail requests can ask that early).
 const INITIAL_ROWS: usize = 64;
 
 /// Column widths. Layout-specific to this file manager's row shape, not a
@@ -129,7 +131,8 @@ pub(super) fn view<'a>(
         // `Element<'a, _>` must.
         return empty_state_owned(t, s, err.to_string());
     }
-    if state.entries.is_empty() {
+    let drawn = state.drawn();
+    if drawn.entries.is_empty() {
         let message = if state.loading {
             tr_static!("status-loading")
         } else {
@@ -163,20 +166,25 @@ pub(super) fn view<'a>(
         );
 
         let row_height = t.sizes.list_row;
-        let total = state.visible.len();
-        let (first, last) = visible_range(state, row_height, total);
+        let total = drawn.visible.len();
+        let offset = state
+            .scroll
+            .map_or(0.0, |viewport| viewport.absolute_offset().y);
+        // The column header is `list_row` tall and does not scroll.
+        let height = (size.height - row_height).max(0.0);
+        let (first, last) = drawn_items(total, offset, Some(height), &t.sizes);
 
         let before = Space::new().height(row_height * first as f32);
         let after = Space::new().height(row_height * total.saturating_sub(last) as f32);
 
-        let rows = state
+        let rows = drawn
             .visible
             .get(first..last)
             .unwrap_or(&[])
             .iter()
             .enumerate()
             .filter_map(|(offset, &entry_index)| {
-                state.entries.get(entry_index).map(|entry| {
+                drawn.entries.get(entry_index).map(|entry| {
                     entry_row(
                         state,
                         t,
@@ -198,10 +206,15 @@ pub(super) fn view<'a>(
         .width(Fill);
 
         let body = scrollable(body_column)
+            .id(state.scroll_id.clone())
             .on_scroll(Message::Scrolled)
             .style(style::scrollable::rest(t, s))
             .width(Fill)
             .height(Fill);
+
+        let body = sensor(body)
+            .on_show(Message::ListingShown)
+            .on_resize(Message::ListingResized);
 
         column![header_row(state, t, s), body]
             .width(Fill)
@@ -211,24 +224,22 @@ pub(super) fn view<'a>(
     .into()
 }
 
-/// Which slice of `visible` is on (or near) screen, from the last known
-/// scroll viewport. Before any `Scrolled` event has landed, renders a
-/// first screenful so the initial frame isn't blank.
-fn visible_range(state: &DirectoryView, row_height: f32, total: usize) -> (usize, usize) {
-    if row_height <= 0.0 {
-        return (0, total.min(INITIAL_ROWS));
-    }
-    let Some(viewport) = state.scroll else {
-        return (0, total.min(INITIAL_ROWS));
-    };
-    let offset = viewport.absolute_offset().y.max(0.0);
-    let visible_rows = (viewport.bounds().height / row_height).ceil().max(0.0) as usize;
-    let first = ((offset / row_height).floor() as usize).saturating_sub(OVERSCAN_ROWS);
-    let last = (first
-        .saturating_add(visible_rows)
-        .saturating_add(OVERSCAN_ROWS * 2))
-    .min(total);
-    (first.min(last), last)
+/// Which slice of `visible` is drawn, given the scroll offset and the
+/// height of the scrolling area (not counting the column header).
+pub(super) fn drawn_items(
+    total: usize,
+    offset: f32,
+    height: Option<f32>,
+    sizes: &Sizes,
+) -> (usize, usize) {
+    drawn_rows(
+        total,
+        offset,
+        height,
+        sizes.list_row,
+        OVERSCAN_ROWS,
+        INITIAL_ROWS,
+    )
 }
 
 fn header_row<'a>(state: &'a DirectoryView, t: &'a Theme, s: Surface) -> Element<'a, Message> {
@@ -390,13 +401,14 @@ fn entry_row<'a>(
     // still in flight) falls back to the glyph exactly as before this
     // stage. Scaled to the same `sizes.icon_row` box the glyph already
     // draws in — no separate thumbnail-specific size token needed here.
-    let icon: Element<'a, Message> = match thumbnail_for(state, thumb_cache, entry) {
+    let icon: Element<'a, Message> = match thumbnail_for(state.drawn().location, thumb_cache, entry)
+    {
         Some(handle) => iced::widget::image(handle.handle())
             .width(t.sizes.icon_row)
             .height(t.sizes.icon_row)
             .into(),
         None => icon::icon(
-            row_icon(state.location(), entry, mime_db),
+            row_icon(state.drawn().location, entry, mime_db),
             t.sizes.icon_row,
             icon_color.into_iced(),
         )
@@ -483,11 +495,13 @@ fn entry_row<'a>(
             .width(Fill)
             .height(t.sizes.list_row)
             .padding(0)
-            .on_press(Message::RowClicked(visible_index)),
+            .on_press(state.row_press(Message::RowClicked(visible_index))),
     )
-    .on_right_press(Message::Context(super::context::Message::RowPressed(
-        visible_index,
-    )))
+    .on_right_press(
+        state.row_press(Message::Context(super::context::Message::RowPressed(
+            visible_index,
+        ))),
+    )
     .into()
 }
 

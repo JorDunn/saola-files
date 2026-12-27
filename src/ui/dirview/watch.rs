@@ -60,7 +60,10 @@ fn build(location: &Location) -> BoxStream<'static, Message> {
     let Some(events) = backend.watch(location) else {
         return stream::empty().boxed();
     };
-    debounced(events).map(Message::Watch).boxed()
+    let location = location.clone();
+    debounced(events)
+        .map(move |events| Message::WatchedIn(location.clone(), events))
+        .boxed()
 }
 
 /// State the debounce loop below folds over one step at a time via
@@ -137,6 +140,11 @@ impl DirectoryView {
             // A later navigation raced ahead of this fetch.
             return (Task::none(), None);
         }
+        if !self.rows_ready {
+            // No listing to add to: a few rows must not pass for one.
+            return (Task::none(), None);
+        }
+        let marks = self.marks();
         for (name, entry) in results {
             match entry {
                 Some(entry) => self.upsert_entry(entry),
@@ -144,10 +152,16 @@ impl DirectoryView {
                 // create-then-immediate-delete race) — nothing to
                 // insert, and any watched `Removed` for it either
                 // already ran or is still in flight and will.
+                //
+                // Gone because this view is renaming it: the row stays
+                // until the result or the report gives it the new name.
+                None if self.sent_renames.is_running(&location, &name) => {}
                 None => self.remove_entry_by_name(&name),
             }
         }
+        self.doubt_sent_renames(&marks);
         self.recompute_visible();
+        self.follow(&marks);
         (Task::none(), self.thumbnail_event())
     }
 
@@ -163,6 +177,7 @@ impl DirectoryView {
             .iter()
             .any(|event| matches!(event, DirEvent::Overflow))
         {
+            self.sent_renames.reports_lost();
             return self.load();
         }
 
@@ -171,17 +186,52 @@ impl DirectoryView {
         // within one batch, and there's no reason to fetch its metadata
         // twice.
         let mut to_fetch: std::collections::HashSet<OsString> = std::collections::HashSet::new();
+        let mut refocus = Task::none();
+        let mut marks = self.marks();
         for event in events {
+            // This view's own rename, which its result may have shown long
+            // ago: `from` can be another item's name by now.
+            if let DirEvent::Renamed { from, to } = &event
+                && let old_listed = self.has_entry(from)
+                && let Some(task) = self.own_rename_reported(from, to, &mut marks)
+            {
+                refocus = Task::batch([refocus, task]);
+                if old_listed {
+                    to_fetch.insert(from.clone());
+                }
+                to_fetch.insert(to.clone());
+                continue;
+            }
             match event {
                 DirEvent::Created(name) | DirEvent::Changed(name) => {
                     to_fetch.insert(name);
                 }
+                // About a file that had the name before this view gave it to
+                // another one. Only a look at the folder tells what is true
+                // now.
+                DirEvent::Removed(name)
+                    if self
+                        .sent_renames
+                        .is_newer_than_reports(&self.location, &name) =>
+                {
+                    to_fetch.insert(name);
+                }
+                DirEvent::Renamed { from, to }
+                    if self
+                        .sent_renames
+                        .is_newer_than_reports(&self.location, &from) =>
+                {
+                    to_fetch.extend([from, to]);
+                }
                 DirEvent::Removed(name) => {
                     self.remove_entry_by_name(&name);
                     self.selection.forget(&name);
+                    // An item held under this name is gone too.
+                    let _ = self.selection.release(&name);
                 }
                 DirEvent::Renamed { from, to } => {
                     self.selection.rename(&from, to.clone());
+                    let _ = self.selection.release(&from);
                     self.remove_entry_by_name(&from);
                     to_fetch.insert(to);
                 }
@@ -194,19 +244,21 @@ impl DirectoryView {
                 DirEvent::Overflow => {}
             }
         }
+        self.doubt_sent_renames(&marks);
         // One resort for every synchronous removal/rename in the batch,
         // not one per event — the "debounced re-sort" the stage calls
         // for. `Message::WatchRefreshed` below does the second (and last)
         // one, for whatever this call kicks off fetching.
         self.recompute_visible();
+        self.follow(&marks);
 
         if to_fetch.is_empty() {
-            return Task::none();
+            return refocus;
         }
 
         let location = self.location.clone();
         let message_location = self.location.clone();
-        Task::perform(
+        let fetch = Task::perform(
             async move {
                 let backend = crate::modules::resolve(&location);
                 let mut results = Vec::with_capacity(to_fetch.len());
@@ -220,7 +272,8 @@ impl DirectoryView {
                 results
             },
             move |results| Message::WatchRefreshed(message_location.clone(), results),
-        )
+        );
+        Task::batch([refocus, fetch])
     }
 
     /// Removes `name` from `entries` if present — the synchronous half of

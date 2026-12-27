@@ -80,6 +80,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 use regex::bytes::{NoExpand, Regex, RegexBuilder};
 
+use crate::core::failure::naming_only_the_file;
 use crate::core::vfs::{Backend, Location, VfsError};
 
 /// The longest file name, in bytes, that Linux filesystems accept.
@@ -1037,7 +1038,7 @@ pub async fn undo(
         Ok(entries) => entries.into_iter().map(|entry| entry.name).collect(),
         Err(error) => {
             return UndoOutcome {
-                error: Some(error.to_string()),
+                error: Some(naming_only_the_file(error)),
                 remaining: moves.to_vec(),
                 skipped: Vec::new(),
             };
@@ -1081,7 +1082,7 @@ pub async fn undo(
     };
 
     let error = if let Some(failure) = &report.failure {
-        let reason = failure.error.to_string();
+        let reason = naming_only_the_file(failure.error.clone());
         Some(match report.parked.first() {
             Some((temp, from)) => {
                 let original = target_of.get(from.as_os_str()).copied().unwrap_or(from);
