@@ -515,4 +515,32 @@ mod tests {
     fn an_undo_in_an_unwatched_folder_drops_the_pick() {
         an_undo_drops_a_pick_on_a_name_it_takes_away("sftp://nobody@nowhere.invalid/d");
     }
+
+    #[test]
+    fn a_menu_on_a_file_closes_when_a_bulk_rename_or_its_undo_starts() {
+        for undone in [false, true] {
+            let mut batch = Batch::on("/nowhere-bulk-rename");
+            if undone {
+                batch.start(&SWAP);
+                batch.done(&SWAP);
+                batch.list(&[("a", 2), ("b", 1), ("c", 3)]);
+            }
+            batch.act(Action::MoveCursorDown); // "a"
+            batch.act(Action::OpenContextMenu);
+            let open = |batch: &Batch| batch.app.focused_view().expect("a view").menu_open();
+            assert!(open(&batch), "undone: {undone}");
+
+            if undone {
+                let _ = batch.app.start_undo();
+            } else {
+                batch.start(&SWAP);
+            }
+            assert!(!open(&batch), "undone: {undone}");
+            // A click that was on its way to the menu.
+            batch.send(dirview::Message::Menu(
+                dirview::menu::Message::PropertiesRequested,
+            ));
+            assert!(batch.app.pending_properties.is_none(), "undone: {undone}");
+        }
+    }
 }
