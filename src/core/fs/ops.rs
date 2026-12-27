@@ -93,7 +93,7 @@
 //! here is the internal `{op, locations}` model CLAUDE.md calls
 //! authoritative.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1827,20 +1827,19 @@ async fn abort_write(
 async fn unique_rename_dest(dest_backend: &dyn Backend, dest: &Location) -> Location {
     let (stem, extension) = split_extension(&dest.path);
     for n in 1..1000u32 {
-        let candidate_name = if n == 1 {
-            crate::tr!(
-                "copy-name",
-                stem = stem.as_str(),
-                extension = extension.as_str()
-            )
+        // The catalogue holds the wording and its order, but takes text
+        // only, so markers stand in for the name's bytes.
+        let pattern = if n == 1 {
+            crate::tr!("copy-name", stem = STEM_MARK, extension = EXTENSION_MARK)
         } else {
             crate::tr!(
                 "copy-name-numbered",
-                stem = stem.as_str(),
+                stem = STEM_MARK,
                 n = n.to_string(),
-                extension = extension.as_str()
+                extension = EXTENSION_MARK
             )
         };
+        let candidate_name = fill_name(&pattern, &stem, &extension);
         let Some(parent) = dest.parent() else {
             break;
         };
@@ -1852,21 +1851,47 @@ async fn unique_rename_dest(dest_backend: &dyn Backend, dest: &Location) -> Loca
     dest.clone()
 }
 
+/// Stand-ins for the stem and the extension in a "copy" name pattern:
+/// control characters, which no catalogue wording holds.
+const STEM_MARK: &str = "\x01";
+const EXTENSION_MARK: &str = "\x02";
+
+/// Builds a file name from `pattern`, putting the exact bytes of `stem` and
+/// `extension` where their marks are. A name need not be valid UTF-8, so it
+/// must never pass through a `String` on its way to disk.
+fn fill_name(pattern: &str, stem: &OsStr, extension: &OsStr) -> OsString {
+    let mut name = OsString::new();
+    for piece in pattern.split_inclusive(['\u{1}', '\u{2}']) {
+        if let Some(text) = piece.strip_suffix(STEM_MARK) {
+            name.push(text);
+            name.push(stem);
+        } else if let Some(text) = piece.strip_suffix(EXTENSION_MARK) {
+            name.push(text);
+            name.push(extension);
+        } else {
+            name.push(piece);
+        }
+    }
+    name
+}
+
 /// Splits a file name's stem from its extension (including the leading
 /// `.`), the way a human expects "report.tar.gz" ->
 /// ("report.tar", ".gz") — only the *last* dot counts, so a dotfile with
 /// no other dot (".bashrc") is treated as having no extension (stem
 /// ".bashrc", extension "") rather than an empty stem, matching every
-/// mainstream file manager's "keep both" naming.
-fn split_extension(path: &std::path::Path) -> (String, String) {
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    match name.rfind('.') {
-        Some(0) | None => (name, String::new()),
-        Some(index) => (name[..index].to_owned(), name[index..].to_owned()),
-    }
+/// mainstream file manager's "keep both" naming. Splits the raw bytes, so a
+/// name that is not valid UTF-8 comes through unchanged.
+fn split_extension(path: &std::path::Path) -> (OsString, OsString) {
+    use std::os::unix::ffi::OsStrExt;
+    let name = path.file_name().unwrap_or_default().as_bytes();
+    let dot = match name.iter().rposition(|&byte| byte == b'.') {
+        Some(0) | None => name.len(),
+        Some(dot) => dot,
+    };
+    let (stem, extension) = name.split_at(dot);
+    let owned = |bytes| OsStr::from_bytes(bytes).to_owned();
+    (owned(stem), owned(extension))
 }
 
 /// Best-effort recursive pre-scan purely for [`OpEvent::Started`]'s
@@ -4069,11 +4094,11 @@ mod tests {
     fn split_extension_finds_the_last_dot() {
         assert_eq!(
             split_extension(std::path::Path::new("report.tar.gz")),
-            ("report.tar".to_owned(), ".gz".to_owned())
+            ("report.tar".into(), ".gz".into())
         );
         assert_eq!(
             split_extension(std::path::Path::new("readme")),
-            ("readme".to_owned(), String::new())
+            ("readme".into(), OsString::new())
         );
     }
 
@@ -4081,8 +4106,148 @@ mod tests {
     fn split_extension_treats_a_leading_dot_as_no_extension() {
         assert_eq!(
             split_extension(std::path::Path::new(".bashrc")),
-            (".bashrc".to_owned(), String::new())
+            (".bashrc".into(), OsString::new())
         );
+    }
+
+    /// The stem and extension every valid UTF-8 name had before the split
+    /// moved from text to bytes (issue #151). These must not change.
+    #[test]
+    fn split_extension_keeps_its_results_for_utf8_names() {
+        for (path, stem, extension) in [
+            ("/d/report.pdf", "report", ".pdf"),
+            ("/d/readme", "readme", ""),
+            ("/d/.bashrc", ".bashrc", ""),
+            ("/d/.config.toml", ".config", ".toml"),
+            ("/d/..hidden", ".", ".hidden"),
+            ("/d/a.b.c.d", "a.b.c", ".d"),
+            ("/d/trailing.", "trailing", "."),
+            ("/d/report (copy).pdf", "report (copy)", ".pdf"),
+            ("/d/report (copy 2)", "report (copy 2)", ""),
+            ("/d/a.tar.gz", "a.tar", ".gz"),
+            ("/d/folder", "folder", ""),
+            ("/d/v1.2", "v1", ".2"),
+            ("/d/folder/", "folder", ""),
+            ("/d/😀.🎉", "😀", ".🎉"),
+            ("/d/café 😀", "café 😀", ""),
+            ("/", "", ""),
+        ] {
+            let (got_stem, got_extension) = split_extension(std::path::Path::new(path));
+            assert_eq!(got_stem, *stem, "stem of {path}");
+            assert_eq!(got_extension, *extension, "extension of {path}");
+        }
+    }
+
+    /// A test folder that goes away also when its test fails.
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs `kind` on `source` into `into`, answering "Keep both".
+    async fn keep_both(kind: OpKind, source: &Path, into: &Path) -> Vec<OpEvent> {
+        let request = OpRequest::new(
+            OpIdSource::default().alloc(),
+            kind,
+            vec![Location::local(source)],
+            Location::local(into),
+        );
+        drain_answering_conflicts_with(
+            run(&request),
+            ConflictDecision {
+                choice: ConflictChoice::RenameCopy,
+                apply_to_all: false,
+            },
+        )
+        .await
+    }
+
+    /// Every file in `dir` as (name bytes, contents), sorted by name.
+    fn files_by_name_bytes(dir: &Path) -> Vec<(Vec<u8>, Vec<u8>)> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut files: Vec<_> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| {
+                let entry = entry.unwrap();
+                let contents = std::fs::read(entry.path()).unwrap();
+                (entry.file_name().into_vec(), contents)
+            })
+            .collect();
+        files.sort();
+        files
+    }
+
+    #[tokio::test]
+    async fn keep_both_keeps_the_bytes_of_a_name_that_is_not_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        // (name, first copy, second copy): the odd byte in the stem, then
+        // in the extension.
+        let cases: [[&[u8]; 3]; 2] = [
+            [b"x\xFF.txt", b"x\xFF (copy).txt", b"x\xFF (copy 2).txt"],
+            [b"x.t\xFF", b"x (copy).t\xFF", b"x (copy 2).t\xFF"],
+        ];
+        for kind in [OpKind::Copy, OpKind::Move] {
+            for [name, first, second] in cases {
+                let src = Scratch(tempdir());
+                let dst = Scratch(tempdir());
+                let file = std::ffi::OsStr::from_bytes(name);
+                let source = src.0.join(file);
+                std::fs::write(dst.0.join(file), b"already there").unwrap();
+
+                for contents in [b"one", b"two"] {
+                    std::fs::write(&source, contents).unwrap();
+                    let events = keep_both(kind, &source, &dst.0).await;
+                    assert!(
+                        matches!(events.last(), Some(OpEvent::Finished { errors, .. }) if errors.is_empty())
+                    );
+                    assert_eq!(source.exists(), kind == OpKind::Copy, "{kind:?}");
+                }
+
+                let mut expected = vec![
+                    (name.to_vec(), b"already there".to_vec()),
+                    (first.to_vec(), b"one".to_vec()),
+                    (second.to_vec(), b"two".to_vec()),
+                ];
+                expected.sort();
+                assert_eq!(files_by_name_bytes(&dst.0), expected, "{kind:?}");
+            }
+        }
+    }
+
+    /// The suffix can push a name past the 255 bytes a file name may have.
+    /// Nothing is shortened: the file is refused and both sides stay.
+    #[tokio::test]
+    async fn keep_both_refuses_a_name_the_suffix_would_make_too_long() {
+        use std::os::unix::ffi::OsStrExt;
+        for odd_byte in [b'x', 0xFF] {
+            for kind in [OpKind::Copy, OpKind::Move] {
+                let src = Scratch(tempdir());
+                let dst = Scratch(tempdir());
+                let mut name = vec![b'n'; 250];
+                name[0] = odd_byte;
+                let file = std::ffi::OsStr::from_bytes(&name);
+                std::fs::write(src.0.join(file), b"new").unwrap();
+                std::fs::write(dst.0.join(file), b"already there").unwrap();
+
+                let events = keep_both(kind, &src.0.join(file), &dst.0).await;
+
+                assert!(
+                    matches!(events.last(), Some(OpEvent::Finished { errors, .. }) if errors.len() == 1),
+                    "{kind:?}"
+                );
+                assert_eq!(
+                    files_by_name_bytes(&src.0),
+                    [(name.clone(), b"new".to_vec())]
+                );
+                assert_eq!(
+                    files_by_name_bytes(&dst.0),
+                    [(name.clone(), b"already there".to_vec())]
+                );
+            }
+        }
     }
 
     // ── Integration tests: real LocalBackend I/O over temp dirs ─────────
