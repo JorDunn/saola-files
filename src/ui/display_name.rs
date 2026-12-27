@@ -40,7 +40,11 @@ const fn tag_flag([a, b, c]: [char; 3]) -> [char; 7] {
 ///
 /// The zero-width space and the two direction marks are left out without a
 /// mark: Khmer, Thai, Burmese, Arabic and Hebrew names use them ordinarily.
-/// A name of nothing but those is marked after all, so it never reads empty.
+///
+/// Three things are marked so that a name can't mislead: a space or another
+/// blank character at either end; every character of a name in which nothing
+/// at all would be seen, so it never reads empty; and combining marks past
+/// [`MAX_MARKS`] on one letter, which would be drawn over the text around.
 pub fn readable(name: &OsStr) -> String {
     let name = name.to_string_lossy();
     let mut rest: &str = &name;
@@ -55,10 +59,83 @@ pub fn readable(name: &OsStr) -> String {
         }
         rest = rest.get(taken..).unwrap_or_default();
     }
-    if out.is_empty() {
+    if !out.chars().any(is_visible) {
         return name.chars().map(|_| REPLACEMENT).collect();
     }
+    mark_blank_ends(&limit_marks(&out))
+}
+
+/// How many characters that take no room of their own may follow one another.
+/// Real writing stays within this: Vietnamese, Thai, Arabic, Hebrew with its
+/// accents and Tibetan stacks use five or fewer on a letter.
+const MAX_MARKS: usize = 5;
+
+/// Combining marks and other characters that don't move the pen.
+fn is_zero_width(c: char) -> bool {
+    // `truncate` leaves alone what fits in no room at all.
+    let mut buffer = [0; 4];
+    !overflow::truncate(c.encode_utf8(&mut buffer), 0).is_empty()
+}
+
+/// Keeps the first [`MAX_MARKS`] of a run of marks and puts one U+FFFD in
+/// place of all the others.
+fn limit_marks(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run = 0;
+    for c in text.chars() {
+        // The tags of a flag are a spelling, not marks that stack up.
+        if !is_zero_width(c) || matches!(c, '\u{E0000}'..='\u{E007F}') {
+            run = 0;
+        } else {
+            run += 1;
+        }
+        if run <= MAX_MARKS {
+            out.push(c);
+        } else if run == MAX_MARKS + 1 {
+            out.push(REPLACEMENT);
+        }
+    }
     out
+}
+
+/// Drawn as empty room.
+fn is_blank(c: char) -> bool {
+    c.is_whitespace()
+        || matches!(
+            c,
+            // Hangul fillers and the empty braille pattern.
+            '\u{115F}' | '\u{1160}' | '\u{2800}' | '\u{3164}' | '\u{FFA0}'
+        )
+}
+
+/// Whether anything is seen where `c` is: not blank, and not one of the
+/// characters that are drawn as nothing or only change another one.
+fn is_visible(c: char) -> bool {
+    !is_blank(c)
+        && !matches!(
+            c,
+            '\u{00AD}' | '\u{034F}' | '\u{061C}' | '\u{17B4}' | '\u{17B5}'
+                | '\u{180B}'..='\u{180F}' | '\u{200B}'..='\u{200F}'
+                | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}'
+                | '\u{FE00}'..='\u{FE0F}' | '\u{FEFF}' | '\u{1BCA0}'..='\u{1BCA3}'
+                | '\u{1D173}'..='\u{1D17A}' | '\u{E0000}'..='\u{E0FFF}'
+        )
+}
+
+/// A blank at the start or the end of a name is easy to miss inside the
+/// question's quotes, so it is marked.
+fn mark_blank_ends(text: &str) -> String {
+    let start = text.len() - text.trim_start_matches(is_blank).len();
+    let end = text.trim_end_matches(is_blank).len().max(start);
+    text.char_indices()
+        .map(|(at, c)| {
+            if at < start || at >= end {
+                REPLACEMENT
+            } else {
+                c
+            }
+        })
+        .collect()
 }
 
 fn starts_with(text: &str, prefix: &[char]) -> bool {
@@ -86,6 +163,55 @@ fn is_disruptive(c: char) -> bool {
             // order mark, tags.
             | '\u{00AD}' | '\u{2060}'..='\u{2065}'
             | '\u{206A}'..='\u{206F}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
+}
+
+/// How many graphemes from the end of a name [`shorten_until`] looks in for
+/// the dot that starts its extension, `.tar.gz` and `.pdf.exe` included.
+const EXTENSION_REACH: usize = 12;
+
+/// Cuts graphemes from the middle of `name`, the fewest that make `fits`
+/// true, and puts "…" where they were. The end of the name keeps half of what
+/// is left, and never less than its extension. `None` if not even "…" with
+/// the extension (or two graphemes of a name without one) fits.
+///
+/// Unlike [`elide_middle`], which counts width units, this is for a caller
+/// that can measure the text.
+pub fn shorten_until(name: &str, fits: impl Fn(&str) -> bool) -> Option<String> {
+    if fits(name) {
+        return Some(name.to_owned());
+    }
+    let graphemes: Vec<&str> = name.graphemes(true).collect();
+    let count = graphemes.len();
+    // The extension, from the first dot near the end. A dot that begins the
+    // name is not one.
+    let reach = count.saturating_sub(EXTENSION_REACH).max(1);
+    let extension = graphemes
+        .iter()
+        .skip(reach)
+        .position(|g| *g == ".")
+        .map_or(0, |at| count - reach - at);
+    let cut_to = |kept: usize| {
+        let tail = (kept / 2).max(extension.min(kept));
+        let head: String = graphemes.iter().take(kept - tail).copied().collect();
+        let tail: String = graphemes.iter().skip(count - tail).copied().collect();
+        format!("{head}…{tail}")
+    };
+    // The most graphemes that can be kept, found by halving: more of them is
+    // never narrower.
+    let mut low = extension.max(2);
+    let mut high = count.checked_sub(1)?;
+    let mut best = None;
+    while low <= high {
+        let kept = low + (high - low) / 2;
+        let cut = cut_to(kept);
+        if fits(&cut) {
+            best = Some(cut);
+            low = kept + 1;
+        } else {
+            high = kept.checked_sub(1)?;
+        }
+    }
+    best
 }
 
 /// Shortens `text` to at most `max_units` width units (see
@@ -236,6 +362,72 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn a_name_with_nothing_to_see_is_marked_in_every_character() {
+        for name in [
+            "\u{200C}\u{200D}\u{200B}",
+            "\u{FE0F}\u{034F}",
+            "\u{3164}",
+            "\u{2800}\u{2800}",
+            "   ",
+            "\u{200B}\u{200F}",
+            "\u{180B}\u{115F}",
+        ] {
+            let marks = "\u{FFFD}".repeat(name.chars().count());
+            assert_eq!(read(name), marks, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn a_blank_at_either_end_is_marked() {
+        assert_eq!(read("  a b.txt "), "\u{FFFD}\u{FFFD}a b.txt\u{FFFD}");
+        assert_eq!(read("a.txt\u{3164}"), "a.txt\u{FFFD}");
+        assert_eq!(read("a.txt \u{200B}"), "a.txt\u{FFFD}");
+        // What only changes the letter before it is not a blank.
+        assert_eq!(read("\u{2764}\u{FE0F}"), "\u{2764}\u{FE0F}");
+    }
+
+    #[test]
+    fn marks_piled_on_one_letter_are_limited() {
+        let piled = format!("a{}b{}", "\u{301}".repeat(120), "\u{316}".repeat(6));
+        let kept = |mark: &str| format!("{}\u{FFFD}", mark.repeat(MAX_MARKS));
+        assert_eq!(
+            read(&piled),
+            format!("a{}b{}", kept("\u{301}"), kept("\u{316}"))
+        );
+        // Real stacks: Vietnamese written apart, pointed and accented Hebrew,
+        // a Tibetan stack, and the next letter starts over.
+        for name in [
+            "e\u{323}\u{302}e\u{323}\u{302}",
+            "ש\u{5C1}\u{5BC}\u{5B8}\u{5BD}\u{591}",
+            "\u{F66}\u{F92}\u{FB2}\u{F74}\u{F7E}",
+        ] {
+            assert_eq!(read(name), name);
+        }
+    }
+
+    /// Ten narrow characters fit.
+    fn ten(text: &str) -> bool {
+        text.chars().count() <= 10
+    }
+
+    #[test]
+    fn measured_shortening_keeps_the_extension() {
+        let cut = |name: &str| shorten_until(name, ten);
+        assert_eq!(cut("short.txt").as_deref(), Some("short.txt"));
+        assert_eq!(cut("abcdefghijklmnop").as_deref(), Some("abcde…mnop"));
+        assert_eq!(cut("abcdefghij.pdf.exe").as_deref(), Some("a….pdf.exe"));
+        assert_eq!(cut(".bashrc-and-more").as_deref(), Some(".bash…more"));
+        // Only the head can give way.
+        let narrow = |text: &str| text.chars().count() <= 5;
+        assert_eq!(
+            shorten_until("abcdefgh.exe", narrow).as_deref(),
+            Some("….exe")
+        );
+        assert_eq!(shorten_until("abcdefgh.exe", |t| t.len() < 4), None);
+        assert_eq!(shorten_until("a", |_| false), None);
     }
 
     #[test]

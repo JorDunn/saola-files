@@ -115,6 +115,10 @@ confirm-delete-title =
        *[other] Delete { $count } items permanently?
     }
 confirm-delete-body = This cannot be undone. A folder is deleted with everything in it.
+# Where the window is too short for the whole warning.
+confirm-delete-body-short = This cannot be undone.
+# In place of the question, with only a Cancel button.
+confirm-delete-too-small = The window is too small to ask this.
 confirm-delete-button = Delete permanently
 confirm-delete-files-changed = files changed in the meantime; try again
 

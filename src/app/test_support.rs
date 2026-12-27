@@ -16,7 +16,7 @@ use iced::advanced::widget::operation::{Operation, Outcome, Scrollable, black_bo
 use iced::futures::{FutureExt, StreamExt};
 use iced::{Event, Pixels, Point, Rectangle, Size, Task, Vector, keyboard, mouse, window};
 use iced_test::Selector;
-use iced_test::runtime::user_interface::{Cache, UserInterface};
+use iced_test::runtime::user_interface::{Cache, State, UserInterface};
 use iced_test::runtime::{Action, task};
 use iced_test::selector::{Bounded, Candidate};
 
@@ -252,6 +252,60 @@ impl Screen {
         let mut clips = Clips(Vec::new());
         self.with_ui(|ui, renderer| ui.operate(renderer, &mut clips));
         clips.0
+    }
+
+    /// The first text starting with `prefix`: its box in the layout and all
+    /// of what it says.
+    pub(super) fn first_text(&mut self, prefix: &str) -> Option<(Rectangle, String)> {
+        struct First<'a>(&'a str, Option<(Rectangle, String)>);
+        impl Operation for First<'_> {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+                if self.1.is_none() && text.starts_with(self.0) {
+                    self.1 = Some((bounds, text.to_owned()));
+                }
+            }
+        }
+        let mut first = First(prefix, None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut first));
+        first.1
+    }
+
+    /// The pointer's shape where it is now.
+    pub(super) fn pointer(&mut self) -> mouse::Interaction {
+        let cursor = self.cursor;
+        let event = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+        self.with_ui(|ui, renderer| {
+            let (state, _) = ui.update(
+                std::slice::from_ref(&event),
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            match state {
+                State::Updated {
+                    mouse_interaction, ..
+                } => mouse_interaction,
+                State::Outdated => mouse::Interaction::None,
+            }
+        })
+    }
+
+    /// The window as the software renderer paints it: rows of RGBA pixels.
+    pub(super) fn pixels(&mut self) -> Vec<u8> {
+        let (size, cursor) = (self.size, self.cursor);
+        let theme = self.app.theme();
+        let style = iced::advanced::renderer::Style {
+            text_color: iced::Color::BLACK,
+        };
+        self.with_ui(|ui, renderer| {
+            ui.draw(renderer, &theme, &style, cursor);
+        });
+        let size = Size::new(size.width as u32, size.height as u32);
+        self.renderer.screenshot(size, 1.0, iced::Color::WHITE)
     }
 
     /// Resizes the window and draws it.
