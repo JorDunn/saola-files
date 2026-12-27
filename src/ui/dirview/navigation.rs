@@ -56,6 +56,13 @@ impl DirectoryView {
         result: Result<Vec<FileEntry>, VfsError>,
     ) -> (Task<Message>, Option<Event>) {
         if std::mem::take(&mut self.awaited_target) == AwaitedTarget::Overtaken {
+            self.reveal = None;
+            return (Task::none(), None);
+        }
+        let reveal = self.reveal.take();
+        if let (Some(reveal), Some(name)) = (&reveal, &select)
+            && self.turn_down_reveal(reveal, name)
+        {
             return (Task::none(), None);
         }
         if location != self.location {
@@ -64,8 +71,13 @@ impl DirectoryView {
             // that is already here, so it is dropped, which never starts it.
             let _ = self.enter(location.clone());
         }
-        self.pending_select = select;
-        self.update(Message::Listed(location, result))
+        let Some(reveal) = reveal else {
+            self.pending_select = select;
+            return self.update(Message::Listed(location, result));
+        };
+        let (task, event) = self.update(Message::Listed(location, result));
+        let event = self.select_revealed(reveal, select).or(event);
+        (task, event)
     }
 
     /// `update`'s `Message::BreadcrumbClicked` arm, moved here verbatim.
@@ -241,6 +253,11 @@ impl DirectoryView {
         self.rename = None;
         self.pending_rename = false;
         Task::batch([expire, self.load()])
+    }
+
+    /// Lists the current folder, for a view whose first listing was stopped.
+    pub fn list_again(&mut self) -> Task<Message> {
+        self.load()
     }
 
     /// Fetch `self.location`'s listing.

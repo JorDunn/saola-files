@@ -6,8 +6,9 @@ use std::ffi::OsString;
 
 use iced::{Task, window};
 
+use core::failure::{Failure, Operation};
 use core::fs::entry::FileEntry;
-use core::vfs::Location;
+use core::vfs::{Location, VfsError};
 use skidbladnir::{core, integration, modules, tr, ui};
 
 use super::properties::resolve_dbus_properties;
@@ -24,10 +25,16 @@ impl App {
         match event {
             Event::Raise => raise,
             Event::Browse(location) => {
+                if self.turned_down(&location) {
+                    return raise;
+                }
                 self.supersede_listing(&location);
                 Task::batch([raise, self.navigate_active(location)])
             }
             Event::Reveal(location) => {
+                if self.turned_down(&location) {
+                    return raise;
+                }
                 self.supersede_listing(&location);
                 let (reveal, listing) = self.reveal_active(location).abortable();
                 self.dbus_listing = listing;
@@ -35,11 +42,82 @@ impl App {
             }
             Event::Properties(locations) => Task::batch([
                 raise,
-                Task::perform(
-                    resolve_dbus_properties(locations),
-                    Message::DbusPropertiesResolved,
-                ),
+                Task::perform(resolve_dbus_properties(locations), |(items, failures)| {
+                    Message::DbusPropertiesResolved(items, failures)
+                }),
             ]),
+            Event::AlsoAsked(locations) => {
+                self.also_show(locations);
+                raise
+            }
+            Event::Unreadable(uris) => {
+                let failures = uris
+                    .into_iter()
+                    .map(|uri| unshown(uri, tr!("show-reason-unreadable")))
+                    .collect();
+                self.report_new(Operation::Show, failures);
+                raise
+            }
+        }
+    }
+
+    /// Lists the folder the view was built on, so that one that can't be
+    /// read says so instead of giving way to the home folder.
+    pub(super) fn list_start_folder(&mut self) -> Task<Message> {
+        let Some(view) = ui::explorer::find_mut(&mut self.views, self.focused) else {
+            return Task::none();
+        };
+        directory_task(self.focused, view.list_again())
+    }
+
+    /// Leaves the Trash view for a request to show `location`, and says why
+    /// when it still can't be shown: going there would throw away what is
+    /// being typed, here or in the connect dialog. Nothing is held back for
+    /// later; the person asks again.
+    fn turned_down(&mut self, location: &Location) -> bool {
+        self.leave_trash();
+        let needs_dialog = !location.is_local() && self.remote.pooled(location).is_none();
+        let reason = if self.is_typing() {
+            tr!("show-reason-typing")
+        } else if needs_dialog && self.pending_connect.is_some() {
+            tr!("show-reason-connecting")
+        } else {
+            return false;
+        };
+        let failure = unshown(core::failure::display_name(location), reason);
+        self.report_new(Operation::Show, vec![failure]);
+        true
+    }
+
+    /// A rename field or the path editor is open in the view.
+    fn is_typing(&self) -> bool {
+        self.focused_view()
+            .is_some_and(|view| view.rename_state().is_some() || view.path_edit().is_some())
+    }
+
+    /// The further items of one request. Those in the folder being shown are
+    /// selected with the first; the window can't show another folder.
+    fn also_show(&mut self, locations: Vec<Location>) {
+        let reason = if self.is_typing() {
+            tr!("show-reason-typing")
+        } else {
+            tr!("show-reason-one-folder")
+        };
+        let mut view = ui::explorer::find_mut(&mut self.views, self.focused);
+        let failures = locations
+            .into_iter()
+            .filter(|location| !view.as_mut().is_some_and(|v| v.also_reveal(location)))
+            .map(|location| unshown(core::failure::display_name(&location), reason.clone()))
+            .collect();
+        self.report_new(Operation::Show, failures);
+    }
+
+    /// Ends the app by closing its window, once a D-Bus request can no
+    /// longer be accepted and lost (`integration::dbus::Gate`).
+    pub(super) fn leave(&mut self, window: Option<window::Id>) -> Task<Message> {
+        match self.dbus_gate.retire() {
+            Some(retired) => Task::perform(retired, move |end| Message::Retired(window, end)),
+            None => close_window(window),
         }
     }
 
@@ -81,7 +159,7 @@ impl App {
             return self.navigate_active(parent);
         }
         if let Some(view) = ui::explorer::find_mut(&mut self.views, self.focused) {
-            view.expect_target();
+            view.expect_reveal(parent.clone());
         }
         directory_task(
             self.focused,
@@ -92,6 +170,18 @@ impl App {
                 },
             ),
         )
+    }
+}
+
+fn unshown(name: impl Into<OsString>, message: String) -> Failure {
+    Failure::new(name, VfsError::Other { message })
+}
+
+/// Closes `window`, or the app's one window.
+pub(super) fn close_window(window: Option<window::Id>) -> Task<Message> {
+    match window {
+        Some(id) => window::close(id),
+        None => ui::window::update(ui::window::Event::Close),
     }
 }
 
@@ -137,8 +227,10 @@ mod tests {
     use futures::StreamExt;
     use iced_test::runtime::{Action, task};
     use integration::dbus::Event;
+    use skidbladnir::keymap::Action as Action_;
 
     use super::*;
+    use crate::app::test_support::Screen;
 
     /// The directory messages `task` ends up sending.
     async fn listings(task: Task<Message>) -> usize {
@@ -176,5 +268,256 @@ mod tests {
         let last = app.handle_dbus_event(Event::Reveal(file));
         assert_eq!(listings(last).await, 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A scratch folder holding `names`, removed on drop.
+    struct Folder(std::path::PathBuf);
+
+    impl Folder {
+        fn new(test: &str, names: &[&str]) -> Self {
+            let dir = std::env::temp_dir().join(format!("skid-show-{test}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("a scratch directory");
+            for name in names {
+                std::fs::write(dir.join(name), "x").expect("a scratch file");
+            }
+            Folder(dir)
+        }
+
+        fn here(&self) -> Location {
+            Location::local(self.0.clone())
+        }
+
+        fn item(&self, name: impl AsRef<std::path::Path>) -> Location {
+            self.here().join(name)
+        }
+    }
+
+    impl Drop for Folder {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// An app whose start listing is never run.
+    fn app() -> App {
+        App::new(Default::default(), Default::default(), Default::default()).0
+    }
+
+    /// Sends a request and runs everything it causes.
+    async fn request(app: &mut App, event: Event) {
+        let task = app.update(Message::Dbus(event));
+        settle(app, task).await;
+    }
+
+    async fn settle(app: &mut App, task: Task<Message>) {
+        let mut tasks = vec![task];
+        while let Some(task) = tasks.pop() {
+            let Some(mut stream) = task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = stream.next().await {
+                if let Action::Output(message) = action {
+                    tasks.push(app.update(message));
+                }
+            }
+        }
+    }
+
+    fn selected(app: &App) -> Vec<OsString> {
+        let view = app.focused_view().expect("a view");
+        let mut names: Vec<_> = view
+            .selected_entries()
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        names.sort();
+        names
+    }
+
+    fn here(app: &App) -> Location {
+        app.focused_view().expect("a view").location().clone()
+    }
+
+    /// Every notice's sentences.
+    fn notices(app: &App) -> Vec<String> {
+        app.error_notice
+            .notices()
+            .flat_map(|notice| {
+                let summary = notice.summary();
+                std::iter::once(summary.headline.clone()).chain(summary.details.clone())
+            })
+            .collect()
+    }
+
+    fn told(app: &App, parts: &[&str]) -> bool {
+        notices(app)
+            .iter()
+            .any(|line| parts.iter().all(|part| line.contains(part)))
+    }
+
+    /// The Trash view with its "really empty it?" question open. The trash
+    /// itself is never read.
+    fn ask_to_empty(app: &mut App) {
+        app.trash_active = true;
+        let _ = app
+            .trash_view
+            .update(ui::trashview::Message::EmptyRequested);
+    }
+
+    fn asking(app: &mut App) -> bool {
+        app.trash_active = true;
+        let mut screen = Screen::new(std::mem::replace(app, self::app()), 1100.0, 720.0);
+        let asking = screen.find(&tr!("trash-confirm-empty")).is_some();
+        *app = screen.app;
+        asking
+    }
+
+    #[tokio::test]
+    async fn a_request_leaves_the_trash_view_and_closes_its_question() {
+        let folder = Folder::new("trash", &["a"]);
+        for event in [
+            Event::Reveal(folder.item("a")),
+            Event::Browse(folder.here()),
+        ] {
+            let mut app = app();
+            ask_to_empty(&mut app);
+            assert!(asking(&mut app), "the question is up to begin with");
+            let reveal = matches!(event, Event::Reveal(_));
+            request(&mut app, event).await;
+            assert!(!app.trash_active);
+            assert_eq!(here(&app), folder.here());
+            assert_eq!(selected(&app).len(), usize::from(reveal));
+            assert!(!asking(&mut app), "not waiting for the next visit");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_item_that_is_not_there_is_reported() {
+        let folder = Folder::new("missing", &["a", "100%zz"]);
+        let mut app = app();
+        request(&mut app, Event::Reveal(folder.item("gone"))).await;
+        assert_eq!(here(&app), folder.here());
+        assert!(told(&app, &["gone", "no item with that name"]));
+    }
+
+    #[tokio::test]
+    async fn hidden_and_non_utf8_items_are_selected() {
+        use std::os::unix::ffi::OsStringExt;
+        let folder = Folder::new("hidden", &[".secret"]);
+        let odd = OsString::from_vec(vec![b'a', 0xFF]);
+        std::fs::write(folder.0.join(&odd), "x").expect("a scratch file");
+        let mut app = app();
+        request(&mut app, Event::Reveal(folder.item(".secret"))).await;
+        assert_eq!(selected(&app), [".secret"]);
+        request(&mut app, Event::Reveal(folder.item(&odd))).await;
+        assert_eq!(selected(&app), [odd]);
+        assert!(notices(&app).is_empty());
+    }
+
+    #[tokio::test]
+    async fn further_items_are_selected_or_reported() {
+        let folder = Folder::new("several", &["a", "b"]);
+        let mut app = app();
+        // As the two arrive: the second before the first has listed.
+        let first = app.update(Message::Dbus(Event::Reveal(folder.item("a"))));
+        let rest = vec![
+            folder.item("b"),
+            folder.item("a"),
+            folder.item("gone"),
+            Location::local("/elsewhere/c"),
+        ];
+        request(&mut app, Event::AlsoAsked(rest)).await;
+        settle(&mut app, first).await;
+        assert_eq!(selected(&app), ["a", "b"]);
+        assert!(told(&app, &["gone", "no item with that name"]));
+        assert!(told(&app, &["“c”", "only one folder"]));
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_address_is_reported() {
+        let mut app = app();
+        request(&mut app, Event::Unreadable(vec!["file://".to_owned()])).await;
+        assert!(told(&app, &["file://", "can't be read"]));
+    }
+
+    #[tokio::test]
+    async fn properties_of_something_that_cannot_be_read_are_reported() {
+        let folder = Folder::new("properties", &["a"]);
+        let mut app = app();
+        let items = vec![folder.item("a"), folder.item("gone")];
+        request(&mut app, Event::Properties(items)).await;
+        assert!(app.pending_properties.is_some());
+        assert!(told(&app, &["gone"]));
+    }
+
+    #[tokio::test]
+    async fn a_name_being_typed_is_kept_and_the_request_reported() {
+        let folder = Folder::new("typing", &["a"]);
+        let other = Folder::new("typing-other", &["b"]);
+        for action in [Action_::Rename, Action_::EditPath] {
+            let mut app = app();
+            request(&mut app, Event::Reveal(folder.item("a"))).await;
+            let start = app.update_view(app.focused, ui::dirview::Message::Action(action));
+            drop(start);
+            assert!(app.is_typing());
+            for event in [Event::Reveal(other.item("b")), Event::Browse(other.here())] {
+                request(&mut app, event).await;
+                assert!(app.is_typing());
+                assert_eq!(here(&app), folder.here());
+            }
+            assert!(told(&app, &["“b”", "being typed"]));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_name_opened_while_the_folder_is_listed_is_kept() {
+        let folder = Folder::new("late", &["a"]);
+        let other = Folder::new("late-other", &["b"]);
+        let mut app = app();
+        request(&mut app, Event::Reveal(folder.item("a"))).await;
+        let waiting = app.update(Message::Dbus(Event::Reveal(other.item("b"))));
+        let rename = ui::dirview::Message::Action(Action_::Rename);
+        drop(app.update_view(app.focused, rename));
+        settle(&mut app, waiting).await;
+        assert!(app.is_typing());
+        assert_eq!(here(&app), folder.here());
+        assert!(told(&app, &["“b”", "being typed"]));
+    }
+
+    #[tokio::test]
+    async fn a_server_request_does_not_replace_the_connect_dialog() {
+        let mut app = app();
+        drop(app.open_connect_dialog(Some("sftp://me@one.invalid/".to_owned()), false));
+        let server = Location::parse("sftp://me@two.invalid/srv");
+        request(&mut app, Event::Browse(server)).await;
+        let dialog = app.pending_connect.as_ref().expect("still open");
+        assert_eq!(dialog.connect.uri, "sftp://me@one.invalid/");
+        assert!(told(&app, &["srv", "connection dialog"]));
+    }
+
+    #[test]
+    fn a_revealed_item_far_down_is_scrolled_to() {
+        let mut app = app();
+        let dir = Location::parse("sftp://nobody@nowhere.invalid/srv");
+        let entries = (0..120)
+            .map(|n| FileEntry {
+                name: format!("file-{n:03}").into(),
+                kind: core::fs::entry::EntryKind::File,
+                size: 1,
+                modified: None,
+                is_symlink: false,
+                mode: None,
+            })
+            .collect();
+        let id = app.focused;
+        let view = ui::explorer::find_mut(&mut app.views, id).expect("a view");
+        view.expect_reveal(dir.clone());
+        let mut screen = Screen::new(app, 1100.0, 720.0);
+        screen.update(crate::app::directory_message((
+            id,
+            ui::dirview::Message::TargetResolved(dir, Some("file-100".into()), Ok(entries)),
+        )));
+        let offset = screen.scroll_offsets().pop().expect("a listing");
+        assert!(offset > 0.0);
     }
 }

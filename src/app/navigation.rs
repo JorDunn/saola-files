@@ -48,7 +48,7 @@ impl App {
             self.trash_active = true;
             return trash_task(self.trash_view.load());
         }
-        self.trash_active = false;
+        self.leave_trash();
 
         // Stage 14: a remote location this session hasn't connected to
         // yet (a sidebar server row, or a manually-typed `sftp://…`
@@ -69,6 +69,15 @@ impl App {
         let task = view.navigate(location);
         let session_task = self.session_view_updated(id);
         Task::batch([directory_task(id, task), session_task])
+    }
+
+    /// Puts the folder view back in place of the Trash view. A question to
+    /// empty the trash is closed unanswered, so it isn't waiting there the
+    /// next time.
+    pub(super) fn leave_trash(&mut self) {
+        self.trash_active = false;
+        let cancel = ui::trashview::Message::EmptyCancelClicked;
+        let _ = self.trash_view.update(cancel);
     }
 
     /// The owner's response to an `Event` from the view with id `id` — the view only
@@ -219,7 +228,7 @@ impl App {
                 // dialog path as the D-Bus `ShowItemProperties` call.
                 Task::perform(
                     super::properties::resolve_dbus_properties(vec![location]),
-                    Message::DbusPropertiesResolved,
+                    |(items, failures)| Message::DbusPropertiesResolved(items, failures),
                 )
             }
             ui::dirview::Event::RenameRequested => self.start_rename(id),

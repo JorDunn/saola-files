@@ -133,7 +133,7 @@ pub(crate) enum Message {
     /// location. A location that failed to resolve is
     /// simply missing from this list (see `resolve_dbus_properties`'s own
     /// doc comment) rather than failing the whole call.
-    DbusPropertiesResolved(Vec<(Location, FileEntry)>),
+    DbusPropertiesResolved(Vec<(Location, FileEntry)>, Vec<core::failure::Failure>),
     /// Swallows a click on the conflict dialog's modal scrim — the dialog
     /// must be answered via one of its three buttons, never dismissed by
     /// clicking outside it (there is no sane default resolution to assume).
@@ -169,6 +169,9 @@ pub(crate) enum Message {
     ),
     /// A step of opening a file that has no local path (`remote_open.rs`).
     RemoteOpen(remote_open::OpenMessage),
+    /// The bus names have been given up (`App::leave`): close the window,
+    /// or keep it open (`false`) because a request came in.
+    Retired(Option<iced::window::Id>, bool),
     /// `app::service`: D-Bus started this process, but the request it was
     /// started for has not come. Means nothing once a window is open.
     ServiceRequestOverdue,
@@ -425,6 +428,9 @@ pub(crate) struct App {
     /// The permanent-delete question currently showing, if any, holding the
     /// items it asks about. A modal: listed in [`App::keyboard_target`].
     pending_delete: Option<ui::dialogs::confirm_delete::ConfirmDelete>,
+    /// Keeps a D-Bus request from being accepted while the app ends
+    /// (`integration::dbus`).
+    dbus_gate: integration::dbus::Gate,
     /// Stops the listing the last D-Bus request (or the start itself) is
     /// waiting for, so it can't land after a newer request and move the
     /// view back (`app::dbus`).
@@ -578,6 +584,7 @@ impl App {
             pending_bulk_rename: None,
             confirm_permanent_delete: config.confirm_permanent_delete,
             pending_delete: None,
+            dbus_gate: integration::dbus::Gate::default(),
             dbus_listing,
             error_notice: ui::dialogs::error_notice::Slot::default(),
             file_work: file_work::FileWork::default(),
@@ -618,6 +625,7 @@ impl App {
                 // The header's close button: flush session state first.
                 if matches!(event, ui::window::Event::Close) {
                     self.session_flush();
+                    return self.leave(None);
                 }
                 ui::window::update(event)
             }
@@ -703,8 +711,14 @@ impl App {
             Message::SizeEvent(event) => self.handle_size_event(event),
             Message::Connect(inner) => self.handle_connect_message(inner),
             Message::ConnectEvent(event) => self.handle_connect_event(event),
-            Message::Dbus(event) => self.handle_dbus_event(event),
-            Message::DbusPropertiesResolved(items) => self.open_properties(items),
+            Message::Dbus(event) => {
+                self.dbus_gate.delivered();
+                self.handle_dbus_event(event)
+            }
+            Message::DbusPropertiesResolved(items, failures) => {
+                self.report_new(core::failure::Operation::Show, failures);
+                self.open_properties(items)
+            }
             // --- features (alphabetical) ---
             Message::BulkRename(inner) => self.handle_bulk_rename_message(inner),
             Message::BulkRenameDone(incident, dir, report) => {
@@ -715,6 +729,8 @@ impl App {
             Message::FileWorkEnded(held, result) => self.handle_file_work_ended(held, *result),
             Message::FreeSpace(id, location, result) => self.on_free_space(id, location, result),
             Message::RemoteOpen(inner) => self.handle_remote_open(inner),
+            Message::Retired(window, true) => dbus::close_window(window),
+            Message::Retired(_, false) => Task::none(),
             Message::ServiceRequestOverdue => Task::none(),
             Message::Session(inner) => self.handle_session_message(inner),
             Message::SniffReady(outcomes) => self.handle_sniff_ready(outcomes),
@@ -747,6 +763,7 @@ impl App {
         }
         let epoch_before = view.refresh_epoch();
         let (task, event) = view.update(message);
+        let shown = view.take_show_report();
         // A listing or watch batch landed: the free space may have changed.
         let refreshed = view.refresh_epoch() != epoch_before;
         // A view-mode or sort change (or back/forward) is a session event.
@@ -755,6 +772,13 @@ impl App {
         let mut tasks = vec![directory_task(id, task), session_task, free_space_task];
         if let Some(event) = event {
             tasks.push(self.handle_directory_event(id, event));
+        }
+        if let Some(unshown) = shown {
+            // After the folder's saved view settings, which move the items.
+            if let Some(view) = ui::explorer::find(&self.views, id) {
+                tasks.push(directory_task(id, view.show_cursor()));
+            }
+            self.report_new(core::failure::Operation::Show, unshown);
         }
         Task::batch(tasks)
     }

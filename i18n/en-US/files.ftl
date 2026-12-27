@@ -324,6 +324,8 @@ failure-restore = Couldn't restore “{ $name }” from the trash: { $reason }.
 failure-restore-unnamed = Couldn't restore an item from the trash: { $reason }.
 failure-empty-trash = Couldn't empty the trash: { $reason }.
 failure-clipboard = Couldn't share the copied items with other apps: { $reason }.
+failure-show = Couldn't show “{ $name }”: { $reason }.
+failure-show-unnamed = Couldn't show what was asked for: { $reason }.
 
 failure-reason-permission-denied = permission denied
 failure-reason-not-found = it no longer exists
@@ -340,6 +342,16 @@ failure-reason-program-missing = the app couldn't be found
 failure-reason-other = { $message }
 failure-reason-unknown = something went wrong
 failure-reason-unsupported = this location doesn't support { $operation }
+
+## Why another program's "show in folder" request wasn't carried out. Each
+## completes a failure-show sentence.
+
+show-reason-connecting = the connection dialog is open. Finish or cancel it, then ask again
+show-reason-missing = there is no item with that name in the folder
+show-reason-not-connected = that server isn't connected
+show-reason-one-folder = only one folder can be shown at a time
+show-reason-typing = a name or an address is being typed. Finish or cancel it, then ask again
+show-reason-unreadable = the address can't be read
 
 failure-summary-copy =
     { $count ->
@@ -380,6 +392,11 @@ failure-summary-restore =
     { $count ->
         [one] { $count } item couldn't be restored
        *[other] { $count } items couldn't be restored
+    }
+failure-summary-show =
+    { $count ->
+        [one] { $count } item couldn't be shown
+       *[other] { $count } items couldn't be shown
     }
 failure-summary-other =
     { $count ->

@@ -64,6 +64,7 @@ impl DirectoryView {
         if self.awaited_target == AwaitedTarget::Awaited {
             self.awaited_target = AwaitedTarget::Overtaken;
         }
+        self.reveal = None;
         self.rows_ready = false;
         self.summary.forget_listing();
         let entries = std::mem::take(&mut self.entries);

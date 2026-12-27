@@ -26,7 +26,7 @@ use saola_theme::Theme;
 
 use skidbladnir::core::state::Store;
 use skidbladnir::core::vfs::Location;
-use skidbladnir::integration::dbus::Event;
+use skidbladnir::integration::dbus::{Event, Gate};
 use skidbladnir::{cli::Cli, config::Config};
 
 use super::{App, Message, session, subscription};
@@ -42,6 +42,8 @@ pub(crate) struct Service {
     /// subscription, so the `App` must be given the same value (see
     /// [`Self::open`]).
     args: Cli,
+    /// Shared with the `App`, like `args`.
+    gate: Gate,
     phase: Phase,
 }
 
@@ -68,6 +70,7 @@ impl Service {
     ) -> (Self, Task<Message>) {
         let service = Service {
             args,
+            gate: Gate::default(),
             phase: Phase::Waiting(Box::new(Start {
                 config,
                 state,
@@ -84,13 +87,19 @@ impl Service {
         match &mut self.phase {
             Phase::Waiting(start) => match message {
                 Message::Dbus(event) => {
+                    self.gate.delivered();
                     let start = (**start).clone();
                     self.open(start, event)
                 }
                 Message::ServiceRequestOverdue => {
-                    eprintln!("skidbladnir: started by D-Bus, but no request arrived");
-                    iced::exit()
+                    // The names are given up first: a request that is just
+                    // arriving is shown, or goes to a new start.
+                    match self.gate.retire() {
+                        Some(retired) => Task::perform(retired, |end| Message::Retired(None, end)),
+                        None => give_up(),
+                    }
                 }
+                Message::Retired(_, true) => give_up(),
                 // Nothing else is subscribed to yet.
                 _ => Task::none(),
             },
@@ -109,16 +118,27 @@ impl Service {
     /// The first request: builds the `App` at the place it names and opens
     /// the window.
     fn open(&mut self, start: Start, event: Event) -> Task<Message> {
-        let (args, rest) = first_view(event);
+        let (args, rest) = first_view(event.clone());
         let (mut app, task) = App::new(start.config, args, start.state);
         // `App` keeps its arguments as the identity of the D-Bus
         // subscription. With other arguments than ours, iced would start a
         // second D-Bus worker, which would find the name taken (by us) and
         // end the process.
         app.activation = self.args.clone();
-        let rest = match rest {
-            Some(event) => app.handle_dbus_event(event),
-            None => Task::none(),
+        app.dbus_gate = self.gate.clone();
+        // The command line says where to start; the request itself is then
+        // handled as the running app handles it, so that what can't be shown
+        // is explained the same way.
+        let rest = match (rest, event) {
+            (Some(event), _) => app.handle_dbus_event(event),
+            (None, Event::Browse(_)) => {
+                // Not `handle_dbus_event`: going to the folder the view is
+                // already on would add it to the history.
+                app.dbus_listing.abort();
+                app.list_start_folder()
+            }
+            (None, event @ Event::Reveal(_)) => app.handle_dbus_event(event),
+            (None, _) => Task::none(),
         };
         self.phase = Phase::Open(Box::new(app));
         let (_id, open) = window::open(start.window);
@@ -134,7 +154,7 @@ impl Service {
 
     pub(crate) fn subscription(&self) -> Subscription<Message> {
         match &self.phase {
-            Phase::Waiting(_) => subscription::dbus_subscription(&self.args),
+            Phase::Waiting(_) => subscription::dbus_subscription(&self.args, &self.gate),
             Phase::Open(app) => app.subscription(),
         }
     }
@@ -149,6 +169,11 @@ impl Service {
     pub(crate) fn style(&self, theme: &iced::Theme) -> iced::theme::Style {
         saola_theme::chrome::transparent_clear(theme)
     }
+}
+
+fn give_up() -> Task<Message> {
+    eprintln!("skidbladnir: started by D-Bus, but no request arrived");
+    iced::exit()
 }
 
 /// The command line that shows what `event` asks for, plus the event itself
@@ -297,5 +322,50 @@ mod tests {
         assert_eq!(first_view(Event::Raise), (Cli::default(), None));
         let remote = Event::Browse(Location::parse("sftp://host/srv"));
         assert_eq!(first_view(remote.clone()), (Cli::default(), Some(remote)));
+    }
+
+    async fn settle(service: &mut Service, task: Task<Message>) {
+        let mut tasks = vec![task];
+        while let Some(task) = tasks.pop() {
+            let Some(mut stream) = task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = stream.next().await {
+                if let Action::Output(message) = action {
+                    tasks.push(service.update(message));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_start_for_a_folder_that_does_not_exist_says_so() {
+        let mut service = service();
+        let gone = Location::local("/nonexistent/folder");
+        let task = service.update(Message::Dbus(Event::Browse(gone.clone())));
+        settle(&mut service, task).await;
+        let view = app(&service).focused_view().expect("a view");
+        assert_eq!(view.location(), &gone);
+        assert!(view.list_failed());
+    }
+
+    #[tokio::test]
+    async fn a_start_for_an_item_that_does_not_exist_says_so() {
+        let mut service = service();
+        let gone = std::env::temp_dir().join("skid-service-no-such-item");
+        let task = service.update(Message::Dbus(Event::Reveal(Location::local(gone))));
+        settle(&mut service, task).await;
+        assert!(app(&service).error_notice.is_showing());
+    }
+
+    /// The end is put off while the bus names are given up
+    /// (`integration::dbus` tests that part).
+    #[tokio::test]
+    async fn the_process_ends_only_when_the_names_were_given_up_for_good() {
+        let mut service = service();
+        let stay = service.update(Message::Retired(None, false));
+        assert_eq!(effects(stay), (0, false));
+        let end = service.update(Message::Retired(None, true));
+        assert_eq!(effects(end), (0, true));
     }
 }
