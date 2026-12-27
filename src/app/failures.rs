@@ -410,8 +410,10 @@ mod tests {
             },
             |app| {
                 let _ = app.handle_bulk_rename_message(Dialog::ApplyRequested);
-                assert!(app.pending_bulk_rename.is_none(), "Apply went through");
-                assert!(!app.bulk_rename_running, "and was refused");
+                assert!(
+                    app.pending_bulk_rename.is_some(),
+                    "refused, so the typed pattern is kept"
+                );
             },
         );
     }
@@ -419,7 +421,7 @@ mod tests {
     #[test]
     fn a_delete_refused_by_a_bulk_rename_does_not_hide_the_renames_failure() {
         let mut app = app();
-        app.bulk_rename_running = true;
+        let _running = crate::app::test_support::other_work(&mut app);
         let batch = app.new_incident();
         let _ = app.start_delete(vec![Location::local("/nonexistent/y")], DeleteMode::ToTrash);
         assert!(app.error_notice.is_showing());

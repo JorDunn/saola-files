@@ -158,7 +158,7 @@ impl App {
             sources.push(location);
         }
 
-        let busy = self.active_op.is_some() || self.pending_open.is_some();
+        let busy = self.file_work_busy();
         self.report_failures(incident, operation, failures);
         if sources.is_empty() {
             return (split.direct, Task::none());
@@ -210,8 +210,8 @@ impl App {
                 return Task::none();
             }
         };
-        // Another op may have started while `prepare` ran.
-        if self.active_op.is_some() || self.pending_open.is_some() {
+        // Other file work may have started while `prepare` ran.
+        if self.file_work_busy() {
             let failures = request
                 .sources
                 .iter()

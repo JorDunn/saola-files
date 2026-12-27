@@ -239,35 +239,47 @@ impl DirectoryView {
 
     /// `Message::RenameSubmitted`'s handling: validates the typed name,
     /// and — if it's both non-empty and actually different from the
-    /// original — kicks off the rename ([`rename_item`]). An empty/`.`/`..`/
+    /// original — asks the owner to start the rename
+    /// ([`Event::RenameRequested`], then [`Self::submit_rename`]), which it
+    /// refuses while other file work runs. An empty/`.`/`..`/
     /// path-separator-containing name re-opens the field with an inline
     /// error instead of ever reaching the backend (those would either be
     /// silently meaningless or, for `/`, attempt to rename into a
     /// different directory entirely, which "Rename" must never do —
     /// that's what cut+paste is for). Typing the same name back commits to
     /// a silent no-op, matching every mainstream file manager.
-    pub(super) fn submit_rename(&mut self) -> Task<Message> {
+    pub(super) fn on_rename_submitted(&mut self) -> (Task<Message>, Option<Event>) {
         let Some(mut state) = self.rename.take() else {
-            return Task::none();
+            return (Task::none(), None);
         };
         let trimmed = state.buffer.trim().to_owned();
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
             state.error = Some(tr!("dirview-rename-invalid"));
             self.rename = Some(state);
-            return Task::none();
+            return (Task::none(), None);
         }
         if trimmed == state.original.to_string_lossy() {
-            return Task::none();
+            return (Task::none(), None);
         }
+        self.rename = Some(state);
+        (Task::none(), Some(Event::RenameRequested))
+    }
+
+    /// Starts the rename asked for with [`Event::RenameRequested`]. The name
+    /// has passed [`Self::on_rename_submitted`]'s checks.
+    pub fn submit_rename(&mut self) -> Task<Message> {
+        // Stays `Some` (not cleared) while the async call is in flight, so
+        // the row stays in edit mode showing what was just submitted —
+        // `Message::RenameResult` is what finally clears it, on success.
+        let Some(state) = self.rename.as_ref() else {
+            return Task::none();
+        };
+        let trimmed = state.buffer.trim().to_owned();
 
         let from = self.location.join(&state.original);
         let to = self.location.join(&trimmed);
         let dir_location = self.location.clone();
         let old_name = state.original.clone();
-        // Kept `Some` (not cleared) while the async call is in flight, so
-        // the row stays in edit mode showing what was just submitted —
-        // `Message::RenameResult` is what finally clears it, on success.
-        self.rename = Some(state);
 
         Task::perform(
             async move { rename_item(&from, &to).await },
@@ -290,12 +302,13 @@ impl DirectoryView {
         }
     }
 
-    /// `Action::NewFolder`/the context menu's New Folder/New File: offers
-    /// names that look free in the listing (`free_names`) and creates the
-    /// item under the first one that is free on disk.
-    /// `Message::CreateResult` carries the name really used; it reloads the
-    /// listing and starts renaming the new entry on success.
-    pub(super) fn create_new(&mut self, kind: NewKind) -> Task<Message> {
+    /// `Action::NewFolder`/the context menu's New Folder/New File, once the
+    /// owner has agreed to [`Event::CreateRequested`]: offers names that look
+    /// free in the listing (`free_names`) and creates the item under the
+    /// first one that is free on disk. `Message::CreateResult` carries the
+    /// name really used; it reloads the listing and starts renaming the new
+    /// entry on success.
+    pub fn create_new(&mut self, kind: NewKind) -> Task<Message> {
         let base = match kind {
             NewKind::Folder => tr!("dirview-new-folder-name"),
             NewKind::File => tr!("dirview-new-file-name"),

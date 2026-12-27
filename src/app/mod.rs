@@ -20,6 +20,7 @@ mod connect;
 mod dbus;
 mod failures;
 mod file_ops;
+mod file_work;
 mod navigation;
 mod properties;
 mod remote_open;
@@ -157,6 +158,9 @@ pub(crate) enum Message {
     /// The error notice's buttons, and the way anything reports a failure
     /// into it (`error_notice::Message::Report`; see `failures::failed`).
     ErrorNotice(ui::dialogs::error_notice::Message),
+    /// File work tracked by `app::file_work` ended: its result, and the
+    /// proof that kept it counted as running until now.
+    FileWorkEnded(file_work::Held, Box<Message>),
     /// A `statfs` for a view's free space came back (`app::statusbar`).
     FreeSpace(
         ViewId,
@@ -403,9 +407,6 @@ pub(crate) struct App {
     /// gets to do anything else with it.
     activation: cli::Cli,
     // --- features (alphabetical) ---
-    /// A bulk-rename batch is running (set on Apply, cleared when it
-    /// finishes). Counts as busy for a second batch and for paste.
-    bulk_rename_running: bool,
     /// The bulk-rename dialog currently showing, if any. A modal: listed
     /// in [`App::keyboard_target`].
     pending_bulk_rename: Option<PendingBulkRename>,
@@ -421,6 +422,9 @@ pub(crate) struct App {
     /// The failure notices in the footer band. Each persists until
     /// dismissed; see `ui::dialogs::error_notice` and `failures`.
     error_notice: ui::dialogs::error_notice::Slot,
+    /// Undo, restore, renames and creates that are running
+    /// (`file_work.rs`).
+    file_work: file_work::FileWork,
     /// Each view's free-space reading for the status bar (`statusbar.rs`).
     free_space: statusbar::FreeSpace,
     /// Incident bookkeeping for failure notices (see `failures`).
@@ -517,7 +521,7 @@ impl App {
         session.view_updated(view_id, &mut view);
 
         let (task, dbus_listing) = task.abortable();
-        let app = App {
+        let mut app = App {
             theme: Theme::saola(),
             surface,
             views: vec![(view_id, view)],
@@ -553,12 +557,12 @@ impl App {
             pending_connect: None,
             activation,
             // --- features (alphabetical) ---
-            bulk_rename_running: false,
             pending_bulk_rename: None,
             confirm_permanent_delete: config.confirm_permanent_delete,
             pending_delete: None,
             dbus_listing,
             error_notice: ui::dialogs::error_notice::Slot::default(),
+            file_work: file_work::FileWork::default(),
             free_space: statusbar::FreeSpace::default(),
             incidents: failures::Incidents::default(),
             pending_open: None,
@@ -650,10 +654,7 @@ impl App {
                 Task::none()
             }
             Message::Noop => Task::none(),
-            Message::Trash(inner) => {
-                self.report_trash_failure(&inner);
-                trash_task(self.trash_view.update(inner))
-            }
+            Message::Trash(inner) => self.handle_trash_message(inner),
             Message::UndoToast(ui::dialogs::undo_toast::Message::UndoClicked) => self.start_undo(),
             Message::UndoToast(ui::dialogs::undo_toast::Message::Tick) => {
                 if let Some(toast) = &self.undo_toast
@@ -689,6 +690,7 @@ impl App {
             }
             Message::ConfirmDelete(inner) => self.handle_confirm_delete(inner),
             Message::ErrorNotice(inner) => self.handle_error_notice(inner),
+            Message::FileWorkEnded(held, result) => self.handle_file_work_ended(held, *result),
             Message::FreeSpace(id, location, result) => self.on_free_space(id, location, result),
             Message::RemoteOpen(inner) => self.handle_remote_open(inner),
             Message::ServiceRequestOverdue => Task::none(),
@@ -1183,7 +1185,7 @@ mod tests {
     #[test]
     fn a_second_bulk_rename_is_refused_while_one_is_running() {
         let mut app = app();
-        app.bulk_rename_running = true;
+        let running = test_support::other_work(&mut app);
         let _ = app.open_bulk_rename(bulk_request());
         assert!(app.pending_bulk_rename.is_none());
         assert!(app.error_notice.is_showing());
@@ -1194,13 +1196,9 @@ mod tests {
             Location::local("/tmp"),
         );
         assert!(app.active_op.is_none());
-        // Finishing the batch clears the flag.
-        let _ = app.handle_bulk_rename_done(
-            core::failure::Incident::mint(),
-            Location::local("/tmp"),
-            core::fs::bulk_rename::ApplyReport::default(),
-        );
-        assert!(!app.bulk_rename_running);
+        // Once the batch is gone nothing is in the way.
+        drop(running);
+        assert!(!app.file_work_busy());
     }
 
     #[test]
@@ -1210,14 +1208,14 @@ mod tests {
             ui::dirview::DeleteMode::Permanent,
         ] {
             let mut app = app();
-            app.bulk_rename_running = true;
+            let running = test_support::other_work(&mut app);
             // Nothing runs the op here: only the request would be recorded.
             let _ = app.start_delete(vec![Location::local("/nonexistent/a")], mode);
             assert!(app.active_op.is_none(), "no delete starts mid-batch");
             assert!(app.error_notice.is_showing(), "and it says why");
 
             // Once the batch is done the same request is accepted.
-            app.bulk_rename_running = false;
+            drop(running);
             let _ = app.start_delete(vec![Location::local("/nonexistent/a")], mode);
             confirm_if_asked(&mut app);
             assert!(app.active_op.is_some_and(|request| request.is_removal()));
@@ -1423,7 +1421,7 @@ mod tests {
         app.undo_stack.push(undo::UndoEntry::New {
             created: Location::local("/tmp/x"),
         });
-        app.bulk_rename_running = true;
+        let _running = test_support::other_work(&mut app);
         let _ = app.start_undo();
         assert!(
             !app.undo_stack.is_empty(),

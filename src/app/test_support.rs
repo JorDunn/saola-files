@@ -20,6 +20,13 @@ use iced_test::selector::Candidate;
 
 use super::{App, Message};
 
+/// Makes `app` believe other file work (an undo, a rename, ...) is running,
+/// for as long as the returned task is kept. Nothing runs it.
+#[must_use = "dropping the task ends the work"]
+pub(super) fn other_work(app: &mut App) -> Task<Message> {
+    app.hold(Task::done(Message::Noop))
+}
+
 type Ui<'a> = UserInterface<'a, Message, iced::Theme, iced::Renderer>;
 
 pub(super) struct Screen {

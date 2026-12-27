@@ -116,6 +116,7 @@ confirm-delete-title =
     }
 confirm-delete-body = This cannot be undone. A folder is deleted with everything in it.
 confirm-delete-button = Delete permanently
+confirm-delete-files-changed = other files were changed while the question was open, so check the folder and try again
 
 ## Copy and move progress
 
@@ -137,6 +138,9 @@ copy-replace-stranded = the new copy couldn't be put in place; it is saved as �
 # A Move that can't tell whether the source is the destination file itself
 # (src/core/fs/ops.rs); `$reason` is why the check failed.
 copy-identity-unknown = it couldn't be checked whether this is the same file as the one already there, so it was left where it is ({ $reason })
+# Copy, move, trash or delete died without saying how it went
+# (src/core/fs/ops.rs, `run`).
+op-stopped = the operation stopped unexpectedly, so check whether it was done
 # A folder pasted into itself or into a folder inside it (src/core/fs/ops.rs).
 copy-into-itself = a folder can't be copied into itself
 move-into-itself = a folder can't be moved into itself
@@ -276,6 +280,7 @@ bulk-rename-regex-hint = In the replacement, ${"{"}name{"}"} or $1 inserts a mat
 bulk-rename-parked = it is now stored as “{ $temp }”, a hidden file in the same folder
 undo-bulk-rename-stuck = { $reason }; for “{ $name }”, { $parked }
 bulk-rename-busy = another operation is still running; try again when it has finished
+bulk-rename-files-changed = files were changed while this window was open; close it and select the items again
 bulk-rename-operation = renaming items
 bulk-rename-no-backend = nothing is connected for “{ $scheme }” locations
 
