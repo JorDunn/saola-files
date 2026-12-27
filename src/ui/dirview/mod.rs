@@ -62,6 +62,7 @@ mod list;
 mod listing;
 pub mod menu;
 mod navigation;
+mod note;
 mod old_rows;
 mod pointer;
 mod prefs;
@@ -103,6 +104,7 @@ use crate::ui::right_click::RightClick;
 pub(super) use thumbs::{row_icon, thumbnail_for};
 // The bulk-rename dialog is opened with this payload (`Event::BulkRenameRequested`).
 pub use bulk_rename::BulkRenameRequest;
+pub use note::NOTE_ID;
 pub use rename::{RENAME_INPUT_ID, event_without_view};
 pub use sent_rename::SentRename;
 
