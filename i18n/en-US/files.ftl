@@ -53,7 +53,6 @@ error-no-backend = no backend for scheme "{ $scheme }"
 error-create-failed = creating { $location } failed
 error-trash-internal = internal error talking to the trash: { $detail }
 error-op-busy = another file operation is still running
-error-too-deep = this folder is nested too deeply to delete safely, so it was left alone
 error-unsafe-entry-name = a folder entry has a name that cannot be used safely, so it was skipped
 error-unsupported-trash = moving items to the trash
 
@@ -145,6 +144,8 @@ copy-identity-unknown = it couldn't be checked whether this is the same file as 
 # Copy, move, trash or delete died without saying how it went
 # (src/core/fs/ops.rs, `run`).
 op-stopped = the operation stopped unexpectedly, so check whether it was done
+# A file in a folder being moved to another disk (src/core/fs/ops.rs).
+move-source-changed = it was changed while it was being moved, so the original was kept
 # A folder pasted into itself or into a folder inside it (src/core/fs/ops.rs).
 copy-into-itself = a folder can't be copied into itself
 move-into-itself = a folder can't be moved into itself
@@ -480,6 +481,10 @@ vfs-permission-denied = You don't have permission to open { $location }
 vfs-already-exists = { $location } already exists
 vfs-not-a-folder = { $location } isn't a folder
 vfs-is-a-folder = { $location } is a folder
+# These two finish "Couldn't copy “x”: ...", and the same for moving, deleting
+# and emptying the trash.
+vfs-too-deep = its folders are nested too deeply
+vfs-path-too-long = a name in it, or a path, is too long
 vfs-unsupported = This location doesn't support { $operation }
 
 # The `{ $operation }` of the two "doesn't support" sentences.

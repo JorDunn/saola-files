@@ -146,6 +146,11 @@ fn vfs_errors() {
             VfsError::CrossDevice { message: message() },
             "the backend's words",
         ),
+        (VfsError::TooDeep, "its folders are nested too deeply"),
+        (
+            VfsError::PathTooLong,
+            "a name in it, or a path, is too long",
+        ),
         (
             VfsError::Other { message: message() },
             "the backend's words",

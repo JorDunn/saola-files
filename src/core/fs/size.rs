@@ -18,9 +18,9 @@
 //! — this only ever reads, so the engine is a plain recursive walk with no
 //! `ExecContext`-style bundled mutable state beyond the running totals.
 //!
-//! **Why not just reuse `ops::count_totals`?** That function is a private,
-//! best-effort pre-scan purely for a progress bar's denominator — it has no
-//! cancellation, no live progress events, and is `ops.rs`-private by
+//! **Why not just reuse `ops::count_tree`?** That function is a private
+//! pre-scan for a progress bar's denominator, which refuses a tree beyond
+//! the limits — it has no live progress events, and is `ops.rs`-private by
 //! design (an implementation detail of one `execute` call, not a reusable
 //! engine). This module is the same *shape* of walk deliberately
 //! duplicated as a small, independently cancellable, independently
@@ -31,9 +31,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use futures::channel::mpsc;
-use futures::future::BoxFuture;
 use futures::stream::{BoxStream, StreamExt};
 
+use crate::core::fs::MAX_WALK_DEPTH;
 use crate::core::fs::entry::EntryKind;
 use crate::core::vfs::Location;
 
@@ -171,40 +171,40 @@ struct Totals {
     bytes: u64,
 }
 
-/// Recursively counts `location` into `totals`, emitting a best-effort
-/// `SizeEvent::Progress` after every file. Boxed because async fns can't
-/// recurse directly (the same self-referential-future workaround
-/// `ops::ExecContext::copy_item` documents). Errors (a permission-denied
+/// Counts `root` and everything in it into `totals`, emitting a best-effort
+/// `SizeEvent::Progress` after every file. Errors (a permission-denied
 /// subdirectory, a backend that's gone away) just stop counting *that*
-/// branch — matches `ops::count_totals`'s tolerant posture: an
-/// undercounted total reads as "however much we could actually see", never
-/// aborts the whole dialog.
-fn walk<'a>(
-    location: &'a Location,
-    cancel: &'a AtomicBool,
-    totals: &'a mut Totals,
-    tx: &'a mut mpsc::Sender<SizeEvent>,
-) -> BoxFuture<'a, ()> {
-    Box::pin(async move {
+/// branch: an undercounted total reads as "however much we could actually
+/// see", never aborts the whole dialog. So do folders nested deeper than
+/// [`MAX_WALK_DEPTH`].
+async fn walk(
+    root: &Location,
+    cancel: &AtomicBool,
+    totals: &mut Totals,
+    tx: &mut mpsc::Sender<SizeEvent>,
+) {
+    let Some(backend) = crate::modules::resolve(root) else {
+        return;
+    };
+    // Still to be counted, and how many folders it is inside. A list instead
+    // of a function that calls itself, so depth costs memory and not stack.
+    let mut pending = vec![(root.clone(), 0)];
+    while let Some((location, depth)) = pending.pop() {
         if cancel.load(Ordering::Relaxed) {
             return;
         }
-        let Some(backend) = crate::modules::resolve(location) else {
-            return;
-        };
-        let Ok(meta) = backend.metadata(location).await else {
-            return;
+        let Ok(meta) = backend.metadata(&location).await else {
+            continue;
         };
         if meta.kind == EntryKind::Directory {
-            let Ok(children) = backend.list(location).await else {
-                return;
-            };
-            for child in children {
-                if cancel.load(Ordering::Relaxed) {
-                    return;
-                }
-                let child_location = location.join(&child.name);
-                walk(&child_location, cancel, totals, tx).await;
+            if depth < MAX_WALK_DEPTH
+                && let Ok(children) = backend.list(&location).await
+            {
+                pending.extend(
+                    children
+                        .iter()
+                        .map(|child| (location.join(&child.name), depth + 1)),
+                );
             }
         } else {
             totals.files += 1;
@@ -217,7 +217,7 @@ fn walk<'a>(
                 bytes: totals.bytes,
             });
         }
-    })
+    }
 }
 
 #[cfg(test)]
@@ -306,6 +306,30 @@ mod tests {
             events
                 .iter()
                 .any(|e| matches!(e, SizeEvent::Progress { .. }))
+        );
+    }
+
+    #[test]
+    fn a_very_deep_tree_is_counted_down_to_the_depth_limit() {
+        use crate::core::fs::ops::depth_tests::{DeepDir, STACK};
+        let dir = DeepDir::new();
+        dir.chain("fits", "d", MAX_WALK_DEPTH);
+        dir.chain("deep", "d", MAX_WALK_DEPTH + 1);
+        std::fs::write(dir.at("deep/first"), b"12").unwrap();
+        let roots = ["fits", "deep"].map(|name| Location::local(dir.at(name)));
+        let request = SizeRequest::new(SizeIdSource::default().alloc(), roots.to_vec());
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(1)
+            .thread_stack_size(STACK)
+            .enable_all()
+            .build()
+            .unwrap();
+        // `run` starts the walk on the worker, as in the app.
+        let events = runtime.block_on(async { drain(run(&request)).await });
+        // The 3 bytes at the end of `fits`, and `first` in `deep`.
+        assert_eq!(
+            events.last(),
+            Some(&SizeEvent::Finished { files: 2, bytes: 5 })
         );
     }
 
