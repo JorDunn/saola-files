@@ -64,6 +64,7 @@ mod navigation;
 mod pointer;
 mod prefs;
 mod rename;
+mod reveal;
 mod selection;
 pub mod summary;
 #[cfg(test)]
@@ -76,7 +77,7 @@ use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::SystemTime;
 
-use iced::widget::scrollable;
+use iced::widget::{Id, scrollable};
 use iced::{Element, Subscription, Task, keyboard};
 use saola_theme::{Surface, Theme};
 
@@ -418,6 +419,9 @@ pub struct DirectoryView {
     /// The status bar's cached facts (selection totals, refresh stamp);
     /// see `summary.rs`.
     summary: summary::Cache,
+    /// The listing's scrollable, so `reveal.rs` can scroll this view's and
+    /// no other.
+    scroll_id: Id,
 }
 
 impl DirectoryView {
@@ -455,6 +459,7 @@ impl DirectoryView {
             menu_anchor: None,
             last_press: None,
             summary: summary::Cache::default(),
+            scroll_id: Id::unique(),
         }
     }
 
