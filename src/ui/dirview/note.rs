@@ -14,9 +14,9 @@ use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Renderer as _};
 use iced::advanced::text::{self as core_text, Paragraph as _, Renderer as _};
 use iced::advanced::widget::{self, Tree, Widget};
-use iced::advanced::{Clipboard, Shell};
+use iced::advanced::{Clipboard, Shell, overlay};
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
-use iced::{Element, Event, Font, Length, Pixels, Point, Rectangle, Size, mouse};
+use iced::{Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector, mouse};
 use saola_theme::{Theme, convert, style};
 
 use crate::ui::display_name;
@@ -99,6 +99,8 @@ pub(super) struct NoteBeside<'a, Message> {
     note: Option<Note>,
     theme: &'a Theme,
     headroom: f32,
+    /// Where the card starts, from the left of `content`; `None` centres it.
+    inset: Option<f32>,
 }
 
 impl<'a, Message> NoteBeside<'a, Message> {
@@ -114,6 +116,7 @@ impl<'a, Message> NoteBeside<'a, Message> {
             note,
             theme,
             headroom: 0.0,
+            inset: None,
         }
     }
 
@@ -121,6 +124,13 @@ impl<'a, Message> NoteBeside<'a, Message> {
     /// list's column header. A small window has little room without it.
     pub(super) fn headroom(mut self, headroom: f32) -> Self {
         self.headroom = headroom;
+        self
+    }
+
+    /// Starts the card `inset` from the left of `content`, where the name is,
+    /// instead of centring it: a list row is much wider than its name field.
+    pub(super) fn inset(mut self, inset: f32) -> Self {
+        self.inset = Some(inset);
         self
     }
 
@@ -168,11 +178,8 @@ impl<'a, Message> NoteBeside<'a, Message> {
         let usual = widest.min(sizes.menu_width);
         let card_height = |text: &str, width| self.measure(text, width).height + 2.0 * pad.height;
 
-        let room = side(anchor, view, f32::INFINITY, gap)
-            .0
-            .height
-            .max(side(anchor, view, 0.0, gap).0.height)
-            .max((anchor.y - gap - view.y).min(view.height));
+        // More than any card needs picks the larger side.
+        let room = side(anchor, view, f32::INFINITY, gap).0.height;
         // Wider than usual only if that is what it takes.
         let width = if card_height(&note.text, usual) <= room {
             usual
@@ -186,8 +193,12 @@ impl<'a, Message> NoteBeside<'a, Message> {
             words.height + 2.0 * pad.height,
         );
         let (part, below) = side(anchor, view, size.height, gap);
-        // Centred under the field, moved in from the edges of the listing.
-        let x = (anchor.center_x() - size.width / 2.0)
+        // By the field, moved in from the edges of the listing.
+        let x = self
+            .inset
+            .map_or(anchor.center_x() - size.width / 2.0, |inset| {
+                anchor.x + inset
+            })
             .min(view.x + view.width - right - size.width)
             .max(view.x + gap);
         let y = if below {
@@ -232,9 +243,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for NoteBeside<'_, Me
         renderer: &iced::Renderer,
         limits: &layout::Limits,
     ) -> layout::Node {
-        self.content
-            .as_widget_mut()
-            .layout(&mut tree.children[0], renderer, limits)
+        let Some(child) = tree.children.first_mut() else {
+            return layout::Node::new(Size::ZERO);
+        };
+        self.content.as_widget_mut().layout(child, renderer, limits)
     }
 
     fn operate(
@@ -244,9 +256,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for NoteBeside<'_, Me
         renderer: &iced::Renderer,
         operation: &mut dyn widget::Operation,
     ) {
-        self.content
-            .as_widget_mut()
-            .operate(&mut tree.children[0], layout, renderer, operation);
+        if let Some(child) = tree.children.first_mut() {
+            self.content
+                .as_widget_mut()
+                .operate(child, layout, renderer, operation);
+        }
         if self.note.is_some()
             && let Some((bounds, text)) = &*tree.state.downcast_ref::<Drawn>().0.borrow()
         {
@@ -265,16 +279,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for NoteBeside<'_, Me
         shell: &mut Shell<'_, Message>,
         viewport: &Rectangle,
     ) {
-        self.content.as_widget_mut().update(
-            &mut tree.children[0],
-            event,
-            layout,
-            cursor,
-            renderer,
-            clipboard,
-            shell,
-            viewport,
-        );
+        if let Some(child) = tree.children.first_mut() {
+            self.content.as_widget_mut().update(
+                child, event, layout, cursor, renderer, clipboard, shell, viewport,
+            );
+        }
     }
 
     fn mouse_interaction(
@@ -285,13 +294,13 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for NoteBeside<'_, Me
         viewport: &Rectangle,
         renderer: &iced::Renderer,
     ) -> mouse::Interaction {
-        self.content.as_widget().mouse_interaction(
-            &tree.children[0],
-            layout,
-            cursor,
-            viewport,
-            renderer,
-        )
+        tree.children
+            .first()
+            .map_or(mouse::Interaction::None, |child| {
+                self.content
+                    .as_widget()
+                    .mouse_interaction(child, layout, cursor, viewport, renderer)
+            })
     }
 
     fn draw(
@@ -304,15 +313,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for NoteBeside<'_, Me
         cursor: mouse::Cursor,
         viewport: &Rectangle,
     ) {
-        self.content.as_widget().draw(
-            &tree.children[0],
-            renderer,
-            theme,
-            defaults,
-            layout,
-            cursor,
-            viewport,
-        );
+        if let Some(child) = tree.children.first() {
+            self.content
+                .as_widget()
+                .draw(child, renderer, theme, defaults, layout, cursor, viewport);
+        }
         let placed = self.place(layout.bounds(), *viewport);
         let drawn = &tree.state.downcast_ref::<Drawn>().0;
         let Some((part, card, text)) = placed else {
@@ -361,6 +366,23 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for NoteBeside<'_, Me
         });
         let words = self.measure(&text, width + 0.5);
         drawn.replace(Some((Rectangle::new(at, words), text)));
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        self.content.as_widget_mut().overlay(
+            tree.children.first_mut()?,
+            layout,
+            renderer,
+            viewport,
+            translation,
+        )
     }
 }
 

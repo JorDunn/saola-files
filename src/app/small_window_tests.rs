@@ -664,3 +664,51 @@ fn the_words_are_painted_where_they_were_measured() {
         );
     }
 }
+
+#[test]
+fn a_wide_card_in_the_last_column_stays_inside_the_listing() {
+    let folder = Folder::new(0);
+    for size in [(600.0, 480.0), (1032.0, 720.0)] {
+        let mut screen = screen("grid", &folder.shown, 40, size);
+        let listing = screen.scroll_bounds()[LISTING];
+        // The file furthest to the right in the first row.
+        let last = (0..12)
+            .filter_map(|n| Some((n, screen.text_bounds(&name(n))?)))
+            .filter(|(_, label)| label.y < listing.y + listing.height / 2.0)
+            .max_by(|a, b| a.1.x.total_cmp(&b.1.x))
+            .map(|(n, _)| n)
+            .expect("a first row");
+        rename(&mut screen, last);
+        let long = VfsError::Other {
+            message: WARNING.to_owned(),
+        };
+        enter(&mut screen, "new", Some(long));
+        let _ = std::fs::rename(folder.shown.join("new"), folder.shown.join(name(last)));
+        let (field, _) = field_and_listing(&mut screen);
+        let (words, _) = card(&mut screen).expect("a card");
+        assert!(
+            field.center_x() + words.width / 2.0 > listing.x + listing.width,
+            "{size:?}: a card centred here would fit, so this tests nothing"
+        );
+        assert_beside(&mut screen, "grid", &format!("{size:?}"));
+    }
+}
+
+#[test]
+fn a_list_card_starts_where_the_name_does() {
+    let folder = Folder::new(0);
+    for size in [(1100.0, 720.0), (1600.0, 1000.0)] {
+        let mut screen = screen("list", &folder.shown, 3, size);
+        rename(&mut screen, 0);
+        enter(&mut screen, "a/b", None);
+        let pad = screen.app.theme.sizes.pill_gap;
+        let (field, _) = field_and_listing(&mut screen);
+        let (words, _) = card(&mut screen).expect("a card");
+        assert!(
+            (words.x - pad - field.x).abs() < 1.0,
+            "{size:?}: the card's words at {}, the field at {}",
+            words.x,
+            field.x
+        );
+    }
+}

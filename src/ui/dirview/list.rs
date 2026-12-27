@@ -544,6 +544,8 @@ fn renaming_row<'a>(
     // The column header is one row tall too.
     NoteBeside::new(row, state.rename_note(), t)
         .headroom(t.sizes.list_row)
+        // Past the row's padding, the glyph and the gap after it.
+        .inset(t.sizes.pill_gap + t.sizes.icon_row + t.sizes.pill_gap)
         .into()
 }
 
