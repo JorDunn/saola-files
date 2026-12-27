@@ -2,14 +2,14 @@
 //! background generation for viewport-visible rows, and folding a
 //! finished generation back into the shared cache.
 
+use std::collections::HashSet;
 use std::time::Duration;
 
 use iced::Task;
 
-use core::fs::entry::FileEntry;
 use core::thumbs::{FileStamp, Thumbnail};
 use core::vfs::Location;
-use skidbladnir::{core, modules, ui};
+use skidbladnir::{core, ui};
 
 use super::sniff::{can_be_sniffed, has_local_path};
 use super::{App, Message};
@@ -50,8 +50,9 @@ fn stamp_of(candidate: &ui::dirview::ThumbCandidate) -> FileStamp {
 /// How long a file is held back after its first discarded thumbnail. Each
 /// further one doubles it, up to [`MAX_HOLD`].
 pub(super) const FIRST_HOLD: Duration = Duration::from_millis(500);
-/// The longest hold, and so the longest a final picture can lag behind the
-/// last write.
+/// The longest hold. The final picture can lag behind the last write by
+/// more: when that write lands during a decode, by the rest of that decode,
+/// a hold of up to this long, another decode, and any wait for a slot.
 pub(super) const MAX_HOLD: Duration = Duration::from_secs(4);
 /// How many discards of one and the same version end the attempts. A file
 /// being written has a new version each time, so only a listing that cannot
@@ -120,7 +121,19 @@ impl App {
         // here for the old folder's.
         self.forget_left_folder();
         self.thumb_queue.clear();
+        self.forget_idle_holds(&candidates);
         self.queue_thumbnails(candidates)
+    }
+
+    /// A file off screen whose delay is over starts afresh: a change much
+    /// later must not start at the delay it had reached. One whose delay
+    /// still runs keeps it, as its end is what reads the file again.
+    fn forget_idle_holds(&mut self, on_screen: &[ui::dirview::ThumbCandidate]) {
+        let on_screen: HashSet<&Location> = on_screen.iter().map(|c| &c.location).collect();
+        let inflight = &self.thumb_inflight;
+        self.thumb_held.retain(|location, hold| {
+            hold.timer.is_some() || inflight.contains_key(location) || on_screen.contains(location)
+        });
     }
 
     /// Drops everything still waiting for a folder the view has left.
@@ -313,9 +326,9 @@ impl App {
     /// poll). It is a single-shot delay, started only by a discarded result,
     /// at most one per file, never re-armed by itself, and a file that is
     /// not changing never gets one. No file event can stand in for it: the
-    /// thing to wait for is the absence of events. When it ends, the file's
-    /// row is read again, so the last write wins even if its event was lost
-    /// (a write while the folder was being listed).
+    /// thing to wait for is the absence of events. When it ends, the view is
+    /// asked to read the file again, so the last write wins even if its event
+    /// was lost (a write while the folder was being listed).
     fn hold_back(&mut self, location: Location, version: FileStamp) -> Task<Message> {
         let previous = self.thumb_held.get(&location);
         let delay = previous.map_or(FIRST_HOLD, |hold| (hold.delay * 2).min(MAX_HOLD));
@@ -338,38 +351,33 @@ impl App {
                 repeats,
             },
         );
-        Task::perform(
-            async move {
-                tokio::time::sleep(delay).await;
-                let entry = match modules::resolve(&location) {
-                    Some(backend) => backend.metadata(&location).await.ok(),
-                    None => None,
-                };
-                (location, entry)
-            },
-            move |(location, entry)| Message::ThumbnailHoldOver(location, serial, entry),
-        )
+        // The sleep is made inside the `async` block because it needs the
+        // running runtime, which `update` does not have.
+        Task::perform(async move { tokio::time::sleep(delay).await }, move |()| {
+            Message::ThumbnailHoldOver(location.clone(), serial)
+        })
     }
 
-    /// `Message::ThumbnailHoldOver`: hands the file's row, as it is now, to
-    /// the view, which asks for thumbnails as after any file event.
+    /// `Message::ThumbnailHoldOver`: starts what is queued, the file's newer
+    /// version included, and has the view read the file again, which asks
+    /// for thumbnails as after any file event. The view does the reading so
+    /// that it cannot cross another read of the same file.
     pub(super) fn handle_thumbnail_hold_over(
         &mut self,
         location: Location,
         serial: u64,
-        entry: Option<FileEntry>,
     ) -> Task<Message> {
         // A timer of a folder left since, or an older one, means nothing.
         match self.thumb_held.get_mut(&location) {
             Some(hold) if hold.timer == Some(serial) => hold.timer = None,
             _ => return Task::none(),
         }
-        let (Some(dir), Some(name)) = (location.parent(), location.path.file_name()) else {
+        let Some(name) = location.path.file_name() else {
             return Task::none();
         };
-        let refreshed = ui::dirview::Message::WatchRefreshed(dir, vec![(name.to_owned(), entry)]);
-        let update = self.update_view(self.focused, refreshed);
-        Task::batch([update, self.start_thumbnails()])
+        let read = ui::dirview::Message::ReadDetails(vec![name.to_owned()]);
+        let read = self.update_view(self.focused, read);
+        Task::batch([read, self.start_thumbnails()])
     }
 }
 
@@ -866,6 +874,17 @@ mod changing_file_tests {
         app.update(directory_message((id, message)))
     }
 
+    /// The end of a delay, and the read of the file that follows it. No
+    /// thumbnail is heard of.
+    async fn hold_over(app: &mut App, location: &Location, serial: u64) {
+        let task = app.update(Message::ThumbnailHoldOver(location.clone(), serial));
+        for message in results(task).await {
+            if !matches!(message, Message::ThumbnailReady(..)) {
+                app.update(message).unrun();
+            }
+        }
+    }
+
     fn removed(name: &str) -> DirEvent {
         DirEvent::Removed(name.into())
     }
@@ -1117,19 +1136,9 @@ mod changing_file_tests {
             watched(&mut app, &newer).unrun();
             assert!(app.thumb_inflight.is_empty(), "held, round {n}");
             // An earlier timer ends nothing.
-            app.update(Message::ThumbnailHoldOver(
-                location.clone(),
-                serial - 1,
-                Some(newer.clone()),
-            ))
-            .unrun();
+            hold_over(&mut app, &location, serial - 1).await;
             assert!(app.thumb_inflight.is_empty());
-            app.update(Message::ThumbnailHoldOver(
-                location.clone(),
-                serial,
-                Some(newer),
-            ))
-            .unrun();
+            hold_over(&mut app, &location, serial).await;
             // That attempt succeeds as far as the delay is concerned only
             // if it is not discarded too.
             assert!(app.thumb_inflight.contains_key(&location));
@@ -1164,15 +1173,33 @@ mod changing_file_tests {
                 assert_eq!(round, 3);
                 break;
             };
-            app.update(Message::ThumbnailHoldOver(
-                location.clone(),
-                serial,
-                Some(entry.clone()),
-            ))
-            .unrun();
+            hold_over(&mut app, &location, serial).await;
         }
         assert!(app.thumb_held.is_empty() && app.thumb_inflight.is_empty());
         assert!(app.thumb_failed.contains_key(&location));
+    }
+
+    /// Files off screen are not asked for, so nothing else would end their
+    /// hold.
+    #[tokio::test]
+    async fn a_file_scrolled_away_after_its_delay_starts_from_the_first_delay() {
+        let scratch = Scratch::new("scrolled-away");
+        let mut app = app(&scratch);
+        let location = at(&scratch);
+        let entry = scratch.picture("a.png", 4, 1000);
+        watched(&mut app, &entry).unrun();
+        end(&mut app, &location, Thumbnail::Changed).unrun();
+        let serial = app.thumb_held[&location].timer.expect("a timer");
+
+        // Still running: scrolled away, it is kept.
+        app.request_thumbnails(Vec::new()).unrun();
+        assert!(app.thumb_held.contains_key(&location));
+
+        hold_over(&mut app, &location, serial).await;
+        app.thumb_inflight.clear();
+        app.request_thumbnails(Vec::new()).unrun();
+
+        assert!(app.thumb_held.is_empty());
     }
 
     #[tokio::test]
@@ -1192,12 +1219,7 @@ mod changing_file_tests {
         .unrun();
 
         assert!(app.thumb_held.is_empty() && app.thumb_turns.is_empty());
-        app.update(Message::ThumbnailHoldOver(
-            at(&scratch),
-            serial,
-            Some(entry),
-        ))
-        .unrun();
+        hold_over(&mut app, &at(&scratch), serial).await;
         assert!(app.thumb_inflight.is_empty() && app.thumb_queue.is_empty());
     }
 
