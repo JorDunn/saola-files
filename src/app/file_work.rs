@@ -202,6 +202,7 @@ mod tests {
     use super::super::test_support::{Screen, other_work};
     use super::super::{App, Message, directory_message};
     use skidbladnir::core::failure::Operation;
+    use skidbladnir::core::fs::create::NewKind;
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
     use skidbladnir::core::fs::{ops, trash, undo};
     use skidbladnir::core::vfs::{
@@ -212,6 +213,8 @@ mod tests {
     use skidbladnir::ui::dirview::{self, BulkRenameRequest, DeleteMode, Event, menu};
     use skidbladnir::ui::trashview::Message as Trash;
     use skidbladnir::{cli, config, core};
+
+    mod renames;
 
     /// How a change on [`SlowServer`] ends once it is let through.
     #[derive(Debug, Clone, Copy, PartialEq)]
@@ -1187,16 +1190,14 @@ mod tests {
     #[tokio::test]
     async fn what_is_created_after_leaving_the_folder_can_be_undone() {
         for close in [false, true] {
-            for (start, label) in [
-                (NEW_FOLDER, "Created \"New Folder\""),
-                (NEW_FILE, "Created \"New File\""),
+            for (start, kind, name) in [
+                (NEW_FOLDER, NewKind::Folder, "New Folder"),
+                (NEW_FILE, NewKind::File, "New File"),
             ] {
-                let bench = finish_after_leaving(Ending::Success, start, close).await;
-                assert_eq!(
-                    bench.app.undo_stack.peek_label().as_deref(),
-                    Some(label),
-                    "closed: {close}"
-                );
+                let mut bench = finish_after_leaving(Ending::Success, start, close).await;
+                // In the folder it was made in, not the one on screen now.
+                let made = undo::UndoEntry::created(kind, bench.dir.join(name));
+                assert_eq!(bench.app.undo_stack.pop(), Some(made), "closed: {close}");
                 assert!(!bench.app.error_notice.is_showing());
             }
         }

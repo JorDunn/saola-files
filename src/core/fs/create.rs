@@ -9,6 +9,7 @@ use std::ffi::OsString;
 
 use futures::SinkExt;
 
+use crate::core::failure::reason_phrase;
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::fs::undo::reads_as_empty;
 use crate::core::vfs::{Backend, Location, VfsError, WriteOptions};
@@ -76,18 +77,17 @@ async fn create_exclusively(
             // How the new file looks while it is certainly the one just
             // made, to know it again if closing fails. One more round trip.
             let made = backend.metadata(location).await.ok();
-            if sink.close().await.is_ok() {
+            let Err(err) = sink.close().await else {
                 return Ok(());
-            }
+            };
             // Let go of the file before touching it again.
             drop(sink);
-            let location_text = location.to_string();
+            if take_back(backend, location, made).await {
+                return Err(err);
+            }
+            eprintln!("skidbladnir: closing the new file {location} failed: {err}");
             Err(VfsError::Other {
-                message: if take_back(backend, location, made).await {
-                    tr!("error-create-failed", location = location_text)
-                } else {
-                    tr!("error-create-left", location = location_text)
-                },
+                message: tr!("error-create-left", reason = reason_phrase(&err)),
             })
         }
     }
@@ -390,9 +390,9 @@ mod tests {
         }
     }
 
-    const GONE: &str = "creating sftp://host/srv/New File failed";
-    const MAY_BE_LEFT: &str =
-        "creating sftp://host/srv/New File failed, and a file may be left under that name";
+    /// The server's own words: the notice around them says what failed.
+    const GONE: &str = "refused";
+    const MAY_BE_LEFT: &str = "refused, and a file may be left under that name";
 
     #[tokio::test]
     async fn a_file_that_fails_while_closing_is_taken_away_again() {

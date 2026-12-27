@@ -171,6 +171,9 @@ pub struct Failure {
     /// the new name (rename) or the app's name (open with). `None` picks
     /// the sentence that doesn't mention one.
     pub destination: Option<OsString>,
+    /// The folder it is in, when the person isn't looking at it. Only the
+    /// sentence for a rename to a known name mentions it.
+    pub folder: Option<OsString>,
     pub cause: Cause,
 }
 
@@ -179,6 +182,7 @@ impl Failure {
         Failure {
             target: target.into(),
             destination: None,
+            folder: None,
             cause: cause.into(),
         }
     }
@@ -198,6 +202,12 @@ impl Failure {
     /// Like [`Failure::to`], naming a destination folder by `location`.
     pub fn into_folder(self, location: &Location) -> Self {
         self.to(display_name(location))
+    }
+
+    /// Adds the folder the item is in ([`Failure::folder`]).
+    pub fn in_folder(mut self, location: &Location) -> Self {
+        self.folder = Some(display_name(location));
+        self
     }
 }
 
@@ -322,6 +332,11 @@ fn reason_text(reason: &Reason, cut: &dyn Fn(&str) -> String) -> String {
         }
         Reason::Unknown => tr!("failure-reason-unknown"),
     }
+}
+
+/// Why `err` happened, as a phrase to build a longer reason from.
+pub fn reason_phrase(err: &VfsError) -> String {
+    reason_text(&reason(&Cause::Vfs(err.clone())), &name_in_a_reason)
 }
 
 /// How many graphemes at the end of a name [`shorten_name`] looks in for the
@@ -471,6 +486,16 @@ pub fn describe_with(
             )
         }
         (Operation::Move, None) => tr!("failure-move", name = name, reason = reason),
+        (Operation::Rename, Some(new_name)) if failure.folder.is_some() => {
+            let folder = failure.folder.as_deref().unwrap_or_default();
+            tr!(
+                "failure-rename-in",
+                name = name,
+                destination = new_name,
+                folder = cut(&folder.to_string_lossy()),
+                reason = reason
+            )
+        }
         (Operation::Rename, Some(new_name)) => {
             tr!(
                 "failure-rename-to",
@@ -621,6 +646,22 @@ mod tests {
         assert!(
             words.chars().count() < 80 && words.contains(".txt”"),
             "{words}"
+        );
+    }
+
+    #[test]
+    fn a_rename_in_another_folder_names_that_folder() {
+        let failure = Failure::new("a", permission_denied())
+            .to("b")
+            .in_folder(&Location::local("/home/someone/Docs"));
+        assert_eq!(
+            describe(Operation::Rename, &failure),
+            "Couldn't rename “a” to “b” in “Docs”: permission denied."
+        );
+        let cut = |name: &str| shorten_name(name, 3);
+        assert_eq!(
+            describe_with(Operation::Rename, &failure, &cut),
+            "Couldn't rename “a” to “b” in “Do…s”: permission denied."
         );
     }
 
