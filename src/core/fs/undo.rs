@@ -180,6 +180,16 @@ impl UndoEntry {
         names
     }
 
+    /// `location`, one of [`Self::held_at`], and any other path it is known by.
+    fn spellings(&self, location: &Location) -> Vec<Location> {
+        let mut found = match self {
+            UndoEntry::Move(record) => record.other_names(location),
+            _ => Vec::new(),
+        };
+        found.push(location.clone());
+        found
+    }
+
     /// Whether undoing this would bring anything back. If not, the undo only
     /// says why.
     pub fn can_be_undone(&self) -> bool {
@@ -376,12 +386,15 @@ impl UndoStack {
             for location in step.entry.held_at() {
                 // `ancestors` starts with the path itself. It goes by whole
                 // names, so `project2` is not in `project`.
-                let doubted = location
-                    .path
-                    .ancestors()
-                    .any(|path| names.contains(&(&location.scheme, &location.authority, path)));
-                let inside =
-                    folders.contains(&(&location.scheme, &location.authority, &location.path));
+                let spellings = step.entry.spellings(&location);
+                let doubted = spellings.iter().any(|at| {
+                    at.path
+                        .ancestors()
+                        .any(|path| names.contains(&(&at.scheme, &at.authority, path)))
+                });
+                let inside = spellings
+                    .iter()
+                    .any(|at| folders.contains(&(&at.scheme, &at.authority, at.path.as_path())));
                 if doubted || inside {
                     let known = step.known.entry(location).or_default();
                     known.doubted |= doubted;
@@ -572,20 +585,35 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
         tr!(
             "undo-move-replaced",
             count = plan.replaced.len(),
-            name = first_name(&plan.replaced)
+            name = first_name(plan.replaced.iter().map(|(_, to)| to))
         )
     });
     let copied = (!plan.copied.is_empty()).then(|| {
         tr!(
             "undo-move-copied",
             count = plan.copied.len(),
-            name = first_name(&plan.copied)
+            // What was picked, because a folder that went through a link is in
+            // one with another name.
+            name = first_name(plan.copied.iter().map(|(from, _)| from))
         )
+    });
+    let tangled = plan.tangled.then(|| {
+        unsettled.extend(
+            record
+                .moved()
+                .flat_map(|(from, to)| [from.clone(), to.clone()]),
+        );
+        tr!("undo-move-tangled")
     });
     for (from, to) in plan.replaced.into_iter().chain(plan.copied) {
         unsettled.extend([from, to]);
     }
-    let problem = [failed, replaced, copied]
+    let others: Vec<_> = unsettled
+        .iter()
+        .flat_map(|name| record.other_names(name))
+        .collect();
+    unsettled.extend(others);
+    let problem = [failed, replaced, copied, tangled]
         .into_iter()
         .flatten()
         .reduce(|first, second| tr!("undo-reasons", first = first, second = second));
@@ -596,11 +624,11 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
     }
 }
 
-/// The name now of the first of `items`, `(where it was, where it is)`.
-fn first_name(items: &[(Location, Location)]) -> String {
+/// The name of the first of `items`.
+fn first_name<'a>(mut items: impl Iterator<Item = &'a Location>) -> String {
     items
-        .first()
-        .map(|(_, to)| name_in_a_reason(&display_name(to)))
+        .next()
+        .map(|item| name_in_a_reason(&display_name(item)))
         .unwrap_or_default()
 }
 

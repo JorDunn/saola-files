@@ -67,8 +67,8 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::{
-    Backend, Caps, DirEvent, FileId, FsStats, Location, ReadStream, VfsError, WriteOptions,
-    WriteSink,
+    Backend, Caps, DirEvent, FileId, FsStats, LinkTarget, Location, ReadStream, VfsError,
+    WriteOptions, WriteSink,
 };
 
 /// Bytes read/written per chunk on `read`/`write` — big enough that a
@@ -423,6 +423,28 @@ fn set_times_blocking(
 /// exactly as given.
 fn symlink_blocking(target: &Path, link: &Location) -> Result<(), VfsError> {
     std::os::unix::fs::symlink(target, &link.path).map_err(|err| io_error(link, err))
+}
+
+/// `fs::read_link` gives the target's raw bytes; `fs::metadata` follows the
+/// whole chain. Three failures there say for certain that it leads nowhere:
+/// nothing has the name, a file is used as a folder on the way, or the links
+/// go round in a circle.
+fn read_link_blocking(link: &Location) -> Result<LinkTarget, VfsError> {
+    let path = fs::read_link(&link.path).map_err(|err| io_error(link, err))?;
+    let circle = rustix::io::Errno::LOOP.raw_os_error();
+    let leads_to = match fs::metadata(&link.path) {
+        Ok(meta) => Some(entry_from_metadata(OsString::new(), &meta).kind),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) || err.raw_os_error() == Some(circle) =>
+        {
+            None
+        }
+        Err(err) => return Err(io_error(link, err)),
+    };
+    Ok(LinkTarget { path, leads_to })
 }
 
 /// chmod. `from_mode` keeps only what the caller passes; masking to
@@ -818,6 +840,15 @@ impl Backend for LocalBackend {
         run_blocking(location, move || is_inside_blocking(&inner, &outer)).await
     }
 
+    async fn real_path(&self, location: &Location) -> Result<Location, VfsError> {
+        let loc = location.clone();
+        run_blocking(location, move || {
+            let real = fs::canonicalize(&loc.path).map_err(|err| io_error(&loc, err))?;
+            Ok(Location::local(real))
+        })
+        .await
+    }
+
     async fn identity(&self, location: &Location) -> Result<Option<FileId>, VfsError> {
         let loc = location.clone();
         run_blocking(location, move || identity_blocking(&loc).map(Some)).await
@@ -861,6 +892,11 @@ impl Backend for LocalBackend {
         // `'static`, so it cannot borrow the arguments.
         let (target, link_owned) = (target.to_path_buf(), link.clone());
         run_blocking(link, move || symlink_blocking(&target, &link_owned)).await
+    }
+
+    async fn read_link(&self, link: &Location) -> Result<LinkTarget, VfsError> {
+        let loc = link.clone();
+        run_blocking(link, move || read_link_blocking(&loc)).await
     }
 
     async fn set_permissions(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
@@ -1376,6 +1412,46 @@ mod tests {
             std::fs::read_link(&link).unwrap(),
             Path::new("../sibling/x")
         );
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn read_link_gives_the_stored_target_and_what_it_leads_to() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempdir();
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        for (name, target, leads_to) in [
+            ("a", &b"folder"[..], Some(EntryKind::Directory)),
+            ("b", b"./file", Some(EntryKind::File)),
+            ("c", b"a", Some(EntryKind::Directory)),
+            ("d", b"gone-\xff", None),
+            ("e", b"e", None),
+            ("f", b"file/x", None),
+        ] {
+            let (link, target) = (dir.join(name), std::ffi::OsStr::from_bytes(target));
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let expected = LinkTarget {
+                path: target.into(),
+                leads_to,
+            };
+            let answer = backend().read_link(&Location::local(&link)).await;
+            assert_eq!(answer, Ok(expected), "{name}");
+        }
+        let not_a_link = Location::local(dir.join("file"));
+        assert!(backend().read_link(&not_a_link).await.is_err());
+
+        // "Couldn't look" is not "leads nowhere". (Root can always look.)
+        let closed = dir.join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("secret"), b"x").unwrap();
+        std::os::unix::fs::symlink("closed/secret", dir.join("g")).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&closed).is_err() {
+            let answer = backend().read_link(&Location::local(dir.join("g"))).await;
+            assert!(matches!(answer, Err(VfsError::PermissionDenied { .. })));
+        }
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
         cleanup(dir);
     }
 
@@ -1945,6 +2021,12 @@ mod tests {
             }
         }
         assert_eq!(b.is_inside(&at("foo"), &at("missing")).await, Ok(false));
+        let real = b.real_path(&at("alias/sub/deep")).await.unwrap();
+        let expected = std::fs::canonicalize(&dir).unwrap().join("foo/sub/deep");
+        assert_eq!(real, Location::local(expected));
+        for nowhere in ["missing", "loop"] {
+            assert!(b.real_path(&at(nowhere)).await.is_err(), "{nowhere}");
+        }
         assert!(b.is_inside(&at("loop"), &at("foo")).await.is_err());
         assert!(b.is_inside(&at("foo"), &at("loop")).await.is_err());
         cleanup(dir);

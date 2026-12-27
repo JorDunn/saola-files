@@ -221,12 +221,16 @@ impl App {
             return remove_slot_task(slot);
         }
         let id = self.op_ids.alloc();
-        self.active_op = Some(ops::OpRequest::new(
-            id,
-            ops::OpKind::Copy,
-            request.sources.clone(),
-            Location::local(slot.clone()),
-        ));
+        self.active_op = Some(
+            ops::OpRequest::new(
+                id,
+                ops::OpKind::Copy,
+                request.sources.clone(),
+                Location::local(slot.clone()),
+            )
+            // A link in the slot would open a file of this computer.
+            .contents_only(),
+        );
         self.pending_open = Some(PendingOpen {
             op: id,
             request,
@@ -262,6 +266,14 @@ impl App {
             // would write a different name than the one we seal and launch).
             // Answer "skip" so the engine moves on, and fail the open when
             // it finishes.
+            // No folder is ever downloaded for an open, so this can't come.
+            ops::OpEvent::LinkConflict { reply, .. } => {
+                let _ = reply.clone().try_send(ops::LinkDecision {
+                    choice: ops::LinkChoice::Cancel,
+                    apply_to_all: true,
+                });
+                Some(Task::none())
+            }
             ops::OpEvent::Conflict { reply, .. } => {
                 let mut reply = reply.clone();
                 let _ = reply.try_send(ops::ConflictDecision {
@@ -364,6 +376,7 @@ impl App {
         self.active_op = None;
         self.active_op_progress = None;
         self.pending_conflict = None;
+        self.pending_link_conflict = None;
     }
 
     /// Reports `failures` of a download and deletes its slot (and with it
@@ -1033,6 +1046,42 @@ mod tests {
             .is_none()
         );
         assert!(app.pending_open.is_some(), "the open is still waiting");
+    }
+
+    /// A server's link names a path on the server. Made again in the slot it
+    /// would lead to a file of this computer, which would then be opened.
+    #[tokio::test]
+    async fn a_download_never_makes_a_link() {
+        use iced::futures::StreamExt;
+        let root = scratch_root("links");
+        let slot = root.join("slot");
+        std::fs::create_dir_all(&slot).unwrap();
+        for target in ["gone", "slot"] {
+            let link = root.join(format!("to-{target}"));
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let mut app = app();
+            let request = OpenRequest {
+                incident: Incident::mint(),
+                launch: Launch::Default,
+                sources: vec![Location::local(&link)],
+            };
+            let prepared = Prepared {
+                slot: slot.clone(),
+                sizes: vec![None],
+            };
+            let _ = app.remote_open_prepared(request, Ok(prepared));
+            let op = app.active_op.clone().expect("the download is submitted");
+            let mut events = ops::run(&op);
+            let mut failed = 0;
+            while let Some(event) = events.next().await {
+                if let ops::OpEvent::Finished { errors, .. } = event {
+                    failed = errors.len();
+                }
+            }
+            assert_eq!(failed, 1, "{target}");
+            assert_eq!(std::fs::read_dir(&slot).unwrap().count(), 0, "{target}");
+        }
+        std::fs::remove_dir_all(scratch_top(&root)).unwrap();
     }
 
     #[test]

@@ -27,6 +27,13 @@ pub(super) struct PendingConflict {
     pub(super) apply_to_all: bool,
 }
 
+/// The question about a folder that meets a link, and where its answer goes.
+pub(super) struct PendingLinkConflict {
+    pub(super) conflict: ops::LinkConflict,
+    reply: futures::channel::mpsc::Sender<ops::LinkDecision>,
+    pub(super) apply_to_all: bool,
+}
+
 impl App {
     /// Translates one [`ops::OpEvent`] off the active op's stream into
     /// `App` state — `ui::dialogs::progress`/`conflict` never see a raw
@@ -100,6 +107,13 @@ impl App {
                     apply_to_all: false,
                 });
             }
+            ops::OpEvent::LinkConflict { conflict, reply } => {
+                self.pending_link_conflict = Some(PendingLinkConflict {
+                    conflict,
+                    reply,
+                    apply_to_all: false,
+                });
+            }
             ops::OpEvent::Finished { errors, omitted } => {
                 // stderr keeps the raw line; the window gets the worded
                 // notice (`app::failures`).
@@ -122,6 +136,7 @@ impl App {
                 self.active_op = None;
                 self.active_op_progress = None;
                 self.pending_conflict = None;
+                self.pending_link_conflict = None;
             }
             ops::OpEvent::Cancelled => {
                 self.incidents
@@ -129,6 +144,7 @@ impl App {
                 self.active_op = None;
                 self.active_op_progress = None;
                 self.pending_conflict = None;
+                self.pending_link_conflict = None;
             }
         }
         Task::none()
@@ -147,6 +163,40 @@ impl App {
             choice,
             apply_to_all: pending.apply_to_all,
         });
+    }
+
+    /// [`Self::answer_conflict`] for a folder that meets a link.
+    pub(super) fn handle_link_conflict(&mut self, message: ui::dialogs::link_conflict::Message) {
+        match message {
+            ui::dialogs::link_conflict::Message::ApplyToAllToggled(value) => {
+                if let Some(pending) = self.pending_link_conflict.as_mut() {
+                    pending.apply_to_all = value;
+                }
+            }
+            ui::dialogs::link_conflict::Message::ChoiceSelected(choice) => {
+                if let Some(mut pending) = self.pending_link_conflict.take() {
+                    if choice == ops::LinkChoice::Overwrite {
+                        self.doubt_what_replaces_links(&pending);
+                    }
+                    let _ = pending.reply.try_send(ops::LinkDecision {
+                        choice,
+                        apply_to_all: pending.apply_to_all,
+                    });
+                }
+            }
+        }
+    }
+
+    /// An older undo step may be about the link that is being replaced, or
+    /// about something it reached through the link. Where the backend can't
+    /// tell items apart, it would act on the new folder instead.
+    fn doubt_what_replaces_links(&mut self, pending: &PendingLinkConflict) {
+        // An answer for all covers links nobody will ask about.
+        let dest = match &self.active_op {
+            Some(request) if pending.apply_to_all => &request.dest_dir,
+            _ => &pending.conflict.dest,
+        };
+        self.undo_stack.distrust(std::slice::from_ref(dest));
     }
 
     /// `Event::PasteRequested`'s handling: the internal clipboard
