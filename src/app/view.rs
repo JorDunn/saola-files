@@ -7,6 +7,10 @@
 //! &self) -> Option<Element<'_, Message>>` in its own `src/app/<feature>.rs`
 //! and one `layers.extend(self.<feature>_layer());` line under the marker
 //! below. Layers stack above the body and footer, below the modal dialogs.
+//!
+//! Every layer goes through `ui::layers`, and a layer function returns only
+//! what it draws, never what is under it, so opening it cannot reset the
+//! widget state below.
 
 use iced::{Element, Fill};
 
@@ -77,141 +81,35 @@ impl App {
         // showing at once, never both stacked.
         let with_progress: Element<'_, Message> = match (&self.active_op_progress, &self.undo_toast)
         {
-            (Some(progress), _) => iced::widget::column![
+            (Some(progress), _) => ui::layers::under(
                 body,
-                ui::dialogs::progress::view(t, progress).map(Message::Progress),
-            ]
-            .width(Fill)
-            .height(Fill)
-            .into(),
-            (None, Some(toast)) => iced::widget::column![
+                Some(ui::dialogs::progress::view(t, progress).map(Message::Progress)),
+            ),
+            (None, Some(toast)) => ui::layers::under(
                 body,
-                ui::dialogs::undo_toast::view(t, toast, std::time::Instant::now())
-                    .map(Message::UndoToast),
-            ]
-            .width(Fill)
-            .height(Fill)
-            .into(),
+                Some(
+                    ui::dialogs::undo_toast::view(t, toast, std::time::Instant::now())
+                        .map(Message::UndoToast),
+                ),
+            ),
             (None, None) => self.with_status_bar(body),
         };
 
-        // Feature layers, one line each. With none (today), the body
-        // passes through untouched, so the widget tree is exactly what it
-        // was before this seam existed.
+        // Feature layers, one line each.
         #[allow(unused_mut)] // Mutated only once a feature adds a line.
         let mut layers: Vec<Element<'_, Message>> = Vec::new();
         // --- features (alphabetical) ---
-        let with_layers: Element<'_, Message> = if layers.is_empty() {
-            with_progress
-        } else {
-            iced::widget::Stack::with_children(std::iter::once(with_progress).chain(layers))
-                .width(Fill)
-                .height(Fill)
-                .into()
-        };
+        let with_layers = ui::layers::over(with_progress, layers);
 
-        // The properties dialog (Stage 13) is a modal too, but — unlike the
-        // conflict dialog — has a sane dismiss default (there's no decision
-        // to force), so its scrim closes it instead of swallowing the
-        // click into a no-op.
-        let with_properties: Element<'_, Message> = match &self.pending_properties {
-            Some(pending) => {
-                let scrim = iced::widget::mouse_area(
-                    iced::widget::container(iced::widget::Space::new())
-                        .style(saola_theme::style::container::scrim(
-                            t,
-                            saola_theme::style::container::ScrimKind::Modal,
-                        ))
-                        .width(Fill)
-                        .height(Fill),
-                )
-                .on_press(Message::Properties(
-                    ui::dialogs::properties::Message::CloseRequested,
-                ));
-                let dialog = iced::widget::container(
-                    ui::dialogs::properties::view(t, &self.mime_db, &pending.properties)
-                        .map(Message::Properties),
-                )
-                .width(Fill)
-                .height(Fill)
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Center);
-                iced::widget::stack![with_layers, scrim, dialog].into()
-            }
-            None => with_layers,
-        };
-
-        // The connect dialog (Stage 14) is a modal with the same "sane
-        // dismiss default" posture as properties: its scrim closes it
-        // (`Self::close_connect_dialog`'s cancel-and-clear, not a Noop
-        // swallow) — there's always a reasonable "never mind" for a
-        // connect attempt, unlike the conflict dialog's forced decision.
-        let with_connect: Element<'_, Message> = match &self.pending_connect {
-            Some(pending) => {
-                let scrim = iced::widget::mouse_area(
-                    iced::widget::container(iced::widget::Space::new())
-                        .style(saola_theme::style::container::scrim(
-                            t,
-                            saola_theme::style::container::ScrimKind::Modal,
-                        ))
-                        .width(Fill)
-                        .height(Fill),
-                )
-                .on_press(Message::Connect(
-                    ui::dialogs::connect::Message::CancelRequested,
-                ));
-                let dialog = iced::widget::container(
-                    ui::dialogs::connect::view(t, &pending.connect).map(Message::Connect),
-                )
-                .width(Fill)
-                .height(Fill)
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Center);
-                iced::widget::stack![with_properties, scrim, dialog].into()
-            }
-            None => with_properties,
-        };
-
-        // The conflict dialog is a true modal: stacked over everything
-        // else with a scrim that swallows clicks (`Message::Noop` — see
-        // its doc comment) rather than closing on an outside click, since
-        // there is no sane default resolution to fall back to.
-        let with_conflict: Element<'_, Message> = match &self.pending_conflict {
-            Some(pending) => {
-                // Stage 12: the invisible click-swallowing scrim now paints
-                // the real §2 modal backdrop (`scrim.modal`,
-                // `rgba(12,10,0,0.62)`) instead of nothing — the click-swallow
-                // behavior (`Message::Noop`, see its own doc comment) is
-                // unchanged, only the paint underneath it.
-                let scrim = iced::widget::mouse_area(
-                    iced::widget::container(iced::widget::Space::new())
-                        .style(saola_theme::style::container::scrim(
-                            t,
-                            saola_theme::style::container::ScrimKind::Modal,
-                        ))
-                        .width(Fill)
-                        .height(Fill),
-                )
-                .on_press(Message::Noop);
-                let dialog = iced::widget::container(
-                    ui::dialogs::conflict::view(t, &pending.conflict, pending.apply_to_all)
-                        .map(Message::Conflict),
-                )
-                .width(Fill)
-                .height(Fill)
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Center);
-                iced::widget::stack![with_connect, scrim, dialog].into()
-            }
-            None => with_connect,
-        };
-
+        // The dialogs, lowest first. Each layer is empty while closed.
+        let with_properties = ui::layers::over(with_layers, self.properties_layer());
+        let with_connect = ui::layers::over(with_properties, self.connect_layer());
+        let with_conflict = ui::layers::over(with_connect, self.conflict_layer());
         // Bulk rename (a modal, so above the other dialogs).
-        let with_bulk_rename = self.with_bulk_rename(with_conflict);
-
+        let with_bulk_rename = ui::layers::over(with_conflict, self.bulk_rename_layer());
         // The permanent-delete question, above everything: it also gets the
         // keys first (`App::keyboard_target`).
-        let with_confirm_delete = self.with_confirm_delete(with_bulk_rename);
+        let with_confirm_delete = ui::layers::over(with_bulk_rename, self.confirm_delete_layer());
 
         ui::window::view(
             t,
@@ -220,5 +118,542 @@ impl App {
             with_confirm_delete,
             Message::Window,
         )
+    }
+
+    /// The properties dialog (Stage 13) is a modal too, but — unlike the
+    /// conflict dialog — has a sane dismiss default (there's no decision
+    /// to force), so its scrim closes it instead of swallowing the
+    /// click into a no-op.
+    fn properties_layer(&self) -> Vec<Element<'_, Message>> {
+        let Some(pending) = &self.pending_properties else {
+            return Vec::new();
+        };
+        let t = &self.theme;
+        let scrim = iced::widget::mouse_area(
+            iced::widget::container(iced::widget::Space::new())
+                .style(saola_theme::style::container::scrim(
+                    t,
+                    saola_theme::style::container::ScrimKind::Modal,
+                ))
+                .width(Fill)
+                .height(Fill),
+        )
+        .on_press(Message::Properties(
+            ui::dialogs::properties::Message::CloseRequested,
+        ));
+        let dialog = iced::widget::container(
+            ui::dialogs::properties::view(t, &self.mime_db, &pending.properties)
+                .map(Message::Properties),
+        )
+        .width(Fill)
+        .height(Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center);
+        vec![scrim.into(), dialog.into()]
+    }
+
+    /// The connect dialog (Stage 14) is a modal with the same "sane
+    /// dismiss default" posture as properties: its scrim closes it
+    /// (`Self::close_connect_dialog`'s cancel-and-clear, not a Noop
+    /// swallow) — there's always a reasonable "never mind" for a
+    /// connect attempt, unlike the conflict dialog's forced decision.
+    fn connect_layer(&self) -> Vec<Element<'_, Message>> {
+        let Some(pending) = &self.pending_connect else {
+            return Vec::new();
+        };
+        let t = &self.theme;
+        let scrim = iced::widget::mouse_area(
+            iced::widget::container(iced::widget::Space::new())
+                .style(saola_theme::style::container::scrim(
+                    t,
+                    saola_theme::style::container::ScrimKind::Modal,
+                ))
+                .width(Fill)
+                .height(Fill),
+        )
+        .on_press(Message::Connect(
+            ui::dialogs::connect::Message::CancelRequested,
+        ));
+        let dialog = iced::widget::container(
+            ui::dialogs::connect::view(t, &pending.connect).map(Message::Connect),
+        )
+        .width(Fill)
+        .height(Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center);
+        vec![scrim.into(), dialog.into()]
+    }
+
+    /// The conflict dialog is a true modal: stacked over everything
+    /// else with a scrim that swallows clicks (`Message::Noop` — see
+    /// its doc comment) rather than closing on an outside click, since
+    /// there is no sane default resolution to fall back to.
+    fn conflict_layer(&self) -> Vec<Element<'_, Message>> {
+        let Some(pending) = &self.pending_conflict else {
+            return Vec::new();
+        };
+        let t = &self.theme;
+        let scrim = iced::widget::mouse_area(
+            iced::widget::container(iced::widget::Space::new())
+                .style(saola_theme::style::container::scrim(
+                    t,
+                    saola_theme::style::container::ScrimKind::Modal,
+                ))
+                .width(Fill)
+                .height(Fill),
+        )
+        .on_press(Message::Noop);
+        let dialog = iced::widget::container(
+            ui::dialogs::conflict::view(t, &pending.conflict, pending.apply_to_all)
+                .map(Message::Conflict),
+        )
+        .width(Fill)
+        .height(Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center);
+        vec![scrim.into(), dialog.into()]
+    }
+}
+
+/// Opening or closing anything drawn over the window body must leave what is
+/// under it alone: the scroll position, the focused field, a press in
+/// progress. A new layer belongs in `LAYERS`.
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+    use std::time::Instant;
+
+    use iced::keyboard::{self, Modifiers, key::Named};
+    use iced::{Event, Point, Rectangle, futures, mouse};
+    use saola_theme::tokens::Sizes;
+    use skidbladnir::core::failure::{Failure, Operation};
+    use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
+    use skidbladnir::core::fs::ops;
+    use skidbladnir::core::vfs::{Location, VfsError};
+    use skidbladnir::keymap::Action;
+    use skidbladnir::ui::dialogs::{
+        bulk_rename, confirm_delete, conflict, connect, progress, properties, undo_toast,
+    };
+    use skidbladnir::ui::dirview::{self, menu};
+    use skidbladnir::{cli, config, core, tr};
+
+    use crate::app::test_support::Screen;
+    use crate::app::{App, Message, directory_message};
+
+    fn entry(name: String) -> FileEntry {
+        FileEntry {
+            name: name.into(),
+            kind: EntryKind::File,
+            size: 1,
+            modified: None,
+            is_symlink: false,
+            mode: None,
+        }
+    }
+
+    /// A folder that is never read, on a server that does not exist.
+    fn folder() -> Location {
+        Location::parse("sftp://nobody@nowhere.invalid/srv")
+    }
+
+    /// A window on a long folder, `file-000` onwards, scrolled well down.
+    fn scrolled(grid: bool) -> Screen {
+        let contents = if grid { "view = \"grid\"" } else { "" };
+        let mut app = App::new(
+            config::Config::parse(contents).expect("valid TOML"),
+            cli::Cli::default(),
+            core::state::Store::default(),
+        )
+        .0;
+        let entries = (0..200).map(|n| entry(format!("file-{n:03}"))).collect();
+        let id = app.focused;
+        let _ = app.update(directory_message((
+            id,
+            dirview::Message::TargetResolved(folder(), None, Ok(entries)),
+        )));
+        let mut screen = Screen::new(app, 1100.0, 720.0);
+        screen.move_to(Point::new(600.0, 400.0));
+        wheel(&mut screen, -900.0);
+        let offsets = screen.scroll_offsets();
+        assert!(
+            offset(&mut screen) > 0.0,
+            "scrolled: {offsets:?} {:?}",
+            screen.scroll_bounds()
+        );
+        screen
+    }
+
+    fn wheel(screen: &mut Screen, y: f32) {
+        screen.event(Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y },
+        }));
+    }
+
+    /// The folder listing: the largest thing on screen that scrolls. Its
+    /// place among the scrollables changes with the header and the layers.
+    fn listing(screen: &mut Screen) -> (Rectangle, f32) {
+        let offsets = screen.scroll_offsets();
+        screen
+            .scroll_bounds()
+            .into_iter()
+            .zip(offsets)
+            .max_by(|(a, _), (b, _)| a.area().total_cmp(&b.area()))
+            .expect("a listing")
+    }
+
+    fn offset(screen: &mut Screen) -> f32 {
+        listing(screen).1
+    }
+
+    fn in_view(screen: &mut Screen, message: dirview::Message) {
+        let id = screen.app.focused;
+        screen.update(directory_message((id, message)));
+    }
+
+    fn view_of(screen: &Screen) -> &dirview::DirectoryView {
+        screen.app.focused_view().expect("a view")
+    }
+
+    fn show_notice(screen: &mut Screen) {
+        let failure = Failure::new(
+            "a.txt",
+            VfsError::PermissionDenied {
+                location: "a.txt".to_owned(),
+            },
+        );
+        screen.app.report_new(Operation::Open, vec![failure]);
+        // Draws the frame after the change, like the real loop.
+        screen.update(Message::Noop);
+    }
+
+    fn ask_about_a_conflict(screen: &mut Screen) {
+        let (reply, _) = futures::channel::mpsc::channel(1);
+        let location = Location::local(PathBuf::from("/nonexistent"));
+        let _ = screen.app.handle_op_event(ops::OpEvent::Conflict {
+            conflict: ops::Conflict {
+                source: location.clone(),
+                dest: location,
+            },
+            reply,
+        });
+        screen.update(Message::Noop);
+    }
+
+    fn answer_the_conflict(screen: &mut Screen) {
+        screen.update(Message::Conflict(conflict::Message::ChoiceSelected(
+            ops::ConflictChoice::Skip,
+        )));
+    }
+
+    struct Layer {
+        name: &'static str,
+        open: fn(&mut Screen),
+        is_open: fn(&App) -> bool,
+        close: fn(&mut Screen),
+    }
+
+    fn close_menu(screen: &mut Screen) {
+        screen.press(Named::Escape, Modifiers::empty());
+    }
+
+    fn menu_is_open(app: &App) -> bool {
+        app.focused_view().is_some_and(|view| view.menu_open())
+    }
+
+    const LAYERS: &[Layer] = &[
+        Layer {
+            name: "delete question",
+            open: |screen| {
+                let _ = screen.app.ask_to_delete(vec![folder()]);
+                screen.update(Message::Noop);
+            },
+            is_open: |app| app.pending_delete.is_some(),
+            close: |screen| {
+                screen.update(Message::ConfirmDelete(
+                    confirm_delete::Message::CancelRequested,
+                ))
+            },
+        },
+        Layer {
+            name: "properties",
+            open: |screen| {
+                let items = vec![(folder(), entry("file-000".to_owned()))];
+                let _ = screen.app.open_properties(items);
+                screen.update(Message::Noop);
+            },
+            is_open: |app| app.pending_properties.is_some(),
+            close: |screen| screen.update(Message::Properties(properties::Message::CloseRequested)),
+        },
+        Layer {
+            name: "connect",
+            open: |screen| {
+                let task = screen.app.open_connect_dialog(None, false);
+                screen.run(task);
+                screen.update(Message::Noop);
+            },
+            is_open: |app| app.pending_connect.is_some(),
+            close: |screen| screen.update(Message::Connect(connect::Message::CancelRequested)),
+        },
+        Layer {
+            name: "conflict",
+            open: ask_about_a_conflict,
+            is_open: |app| app.pending_conflict.is_some(),
+            close: answer_the_conflict,
+        },
+        Layer {
+            name: "bulk rename",
+            open: |screen| {
+                let task = screen.app.open_bulk_rename(dirview::BulkRenameRequest {
+                    dir: Location::local("/nonexistent"),
+                    selected: vec!["a".into(), "b".into()],
+                    others: Vec::new(),
+                });
+                screen.run(task);
+                screen.update(Message::Noop);
+            },
+            is_open: |app| app.pending_bulk_rename.is_some(),
+            close: |screen| {
+                screen.update(Message::BulkRename(bulk_rename::Message::CancelRequested))
+            },
+        },
+        Layer {
+            name: "context menu by right-click",
+            open: |screen| screen.click_here(mouse::Button::Right),
+            is_open: menu_is_open,
+            close: close_menu,
+        },
+        Layer {
+            name: "context menu by keyboard",
+            open: |screen| in_view(screen, dirview::Message::Action(Action::OpenContextMenu)),
+            is_open: menu_is_open,
+            close: close_menu,
+        },
+        Layer {
+            name: "header menu",
+            open: |screen| in_view(screen, dirview::Message::Menu(menu::Message::Open)),
+            is_open: menu_is_open,
+            close: close_menu,
+        },
+        Layer {
+            name: "open with",
+            open: |screen| {
+                screen.click_here(mouse::Button::Right);
+                in_view(
+                    screen,
+                    dirview::Message::Menu(menu::Message::OpenWithRequested),
+                );
+            },
+            is_open: |app| app.focused_view().is_some_and(|view| view.open_with_open()),
+            close: close_menu,
+        },
+        Layer {
+            name: "failure notice",
+            open: show_notice,
+            is_open: |app| app.error_notice.is_showing(),
+            close: |screen| screen.press(Named::Escape, Modifiers::empty()),
+        },
+        Layer {
+            name: "undo notice",
+            open: |screen| {
+                screen.app.undo_toast =
+                    Some(undo_toast::Toast::new("Moved".to_owned(), Instant::now()));
+                screen.update(Message::Noop);
+            },
+            is_open: |app| app.undo_toast.is_some(),
+            close: |screen| {
+                screen.app.undo_toast = None;
+                screen.update(Message::Noop);
+            },
+        },
+        Layer {
+            name: "progress",
+            open: |screen| {
+                screen.app.active_op_progress = Some(progress::Progress {
+                    kind: ops::OpKind::Copy,
+                    current_name: None,
+                    files_done: 0,
+                    files_total: 1,
+                    bytes_done: 0,
+                    bytes_total: 1,
+                    downloading: false,
+                });
+                screen.update(Message::Noop);
+            },
+            is_open: |app| app.active_op_progress.is_some(),
+            close: |screen| {
+                screen.app.active_op_progress = None;
+                screen.update(Message::Noop);
+            },
+        },
+    ];
+
+    #[test]
+    fn opening_and_closing_any_layer_leaves_the_list_where_it_was() {
+        let mut moved = Vec::new();
+        for grid in [false, true] {
+            for layer in LAYERS {
+                let name = format!("{} (grid: {grid})", layer.name);
+                let mut screen = scrolled(grid);
+                let before = offset(&mut screen);
+                (layer.open)(&mut screen);
+                assert!((layer.is_open)(&screen.app), "{name} opened");
+                let open = offset(&mut screen);
+                (layer.close)(&mut screen);
+                assert!(!(layer.is_open)(&screen.app), "{name} closed");
+                let closed = offset(&mut screen);
+                if open != before || closed != before {
+                    moved.push(format!("{name}: {before} -> {open} -> {closed}"));
+                    continue;
+                }
+                // Nothing left behind takes the wheel or the click.
+                screen.move_to(Point::new(600.0, 400.0));
+                wheel(&mut screen, -40.0);
+                assert!(offset(&mut screen) > before, "{name}: the wheel");
+                in_view(&mut screen, dirview::Message::Action(Action::SelectAll));
+                screen.click_here(mouse::Button::Left);
+                assert_eq!(view_of(&screen).selected_count(), 1, "{name}: a click");
+            }
+        }
+        assert!(moved.is_empty(), "{moved:#?}");
+    }
+
+    #[test]
+    fn a_field_being_typed_in_keeps_the_focus_when_a_notice_appears_and_goes() {
+        for grid in [false, true] {
+            for edit in [Action::Rename, Action::EditPath] {
+                let mut screen = scrolled(grid);
+                screen.click_here(mouse::Button::Left);
+                in_view(&mut screen, dirview::Message::Action(edit));
+                let field = screen.focused_field();
+                assert!(field.is_some(), "{edit:?} focuses a field");
+                let before = offset(&mut screen);
+
+                show_notice(&mut screen);
+                assert_eq!(screen.focused_field(), field, "{edit:?}: appeared");
+                assert_eq!(offset(&mut screen), before, "{edit:?}: appeared");
+                screen.app.error_notice.dismiss_newest();
+                assert!(!screen.app.error_notice.is_showing());
+                assert_eq!(screen.focused_field(), field, "{edit:?}: gone");
+                assert_eq!(offset(&mut screen), before, "{edit:?}: gone");
+            }
+        }
+    }
+
+    #[test]
+    fn a_press_in_progress_survives_a_notice_appearing() {
+        let mut screen = scrolled(false);
+        // A button acts on the release, if it remembers the press.
+        let button = screen.find(&tr!("sidebar-connect")).expect("the row");
+        screen.move_to(button.center());
+        screen.event(Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Left,
+        )));
+        show_notice(&mut screen);
+        let button = screen.find(&tr!("sidebar-connect")).expect("the row");
+        screen.move_to(button.center());
+        screen.event(Event::Mouse(mouse::Event::ButtonReleased(
+            mouse::Button::Left,
+        )));
+        assert!(screen.app.pending_connect.is_some());
+    }
+
+    fn type_char(screen: &mut Screen, c: &str) {
+        screen.event(Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character(c.into()),
+            modified_key: keyboard::Key::Character(c.into()),
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::empty(),
+            text: Some(c.into()),
+            repeat: false,
+        }));
+    }
+
+    #[test]
+    fn a_dialogs_field_keeps_the_focus_when_another_dialog_comes_and_goes_above_it() {
+        let mut screen = scrolled(false);
+        let task = screen.app.open_connect_dialog(None, false);
+        screen.run(task);
+        // The dialog does not focus its field itself; do what Tab does.
+        screen.run(iced::widget::operation::focus_next());
+        let typed = |screen: &mut Screen| {
+            type_char(screen, "x");
+            let pending = screen.app.pending_connect.as_ref().expect("the dialog");
+            pending.connect.uri.clone()
+        };
+        assert_eq!(typed(&mut screen), "x", "the address has the focus");
+        ask_about_a_conflict(&mut screen);
+        answer_the_conflict(&mut screen);
+        assert_eq!(typed(&mut screen), "xx", "still focused");
+    }
+
+    #[test]
+    fn the_keyboard_menu_hangs_from_the_tile_in_grid_view() {
+        let mut screen = scrolled(true);
+        screen.click_here(mouse::Button::Left);
+        in_view(
+            &mut screen,
+            dirview::Message::Action(Action::OpenContextMenu),
+        );
+        let sizes = Sizes::default();
+        let name = view_of(&screen)
+            .selected_entries()
+            .first()
+            .map(|entry| entry.display_name().to_string())
+            .expect("a selected tile");
+        let tile = screen
+            .item_bounds(&name, sizes.grid_tile + sizes.grid_tile_label)
+            .expect("the tile");
+        let scrolled_by = offset(&mut screen);
+        let listing = listing(&mut screen).0;
+        let anchor = view_of(&screen)
+            .menu_anchor_rect(&sizes)
+            .expect("an anchor");
+        assert_eq!(anchor.y, tile.y - scrolled_by - listing.y);
+        assert_eq!(anchor.x, tile.x - listing.x);
+        assert_eq!(anchor.height, tile.height);
+    }
+
+    /// Only `ui/layers.rs` may build a stack: its helpers give the tree the
+    /// same shape whether a layer is open or closed, and a hand-built one
+    /// would lose that.
+    #[test]
+    fn every_stack_is_built_by_the_layers_helper() {
+        fn visit(dir: &Path, found: &mut Vec<String>) {
+            for item in std::fs::read_dir(dir).expect("a source folder") {
+                let path = item.expect("a source file").path();
+                if path.is_dir() {
+                    visit(&path, found);
+                } else if !path.ends_with("ui/layers.rs") {
+                    let source = std::fs::read_to_string(&path).expect("readable source");
+                    for (number, line) in source.lines().enumerate() {
+                        if builds_a_stack(line) {
+                            found.push(format!("{}:{}", path.display(), number + 1));
+                        }
+                    }
+                }
+            }
+        }
+        /// `stack!`, `stack(` or `Stack::` as a word of its own, in code.
+        fn builds_a_stack(line: &str) -> bool {
+            let code = line.split("//").next().unwrap_or_default();
+            [("stack", "!"), ("stack", "("), ("Stack", "::")]
+                .iter()
+                .any(|(word, next)| {
+                    let needle = format!("{word}{next}");
+                    code.match_indices(&needle).any(|(at, _)| {
+                        !code[..at].ends_with(|c: char| c.is_alphanumeric() || c == '_')
+                    })
+                })
+        }
+
+        let mut found = Vec::new();
+        visit(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src"),
+            &mut found,
+        );
+        assert!(found.is_empty(), "use ui::layers instead: {found:#?}");
     }
 }

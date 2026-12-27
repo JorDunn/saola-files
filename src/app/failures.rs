@@ -48,8 +48,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 
 use iced::keyboard;
-use iced::widget::column;
-use iced::{Element, Fill, Task};
+use iced::{Element, Task};
 
 use skidbladnir::core::failure::{Failure, Incident, Operation};
 use skidbladnir::core::fs::ops::{self, OpKind};
@@ -234,16 +233,11 @@ impl App {
         &'a self,
         body: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        if !self.error_notice.is_showing() {
-            return body;
-        }
-        column![
-            body,
-            error_notice::view(&self.theme, &self.error_notice).map(Message::ErrorNotice),
-        ]
-        .width(Fill)
-        .height(Fill)
-        .into()
+        let notice = self
+            .error_notice
+            .is_showing()
+            .then(|| error_notice::view(&self.theme, &self.error_notice).map(Message::ErrorNotice));
+        ui::layers::under(body, notice)
     }
 }
 

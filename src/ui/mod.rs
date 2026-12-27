@@ -13,6 +13,7 @@ pub mod display_name;
 pub mod explorer;
 pub mod fresh_pointer;
 pub mod header;
+pub mod layers;
 pub mod menu_placement;
 pub mod menus;
 pub mod pinned_footer;

@@ -1,7 +1,7 @@
 //! Context menu (the header's overflow button) and Open-with popover.
 //!
 //! Both render as an ink popover stacked over the directory view's content
-//! via `iced::widget::stack!`, with a full-bleed scrim `mouse_area` behind
+//! via `ui::layers`, with a full-bleed scrim `mouse_area` behind
 //! it that closes the menu on any outside click — the style guide's §6
 //! Popover rule ("only one popover open at a time… anchored… must never
 //! overlap the control that opened them") adapted from the panel's
@@ -57,7 +57,7 @@
 //! always renders: a precise "grow from the trigger" placement would need
 //! the trigger's on-screen rect, which iced's plain `view()` cannot learn.
 
-use iced::widget::{Space, column, container, mouse_area, stack, text};
+use iced::widget::{Space, column, container, mouse_area, text};
 use iced::{Element, Fill, Rectangle};
 use saola_theme::icon::Icon;
 use saola_theme::widget::{self as saola_widget, Emphasis};
@@ -72,6 +72,7 @@ use crate::{msg, tr_static};
 
 use super::anchored::Anchored;
 use super::dirview::{DirectoryView, Message, menu};
+use super::layers;
 
 /// Wraps `content` (the ordinary directory view) with whichever overlay is
 /// currently open, if any — otherwise returns `content` untouched. Called
@@ -88,31 +89,23 @@ pub fn overlay<'a>(
     // `None` = opened from the header's overflow button (legacy top-right);
     // `Some` = opened by a right-click or the Menu key, anchored there.
     let anchor = state.menu_anchor_rect(&t.sizes);
-    if state.open_with_open() {
-        return popover_stack(
-            t,
-            content,
-            open_with_popover(t, state, mime_db, apps_db),
-            anchor,
-        );
-    }
-    if state.menu_open() {
-        return popover_stack(
-            t,
-            content,
-            context_menu(t, state, mime_db, clipboard_has_contents),
-            anchor,
-        );
-    }
-    content
+    let popover = if state.open_with_open() {
+        Some(open_with_popover(t, state, mime_db, apps_db))
+    } else if state.menu_open() {
+        Some(context_menu(t, state, mime_db, clipboard_has_contents))
+    } else {
+        None
+    };
+    let popover = popover.map(|popover| popover_layers(t, popover, anchor));
+    layers::over(content, popover.into_iter().flatten())
 }
 
-fn popover_stack<'a>(
+/// The scrim and the placed popover that are drawn over the listing.
+fn popover_layers<'a>(
     t: &'a Theme,
-    content: Element<'a, Message>,
     popover: Element<'a, Message>,
     anchor: Option<Rectangle>,
-) -> Element<'a, Message> {
+) -> [Element<'a, Message>; 2] {
     // The scrim closes on a right press as well: a right-click outside the
     // menu dismisses it rather than falling through to the list behind.
     let scrim = mouse_area(Space::new().width(Fill).height(Fill))
@@ -140,7 +133,7 @@ fn popover_stack<'a>(
             .align_x(iced::alignment::Horizontal::Right)
             .into(),
     };
-    stack![content, scrim, placed].into()
+    [scrim.into(), placed]
 }
 
 /// What a context-menu row's predicate gets to look at: the facts about
