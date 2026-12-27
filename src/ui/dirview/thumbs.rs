@@ -279,4 +279,32 @@ mod tests {
         );
         assert!(view.thumbnail_candidates().is_empty());
     }
+
+    /// The names thumbnails are asked for after `message`, in a folder that
+    /// showed `old.jpg`.
+    fn asked_after(message: Message) -> Vec<String> {
+        let mut view = DirectoryView::new(Location::local("/home"), &config());
+        let _ = view.update(Message::Listed(
+            Location::local("/home"),
+            Ok(vec![thumbnailable_file("old.jpg")]),
+        ));
+        let (_, event) = view.update(message);
+        let Some(Event::ThumbnailsNeeded(candidates)) = event else {
+            panic!("expected ThumbnailsNeeded, got {event:?}");
+        };
+        candidates
+            .iter()
+            .filter_map(|candidate| candidate.location.path.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[test]
+    fn a_watched_rename_asks_for_the_new_name_at_once() {
+        let renamed = crate::core::vfs::DirEvent::Renamed {
+            from: "old.jpg".into(),
+            to: "new.jpg".into(),
+        };
+        assert_eq!(asked_after(Message::Watch(vec![renamed])), ["new.jpg"]);
+    }
 }

@@ -24,6 +24,7 @@ use iced::Task;
 use crate::core::failure::{Failure, Incident, Operation};
 use crate::core::vfs::{Caps, Location, VfsError};
 
+use super::listing::is_hidden_name;
 use super::selection::Held;
 use super::{DirectoryView, Event, Message};
 
@@ -152,6 +153,16 @@ impl SentRenames {
         Some(before)
     }
 
+    /// Whether a report of `from` to `to` in `dir` is about one of these.
+    pub(super) fn expects(&self, dir: &Location, from: &OsStr, to: &OsStr) -> bool {
+        self.0.iter().any(|known| {
+            known.heard != Heard::Report
+                && known.sent.old_name == from
+                && known.sent.new_name == to
+                && known.sent.dir == *dir
+        })
+    }
+
     /// The watcher stopped (the view leaves the folder) or lost reports: one
     /// that has not come may never do.
     pub(super) fn reports_lost(&mut self) {
@@ -193,7 +204,7 @@ pub(super) struct Marks {
 }
 
 impl Marks {
-    fn rename(&mut self, old: &OsStr, new: &OsStr) {
+    pub(super) fn rename(&mut self, old: &OsStr, new: &OsStr) {
         for mark in [&mut self.cursor, &mut self.anchor].into_iter().flatten() {
             if mark == old {
                 *mark = new.to_owned();
@@ -222,8 +233,9 @@ impl DirectoryView {
         if here && let Some(held) = self.selection.release(&sent.old_name) {
             // Nothing was renamed, so the old name is still the item's own,
             // unless the item was not there any more.
+            // Nor can it be selected if it has been hidden meanwhile.
             let gone = matches!(err, VfsError::NotFound { .. });
-            if !gone && self.has_entry(&sent.old_name) {
+            if !gone && self.row_of(&sent.old_name).is_some() {
                 let mut marks = self.marks();
                 self.put_back(&held, &sent.old_name, &mut marks);
                 self.follow(&marks);
@@ -306,14 +318,22 @@ impl DirectoryView {
             // be another file. Only what was held is the renamed item.
             if let Some(held) = self.selection.release(old) {
                 self.put_back(&held, new, marks);
+                // A hidden name has no row, so it can't be selected. A name
+                // that is not listed yet stays: a listing is coming.
+                if !self.show_hidden && is_hidden_name(new) {
+                    self.selection.forget(new);
+                }
             }
         } else {
             marks.rename(old, new);
-            self.selection.rename(old, new.clone());
             // Never two rows with one name. If the new one is listed, the
             // old row goes with the look at the folder that follows.
             if !self.has_entry(new) {
-                self.rename_entry_by_name(old, new.clone());
+                let mut index = self.name_index();
+                self.rename_row(&mut index, old, new);
+                self.apply_removals(index);
+            } else {
+                self.selection.rename(old, new.clone());
             }
             self.recompute_visible();
         }
@@ -454,6 +474,7 @@ impl DirectoryView {
     }
 
     pub(super) fn has_entry(&self, name: &OsStr) -> bool {
+        super::watch::visited(self.entries.len());
         self.entries.iter().any(|entry| entry.name == name)
     }
 
