@@ -38,6 +38,10 @@
 //! are notices too, but nothing failed. A newer one replaces an older one of
 //! its kind, so they don't pile up; neither ever replaces a failure.
 //!
+//! "Moved to the trash because it was no longer empty"
+//! ([`Operation::UndoKeptInTrash`]) is no failure either, but it stacks like
+//! one: each names a file the person may want back.
+//!
 //! # A click is only for what was there
 //!
 //! A notice can arrive under a pointer that is about to dismiss another one.
@@ -146,7 +150,7 @@ impl Notice {
 
     /// Counts `failures`, keeps what fits, and rebuilds the text. When not
     /// all fit, some of both the stored and the new ones are kept, so what
-    /// has just failed is always named.
+    /// has just failed is always named; the oldest stored ones go first.
     fn add(&mut self, failures: Vec<Failure>, omitted: usize) {
         self.total = self
             .total
@@ -156,14 +160,17 @@ impl Notice {
             .saturating_sub(self.failures.len())
             .max(MAX_DETAIL_LINES / 2)
             .min(failures.len());
-        self.failures.truncate(MAX_DETAIL_LINES - room);
+        let kept = MAX_DETAIL_LINES - room;
+        self.failures
+            .drain(..self.failures.len().saturating_sub(kept));
         self.failures.extend(failures.into_iter().take(room));
         if let Some(summary) = failure::summarize(self.operation, &self.failures, self.total) {
             self.summary = summary;
         }
     }
 
-    /// Something really failed: neither a refusal nor a caveat.
+    /// Neither a refusal nor a caveat, so nothing replaces it. A file kept
+    /// in the trash by an undo counts too (module docs).
     fn is_failure(&self) -> bool {
         !self.refusal && self.operation != Operation::OpenedCopy
     }
@@ -711,6 +718,44 @@ mod tests {
                 (Operation::Copy, 1)
             ]
         );
+    }
+
+    #[test]
+    fn a_file_kept_in_the_trash_stacks_like_a_failure() {
+        // Each names a file the person may want back, so none replaces
+        // another or is replaced by a caveat.
+        let mut slot = Slot::default();
+        report_new(&mut slot, Operation::UndoKeptInTrash, "a");
+        report_new(&mut slot, Operation::UndoKeptInTrash, "b");
+        report_new(&mut slot, Operation::OpenedCopy, "n");
+        assert_eq!(
+            shown(&slot),
+            [
+                (Operation::OpenedCopy, 1),
+                (Operation::UndoKeptInTrash, 1),
+                (Operation::UndoKeptInTrash, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn joining_drops_names_from_the_oldest_batch_first() {
+        let mut slot = Slot::default();
+        for batch in ["a", "b", "c"] {
+            let failures = (0..4).map(|i| failure(&format!("{batch}{i}"))).collect();
+            slot.report(Incident::mint(), Operation::Copy, failures);
+        }
+        for name in ["x", "y"] {
+            report_new(&mut slot, Operation::Copy, name);
+        }
+        let joined = slot.notices().last().expect("a notice");
+        assert_eq!(joined.total(), 12);
+        let named = &joined.summary().details;
+        let count = |batch: &str| {
+            let quoted = format!("“{batch}");
+            named.iter().filter(|line| line.contains(&quoted)).count()
+        };
+        assert_eq!((count("a"), count("b"), count("c")), (0, 4, 4), "{named:?}");
     }
 
     #[test]
