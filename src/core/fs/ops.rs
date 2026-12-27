@@ -1794,8 +1794,10 @@ fn temp_name(prefix: &str) -> OsString {
 /// location and its open sink.
 ///
 /// "Taken" is either `AlreadyExists` or any failure after which the name
-/// turns out to exist: OpenSSH answers an `EXCLUDE` clash with a generic
-/// failure, not a specific status, so the error kind alone can't tell.
+/// turns out to exist. SFTP's backend turns OpenSSH's generic failure for an
+/// `EXCLUDE` clash into `AlreadyExists` itself, but a server that answers a
+/// clash with another status would still slip through, so the name is looked
+/// at too.
 ///
 /// Any other failure is returned as is. In particular a folder that isn't
 /// writable fails here even when the file itself is: replacing a file

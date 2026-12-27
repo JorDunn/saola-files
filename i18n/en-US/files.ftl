@@ -51,6 +51,7 @@ dirview-name-with-counter = { $base } ({ $n })
 
 error-no-backend = no backend for scheme "{ $scheme }"
 error-create-failed = creating { $location } failed
+error-create-left = creating { $location } failed, and a file may be left under that name
 error-trash-internal = internal error talking to the trash: { $detail }
 error-op-busy = another file operation is still running
 error-unsafe-entry-name = a folder entry has a name that cannot be used safely, so it was skipped

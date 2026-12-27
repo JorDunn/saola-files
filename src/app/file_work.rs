@@ -1098,4 +1098,114 @@ mod tests {
             .update(Message::Trash(Trash::EmptyConfirmClicked));
         assert!(screen.app.file_work_busy());
     }
+
+    /// Ctrl+Shift+N, New Folder, as the keyboard sends it.
+    fn new_folder_key(bench: &mut Bench, repeat: bool) -> Task<Message> {
+        use iced::keyboard::{self, Modifiers, key};
+        let key = keyboard::Key::Character("n".into());
+        bench.view(dirview::Message::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: key::Physical::Unidentified(key::NativeCode::Unidentified),
+            location: keyboard::Location::Standard,
+            modifiers: Modifiers::CTRL | Modifiers::SHIFT,
+            text: None,
+            repeat,
+        }))
+    }
+
+    /// The bench with nothing being renamed, so that shortcuts are heard.
+    fn bench_for_keys(ending: Ending) -> Bench {
+        let mut bench = Bench::new(ending);
+        let _ = bench.view(dirview::Message::RenameCancelled);
+        bench
+    }
+
+    #[tokio::test]
+    async fn holding_the_new_folder_shortcut_makes_one_folder() {
+        let mut bench = bench_for_keys(Ending::Success);
+        let mut work = Box::pin(result(new_folder_key(&mut bench, false)));
+        assert!((&mut work).now_or_never().is_none(), "held back");
+        let started = bench.app.file_work.started();
+        // Repeats while it runs: nothing at all, not even a refusal.
+        for _ in 0..3 {
+            let _ = new_folder_key(&mut bench, true);
+        }
+        assert!(!bench.app.error_notice.is_showing());
+
+        bench.gate.add_permits(1000);
+        let _ = bench.app.update(work.await.expect("a result"));
+        let _ = bench.view(dirview::Message::RenameCancelled);
+        // And after it has ended: still nothing.
+        let _ = new_folder_key(&mut bench, true);
+        assert_eq!(bench.app.file_work.started(), started);
+        assert!(!bench.app.file_work_busy());
+
+        // A second press asks for a second folder.
+        let _second = new_folder_key(&mut bench, false);
+        assert!(bench.app.file_work_busy());
+        assert_eq!(bench.app.file_work.started(), started + 1);
+    }
+
+    #[test]
+    fn a_second_press_while_the_first_create_runs_is_refused_in_words() {
+        let mut bench = bench_for_keys(Ending::Success);
+        let _first = new_folder_key(&mut bench, false);
+        let started = bench.app.file_work.started();
+        let _ = new_folder_key(&mut bench, false);
+
+        assert_eq!(bench.app.file_work.started(), started, "one create only");
+        let notice = bench.app.error_notice.notice().expect("a notice");
+        assert_eq!(
+            notice.summary().headline,
+            "Couldn't create “New Folder” in “srv”: another file operation is still running."
+        );
+    }
+
+    /// Starts `start`, leaves the folder (or closes the view), and only then
+    /// lets the server answer.
+    async fn finish_after_leaving(ending: Ending, start: Start, close: bool) -> Bench {
+        let mut bench = Bench::new(ending);
+        let mut work = Box::pin(result(start(&mut bench)));
+        assert!((&mut work).now_or_never().is_none(), "held back");
+        if close {
+            bench.app.views.clear();
+        } else {
+            let id = bench.app.focused;
+            let view = skidbladnir::ui::explorer::find_mut(&mut bench.app.views, id);
+            let _ = view
+                .expect("a view")
+                .navigate(Location::parse("sftp://elsewhere.invalid/"));
+        }
+        bench.gate.add_permits(1000);
+        let message = work.await.expect("a result");
+        let _ = bench.app.update(message);
+        assert!(!bench.app.file_work_busy());
+        bench
+    }
+
+    #[tokio::test]
+    async fn what_is_created_after_leaving_the_folder_can_be_undone() {
+        for close in [false, true] {
+            for (start, label) in [
+                (NEW_FOLDER, "Created \"New Folder\""),
+                (NEW_FILE, "Created \"New File\""),
+            ] {
+                let bench = finish_after_leaving(Ending::Success, start, close).await;
+                assert_eq!(
+                    bench.app.undo_stack.peek_label().as_deref(),
+                    Some(label),
+                    "closed: {close}"
+                );
+                assert!(!bench.app.error_notice.is_showing());
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_create_that_fails_after_its_view_closed_is_still_reported() {
+        let bench = finish_after_leaving(Ending::Failure, NEW_FOLDER, true).await;
+        let notice = bench.app.error_notice.notice().expect("a notice");
+        assert_eq!(notice.operation(), Operation::Create);
+    }
 }
