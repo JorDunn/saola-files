@@ -315,43 +315,47 @@ async fn a_doubt_reaches_a_step_that_spells_the_folder_in_another_way() {
 /// removed and folders to be kept, has to follow to the real paths.
 #[tokio::test]
 async fn what_waits_for_its_removal_follows_to_the_real_paths() {
-    let root = folder_meets_link("x", "home");
-    // The link comes neither first nor last, in whatever order a folder is
-    // listed.
-    for number in 0..12 {
-        if number == 6 {
-            folder(root.join("home/pack/link"));
+    // The link is listed first, last and at every place between.
+    for place in 0..=12 {
+        let root = folder_meets_link("x", "home");
+        folder(root.join("home/pack/link"));
+        for number in 0..12 {
+            let name = format!("pack/early{number}");
+            folder(root.join("home").join(&name));
+            folder(root.join("dst").join(&name));
+            put(root.join("home").join(&name).join("moved"), b"mine");
+            if number % 2 == 0 {
+                put(root.join("home").join(&name).join("skipped"), b"mine");
+                put(root.join("dst").join(&name).join("skipped"), b"theirs");
+            }
         }
-        let name = format!("pack/early{number}");
-        folder(root.join("home").join(&name));
-        folder(root.join("dst").join(&name));
-        put(root.join("home").join(&name).join("moved"), b"mine");
-        if number % 2 == 0 {
-            put(root.join("home").join(&name).join("skipped"), b"mine");
-            put(root.join("dst").join(&name).join("skipped"), b"theirs");
+        folder(root.join("elsewhere"));
+        link(root.join("elsewhere"), root.join("dst/pack/link"));
+        let mut backend = Places::OneDisk.backend();
+        backend.listed_at = Some(("link", place));
+        let went = paste_with(
+            Places::OneDisk,
+            backend,
+            OpKind::Move,
+            &[root.join("dst/x/pack"), root.join("src/x")],
+            &root.join("dst"),
+            |_| (LinkChoice::Overwrite, false),
+            |_| (ConflictChoice::Skip, false),
+        )
+        .await;
+        assert_eq!(went.links.len(), 2, "{place}");
+        assert_eq!(went.errors, [], "{place}: a skipped file is no error");
+        assert!(undo(went.record.unwrap()).await.result.is_err(), "{place}");
+        for number in 0..12 {
+            let moved = format!("home/pack/early{number}/moved");
+            assert_eq!(read(root.join(&moved)), b"mine", "{place}: {moved}");
         }
+        assert!(
+            !present(root.join("dst/x/pack")),
+            "{place}: not in the new folder"
+        );
+        cleanup(root);
     }
-    folder(root.join("elsewhere"));
-    link(root.join("elsewhere"), root.join("dst/pack/link"));
-    let went = paste_with(
-        Places::OneDisk,
-        Places::OneDisk.backend(),
-        OpKind::Move,
-        &[root.join("dst/x/pack"), root.join("src/x")],
-        &root.join("dst"),
-        |_| (LinkChoice::Overwrite, false),
-        |_| (ConflictChoice::Skip, false),
-    )
-    .await;
-    assert_eq!(went.links.len(), 2);
-    assert_eq!(went.errors, [], "a skipped file is no error");
-    assert!(undo(went.record.unwrap()).await.result.is_err());
-    for number in 0..12 {
-        let moved = format!("home/pack/early{number}/moved");
-        assert_eq!(read(root.join(&moved)), b"mine", "{moved}");
-    }
-    assert!(!present(root.join("dst/x/pack")), "not in the new folder");
-    cleanup(root);
 }
 
 /// Moves whose steps build on each other are left as they are.
@@ -657,44 +661,80 @@ async fn an_item_changed_while_the_move_still_ran_is_not_taken_for_ours() {
     cleanup(root);
 }
 
-/// The same for an item inside a folder that is merged into another one.
+/// The same for an item inside a folder that is merged into another one. A
+/// file in its place could be the same one, saved again by an editor, if the
+/// Move had not looked at once which one it is.
 #[tokio::test]
 async fn an_inner_item_changed_while_the_move_still_ran_is_not_taken_for_ours() {
+    for theirs in ["folder", "file"] {
+        let root = std::fs::canonicalize(tempdir()).unwrap();
+        for at in ["src/pack", "out/pack"] {
+            folder(root.join(at));
+        }
+        for name in ["src/pack/mine", "src/pack/both", "src/last"] {
+            put(root.join(name), NEW);
+        }
+        for name in ["out/pack/both", "out/last"] {
+            put(root.join(name), OLD);
+        }
+        let mine = root.join("out/pack/mine");
+        let went = paste_with(
+            Places::OneDisk,
+            Places::OneDisk.backend(),
+            OpKind::Move,
+            &["src/pack", "src/last"].map(|path| root.join(path)),
+            &root.join("out"),
+            |_| panic!("no link"),
+            |asked| {
+                // All of `pack` is done by then, in whatever order it is listed.
+                if asked.source.path.ends_with("last") {
+                    std::fs::rename(&mine, root.join("aside")).unwrap();
+                    if theirs == "folder" {
+                        folder(&mine);
+                        put(mine.join("theirs"), OLD);
+                    } else {
+                        put(&mine, OLD);
+                    }
+                }
+                (ConflictChoice::Skip, false)
+            },
+        )
+        .await;
+        assert_eq!(went.errors, [], "{theirs}");
+        assert!(present(root.join("aside")), "{theirs}");
+        let before = all_items(&root);
+        let mut stack = UndoStack::new();
+        push(&mut stack, UndoEntry::Move(went.record.unwrap())).await;
+        assert!(undo_newest(&mut stack).await.result.is_err(), "{theirs}");
+        assert_eq!(all_items(&root), before, "{theirs}");
+        cleanup(root);
+    }
+}
+
+/// An empty folder can come back from another disk, a file can't. The notice
+/// must not say that nothing was undone.
+#[tokio::test]
+async fn an_undo_that_only_made_a_folder_again_went_in_part() {
+    let places = Places::TwoDisks;
     let root = std::fs::canonicalize(tempdir()).unwrap();
-    for at in ["src/pack", "out/pack"] {
+    for at in ["src/empty", "src/full", "out"] {
         folder(root.join(at));
     }
-    // One question comes after `mine`, in whatever order a folder is listed.
-    for name in ["one", "mine", "two"] {
-        put(root.join("src/pack").join(name), NEW);
-    }
-    for name in ["one", "two"] {
-        put(root.join("out/pack").join(name), OLD);
-    }
-    let mine = root.join("out/pack/mine");
+    put(root.join("src/full/file"), NEW);
     let went = paste_with(
-        Places::OneDisk,
-        Places::OneDisk.backend(),
+        places,
+        places.backend(),
         OpKind::Move,
-        &[root.join("src/pack")],
+        &["src/empty", "src/full"].map(|path| root.join(path)),
         &root.join("out"),
         |_| panic!("no link"),
-        |_| {
-            if present(&mine) && !present(root.join("aside")) {
-                std::fs::rename(&mine, root.join("aside")).unwrap();
-                folder(&mine);
-                put(mine.join("theirs"), OLD);
-            }
-            (ConflictChoice::Skip, false)
-        },
+        no_name_question,
     )
     .await;
-    assert!(present(root.join("aside")));
-    let before = all_items(&root);
-    let mut stack = UndoStack::new();
-    push(&mut stack, UndoEntry::Move(went.record.unwrap())).await;
-    assert!(undo_newest(&mut stack).await.result.is_err());
-    assert_eq!(all_items(&root), before);
+    assert_eq!(went.errors, []);
+    let undone = undo(went.record.unwrap()).await;
+    assert!(undone.result.is_err() && undone.partly);
+    assert!(present(root.join("src/empty")));
     cleanup(root);
 }
 

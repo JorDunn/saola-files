@@ -107,9 +107,9 @@ pub struct UndoPlan {
     /// Nothing is taken back, because steps that stay and steps that could
     /// be undone build on each other. The other fields are empty.
     pub tangled: bool,
-    /// Nothing is taken back, because a folder of the Move was changed for
-    /// another one meanwhile, and it isn't certain which items are whose. The
-    /// other fields are empty.
+    /// Nothing is taken back, because a path of the Move led elsewhere or
+    /// nowhere by the end, or couldn't be looked up. Then it isn't certain
+    /// which items are whose. The other fields are empty.
     pub unsure: bool,
 }
 

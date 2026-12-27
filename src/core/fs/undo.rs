@@ -505,7 +505,7 @@ pub struct Applied {
     /// The names of what was not put back and is not in `retry` either; for
     /// [`UndoStack::distrust`].
     pub unsettled: Vec<Location>,
-    /// With an error: some items were put back all the same.
+    /// With an error: some items or folders came back all the same.
     pub partly: bool,
     /// Folders that were made again, which one each was and which it is now;
     /// for [`UndoStack::recognise`].
@@ -629,6 +629,7 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
             failed.get_or_insert(err);
         }
     }
+    let went_partly = back > 0 || !made.is_empty();
     let made_again = made
         .into_iter()
         .filter_map(|(folder, now)| Some((folder.id?, now?)))
@@ -683,7 +684,7 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
         .flatten()
         .reduce(|first, second| tr!("undo-reasons", first = first, second = second));
     Applied {
-        partly: problem.is_some() && back > 0,
+        partly: problem.is_some() && went_partly,
         made_again,
         result: problem.map_or(Ok(Undone::Reverted), Err),
         retry: None,

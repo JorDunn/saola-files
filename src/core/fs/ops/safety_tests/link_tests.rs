@@ -25,6 +25,9 @@ struct Steps {
     /// Cancel is pressed while the folder of this name is listed, once the
     /// flag is set.
     cancel_at_list: Option<(&'static str, Arc<AtomicBool>)>,
+    /// Lists the item of this name at this place, and the others by name.
+    /// Without it the order is the disk's own, which no test may rely on.
+    listed_at: Option<(&'static str, usize)>,
     trip: Arc<Trip>,
 }
 
@@ -106,7 +109,14 @@ impl Backend for Steps {
         caps
     }
     async fn list(&self, l: &Location) -> Result<Vec<FileEntry>, VfsError> {
-        let listed = self.trip.call(LocalBackend::new().list(l)).await;
+        let mut listed = self.trip.call(LocalBackend::new().list(l)).await;
+        if let (Some((name, place)), Ok(entries)) = (self.listed_at, &mut listed) {
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            if let Some(now) = entries.iter().position(|entry| entry.name == name) {
+                let entry = entries.remove(now);
+                entries.insert(place.min(entries.len()), entry);
+            }
+        }
         if let Some((name, armed)) = &self.cancel_at_list
             && l.path.ends_with(name)
             && armed.load(Ordering::Relaxed)
@@ -276,6 +286,7 @@ impl Places {
             intruder: None,
             tells_disks: false,
             cancel_at_list: None,
+            listed_at: None,
             trip: Trip::never(),
         }
     }

@@ -276,8 +276,8 @@ undo-move-replaced =
     }
 # Two picked folders with one name were put together, say, and something in them was replaced or copied.
 undo-move-tangled = that move replaced or copied items that it had moved itself, so nothing was put back
-# A link or a folder was changed for another one while the move was running.
-undo-move-unsure = a folder of that move was replaced while it was running, so it isn't certain which items were moved and nothing was put back
+# A folder, or a link that leads to one, was changed or taken away while the move was running, by another program or by the move itself. Or it couldn't be looked up.
+undo-move-unsure = a folder or link on the way to the moved items changed during the move or couldn't be looked up, so it isn't certain where they belong and nothing was put back
 # Beside the reason for the first of several items.
 undo-move-left = { $count } items in all were not put back
 # What `{ $name }` is now leads to another folder.
