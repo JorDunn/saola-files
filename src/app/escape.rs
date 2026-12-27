@@ -64,7 +64,7 @@ mod tests {
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
     use skidbladnir::core::vfs::{Location, VfsError};
     use skidbladnir::keymap::Action;
-    use skidbladnir::ui::dirview;
+    use skidbladnir::ui::dirview::{self, menu};
     use skidbladnir::{cli, config, core, ui};
 
     use super::*;
@@ -136,6 +136,12 @@ mod tests {
         view(screen)
             .rename_state()
             .map(|state| state.buffer.clone())
+    }
+
+    /// What is in the rename field or the path editor.
+    fn field_text(screen: &Screen) -> Option<String> {
+        let path = view(screen).path_edit().map(str::to_owned);
+        name_in_field(screen).or(path)
     }
 
     /// Selects `a.txt` and opens its rename field.
@@ -246,6 +252,58 @@ mod tests {
         key(&mut screen, keyboard::Key::Named(Named::Escape), None, true);
         assert_eq!(name_in_field(&screen), None);
         assert!(screen.app.error_notice.is_showing());
+    }
+
+    #[test]
+    fn holding_escape_on_a_dialog_leaves_the_field_under_it() {
+        let mut screen = window("list");
+        start_rename(&mut screen);
+        let task = screen.app.open_connect_dialog(None, false);
+        screen.run(task);
+        escape(&mut screen);
+        key(&mut screen, keyboard::Key::Named(Named::Escape), None, true);
+        assert!(screen.app.pending_connect.is_none());
+        assert_eq!(name_in_field(&screen).as_deref(), Some("a.txt"));
+    }
+
+    #[test]
+    fn holding_escape_on_the_delete_question_leaves_the_field_under_it() {
+        let mut screen = window("list");
+        start_rename(&mut screen);
+        let task = screen
+            .app
+            .ask_to_delete(vec![Location::local("/nonexistent/srv/b.txt")]);
+        screen.run(task);
+        escape(&mut screen);
+        key(&mut screen, keyboard::Key::Named(Named::Escape), None, true);
+        assert!(screen.app.pending_delete.is_none());
+        assert_eq!(name_in_field(&screen).as_deref(), Some("a.txt"));
+    }
+
+    #[test]
+    fn escape_on_the_header_menu_gives_the_field_its_focus_back() {
+        for edit in [Action::Rename, Action::EditPath] {
+            let mut screen = window("list");
+            type_key(&mut screen, "a");
+            in_view(&mut screen, dirview::Message::Action(edit));
+            let field = screen.focused_field();
+            type_key(&mut screen, "n");
+            let typed = field_text(&screen);
+            // A press beside the field, on the menu's button say, takes its
+            // focus.
+            screen.run(iced::widget::operation::focus(iced::widget::Id::new(
+                "menu",
+            )));
+            assert_eq!(screen.focused_field(), None);
+            in_view(&mut screen, dirview::Message::Menu(menu::Message::Open));
+            escape(&mut screen);
+            assert_eq!(screen.focused_field(), field, "{edit:?}");
+            type_key(&mut screen, "2");
+            let after = typed.map(|typed| format!("{typed}2"));
+            assert_eq!(field_text(&screen), after, "{edit:?}");
+            escape(&mut screen);
+            assert!(!view(&screen).owns_escape(), "{edit:?}");
+        }
     }
 
     #[test]

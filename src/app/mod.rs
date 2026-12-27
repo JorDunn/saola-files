@@ -783,8 +783,9 @@ impl App {
     /// - The permanent-delete question is open: its own keys go to it
     ///   (`ui::dialogs::confirm_delete::key_message`), the view hears only
     ///   that a modifier changed, and the rest is dropped.
-    /// - Another modal (conflict, properties, connect, bulk rename) is open:
-    ///   nothing, Esc included. Nothing reaches behind a modal.
+    /// - A dialog that can be cancelled (properties, connect, bulk rename) is
+    ///   on top: only a bare Esc, which cancels it. The copy conflict has to
+    ///   be answered, so it gets nothing. Nothing reaches behind a modal.
     /// - The Trash view is up: only a bare Esc, and only to dismiss the
     ///   notice (`KeyboardTarget::NoticeOnly`). Every other key is dropped.
     /// - Otherwise the focused view gets the key, except a bare Esc while a
@@ -792,7 +793,7 @@ impl App {
     ///   close (menu, Open with, rename, path editor): that one dismisses
     ///   the newest notice. So with a popover open, the first Esc closes the
     ///   popover and the second dismisses the notice. Holding Esc down does
-    ///   not count as more presses (`failures::escape_route`).
+    ///   not count as more presses, here or on a dialog.
     pub(crate) fn key_route(&self, event: &keyboard::Event) -> KeyRoute {
         let escape = failures::is_bare_escape(event);
         match self.keyboard_target() {

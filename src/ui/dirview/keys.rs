@@ -29,6 +29,22 @@ impl DirectoryView {
         self.menu_open || self.open_with_open || self.rename.is_some() || self.path_edit.is_some()
     }
 
+    /// Gives an open rename field or path editor the focus back, with the
+    /// cursor after what was typed. Opening a menu over it took the focus.
+    fn refocus_field(&self) -> Task<Message> {
+        let id = if self.rename.is_some() {
+            super::rename::RENAME_INPUT_ID
+        } else if self.path_edit.is_some() {
+            breadcrumbs::PATH_INPUT_ID
+        } else {
+            return Task::none();
+        };
+        Task::batch([
+            iced::widget::operation::focus(id),
+            iced::widget::operation::move_cursor_to_end(id),
+        ])
+    }
+
     // ── keyboard/action handling ────────────────────────────────────────
 
     pub(super) fn handle_keyboard(
@@ -51,6 +67,7 @@ impl DirectoryView {
                     {
                         self.menu_open = false;
                         self.open_with_open = false;
+                        return (self.refocus_field(), None);
                     }
                     return (Task::none(), None);
                 }
