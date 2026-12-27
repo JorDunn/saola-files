@@ -39,6 +39,8 @@ dirview-column-modified = Date modified
 dirview-rename-placeholder = Name
 dirview-rename-invalid = Enter a valid name
 dirview-rename-taken = That name is taken
+# Under 25 characters: the list shows it where the date is.
+dirview-rename-inexact = Inexact name, � is saved
 
 # The names a new folder / file is created with, before the user renames it.
 dirview-new-folder-name = New Folder

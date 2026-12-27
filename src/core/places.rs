@@ -244,14 +244,17 @@ pub(crate) fn file_uri(location: &Location) -> Option<String> {
 /// The inverse of [`file_uri`]. `None` for another scheme and for a file on
 /// another computer (`file://host/path`); `file:///path` and
 /// `file://localhost/path` are local.
-pub(crate) fn parse_file_uri(uri: &str) -> Option<PathBuf> {
-    let rest = uri.strip_prefix("file://")?;
-    let (host, path) = rest.split_at(rest.find('/')?);
-    (host.is_empty() || host.eq_ignore_ascii_case("localhost"))
+///
+/// Takes bytes as well as text: a list from another program can hold a name
+/// that is not UTF-8 without escaping it.
+pub(crate) fn parse_file_uri(uri: impl AsRef<[u8]>) -> Option<PathBuf> {
+    let rest = uri.as_ref().strip_prefix(b"file://")?;
+    let (host, path) = rest.split_at(rest.iter().position(|&byte| byte == b'/')?);
+    (host.is_empty() || host.eq_ignore_ascii_case(b"localhost"))
         .then(|| PathBuf::from(OsString::from_vec(decode_percent(path))))
 }
 
-/// Decodes `%XX` escapes in an ASCII URI path into raw bytes, leaving
+/// Decodes `%XX` escapes in a URI path into raw bytes, leaving
 /// every other byte untouched. A byte sequence with a truncated or
 /// non-hex `%` escape near the end keeps the `%` literally rather than
 /// panicking on an out-of-range slice — a malformed bookmark line should
@@ -261,8 +264,8 @@ pub(crate) fn parse_file_uri(uri: &str) -> Option<PathBuf> {
 /// `Path=` values, which the freedesktop Trash spec percent-encodes the
 /// same way a bookmarks URI does — one escaping scheme, not two hand-
 /// rolled copies.
-pub(crate) fn decode_percent(input: &str) -> Vec<u8> {
-    let bytes = input.as_bytes();
+pub(crate) fn decode_percent(input: impl AsRef<[u8]>) -> Vec<u8> {
+    let bytes = input.as_ref();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while i < bytes.len() {
@@ -292,12 +295,12 @@ fn hex_value(byte: u8) -> Option<u8> {
 /// The inverse of [`decode_percent`]: everything in RFC 3986's `unreserved`
 /// set (plus `/`, so paths stay readable) passes through as-is; everything
 /// else — spaces, and any byte a non-UTF-8 filename might carry — becomes
-/// a `%XX` escape. Not a general RFC 3986 encoder (same documented
-/// simplification `core::apps::file_uri` already takes for `Exec=` field
-/// codes): good enough for round-tripping what [`decode_percent`] produces.
+/// a `%XX` escape. Not a general RFC 3986 encoder: good enough for
+/// round-tripping what [`decode_percent`] produces.
 ///
 /// `pub(crate)`: see [`decode_percent`]'s doc comment — `core::fs::trash`
-/// is the second caller, encoding `.trashinfo` `Path=` values.
+/// encodes `.trashinfo` `Path=` values with it, and `core::apps` the
+/// addresses it hands to other programs.
 pub(crate) fn encode_percent(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &byte in bytes {

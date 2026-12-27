@@ -508,8 +508,8 @@ fn entry_row<'a>(
 /// The inline-rename presentation of one row: the ordinary glyph, plus a
 /// `text_input` in place of the name label. Size/date columns stay put so
 /// the row's width/height don't jump while editing; the date column shows
-/// `rename.error` instead of the entry's date when a previous submit
-/// failed (CLAUDE.md's capability-honest wording — a rejected rename is
+/// [`DirectoryView::rename_warning`] for a name that can't be shown exactly,
+/// and `rename.error` instead of either when a previous submit failed (CLAUDE.md's capability-honest wording — a rejected rename is
 /// worded inline, never a color change or a modal).
 fn renaming_row<'a>(
     t: &'a Theme,
@@ -563,7 +563,9 @@ fn renaming_row<'a>(
         Some(error) => {
             saola_theme::overflow::truncate(error, error_unit_budget(t.typography.size.secondary))
         }
-        None => date_text(entry),
+        None => state
+            .rename_warning()
+            .map_or_else(|| date_text(entry), str::to_owned),
     };
     let trailing = text(trailing_text)
         .size(t.typography.size.secondary)

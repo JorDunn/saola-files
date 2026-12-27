@@ -35,8 +35,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use crate::core::places::encode_percent;
 
 /// `files.toml` `terminal` → `$TERMINAL` → this, in that order (CLAUDE.md's
 /// stated chain). Alacritty is Saola's own terminal (style guide §9).
@@ -538,25 +541,13 @@ fn expand_tokens(tokens: &[String], targets: &[PathBuf]) -> Vec<OsString> {
     argv
 }
 
-/// A minimal `file://` URI for `%u`/`%U` expansion: percent-encodes only
-/// spaces and literal `%` signs, which covers the overwhelming majority of
-/// real paths — a general RFC 3986 encoder is more than this stage needs
-/// (`%u`/`%U` apps are rare next to `%f`/`%F` ones on a desktop that's
-/// mostly local files). Iterates `char`s, not bytes, so multi-byte UTF-8
-/// sequences pass through intact rather than being corrupted one byte at a
-/// time. Lossily converts a non-UTF-8 path (the one sanctioned
-/// `to_string_lossy` in this function).
+/// The `file://` address for `%u`/`%U` expansion, made from the exact bytes
+/// of the path.
 fn file_uri(path: &Path) -> OsString {
-    let display = path.to_string_lossy();
-    let mut out = String::from("file://");
-    for c in display.chars() {
-        match c {
-            ' ' => out.push_str("%20"),
-            '%' => out.push_str("%25"),
-            c => out.push(c),
-        }
-    }
-    OsString::from(out)
+    OsString::from(format!(
+        "file://{}",
+        encode_percent(path.as_os_str().as_bytes())
+    ))
 }
 
 // ── terminal resolution + spawning ──────────────────────────────────────
@@ -1062,5 +1053,19 @@ mod tests {
             resolve_terminal(Some(""), Some(OsStr::new(""))),
             OsString::from("alacritty")
         );
+    }
+
+    #[test]
+    fn a_url_field_code_names_the_exact_bytes_of_a_file() {
+        let root = tempdir();
+        let path = root.join(OsStr::from_bytes(b"caf\xe9 100%.txt"));
+        std::fs::write(&path, b"body").unwrap();
+
+        let argv = build_argv("open %u", std::slice::from_ref(&path));
+
+        let uri = argv[0][1].to_str().unwrap();
+        let named = crate::core::places::parse_file_uri(uri).unwrap();
+        assert_eq!(std::fs::read(named).unwrap(), b"body");
+        cleanup(root);
     }
 }
