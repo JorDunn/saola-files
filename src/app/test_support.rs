@@ -16,9 +16,16 @@ use iced::{Event, Pixels, Point, Rectangle, Size, Task, Vector, keyboard, mouse,
 use iced_test::Selector;
 use iced_test::runtime::user_interface::{Cache, UserInterface};
 use iced_test::runtime::{Action, task};
-use iced_test::selector::Candidate;
+use iced_test::selector::{Bounded, Candidate};
 
 use super::{App, Message};
+
+/// Makes `app` believe other file work (an undo, a rename, ...) is running,
+/// for as long as the returned task is kept. Nothing runs it.
+#[must_use = "dropping the task ends the work"]
+pub(super) fn other_work(app: &mut App) -> Task<Message> {
+    app.hold(Task::done(Message::Noop))
+}
 
 type Ui<'a> = UserInterface<'a, Message, iced::Theme, iced::Renderer>;
 
@@ -304,5 +311,101 @@ impl Screen {
         let mut found = Scrollables(Vec::new());
         self.with_ui(|ui, renderer| ui.operate(renderer, &mut found));
         found.0
+    }
+
+    /// Where the text `text` is laid out, visible or not. The lowest one, if
+    /// there are more: a dialog's button can repeat its title.
+    pub(super) fn text_bounds(&mut self, text: &str) -> Option<Rectangle> {
+        let mut find = Selector::find_all(text);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut black_box(&mut find)));
+        match find.finish() {
+            Outcome::Some(found) => found
+                .iter()
+                .map(Bounded::bounds)
+                .max_by(|a, b| a.y.total_cmp(&b.y)),
+            _ => None,
+        }
+    }
+
+    /// The window as drawn: rows of red, green, blue, alpha.
+    fn picture(&mut self) -> Picture {
+        let theme = self.app.theme();
+        let style = iced::advanced::renderer::Style {
+            text_color: iced::Color::BLACK,
+        };
+        let cursor = self.cursor;
+        let size = Size::new(self.size.width as u32, self.size.height as u32);
+        let pixels = self.with_ui(|ui, renderer| {
+            ui.draw(renderer, &theme, &style, cursor);
+            renderer.screenshot(size, 1.0, iced::Color::BLACK)
+        });
+        Picture { size, pixels }
+    }
+
+    /// Panics unless a person can read `text` whole: every line of it is
+    /// inside the window, drawn, over a ground that is not dimmed, with
+    /// nothing on top. `ground` is about the colour behind it.
+    pub(super) fn assert_readable(&mut self, text: &str, ground: iced::Color, when: &str) {
+        let bounds = self
+            .text_bounds(text)
+            .unwrap_or_else(|| panic!("{when}: {text:?} is not there"));
+        let window = Rectangle::with_size(self.size);
+        assert!(bounds.is_within(&window), "{when}: {bounds:?} is cut off");
+        // Squeezed text is laid out in less height than it needs. A window
+        // of the same width and plenty of height says how much that is.
+        let size = self.size;
+        self.resize(size.width, 2000.0);
+        let needed = self.text_bounds(text).map(|bounds| bounds.height);
+        self.resize(size.width, size.height);
+        assert_eq!(needed, Some(bounds.height), "{when}: lines are missing");
+
+        let picture = self.picture();
+        // On a machine without fonts most text is laid out but comes out
+        // blank, the window's title included. Then only the rest is checked.
+        let title = self.find("Files").expect("the window's title");
+        let (darkest, lightest) = picture.extremes(title);
+        let draws_text = darkest < lightest / 3;
+        let line = 16.0_f32.min(bounds.height);
+        let last_line = Rectangle {
+            y: bounds.y + bounds.height - line,
+            height: line,
+            ..bounds
+        };
+        for (part, area) in [("text", bounds), ("last line", last_line)] {
+            let (darkest, lightest) = picture.extremes(area);
+            let [r, g, b, _] = ground.into_rgba8();
+            let ground = u32::from(r) + u32::from(g) + u32::from(b);
+            // A strip may tint its ground a little; the scrim behind a dialog
+            // takes more than half of the light.
+            assert!(
+                lightest * 10 >= ground * 9,
+                "{when}: the {part} is dimmed or covered"
+            );
+            assert!(
+                !draws_text || darkest < ground / 3,
+                "{when}: the {part} is not drawn"
+            );
+        }
+    }
+}
+
+pub(super) struct Picture {
+    size: Size<u32>,
+    pixels: Vec<u8>,
+}
+
+impl Picture {
+    /// The darkest and the lightest pixel in `area`, as red + green + blue.
+    fn extremes(&self, area: Rectangle) -> (u32, u32) {
+        let (mut darkest, mut lightest) = (u32::MAX, 0);
+        for y in area.y.ceil() as u32..(area.y + area.height) as u32 {
+            for x in area.x.ceil() as u32..(area.x + area.width) as u32 {
+                let at = ((y * self.size.width + x) * 4) as usize;
+                let light = self.pixels[at..at + 3].iter().map(|c| u32::from(*c)).sum();
+                darkest = darkest.min(light);
+                lightest = lightest.max(light);
+            }
+        }
+        (darkest, lightest)
     }
 }

@@ -158,7 +158,7 @@ impl App {
             sources.push(location);
         }
 
-        let busy = self.active_op.is_some() || self.pending_open.is_some();
+        let busy = self.file_work_busy();
         self.report_failures(incident, operation, failures);
         if sources.is_empty() {
             return (split.direct, Task::none());
@@ -210,8 +210,8 @@ impl App {
                 return Task::none();
             }
         };
-        // Another op may have started while `prepare` ran.
-        if self.active_op.is_some() || self.pending_open.is_some() {
+        // Other file work may have started while `prepare` ran.
+        if self.file_work_busy() {
             let failures = request
                 .sources
                 .iter()
@@ -1086,6 +1086,52 @@ mod tests {
                 assert!(app.pending_open.is_none(), "the open was refused");
             },
         );
+    }
+
+    /// Work that started while the file was being looked at: the download is
+    /// refused, and the private folder made for it goes too.
+    #[tokio::test]
+    async fn a_download_that_is_ready_during_other_work_is_refused_and_leaves_nothing() {
+        use iced::futures::StreamExt;
+
+        let base = scratch_root("ready-while-busy");
+        let slot = open_copy::create_slot(&base).expect("slot");
+        std::fs::write(slot.join("note.txt"), b"abc").expect("file");
+        let mut app = app();
+        let work = crate::app::test_support::other_work(&mut app);
+        assert!(app.active_op.is_none(), "it is not an engine operation");
+
+        let request = OpenRequest {
+            incident: Incident::mint(),
+            launch: Launch::Default,
+            sources: vec![remote("/srv/note.txt")],
+        };
+        let ready = |slot: &Path| {
+            let prepared = Prepared {
+                slot: slot.to_path_buf(),
+                sizes: vec![Some(3)],
+            };
+            Message::RemoteOpen(OpenMessage::Prepared(request.clone(), Ok(prepared)))
+        };
+        let task = app.update(ready(&slot));
+
+        assert!(app.active_op.is_none(), "no download starts");
+        assert!(app.pending_open.is_none());
+        let notice = app.error_notice.notice().expect("a notice");
+        assert_eq!(notice.operation(), Operation::Open);
+        assert_eq!(
+            notice.summary().headline,
+            "Couldn't open “note.txt”: another file operation is still running."
+        );
+        let mut cleanup = iced_test::runtime::task::into_stream(task).expect("a clean-up");
+        while cleanup.next().await.is_some() {}
+        assert!(!slot.exists(), "nothing is left behind");
+
+        // Once that work is over the same message starts the download.
+        drop(work);
+        let _ = app.update(ready(&slot));
+        assert!(app.active_op.is_some() && app.pending_open.is_some());
+        let _ = std::fs::remove_dir_all(scratch_top(&base));
     }
 
     /// One open of two files: one can't be opened at all, the other only has

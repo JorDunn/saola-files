@@ -38,7 +38,7 @@ use iced::{Center, Element, Fill, Length, Task};
 use saola_theme::icon::{self, Icon};
 use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style};
 
-use crate::core::failure::Incident;
+use crate::core::failure::{Incident, Operation};
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::format::format_record_date;
 use crate::core::fs::trash::{self, TrashedItem, Undeleted};
@@ -198,6 +198,25 @@ impl TrashView {
             .file_name()
             .or_else(|| item.id.files_path().file_name())
             .map(|n| n.to_owned())
+    }
+
+    /// What `message` would do to files, and to which item (no name for the
+    /// whole trash); `None` when it changes nothing. The owner asks before
+    /// passing the message on, so it can refuse while other file work runs.
+    pub fn file_work(&self, message: &Message) -> Option<(Operation, OsString)> {
+        match message {
+            Message::RestoreRequested(index) => {
+                self.items.get(*index)?;
+                let name = self.original_name(*index).unwrap_or_default();
+                Some((Operation::Restore, name))
+            }
+            // A second press while the trash is being emptied is ignored by
+            // `start_empty`; it needs no notice.
+            Message::EmptyRequested | Message::EmptyConfirmClicked if !self.emptying => {
+                Some((Operation::EmptyTrash, OsString::new()))
+            }
+            _ => None,
+        }
     }
 
     /// Fetches the trash's current contents — the owner calls this once

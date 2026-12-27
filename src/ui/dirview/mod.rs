@@ -301,6 +301,9 @@ pub enum Event {
     /// selected: open the bulk-rename dialog for them. One selected item
     /// keeps the inline rename.
     BulkRenameRequested(BulkRenameRequest),
+    /// New Folder or New File was asked for. The owner starts it with
+    /// [`DirectoryView::create_new`], or refuses while other file work runs.
+    CreateRequested(NewKind),
     /// An operation this view started failed (today: New Folder / New File
     /// could not be created). The owner decides how to show it; see
     /// `ui::dialogs::error_notice`.
@@ -309,6 +312,10 @@ pub enum Event {
     /// for this view's own directory. Carries only the location; `App`
     /// fetches its metadata through the backend.
     FolderPropertiesRequested(Location),
+    /// A changed, valid name was submitted in the inline rename field. The
+    /// owner starts the rename with [`DirectoryView::submit_rename`], or
+    /// refuses while other file work runs and leaves the field open.
+    RenameRequested,
 }
 
 /// One thumbnail candidate bubbled via [`Event::ThumbnailsNeeded`] —
@@ -666,7 +673,7 @@ impl DirectoryView {
 
             // ── Stage 8: rename / new folder / new file ─────────────────
             Message::RenameChanged(value) => self.on_rename_changed(value),
-            Message::RenameSubmitted => (self.submit_rename(), None),
+            Message::RenameSubmitted => self.on_rename_submitted(),
             Message::RenameCancelled => self.on_rename_cancelled(),
             Message::RenameResult(dir_location, old_name, result) => {
                 self.on_rename_result(dir_location, old_name, result)

@@ -298,7 +298,7 @@ impl DirectoryView {
                     (Task::none(), self.bulk_rename_event())
                 }
             }
-            Action::NewFolder => (self.create_new(NewKind::Folder), None),
+            Action::NewFolder => (Task::none(), Some(Event::CreateRequested(NewKind::Folder))),
 
             // ── Stage 9: trash / permanent delete ─────────────────────────
             Action::Delete => {

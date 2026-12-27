@@ -302,7 +302,42 @@ pub enum OpEvent {
 pub fn run(request: &OpRequest) -> BoxStream<'static, OpEvent> {
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     tokio::spawn(execute(request.clone(), tx));
-    rx.boxed()
+    always_ending(rx.boxed(), request.sources.clone())
+}
+
+/// `events`, with a last event added if they stop without one. That happens
+/// only when the task sending them panicked; without this the app would wait
+/// for the operation for ever and refuse all other file work.
+fn always_ending(
+    events: BoxStream<'static, OpEvent>,
+    sources: Vec<Location>,
+) -> BoxStream<'static, OpEvent> {
+    // `unfold` hands its state from one step to the next; returning `None`
+    // ends the stream.
+    futures::stream::unfold(
+        (events, sources, false),
+        |(mut events, sources, ended)| async move {
+            if ended {
+                return None;
+            }
+            if let Some(event) = events.next().await {
+                let ended = matches!(event, OpEvent::Finished { .. } | OpEvent::Cancelled);
+                return Some((event, (events, sources, ended)));
+            }
+            // Every source is reported: which ones were done is not known,
+            // so none may be offered for undo.
+            let stopped = VfsError::Other {
+                message: crate::tr!("op-stopped"),
+            };
+            let errors = sources
+                .into_iter()
+                .map(|source| (source, stopped.clone()))
+                .collect();
+            let last = OpEvent::Finished { errors, omitted: 0 };
+            Some((last, (events, Vec::new(), true)))
+        },
+    )
+    .boxed()
 }
 
 // ── The in-app clipboard ────────────────────────────────────────────────
