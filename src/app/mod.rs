@@ -30,6 +30,8 @@ mod properties;
 mod remote_open;
 mod service;
 mod session;
+#[cfg(test)]
+mod small_window_tests;
 mod sniff;
 mod statusbar;
 mod subscription;
