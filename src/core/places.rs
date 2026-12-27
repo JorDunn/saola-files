@@ -194,9 +194,7 @@ fn parse_bookmark_line(line: &str) -> Option<Bookmark> {
         Some((uri, label)) => (uri, Some(label.trim())),
         None => (line, None),
     };
-    let encoded_path = uri.strip_prefix("file://")?;
-    let path_bytes = decode_percent(encoded_path);
-    let path = PathBuf::from(OsString::from_vec(path_bytes));
+    let path = parse_file_uri(uri)?;
 
     let label = match label {
         Some(label) if !label.is_empty() => label.to_owned(),
@@ -217,19 +215,40 @@ fn parse_bookmark_line(line: &str) -> Option<Bookmark> {
 /// round-trip needs a real writer — and having one is what lets the unit
 /// test below prove `parse_bookmarks` is lossless for the cases it claims
 /// to support, rather than just asserting against a hand-written fixture
-/// string.
+/// string. A bookmark that is not a local file is left out: this format has
+/// no address for it.
 pub fn format_bookmarks(bookmarks: &[Bookmark]) -> String {
     let mut out = String::new();
     for bookmark in bookmarks {
-        out.push_str("file://");
-        out.push_str(&encode_percent(
-            bookmark.location.path.as_os_str().as_bytes(),
-        ));
+        let Some(uri) = file_uri(&bookmark.location) else {
+            continue;
+        };
+        out.push_str(&uri);
         out.push(' ');
         out.push_str(&bookmark.label);
         out.push('\n');
     }
     out
+}
+
+/// The `file://<percent-encoded-path>` address of a local file; `None` for
+/// anything else, whose path means nothing on this computer. Encodes the raw
+/// path bytes, so a name that is not UTF-8 survives.
+pub(crate) fn file_uri(location: &Location) -> Option<String> {
+    location.is_local().then(|| {
+        let bytes = location.path.as_os_str().as_bytes();
+        format!("file://{}", encode_percent(bytes))
+    })
+}
+
+/// The inverse of [`file_uri`]. `None` for another scheme and for a file on
+/// another computer (`file://host/path`); `file:///path` and
+/// `file://localhost/path` are local.
+pub(crate) fn parse_file_uri(uri: &str) -> Option<PathBuf> {
+    let rest = uri.strip_prefix("file://")?;
+    let (host, path) = rest.split_at(rest.find('/')?);
+    (host.is_empty() || host.eq_ignore_ascii_case("localhost"))
+        .then(|| PathBuf::from(OsString::from_vec(decode_percent(path))))
 }
 
 /// Decodes `%XX` escapes in an ASCII URI path into raw bytes, leaving
@@ -464,6 +483,49 @@ XDG_VIDEOS_DIR=\"$HOME/Videos\"
         let bookmarks = parse_bookmarks(contents);
         assert_eq!(bookmarks.len(), 1);
         assert_eq!(bookmarks[0].label, "Projects");
+    }
+
+    #[test]
+    fn file_uri_round_trips_any_local_name() {
+        let location = Location::local("/home/me/My File.txt");
+        let uri = file_uri(&location).unwrap();
+        assert_eq!(uri, "file:///home/me/My%20File.txt");
+        assert_eq!(parse_file_uri(&uri), Some(location.path));
+
+        let raw = PathBuf::from(OsString::from_vec(b"/tmp/caf\xe9.txt".to_vec()));
+        let uri = file_uri(&Location::local(raw.clone())).unwrap();
+        assert_eq!(parse_file_uri(&uri), Some(raw));
+    }
+
+    #[test]
+    fn only_a_local_file_has_a_file_uri() {
+        assert_eq!(file_uri(&Location::parse("sftp://me@host/srv/x")), None);
+        assert_eq!(file_uri(&trash_location()), None);
+    }
+
+    #[test]
+    fn a_file_uri_on_another_computer_is_not_a_local_path() {
+        let path = Some(PathBuf::from("/srv/x"));
+        assert_eq!(parse_file_uri("file:///srv/x"), path);
+        assert_eq!(parse_file_uri("file://localhost/srv/x"), path);
+        for uri in [
+            "file://host/srv/x",
+            "file://host",
+            "file://",
+            "sftp://host/srv/x",
+            "http://example.com/a.txt",
+        ] {
+            assert_eq!(parse_file_uri(uri), None, "{uri}");
+        }
+    }
+
+    #[test]
+    fn a_bookmark_on_a_server_is_not_written_as_a_local_one() {
+        let bookmark = Bookmark {
+            label: "x".to_owned(),
+            location: Location::parse("sftp://me@host/srv/x"),
+        };
+        assert_eq!(format_bookmarks(&[bookmark]), "");
     }
 
     #[test]
