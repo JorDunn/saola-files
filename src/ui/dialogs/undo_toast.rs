@@ -28,7 +28,6 @@
 //! showing — CLAUDE.md's "nothing ticks without a documented exception",
 //! and this is that exception, same as capture's own toast tick).
 
-use std::ffi::OsStr;
 use std::time::{Duration, Instant};
 
 use iced::widget::{button, container, progress_bar, row, text};
@@ -37,7 +36,7 @@ use saola_theme::icon::{self, Icon};
 use saola_theme::{ColorExt, Surface, Theme, convert, motion, style};
 
 use crate::tr;
-use crate::ui::display_name;
+use crate::ui::fitted_sentence::FittedSentence;
 
 /// How often the strip re-renders while a toast is up — coarse enough to
 /// cost nothing (this is a fade, not `saola-capture::modules::toast`'s
@@ -45,9 +44,6 @@ use crate::ui::display_name;
 /// own comment), fine enough that the fade still reads as smooth motion
 /// rather than a series of visible steps.
 const TICK: Duration = Duration::from_millis(50);
-
-/// The most of a label that is shown, in `saola_theme::overflow` width units.
-const LABEL_UNITS: usize = 72;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Message {
@@ -131,7 +127,6 @@ pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Mes
     let life = motion::life_fraction(t, elapsed);
 
     let icon_color = t.on_ink.primary.with_opacity(alpha);
-    let text_color = t.on_ink.primary.with_opacity(alpha);
     let accent_text = t.palette.accent.with_opacity(alpha);
 
     let icon_tile = container(icon::icon(Icon::RotateCcw, t.sizes.icon_row, icon_color))
@@ -141,14 +136,14 @@ pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Mes
         .align_x(Center)
         .align_y(Center);
 
-    // The strip has room for two lines in the narrowest window; a long file
-    // name is cut in its middle to fit.
-    // A name can hold line breaks.
-    let label = display_name::readable(OsStr::new(&toast.label));
-    let label = text(display_name::elide_middle(&label, LABEL_UNITS))
-        .size(t.typography.size.secondary)
-        .font(convert::ui_font(t))
-        .color(text_color);
+    // The strip has room for two lines; a long name is cut in its middle
+    // until the whole label keeps to them. The card gives the text its colour.
+    let label = FittedSentence::new(
+        |cut| cut(&toast.label),
+        t.typography.size.secondary,
+        convert::ui_font(t),
+    )
+    .lines(2);
 
     let undo = button(
         text(tr!("undo-button"))

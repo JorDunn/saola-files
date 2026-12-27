@@ -712,3 +712,42 @@ fn a_list_card_starts_where_the_name_does() {
         );
     }
 }
+
+/// A name with no place to break, in letters wider than most.
+#[test]
+fn a_name_of_wide_letters_is_painted_inside_the_undo_notice() {
+    let folder = Folder::new(0);
+    for letter in ["m", "W"] {
+        let mut screen = screen("list", &folder.shown, 3, (420.0, 360.0));
+        let label = tr!("undo-label-renamed", name = letter.repeat(200));
+        // Shown a second ago: faded in.
+        let shown = std::time::Instant::now() - std::time::Duration::from_secs(1);
+        screen.app.undo_toast = Some(Toast::new(label, shown));
+        screen.draw_again();
+        let words = screen.find_starting("Renamed").expect("the notice");
+        // Right of the words' own room, level with their last line: the
+        // button is half way up, so nothing is painted here.
+        let beside = Rectangle {
+            x: words.x + words.width + 1.0,
+            y: words.y + words.height - 12.0,
+            // Short of the window's rounded edge.
+            width: 404.0 - (words.x + words.width + 1.0),
+            height: 10.0,
+        };
+        let painted = screen.pixels(beside);
+        let ground = &painted[..4];
+        assert!(
+            painted.chunks(4).all(|p| p == ground),
+            "{letter}: painted past its room, {words:?}"
+        );
+        // Two lines, the end of the name and its closing quote among them.
+        assert!(words.height < 40.0, "{letter}: {words:?}");
+        let shown = screen.texts_starting("Renamed");
+        assert!(
+            shown
+                .iter()
+                .any(|(_, text)| text.ends_with(&format!("{letter}\""))),
+            "{shown:?}"
+        );
+    }
+}
