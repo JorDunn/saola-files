@@ -38,7 +38,6 @@ mod view;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use iced::{Task, keyboard};
 use saola_theme::{Surface, Theme};
@@ -98,10 +97,9 @@ pub(crate) enum Message {
     /// request this answers (mirrors `Message::RenameResult`'s staleness-
     /// guard shape, though here the guard is "is this still in
     /// `thumb_inflight`", not a location comparison — see
-    /// `Self::request_thumbnails`'s doc comment). `None` means "no
-    /// thumbnail" — unsupported mimetype, decode failure, or the file
-    /// simply isn't local; the row keeps its glyph icon.
-    ThumbnailReady(Location, SystemTime, Option<core::thumbs::ThumbHandle>),
+    /// `Self::request_thumbnails`'s doc comment), with the version of the
+    /// file it was asked for. See `core::thumbs::Thumbnail` for the answers.
+    ThumbnailReady(Location, core::thumbs::FileStamp, core::thumbs::Thumbnail),
     /// The properties dialog's "Close" button, or a click on its own modal
     /// scrim (Stage 13) — unlike the conflict dialog's scrim, this closes
     /// it; see `ui::dialogs::properties::Message::CloseRequested`'s doc
@@ -350,20 +348,22 @@ pub(crate) struct App {
     /// `core::thumbs::generate_blocking`'s handling of a `None` cache
     /// root).
     thumb_cache_root: Option<PathBuf>,
-    /// Locations with a generation request currently in flight (Stage 11)
-    /// — prevents `Self::request_thumbnails` from dispatching a second
-    /// generation for the same file while the first hasn't come back yet
-    /// (e.g. two `Scrolled` batches in a row both covering the same rows).
+    /// Locations with a generation request currently in flight (Stage 11),
+    /// with the version being made — prevents `Self::request_thumbnails`
+    /// from dispatching a second generation for the same file while the
+    /// first hasn't come back yet (e.g. two `Scrolled` batches in a row
+    /// both covering the same rows).
     /// Cleared the moment `Message::ThumbnailReady` lands, success or not.
-    thumb_inflight: HashSet<Location>,
+    thumb_inflight: HashMap<Location, core::thumbs::FileStamp>,
     /// Locations known to have failed thumbnailing this session, keyed to
-    /// the exact `mtime` that failed (Stage 11) — a file that changes
-    /// (fresh `mtime`) gets a fresh attempt, but a file that fails
-    /// repeatedly at the *same* version isn't retried on every scroll.
+    /// the exact version that failed (Stage 11) — a file that changes gets
+    /// a fresh attempt, but a file that fails repeatedly at the *same*
+    /// version isn't retried on every scroll. Also holds a version that was
+    /// gone by the time it was read.
     /// **Not** the spec's persistent `fail/` cache directory (see
     /// `core::thumbs`'s module doc comment's "Known gaps") — this resets
     /// every app restart.
-    thumb_failed: HashMap<Location, SystemTime>,
+    thumb_failed: HashMap<Location, core::thumbs::FileStamp>,
     /// Candidates whose *name* gave no thumbnailable type but whose content
     /// sniff is still pending; re-requested once `Message::SniffReady`
     /// lands (see `app/thumbs.rs`), so an extensionless image gets its
@@ -551,7 +551,7 @@ impl App {
             thumb_registry: Arc::new(core::thumbs::Registry::with_defaults()),
             thumb_semaphore: Arc::new(tokio::sync::Semaphore::new(THUMB_MAX_CONCURRENT)),
             thumb_cache_root: core::thumbs::resolve_cache_root(),
-            thumb_inflight: HashSet::new(),
+            thumb_inflight: HashMap::new(),
             thumb_failed: HashMap::new(),
             thumb_awaiting_sniff: HashMap::new(),
             thumbnails_enabled: config.thumbnails,
@@ -678,8 +678,8 @@ impl App {
                 };
                 self.submit_paste_op(kind, locations, dest_dir)
             }
-            Message::ThumbnailReady(location, modified, handle) => {
-                self.handle_thumbnail_ready(location, modified, handle)
+            Message::ThumbnailReady(location, stamp, made) => {
+                self.handle_thumbnail_ready(location, stamp, made)
             }
             Message::Properties(ui::dialogs::properties::Message::CloseRequested) => {
                 self.close_properties();

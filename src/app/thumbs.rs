@@ -2,10 +2,9 @@
 //! background generation for viewport-visible rows, and folding a
 //! finished generation back into the shared cache.
 
-use std::time::SystemTime;
-
 use iced::Task;
 
+use core::thumbs::{FileStamp, Thumbnail};
 use core::vfs::Location;
 use skidbladnir::{core, ui};
 
@@ -35,6 +34,14 @@ fn should_park(
     parked: usize,
 ) -> bool {
     parked < MAX_PARKED && can_be_sniffed(mime_db, candidate, is_local)
+}
+
+/// The version of a candidate's file that a listing reported.
+fn stamp_of(candidate: &ui::dirview::ThumbCandidate) -> FileStamp {
+    FileStamp {
+        modified: candidate.modified,
+        bytes: candidate.size_bytes,
+    }
 }
 
 /// The App-owned decoded-thumbnail LRU's capacity (Stage 11 — CLAUDE.md's
@@ -71,9 +78,10 @@ impl App {
     /// no opinion on a UI-facing size cap of its own (see that module's
     /// doc comment) — so this is the one place both gates actually apply.
     /// Every started location is tracked in `thumb_inflight` until its
-    /// `Message::ThumbnailReady` lands, so a second viewport batch
-    /// covering the same rows before the first finishes doesn't start a
-    /// duplicate generation for it.
+    /// `Message::ThumbnailReady` lands, so a file never has two generations
+    /// running. A second batch naming the same version adds nothing; one
+    /// naming a newer version (the file changed meanwhile) waits in the
+    /// queue, so the last change wins and the file events drive it all.
     ///
     /// `candidates` is what is on screen now, so it replaces whatever was
     /// still waiting to start.
@@ -104,27 +112,15 @@ impl App {
             return Task::none();
         }
         let max_mb = self.thumbnail_max_mb;
-        // Two passes, deliberately: every `filter`/`filter_map` closure
-        // below only ever reads `self` (`thumb_cache`/`thumb_failed`/
-        // `thumb_inflight`/`mime_db`), but the loop after it needs to
-        // *mutate* `thumb_queue` — one chained iterator expression
-        // can't hold both an immutable borrow (for the filters) and a
-        // mutable one (for the final step) live at the same time, since
-        // every closure in a single chain is constructed before any of
-        // them run. Collecting the filtered candidates first ends that
-        // immutable borrow before the mutating loop starts.
-        let filtered: Vec<(ui::dirview::ThumbCandidate, String)> = candidates
+        // Passes, deliberately: each needs `self` differently (the first
+        // forgets stale marks, the loop below fills `thumb_queue`), so the
+        // results are collected in between.
+        let wanted: Vec<ui::dirview::ThumbCandidate> = candidates
             .into_iter()
-            .filter(|candidate| !core::thumbs::exceeds_max_size(candidate.size_bytes, max_mb))
-            .filter(|candidate| {
-                self.thumb_cache
-                    .get_for(&candidate.location, candidate.modified)
-                    .is_none()
-            })
-            .filter(|candidate| {
-                self.thumb_failed.get(&candidate.location) != Some(&candidate.modified)
-            })
-            .filter(|candidate| !self.thumb_inflight.contains(&candidate.location))
+            .filter(|candidate| self.wants_thumbnail(candidate, max_mb))
+            .collect();
+        let filtered: Vec<(ui::dirview::ThumbCandidate, String)> = wanted
+            .into_iter()
             .filter_map(|candidate| {
                 let dir = candidate.location.parent()?;
                 let name = candidate.location.path.file_name()?;
@@ -143,6 +139,9 @@ impl App {
         // candidate until `SniffReady`.
         for (candidate, mimetype) in filtered {
             if self.thumb_registry.handles(&mimetype) {
+                // A finished sniff appends to a batch that may hold it.
+                self.thumb_queue
+                    .retain(|(queued, _)| queued.location != candidate.location);
                 self.thumb_queue.push_back((candidate, mimetype));
             } else if should_park(
                 &self.mime_db,
@@ -152,36 +151,63 @@ impl App {
             ) {
                 self.thumb_awaiting_sniff
                     .insert(candidate.location.clone(), candidate);
+            } else {
+                // No longer a picture.
+                self.thumb_cache.remove(&candidate.location);
             }
         }
         self.start_thumbnails()
+    }
+
+    /// Whether a generation is owed for this version of the file.
+    fn wants_thumbnail(&mut self, candidate: &ui::dirview::ThumbCandidate, max_mb: u64) -> bool {
+        let location = &candidate.location;
+        let stamp = stamp_of(candidate);
+        if core::thumbs::exceeds_max_size(candidate.size_bytes, max_mb) {
+            // It may have grown past the cap since its picture was made.
+            self.thumb_cache.remove(location);
+            return false;
+        }
+        match self.thumb_failed.get(location) {
+            Some(failed) if *failed == stamp => return false,
+            // Another version: the mark has had its use.
+            Some(_) => {
+                self.thumb_failed.remove(location);
+            }
+            None => {}
+        }
+        self.thumb_cache.get_for(location, stamp).is_none()
+            && self.thumb_inflight.get(location) != Some(&stamp)
     }
 
     /// Starts queued generations until `THUMB_MAX_CONCURRENT` are running.
     fn start_thumbnails(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         while self.thumb_inflight.len() < THUMB_MAX_CONCURRENT {
-            let Some((candidate, mimetype)) = self.thumb_queue.pop_front() else {
+            // A newer version of a file being made now keeps its place.
+            let next = self
+                .thumb_queue
+                .iter()
+                .position(|(c, _)| !self.thumb_inflight.contains_key(&c.location));
+            let Some((candidate, mimetype)) = next.and_then(|i| self.thumb_queue.remove(i)) else {
                 break;
             };
-            // Queued twice (a view batch and a finished sniff).
-            if !self.thumb_inflight.insert(candidate.location.clone()) {
-                continue;
-            }
+            let stamp = stamp_of(&candidate);
+            self.thumb_inflight
+                .insert(candidate.location.clone(), stamp);
             let request = core::thumbs::ThumbRequest {
                 location: candidate.location.clone(),
                 mimetype,
-                modified: candidate.modified,
+                stamp,
                 size: core::thumbs::ThumbSize::for_pixels(THUMB_REQUEST_PIXELS),
             };
             let registry = self.thumb_registry.clone();
             let semaphore = self.thumb_semaphore.clone();
             let cache_root = self.thumb_cache_root.clone();
             let location = candidate.location;
-            let modified = candidate.modified;
             tasks.push(Task::perform(
                 core::thumbs::thumbnail_for(registry, semaphore, cache_root, request),
-                move |handle| Message::ThumbnailReady(location.clone(), modified, handle),
+                move |made| Message::ThumbnailReady(location.clone(), stamp, made),
             ));
         }
         Task::batch(tasks)
@@ -206,17 +232,29 @@ impl App {
     pub(super) fn handle_thumbnail_ready(
         &mut self,
         location: Location,
-        modified: SystemTime,
-        handle: Option<core::thumbs::ThumbHandle>,
+        stamp: FileStamp,
+        made: Thumbnail,
     ) -> Task<Message> {
         self.thumb_inflight.remove(&location);
-        match handle {
-            Some(handle) => {
-                self.thumb_cache.insert(location.clone(), modified, handle);
+        match made {
+            Thumbnail::Ready(handle) => {
+                self.thumb_cache.insert(location.clone(), stamp, handle);
                 self.thumb_failed.remove(&location);
             }
-            None => {
-                self.thumb_failed.insert(location, modified);
+            Thumbnail::Failed => {
+                // With a newer version waiting, its result decides what is
+                // shown; dropping the picture now would only flicker.
+                let newer_waits = self.thumb_queue.iter().any(|(c, _)| c.location == location)
+                    || self.thumb_awaiting_sniff.contains_key(&location);
+                if !newer_waits {
+                    self.thumb_cache.remove(&location);
+                }
+                self.thumb_failed.insert(location, stamp);
+            }
+            // The old picture stays. This version is not asked for again, so
+            // a view without file events cannot retry it on every scroll.
+            Thumbnail::Changed => {
+                self.thumb_failed.insert(location, stamp);
             }
         }
         self.start_thumbnails()
@@ -226,7 +264,7 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     fn candidate(path: &str, size: u64) -> ui::dirview::ThumbCandidate {
         ui::dirview::ThumbCandidate {
@@ -294,7 +332,7 @@ mod tests {
 mod on_screen_tests {
     use std::collections::BTreeSet;
     use std::path::PathBuf;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
 
     use iced::keyboard::{Modifiers, key::Named};
     use iced::{Event, Point, mouse};
@@ -305,7 +343,7 @@ mod on_screen_tests {
     use skidbladnir::ui::dirview;
     use skidbladnir::{cli, config, core};
 
-    use super::{App, SystemTime};
+    use super::App;
     use crate::app::directory_message;
     use crate::app::test_support::Screen;
 
@@ -376,7 +414,7 @@ mod on_screen_tests {
     /// Every file a thumbnail is being made for or is waiting for one.
     fn requested(app: &App) -> BTreeSet<String> {
         app.thumb_inflight
-            .iter()
+            .keys()
             .chain(app.thumb_queue.iter().map(|(c, _)| &c.location))
             .filter_map(|l| l.path.file_name())
             .map(|n| n.to_string_lossy().into_owned())
@@ -501,7 +539,7 @@ mod on_screen_tests {
         screen.press(Named::End, NONE);
         screen.resize(1100.0, 720.0);
         // Whatever finishes next makes room for a file on screen.
-        let done = screen.app.thumb_inflight.iter().next().cloned();
+        let done = screen.app.thumb_inflight.keys().next().cloned();
         let done = done.expect("a generation running");
         let next = screen
             .app
@@ -509,9 +547,14 @@ mod on_screen_tests {
             .front()
             .map(|(c, _)| c.location.clone());
         let next = next.expect("something waiting");
-        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
-        let _ = screen.app.handle_thumbnail_ready(done, modified, None);
-        assert!(screen.app.thumb_inflight.contains(&next));
+        let stamp = super::FileStamp {
+            modified: SystemTime::UNIX_EPOCH + Duration::from_secs(1),
+            bytes: 1,
+        };
+        let _ = screen
+            .app
+            .handle_thumbnail_ready(done, stamp, super::Thumbnail::Failed);
+        assert!(screen.app.thumb_inflight.contains_key(&next));
         assert!(next.path.file_name().is_some_and(|n| n >= "p0900.png"));
     }
 
@@ -600,5 +643,235 @@ mod on_screen_tests {
             dirview::Message::Listed(next, Ok(vec![subfolder])),
         );
         assert!(screen.app.thumb_queue.is_empty(), "once listed");
+    }
+}
+
+/// A file that changes while its thumbnail is being made. The files are real
+/// and in a temporary directory; a thumbnail is held back by not running
+/// the task that makes it until the test says so.
+#[cfg(test)]
+mod changing_file_tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, SystemTime};
+
+    use iced::Task;
+    use iced::futures::StreamExt;
+    use iced_test::runtime::{Action, task};
+    use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
+    use skidbladnir::core::vfs::Location;
+    use skidbladnir::ui::dirview;
+    use skidbladnir::{cli, config, core};
+
+    use super::{App, FileStamp, Message};
+    use crate::app::directory_message;
+
+    struct Scratch(PathBuf);
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "skidbladnir-changing-{}-{label}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("a temporary directory");
+            Scratch(path)
+        }
+
+        /// Writes a plain picture `name`, `side` pixels square, dated `secs`.
+        fn picture(&self, name: &str, side: u32, secs: u64) -> FileEntry {
+            let path = self.0.join(name);
+            image::RgbaImage::from_pixel(side, side, image::Rgba([200, 100, 50, 255]))
+                .save(&path)
+                .expect("a picture");
+            self.dated(name, secs)
+        }
+
+        /// Dates `name` and describes it as a listing would.
+        fn dated(&self, name: &str, secs: u64) -> FileEntry {
+            let path = self.0.join(name);
+            let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+            std::fs::File::options()
+                .write(true)
+                .open(&path)
+                .and_then(|file| file.set_modified(modified))
+                .expect("a date");
+            FileEntry {
+                name: name.into(),
+                kind: EntryKind::File,
+                size: std::fs::metadata(&path).expect("metadata").len(),
+                modified: Some(modified),
+                is_symlink: false,
+                mode: None,
+            }
+        }
+    }
+
+    fn app(scratch: &Scratch) -> App {
+        let mut app = App::new(
+            config::Config::parse("").expect("valid TOML"),
+            cli::Cli::default(),
+            core::state::Store::default(),
+        )
+        .0;
+        app.thumb_cache_root = Some(scratch.0.join("cache"));
+        let id = app.focused;
+        let dir = Location::local(&scratch.0);
+        let _ = app.update(directory_message((
+            id,
+            dirview::Message::TargetResolved(dir, None, Ok(Vec::new())),
+        )));
+        app
+    }
+
+    /// The watcher reporting `entry`; what the app then asks for is returned.
+    fn watched(app: &mut App, entry: &FileEntry) -> Task<Message> {
+        let id = app.focused;
+        let dir = app.focused_view().expect("a view").location().clone();
+        let found = vec![(entry.name.clone(), Some(entry.clone()))];
+        app.update(directory_message((
+            id,
+            dirview::Message::WatchRefreshed(dir, found),
+        )))
+    }
+
+    /// Runs `task`, and everything that follows from it, to the end.
+    async fn finish(app: &mut App, task: Task<Message>) {
+        let mut tasks = vec![task];
+        while let Some(next) = tasks.pop() {
+            let Some(mut stream) = task::into_stream(next) else {
+                continue;
+            };
+            while let Some(action) = stream.next().await {
+                if let Action::Output(message) = action {
+                    tasks.push(app.update(message));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_rewritten_while_its_thumbnail_is_made_gets_a_new_one() {
+        let scratch = Scratch::new("rewritten");
+        let mut app = app(&scratch);
+        let old = scratch.picture("a.png", 8, 1000);
+        let held = watched(&mut app, &old);
+
+        let new = scratch.picture("a.png", 16, 2000);
+        let while_held = watched(&mut app, &new);
+        finish(&mut app, while_held).await;
+        finish(&mut app, held).await;
+
+        assert!(
+            app.thumb_cache
+                .get_for(&at(&scratch), stamp(&new))
+                .is_some()
+        );
+        assert!(app.thumb_inflight.is_empty() && app.thumb_queue.is_empty());
+    }
+
+    fn at(scratch: &Scratch) -> Location {
+        Location::local(scratch.0.join("a.png"))
+    }
+
+    fn stamp(entry: &FileEntry) -> FileStamp {
+        FileStamp {
+            modified: entry.modified.expect("dated"),
+            bytes: entry.size,
+        }
+    }
+
+    /// The width of the picture drawn for `a.png`.
+    fn drawn(app: &App, scratch: &Scratch) -> Option<u32> {
+        match app.thumb_cache.latest(&at(scratch))?.handle() {
+            iced::widget::image::Handle::Rgba { width, .. } => Some(width),
+            _ => None,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_that_keeps_changing_has_one_request_running_and_one_waiting() {
+        let scratch = Scratch::new("keeps-changing");
+        let mut app = app(&scratch);
+        let first = scratch.picture("a.png", 4, 1000);
+        let task = watched(&mut app, &first);
+        finish(&mut app, task).await;
+
+        let second = scratch.picture("a.png", 8, 1001);
+        let held = watched(&mut app, &second);
+        let mut latest = second;
+        for n in 0..5 {
+            latest = scratch.picture("a.png", 12 + n, 1002 + u64::from(n));
+            let more = watched(&mut app, &latest);
+            finish(&mut app, more).await;
+            assert_eq!(app.thumb_inflight.len(), 1);
+            assert_eq!(app.thumb_queue.len(), 1);
+            assert_eq!(drawn(&app, &scratch), Some(4), "the old picture stays");
+        }
+        finish(&mut app, held).await;
+
+        assert!(
+            app.thumb_cache
+                .get_for(&at(&scratch), stamp(&latest))
+                .is_some()
+        );
+        assert_eq!(drawn(&app, &scratch), Some(16));
+        assert!(app.thumb_inflight.is_empty() && app.thumb_queue.is_empty());
+    }
+
+    /// Editors often save by writing another file and renaming it over.
+    #[tokio::test]
+    async fn a_file_replaced_by_a_rename_gets_its_new_picture() {
+        let scratch = Scratch::new("renamed-over");
+        let mut app = app(&scratch);
+        let old = scratch.picture("a.png", 4, 1000);
+        let held = watched(&mut app, &old);
+
+        scratch.picture("new.png", 8, 2000);
+        std::fs::rename(scratch.0.join("new.png"), scratch.0.join("a.png")).expect("renamed");
+        let new = scratch.dated("a.png", 2000);
+        let while_held = watched(&mut app, &new);
+        finish(&mut app, while_held).await;
+        finish(&mut app, held).await;
+
+        assert_eq!(drawn(&app, &scratch), Some(8));
+    }
+
+    #[tokio::test]
+    async fn a_file_that_stops_being_a_picture_loses_it() {
+        let scratch = Scratch::new("not-a-picture");
+        let mut app = app(&scratch);
+        let old = scratch.picture("a.png", 4, 1000);
+        let task = watched(&mut app, &old);
+        finish(&mut app, task).await;
+        assert_eq!(drawn(&app, &scratch), Some(4));
+
+        std::fs::write(scratch.0.join("a.png"), "plain text").expect("written");
+        let text = scratch.dated("a.png", 2000);
+        let task = watched(&mut app, &text);
+        finish(&mut app, task).await;
+
+        assert_eq!(drawn(&app, &scratch), None);
+    }
+
+    /// Without file events (no watch), nothing may retry on every scroll.
+    #[tokio::test]
+    async fn a_version_that_is_gone_is_not_asked_for_again() {
+        let scratch = Scratch::new("gone-version");
+        let mut app = app(&scratch);
+        let listed = scratch.picture("a.png", 4, 1000);
+        scratch.picture("a.png", 8, 2000);
+        let task = watched(&mut app, &listed);
+        finish(&mut app, task).await;
+
+        let _ = watched(&mut app, &listed);
+
+        assert!(app.thumb_inflight.is_empty() && app.thumb_queue.is_empty());
     }
 }

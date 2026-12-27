@@ -141,7 +141,8 @@ pub(in crate::ui) fn row_icon(
 /// when a thumbnail replaces the glyph. `None` for anything
 /// `DirectoryView::thumbnail_candidates` would never have requested in the
 /// first place (directories, symlinks, no known `modified`) as well as for
-/// an ordinary cache miss/in-flight request — this never triggers
+/// a file that has no picture yet. A file that changed keeps its old
+/// picture until the new one is made. This never triggers
 /// generation itself (that only ever happens via `Event::ThumbnailsNeeded`,
 /// see this module's docs), it only ever reads what's already decoded.
 pub(in crate::ui) fn thumbnail_for(
@@ -152,9 +153,8 @@ pub(in crate::ui) fn thumbnail_for(
     if entry.kind != EntryKind::File || entry.is_symlink {
         return None;
     }
-    let modified = entry.modified?;
-    let location = dir.join(&entry.name);
-    thumb_cache.get_for(&location, modified)
+    entry.modified?;
+    thumb_cache.latest(&dir.join(&entry.name))
 }
 
 #[cfg(test)]
