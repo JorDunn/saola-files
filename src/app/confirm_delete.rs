@@ -110,13 +110,13 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_dir::TestDir;
     use std::path::{Path, PathBuf};
 
     use iced::futures::StreamExt;
     use iced::keyboard::{self, Modifiers, key::Named};
 
     use super::*;
-    use crate::test_dir::TestDir;
     use crate::app::failures::refusal_checks;
     use crate::app::{KeyRoute, KeyboardTarget, directory_message};
     use skidbladnir::core::failure::Operation;
@@ -577,7 +577,7 @@ mod tests {
 
     // --- the real window, clicked and typed into ---
 
-    use iced::{Point, mouse};
+    use iced::{Point, Rectangle, mouse};
 
     use crate::app::test_support::Screen;
 
@@ -845,12 +845,150 @@ mod tests {
     }
 
     /// Which fonts are installed decides how many lines the title takes, so
-    /// this makes it far too tall for the window with any of them.
+    /// this makes it far too tall for the window with any of them: the
+    /// shortest wording takes over.
     #[test]
     fn a_title_too_tall_for_the_window_gives_way_to_the_rest() {
         let title = check_small_window(&["some name.txt"], |app| {
             app.theme.typography.size.dialog_title *= 4.0;
         });
-        assert!(title > 0.0, "some of it still shows");
+        assert!(title > 0.0, "the name still shows");
+    }
+
+    /// The title and warning drawn in a window of `size`, each with whether
+    /// it lies in a region that is clipped to whole lines.
+    fn words_in(names: &[&str], size: (f32, f32)) -> (Vec<(String, Rectangle, bool)>, Screen) {
+        let mut app = app();
+        show_selected(&mut app, &remote("/srv"), names);
+        let mut screen = Screen::new(app, size.0, size.1);
+        screen.press(Named::Delete, NONE);
+        let title = screen.find_starting("Delete “").unwrap_or_else(|| {
+            let cancel = screen.find("Cancel");
+            let body = screen.find(BODY);
+            panic!("no title at {size:?} {names:?}: {body:?} {cancel:?}")
+        });
+        let body = screen.find(BODY).unwrap_or_else(|| {
+            let cancel = screen.find("Cancel");
+            panic!("no warning at {size:?}; title {title:?}, Cancel {cancel:?}")
+        });
+        let clips = screen.clips();
+        let words = [("title", title), ("body", body)]
+            .map(|(what, bounds)| {
+                (
+                    what.to_owned(),
+                    bounds,
+                    clips.iter().any(|clip| {
+                        (clip.y - bounds.y).abs() < 0.1 && (clip.height - bounds.height).abs() < 0.1
+                    }),
+                )
+            })
+            .into();
+        (words, screen)
+    }
+
+    #[test]
+    fn the_name_and_the_warning_show_in_any_window_and_stay_clipped() {
+        let t = app().theme;
+        let line = |size: f32| {
+            iced::widget::text::LineHeight::default()
+                .to_absolute(size.into())
+                .0
+        };
+        let long = "a long file name ".repeat(15);
+        let wide = "W".repeat(255);
+        for name in ["a.txt", long.as_str(), wide.as_str()] {
+            for size in [
+                (500.0, 150.0),
+                (360.0, 300.0),
+                (500.0, 320.0),
+                (1100.0, 720.0),
+            ] {
+                let (words, mut screen) = words_in(&[name], size);
+                for (what, bounds, clipped) in &words {
+                    assert!(clipped, "{what} is not clipped at {size:?}: {bounds:?}");
+                }
+                let (title, body) = (words[0].1, words[1].1);
+                // Whole lines only, and at least one of each.
+                let lines = [t.typography.size.dialog_title, t.typography.size.body]
+                    .map(|size| title.height / line(size));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|n| *n > 0.9 && (n - n.round()).abs() < 0.01),
+                    "{size:?}: {title:?}"
+                );
+                assert!(
+                    body.height + 0.1 >= line(t.typography.size.secondary),
+                    "{size:?}: {body:?}"
+                );
+                assert!(title.y + title.height <= body.y, "{size:?}");
+                for button in ["Cancel", DELETE_BUTTON] {
+                    let bounds = screen.find(button).expect("a button");
+                    assert!(body.y + body.height <= bounds.y, "{size:?}: {button}");
+                    assert!(bounds.y + bounds.height <= size.1, "{size:?}: {button}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_very_short_window_puts_the_name_on_one_line() {
+        let name = format!("start-{}-end.txt", "x".repeat(200));
+        let (words, mut screen) = words_in(&[&name], (500.0, 150.0));
+        let title = screen.find_starting("Delete “start").expect("the name");
+        assert_eq!(words[0].1, title);
+        let size = screen.app.theme.typography.size.body;
+        let one = iced::widget::text::LineHeight::default()
+            .to_absolute(size.into())
+            .0;
+        assert!((title.height - one).abs() < 0.1, "{title:?}");
+    }
+
+    /// The delete button itself, worked out from where its label is.
+    fn button_bounds(screen: &mut Screen) -> Rectangle {
+        let label = screen.find(DELETE_BUTTON).expect("the button");
+        let [vertical, side] = screen.app.theme.paddings.dialog_button;
+        let glyph = screen.app.theme.sizes.icon_row + screen.app.theme.sizes.pill_gap;
+        Rectangle {
+            x: label.x - glyph - side,
+            y: label.y - vertical,
+            width: label.width + glyph + 2.0 * side,
+            height: label.height + 2.0 * vertical,
+        }
+    }
+
+    /// The double tap that opened the question, a hair off.
+    #[test]
+    fn a_tap_just_beside_the_button_does_not_arm_it() {
+        let mut screen = screen(&["a"]);
+        screen.press(Named::Delete, NONE);
+        let button = button_bounds(&mut screen);
+        screen.press(Named::Escape, NONE);
+
+        let y = button.center_y();
+        let x = button.center_x();
+        let bottom = button.y + button.height;
+        for (beside, on) in [
+            (Point::new(button.x - 3.0, y), Point::new(button.x + 3.0, y)),
+            (Point::new(x, button.y - 3.0), Point::new(x, button.y + 3.0)),
+            (Point::new(x, bottom + 3.0), Point::new(x, bottom - 3.0)),
+        ] {
+            // The first tap is where the question appears from.
+            screen.move_to(beside);
+            screen.press(Named::Delete, NONE);
+            screen.click_here(mouse::Button::Left);
+            screen.move_to(on);
+            screen.click_here(mouse::Button::Left);
+            assert!(screen.app.active_op.is_none(), "{beside:?}");
+            assert!(screen.app.pending_delete.is_some(), "{beside:?}: asking");
+            screen.press(Named::Escape, NONE);
+        }
+
+        // From well away it is a deliberate click, right up to the edge.
+        screen.press(Named::Delete, NONE);
+        screen.move_to(Point::new(5.0, 5.0));
+        screen.move_to(Point::new(button.x + 3.0, y));
+        screen.click_here(mouse::Button::Left);
+        assert!(screen.app.active_op.is_some(), "that is the button");
     }
 }

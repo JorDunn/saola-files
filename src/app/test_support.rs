@@ -7,6 +7,8 @@
 //! (scroll offsets, keyboard focus, a half-finished click). This keeps
 //! iced's widget-state cache between steps, so it can.
 
+use std::any::Any;
+
 use iced::advanced::clipboard;
 use iced::advanced::renderer::Headless;
 use iced::advanced::widget::Id;
@@ -17,6 +19,8 @@ use iced_test::Selector;
 use iced_test::runtime::user_interface::{Cache, UserInterface};
 use iced_test::runtime::{Action, task};
 use iced_test::selector::{Bounded, Candidate};
+
+use skidbladnir::ui::short_window::Clip;
 
 use super::{App, Message};
 
@@ -230,6 +234,24 @@ impl Screen {
             })
             .map(|(_, text)| text)
             .collect()
+    }
+
+    /// The regions whose content is clipped to whole lines.
+    pub(super) fn clips(&mut self) -> Vec<Rectangle> {
+        struct Clips(Vec<Rectangle>);
+        impl Operation for Clips {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn Any) {
+                if state.is::<Clip>() {
+                    self.0.push(bounds);
+                }
+            }
+        }
+        let mut clips = Clips(Vec::new());
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut clips));
+        clips.0
     }
 
     /// Resizes the window and draws it.

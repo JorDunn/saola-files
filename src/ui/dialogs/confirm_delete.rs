@@ -23,8 +23,8 @@ use std::ffi::OsStr;
 use iced::keyboard;
 use iced::keyboard::key::Named;
 use iced::widget::text::Wrapping;
-use iced::widget::{Space, button, container, row, text};
-use iced::{Center, Element, Fill, Length};
+use iced::widget::{Space, button, column, container, row, text};
+use iced::{Center, Element, Fill, Length, Padding, Pixels};
 use saola_theme::icon::{self, Icon};
 use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, overflow, style, widget};
 
@@ -33,11 +33,17 @@ use crate::tr;
 use crate::ui::display_name;
 use crate::ui::fresh_pointer::FreshPointer;
 use crate::ui::pinned_footer::PinnedFooter;
+use crate::ui::short_window::{ShortWindow, WholeLines};
 
 /// Roughly how many lines of the title the name may take, so that the whole
 /// question can normally be read in a small window. The buttons don't rely
-/// on it; see [`PinnedFooter`].
+/// on it: a window too short for the question gets the short one, see
+/// [`ShortWindow`].
 const NAME_LINES: f32 = 1.5;
+
+/// The same for a window too short for that: about half a line, so that the
+/// widest letters still fit one.
+const SHORT_NAME_LINES: f32 = 0.6;
 
 /// Which button Enter presses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -116,6 +122,16 @@ impl ConfirmDelete {
         }
     }
 
+    /// How many width units of the name fit a title that must stay on one
+    /// line of `size` text across `width`.
+    fn one_line_name_units(&self, width: f32, size: f32) -> usize {
+        // What the sentence itself takes.
+        let around = tr!("confirm-delete-title", count = 1, name = "")
+            .chars()
+            .count();
+        overflow::unit_budget(width, size).saturating_sub(around)
+    }
+
     /// "Delete “a.txt” permanently?" for one item, a count for more.
     /// The name is made readable and cut in the middle to `name_units`, so
     /// no name can garble the question or push the buttons out of view.
@@ -167,42 +183,102 @@ pub fn key_message(event: &keyboard::Event) -> Option<Message> {
 }
 
 pub fn view<'a>(t: &'a Theme, dialog: &'a ConfirmDelete) -> Element<'a, Message> {
+    let gap = t.sizes.popover_padding / 2.0;
     // `WordOrGlyph`: a long name without spaces wraps instead of running out
     // of the card.
-    let name_units = overflow::unit_budget(
-        t.sizes.dialog_width * NAME_LINES,
-        t.typography.size.dialog_title,
-    );
-    let title = text(dialog.title(name_units))
-        .size(t.typography.size.dialog_title)
+    let roomy = |name_lines: f32| {
+        let size = t.typography.size.dialog_title;
+        let name_units = overflow::unit_budget(t.sizes.dialog_width * name_lines, size);
+        let words = words(
+            t,
+            dialog.title(name_units),
+            size,
+            Wrapping::WordOrGlyph,
+            gap,
+        );
+        let footer = widget::footer_strip(
+            t,
+            Surface::Paper,
+            buttons(t, dialog.focus, t.paddings.dialog_button),
+        );
+        card(t, words, footer, gap, t.sizes.popover_padding.into())
+    };
+    // For a window too short even for that: the name cut to fit one smaller
+    // line, so that it and "cannot be undone" are still both there, over
+    // smaller buttons with less around them.
+    let cramped = || {
+        let size = t.typography.size.body;
+        let name_units = dialog.one_line_name_units(t.sizes.dialog_width, size);
+        let words = words(t, dialog.title(name_units), size, Wrapping::None, 0.0);
+        let footer = buttons(t, dialog.focus, t.paddings.pill_button);
+        let edge = t.sizes.pill_gap / 2.0;
+        card(
+            t,
+            words,
+            footer,
+            edge,
+            Padding::from([edge, t.sizes.popover_padding]),
+        )
+    };
+
+    ShortWindow::new(vec![roomy(NAME_LINES), roomy(SHORT_NAME_LINES), cramped()]).into()
+}
+
+/// The dialog's surface with `words` over `footer`, `spacing` apart.
+///
+/// The buttons are pinned: if even this doesn't fit, the words give way.
+fn card<'a>(
+    t: &'a Theme,
+    words: Element<'a, Message>,
+    footer: Element<'a, Message>,
+    spacing: f32,
+    padding: Padding,
+) -> Element<'a, Message> {
+    let content = PinnedFooter::new(words, footer, spacing);
+    container(container(content).width(Length::Fixed(t.sizes.dialog_width)))
+        .style(style::dialog::surface(t))
+        .padding(padding)
+        .into()
+}
+
+/// The title and the warning under it, `gap` apart.
+///
+/// A column hands out height from the top, so where there isn't room for
+/// both, the name keeps its line and the warning gives way. Only whole lines
+/// are drawn.
+fn words<'a>(
+    t: &'a Theme,
+    title: String,
+    size: f32,
+    wrapping: Wrapping,
+    gap: f32,
+) -> Element<'a, Message> {
+    let line = |size: f32| {
+        iced::widget::text::LineHeight::default()
+            .to_absolute(Pixels(size))
+            .0
+    };
+    let title = text(title)
+        .size(size)
         .font(convert::display_font(t))
         .color(t.on_paper.primary.into_iced())
-        .wrapping(Wrapping::WordOrGlyph)
+        .wrapping(wrapping)
         .width(Fill);
     let body = text(tr!("confirm-delete-body"))
         .size(t.typography.size.secondary)
         .font(convert::ui_font_regular(t))
         .color(t.on_paper.secondary.into_iced())
         .width(Fill);
-
-    // If the window is too small for all of it, the title gives way first,
-    // then the warning, and the buttons never do. How tall the text is
-    // depends on the installed fonts, so this can't be settled by limiting
-    // the name alone.
-    let spacing = t.sizes.popover_padding / 2.0;
-    let words = PinnedFooter::new(
-        container(title).clip(true),
-        container(body).clip(true),
-        spacing,
-    );
-    let content = PinnedFooter::new(words, footer(t, dialog.focus), spacing);
-    container(container(content).width(Length::Fixed(t.sizes.dialog_width)))
-        .style(style::dialog::surface(t))
-        .padding(t.sizes.popover_padding)
-        .into()
+    column![
+        WholeLines::new(title, line(size)),
+        WholeLines::new(body, line(t.typography.size.secondary)),
+    ]
+    .spacing(gap)
+    .into()
 }
 
-fn footer<'a>(t: &'a Theme, focus: Focus) -> Element<'a, Message> {
+/// Cancel at one end, delete at the other.
+fn buttons<'a>(t: &'a Theme, focus: Focus, padding: [f32; 2]) -> Element<'a, Message> {
     let label = |words: String| {
         text(words)
             .size(t.typography.size.body)
@@ -216,7 +292,7 @@ fn footer<'a>(t: &'a Theme, focus: Focus) -> Element<'a, Message> {
             Chrome::Window,
             !on_delete,
         ))
-        .padding(t.paddings.dialog_button)
+        .padding(padding)
         .on_press(Message::CancelRequested);
 
     // The glyph is tinted here, not by the button, so it follows the label:
@@ -240,22 +316,19 @@ fn footer<'a>(t: &'a Theme, focus: Focus) -> Element<'a, Message> {
         Chrome::Window,
         on_delete,
     ))
-    .padding(t.paddings.dialog_button)
+    .padding(padding)
     .on_press(Message::DeleteRequested);
 
-    widget::footer_strip(
-        t,
-        Surface::Paper,
-        row![
-            cancel,
-            Space::new().width(Fill),
-            // The second half of a double-click on the menu's Delete row must
-            // not land here unseen.
-            FreshPointer::new(delete)
-        ]
-        .width(Fill)
-        .align_y(Center),
-    )
+    row![
+        cancel,
+        Space::new().width(Fill),
+        // The second half of a double-click on the menu's Delete row must
+        // not land here unseen.
+        FreshPointer::new(delete).clear_of_surroundings()
+    ]
+    .width(Fill)
+    .align_y(Center)
+    .into()
 }
 
 #[cfg(test)]
