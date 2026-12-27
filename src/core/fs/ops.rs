@@ -4908,6 +4908,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelling_a_copy_or_move_after_a_failure_still_reports_that_failure() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let (src_root, dst_root) = (tempdir(), tempdir());
+            std::fs::write(src_root.join("a.txt"), b"new").unwrap();
+            std::fs::write(dst_root.join("a.txt"), b"old").unwrap();
+            let gone = Location::local(src_root.join("gone.txt"));
+            let request = OpRequest::new(
+                OpIdSource::default().alloc(),
+                kind,
+                vec![gone.clone(), Location::local(src_root.join("a.txt"))],
+                Location::local(&dst_root),
+            );
+            let mut stream = run(&request);
+            let mut last = None;
+            while let Some(event) = stream.next().await {
+                // Dropping the question's reply channel cancels the op.
+                if !matches!(event, OpEvent::Conflict { .. }) {
+                    last = Some(event);
+                }
+            }
+            let Some(OpEvent::Finished { errors, omitted: 0 }) = last else {
+                panic!("{kind:?}: the failure is lost: {last:?}");
+            };
+            assert_eq!(errors.len(), 1, "{kind:?}: {errors:?}");
+            assert_eq!(errors[0].0, gone);
+            assert_eq!(std::fs::read(src_root.join("a.txt")).unwrap(), b"new");
+            assert_eq!(std::fs::read(dst_root.join("a.txt")).unwrap(), b"old");
+            cleanup(src_root);
+            cleanup(dst_root);
+        }
+    }
+
+    #[tokio::test]
     async fn cancel_mid_copy_stops_early_and_removes_the_partial_destination() {
         let src_root = tempdir();
         let dst_root = tempdir();

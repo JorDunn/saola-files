@@ -219,13 +219,12 @@ impl App {
             }
             ui::dirview::Event::Renamed(from, to) => {
                 if undo::can_undo_rename(&from, &to) {
-                    self.push_undo(undo::UndoEntry::Rename { from, to });
+                    return self.push_undo(undo::UndoEntry::Rename { from, to });
                 }
                 Task::none()
             }
             ui::dirview::Event::Created(created, kind) => {
-                self.push_undo(undo::UndoEntry::created(kind, created));
-                Task::none()
+                self.push_undo(undo::UndoEntry::created(kind, created))
             }
             ui::dirview::Event::UndoRequested => self.start_undo(),
             ui::dirview::Event::ThumbnailsNeeded(candidates) => {

@@ -281,6 +281,18 @@ pub struct FsStats {
     pub available: u64,
 }
 
+/// Tells one file, folder or symlink from another, from
+/// [`Backend::identity`]: a rename on the same filesystem keeps it, and
+/// whatever takes the name later has a different one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    pub device: u64,
+    pub inode: u64,
+    /// When it was created, where the filesystem says. Inode numbers are
+    /// used again after a delete, often at once; this tells those apart.
+    pub created: Option<SystemTime>,
+}
+
 /// A chunk stream from [`Backend::read`]. Chunks are plain `Vec<u8>` (no
 /// `bytes::Bytes` dependency yet — nothing downstream needs zero-copy
 /// slicing this stage; revisit if the ops engine wants it).
@@ -439,6 +451,13 @@ pub trait Backend: Send + Sync {
             && location.path.starts_with(&folder.path))
     }
 
+    /// What tells the item at `location` from any other that may take its
+    /// name later. A symlink is not followed. `Ok(None)`, the default, when
+    /// this backend can't say: SFTP reports no inode numbers.
+    async fn identity(&self, _location: &Location) -> Result<Option<FileId>, VfsError> {
+        Ok(None)
+    }
+
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError>;
 
     /// Rename `from` to `to`, whatever is at `to`: the local backend
@@ -576,6 +595,10 @@ impl Backend for std::sync::Arc<dyn Backend> {
 
     async fn is_inside(&self, location: &Location, folder: &Location) -> Result<bool, VfsError> {
         self.as_ref().is_inside(location, folder).await
+    }
+
+    async fn identity(&self, location: &Location) -> Result<Option<FileId>, VfsError> {
+        self.as_ref().identity(location).await
     }
 
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError> {

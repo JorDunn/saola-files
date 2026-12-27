@@ -422,7 +422,7 @@ mod tests {
             let _ = bench.view(dirview::Message::Action(Action::Rename));
             let _ = bench.view(dirview::Message::RenameChanged("typed".to_owned()));
             for name in ["older", "newer"] {
-                bench.app.push_undo(undo::UndoEntry::Rename {
+                let _ = bench.app.push_undo(undo::UndoEntry::Rename {
                     from: bench.dir.join(name),
                     to: bench.dir.join("a"),
                 });
