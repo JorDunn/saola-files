@@ -237,12 +237,11 @@ impl RemoteManager {
 
     /// Publishes this manager's pool for `modules::resolve`/[`global_pooled`]
     /// to read — see the module doc comment. Call exactly once, from
-    /// `main.rs::App::new`. Idempotent (`OnceLock::set` on an
-    /// already-installed slot is a silent no-op) purely so a hypothetical
-    /// future re-entrant call (there isn't one today) can't panic; it is
-    /// not an invitation to call this more than once on purpose.
-    pub fn install_global(&self) {
-        let _ = GLOBAL_POOL.set(self.pool.clone());
+    /// `main.rs::App::new`. A second manager in the same process (the app's
+    /// own tests build many `App`s) takes over the pool already published,
+    /// so what it registers and what `modules::resolve` finds stay the same.
+    pub fn install_global(&mut self) {
+        self.pool = GLOBAL_POOL.get_or_init(|| self.pool.clone()).clone();
     }
 
     /// Sync lookup — what `main.rs::App::navigate_active` reads to decide

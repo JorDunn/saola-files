@@ -36,13 +36,20 @@ use super::{App, Message};
 /// field (say, a "running" flag) has somewhere to go without touching `App`.
 pub(super) struct PendingBulkRename {
     pub(super) dialog: dialog::BulkRename,
+    /// `FileWork::started` when the dialog opened: the names it lists are
+    /// only sure to be the same files while that has not moved.
+    opened_at: u64,
+    /// The last Apply was refused and nothing in the dialog has been changed
+    /// since. Why is worked out when it is drawn ([`App::apply_refusal`]), so
+    /// the dialog never gives a reason that has passed.
+    refused: bool,
 }
 
 impl App {
     /// `Event::BulkRenameRequested`: open the dialog, unless the folder's
     /// backend can't rename in place, in which case say so in words.
     pub(super) fn open_bulk_rename(&mut self, request: BulkRenameRequest) -> Task<Message> {
-        if self.bulk_rename_busy() {
+        if self.file_work_busy() {
             self.report_busy(&request);
             return Task::none();
         }
@@ -62,17 +69,23 @@ impl App {
         }
         let pending = PendingBulkRename {
             dialog: dialog::BulkRename::new(request),
+            opened_at: self.file_work.started(),
+            refused: false,
         };
         let focus = focus_task(&pending.dialog);
         self.pending_bulk_rename = Some(pending);
         focus
     }
 
-    /// Whether a rename batch or an engine copy/move is in flight. The one
-    /// existing "busy" decision is `active_op.is_some()` (see
-    /// `submit_paste_op`); a running batch joins it from the other side.
-    fn bulk_rename_busy(&self) -> bool {
-        self.bulk_rename_running || self.active_op.is_some()
+    /// Why the renames of the open dialog can't start now, if they can't.
+    fn apply_refusal(&self, opened_at: u64) -> Option<dialog::Refusal> {
+        if self.file_work_busy() {
+            Some(dialog::Refusal::Busy)
+        } else if self.file_work.started() != opened_at {
+            Some(dialog::Refusal::FilesChanged)
+        } else {
+            None
+        }
     }
 
     fn report_busy(&mut self, request: &BulkRenameRequest) {
@@ -86,6 +99,8 @@ impl App {
             return Task::none();
         };
         let mode_changed = matches!(message, dialog::Message::ModeSelected(_));
+        // Any change to the dialog takes the reason of a refused Apply away.
+        pending.refused &= matches!(message, dialog::Message::ApplyRequested);
         match pending.dialog.update(message) {
             None if mode_changed => focus_task(&pending.dialog),
             None => Task::none(),
@@ -95,23 +110,25 @@ impl App {
             }
             Some(dialog::Outcome::Apply(moves)) => {
                 let dir = pending.dialog.dir().clone();
-                self.pending_bulk_rename = None;
-                // Checked again here: an engine operation can start while
-                // the dialog is open (a D-Bus request, say).
-                if self.bulk_rename_busy() {
-                    let name = moves
-                        .first()
-                        .map(|(old, _)| old.clone())
-                        .unwrap_or_default();
-                    self.report_refusal(Operation::Rename, vec![busy_failure(name)]);
+                let opened_at = pending.opened_at;
+                // Checked again here: other file work can start while the
+                // dialog is open (a paste from another app that was still
+                // being read, say). Refused, the dialog stays open, so the
+                // pattern typed into it is not lost, and gives the reason
+                // itself: it would cover a notice.
+                if self.apply_refusal(opened_at).is_some() {
+                    if let Some(pending) = self.pending_bulk_rename.as_mut() {
+                        pending.refused = true;
+                    }
                     return Task::none();
                 }
-                self.bulk_rename_running = true;
+                self.pending_bulk_rename = None;
                 // One incident for the whole batch, minted as it starts.
                 let incident = self.new_incident();
-                Task::perform(run(dir.clone(), moves), move |report| {
+                let batch = Task::perform(run(dir.clone(), moves), move |report| {
                     Message::BulkRenameDone(incident, dir.clone(), report)
-                })
+                });
+                self.hold(batch)
             }
         }
     }
@@ -123,7 +140,6 @@ impl App {
         dir: Location,
         report: ApplyReport,
     ) -> Task<Message> {
-        self.bulk_rename_running = false;
         // What changed, if anything, is ONE undo step. After a clean
         // rollback `moved` is empty, so a failed batch leaves no entry.
         if !report.moved.is_empty() {
@@ -176,12 +192,17 @@ impl App {
                 .height(iced::Fill),
         )
         .on_press(Message::Noop);
-        let card =
-            iced::widget::container(dialog::view(t, &pending.dialog).map(Message::BulkRename))
-                .width(iced::Fill)
-                .height(iced::Fill)
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Center);
+        let refusal = pending
+            .refused
+            .then(|| self.apply_refusal(pending.opened_at))
+            .flatten();
+        let card = iced::widget::container(
+            dialog::view(t, &pending.dialog, refusal).map(Message::BulkRename),
+        )
+        .width(iced::Fill)
+        .height(iced::Fill)
+        .align_x(iced::alignment::Horizontal::Center)
+        .align_y(iced::alignment::Vertical::Center);
         vec![scrim.into(), card.into()]
     }
 }

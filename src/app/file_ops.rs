@@ -14,7 +14,7 @@ use core::vfs::{Caps, Location, VfsError};
 use skidbladnir::{core, modules, tr, ui};
 
 use super::failures::{self, failed};
-use super::{App, Message};
+use super::{App, Message, file_work};
 
 /// See `App::pending_conflict`'s doc comment.
 pub(super) struct PendingConflict {
@@ -167,14 +167,11 @@ impl App {
     /// `Message::ForeignPasteReady`) and never fails loudly (a foreign
     /// read that finds nothing, or can't reach a compositor at all, just
     /// resolves to `Message::Noop` — the same silent no-op an empty
-    /// internal clipboard already was before this stage). While another op
-    /// is already running, both paths are a no-op — Stage 8 deliberately
-    /// doesn't queue a second op (see the Stage 8 handoff for what a real
-    /// queue would need).
+    /// internal clipboard already was before this stage). While other file
+    /// work is running the paste is refused with a notice, not queued. The
+    /// foreign clipboard is still read then, because only what is on it says
+    /// whether there is anything to refuse.
     pub(super) fn start_paste(&mut self, dest_dir: Location) -> Task<Message> {
-        if self.active_op.is_some() {
-            return Task::none();
-        }
         if let Some(clipboard_op) = self.clipboard.op() {
             let sources = self.clipboard.locations().to_vec();
             if !sources.is_empty() {
@@ -182,7 +179,8 @@ impl App {
                     ops::ClipboardOp::Copy => ops::OpKind::Copy,
                     ops::ClipboardOp::Cut => ops::OpKind::Move,
                 };
-                if clipboard_op == ops::ClipboardOp::Cut {
+                // A refused paste leaves the cut files on the clipboard.
+                if clipboard_op == ops::ClipboardOp::Cut && !self.file_work_busy() {
                     self.clipboard.clear();
                 }
                 return self.submit_paste_op(kind, sources, dest_dir);
@@ -203,21 +201,28 @@ impl App {
     /// both `Self::start_paste`'s internal-clipboard path and
     /// `Message::ForeignPasteReady`'s foreign-clipboard path funnel
     /// through, so there is exactly one place an op is ever actually
-    /// started from a paste (Stage 10). Re-checks `active_op.is_some()`
-    /// (already checked once in `start_paste`, before the foreign-read
-    /// `Task` was even dispatched) because a foreign read is asynchronous:
-    /// another paste — or any other op — could have started in the
-    /// meantime.
+    /// started from a paste (Stage 10), and one place it is refused while
+    /// other file work runs: a foreign read is asynchronous, so work can
+    /// have started since the person asked.
     pub(super) fn submit_paste_op(
         &mut self,
         kind: ops::OpKind,
         sources: Vec<Location>,
         dest_dir: Location,
     ) -> Task<Message> {
-        // A running bulk rename is busy too (same folder, same names).
-        if self.active_op.is_some() || self.bulk_rename_running || sources.is_empty() {
+        if sources.is_empty() {
             return Task::none();
         }
+        if self.file_work_busy() {
+            let refused: Vec<(Location, VfsError)> = sources
+                .into_iter()
+                .map(|source| (source, file_work::busy()))
+                .collect();
+            let (operation, failures) = failures::op_failures(kind, &dest_dir, &refused);
+            self.report_refusal(operation, failures);
+            return Task::none();
+        }
+        self.file_work.note_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
         self.active_op_had_conflict = false;
@@ -240,6 +245,13 @@ impl App {
         ));
     }
 
+    /// Every undo request (shortcut, toast button) comes through here. The
+    /// undo counts as file work until [`Self::handle_undo_finished`] is done.
+    pub(super) fn start_undo(&mut self) -> Task<Message> {
+        let undo = self.undo_newest();
+        self.hold(undo)
+    }
+
     /// Ctrl+Z / the undo toast's own "Undo" button: pops the most recent
     /// invertible entry and inverts it. Pops *before* the async `apply`
     /// call starts (see `undo::UndoStack::pop`'s doc comment — there is no
@@ -248,14 +260,13 @@ impl App {
     /// entry just popped (`Self::push_undo`'s invariant). A failure is
     /// worded to stderr, the same posture every other backend failure in
     /// this file already takes.
-    pub(super) fn start_undo(&mut self) -> Task<Message> {
+    fn undo_newest(&mut self) -> Task<Message> {
         // Undo moves files, so it waits for whatever else is moving or
         // removing them. An undo during a delete could put a file into the
         // folder being deleted, or swap names so the wrong file goes; one
         // during a bulk rename could pick the same temporary names. Checked
         // before popping, so the entry stays on the stack for a later try.
-        // Every undo request (shortcut, toast button) comes through here.
-        let busy = self.removal_busy();
+        let busy = self.file_work_busy();
         if busy && !self.undo_stack.is_empty() {
             let busy = VfsError::Other {
                 message: tr!("error-op-busy"),
@@ -313,10 +324,9 @@ impl App {
     /// every item's backend claims `Caps::TRASH` (and is local, since the
     /// freedesktop trash is a local-filesystem concept); otherwise the op is
     /// a permanent delete, which asks first (`confirm_delete.rs`) unless
-    /// `confirm-permanent-delete` is off. Like paste, a second op is refused
-    /// while one is running, or while a bulk rename is (the queue is a later
-    /// task) — here with a worded notice, because a silently ignored Delete
-    /// press looks like a bug.
+    /// `confirm-permanent-delete` is off. Refused with a worded notice while
+    /// other file work runs, because a silently ignored Delete press looks
+    /// like a bug.
     ///
     /// Every delete request comes through here. One that arrives while the
     /// question is up is dropped: nothing acts behind it, and the items it
@@ -345,9 +355,7 @@ impl App {
                     .is_some_and(|backend| backend.caps().contains(Caps::TRASH)),
             })
             .collect();
-        // A running bulk rename is busy too: a delete could take files out from
-        // under the batch.
-        let busy = self.removal_busy();
+        let busy = self.file_work_busy();
         let kind = match plan_removal(mode, &facts, busy) {
             RemovalPlan::Trash => ops::OpKind::Trash,
             RemovalPlan::Delete if self.confirm_permanent_delete => {
@@ -360,7 +368,7 @@ impl App {
                         RemovalPlan::Trash => Operation::Trash,
                         _ => Operation::Delete,
                     };
-                    self.refuse_removal(operation, &locations);
+                    self.refuse_busy(operation, &locations);
                 }
                 return Task::none();
             }
@@ -369,27 +377,10 @@ impl App {
         Task::none()
     }
 
-    /// Whether something that moves or removes files is already running, so
-    /// a removal or an undo has to be turned down.
-    pub(super) fn removal_busy(&self) -> bool {
-        self.active_op.is_some() || self.bulk_rename_running
-    }
-
-    /// The worded notice for a removal turned down by [`Self::removal_busy`].
-    pub(super) fn refuse_removal(&mut self, operation: Operation, locations: &[Location]) {
-        let busy = VfsError::Other {
-            message: tr!("error-op-busy"),
-        };
-        let failures = locations
-            .iter()
-            .map(|location| Failure::at(location, busy.clone()))
-            .collect();
-        self.report_refusal(operation, failures);
-    }
-
     /// Hands a trash or delete to the ops engine. The caller has already
-    /// checked [`Self::removal_busy`] and, for a delete, has its answer.
+    /// checked [`Self::file_work_busy`] and, for a delete, has its answer.
     pub(super) fn submit_removal(&mut self, kind: ops::OpKind, locations: Vec<Location>) {
+        self.file_work.note_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
         self.active_op_had_conflict = false;
@@ -410,7 +401,7 @@ pub(super) struct ItemFacts {
 pub(super) enum RemovalPlan {
     Trash,
     Delete,
-    /// Nothing to do, or another op (or a bulk rename) is running.
+    /// Nothing to do, or other file work is running.
     Refuse,
 }
 

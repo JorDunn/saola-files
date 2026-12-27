@@ -216,13 +216,13 @@ impl DirectoryView {
     /// [`Message::NewFolderRequested`]'s handler.
     pub(super) fn on_menu_new_folder_requested(&mut self) -> (Task<ViewMessage>, Option<Event>) {
         self.menu_open = false;
-        (self.create_new(NewKind::Folder), None)
+        (Task::none(), Some(Event::CreateRequested(NewKind::Folder)))
     }
 
     /// [`Message::NewFileRequested`]'s handler.
     pub(super) fn on_menu_new_file_requested(&mut self) -> (Task<ViewMessage>, Option<Event>) {
         self.menu_open = false;
-        (self.create_new(NewKind::File), None)
+        (Task::none(), Some(Event::CreateRequested(NewKind::File)))
     }
 
     /// [`Message::DeleteRequested`]'s handler.
