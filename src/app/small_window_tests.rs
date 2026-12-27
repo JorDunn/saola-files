@@ -296,7 +296,6 @@ fn assert_each_whole(view: &str, size: (f32, f32), at_edge: bool, third_longer: 
     if third_longer {
         all.extend(longer(&all));
     }
-    let mut cut = Vec::new();
     for (n, reason) in all.iter().enumerate() {
         let typed = format!("new-{n}");
         let answer = VfsError::Other {
@@ -305,23 +304,14 @@ fn assert_each_whole(view: &str, size: (f32, f32), at_edge: bool, third_longer: 
         enter(&mut screen, &typed, Some(answer));
         // The rename itself was run; put the name back.
         let _ = std::fs::rename(folder.shown.join(&typed), folder.shown.join(name(file)));
-        let (field, _) = field_and_listing(&mut screen);
-        let listing = card_area(&mut screen, view);
-        let (words, text) = card(&mut screen).expect("a card");
+        let (_, text) = card(&mut screen).expect("a card");
         assert!(
             says(&text, reason, &folder.shown),
             "{text:?} for {reason:?}"
         );
-        assert!(!overlap(words, field), "{view}, {size:?}: {reason:?}");
-        if !inside(words, listing) {
-            cut.push(format!("{reason:?}: {words:?} in {listing:?}"));
-        }
+        let when = format!("{view}, {size:?}: {reason:?}");
+        assert_as_whole_as_the_room_allows(&mut screen, view, &when);
     }
-    assert!(
-        cut.is_empty(),
-        "{view}, {size:?}: cut off\n{}",
-        cut.join("\n")
-    );
 }
 
 #[test]
@@ -344,36 +334,98 @@ fn every_reason_is_whole_in_a_window_420_by_360() {
     }
 }
 
-/// Where there is the least room: the field half way down a small window.
-/// Only a server's longest reason has too little of it.
+/// Where there is the least room: the field half way down a small window,
+/// and a little above and below that. A long text can have more lines than
+/// either side of the field holds, and how many depends on the fonts of the
+/// machine. So what is checked is where the card goes: a text is whole if a
+/// side has room for it, and otherwise loses only its end, on the larger side.
 #[test]
-fn a_field_in_the_middle_of_a_small_window_has_its_reason_whole() {
+fn a_field_in_the_middle_of_a_small_window_loses_only_what_has_no_room() {
     for view in ["grid", "list"] {
-        let folder = Folder::new(0);
-        let mut screen = screen(view, &folder.shown, 40, (420.0, 360.0));
-        rename(&mut screen, 30);
-        to_bottom_edge(&mut screen);
-        let (field, listing) = field_and_listing(&mut screen);
-        wheel(&mut screen, field.center_y() - listing.center_y());
-        let mut all = reasons(&folder.shown.join(name(30)).display().to_string());
-        all.retain(|reason| *reason != tr!("sftp-name-not-exact"));
-        for (n, reason) in all.iter().enumerate() {
-            let answer = VfsError::Other {
-                message: reason.clone(),
-            };
-            let typed = format!("new-{n}");
-            enter(&mut screen, &typed, Some(answer));
-            let _ = std::fs::rename(folder.shown.join(&typed), folder.shown.join(name(30)));
-            let (words, _) = card(&mut screen).expect("a card");
-            let listing = card_area(&mut screen, view);
-            assert!(
-                inside(words, listing),
-                "{view}: {reason:?} at {words:?} in {listing:?}"
+        for off_middle in [0.0, -18.0, 18.0] {
+            let folder = Folder::new(0);
+            let mut screen = screen(view, &folder.shown, 40, (420.0, 360.0));
+            rename(&mut screen, 30);
+            to_bottom_edge(&mut screen);
+            let (field, listing) = field_and_listing(&mut screen);
+            wheel(
+                &mut screen,
+                field.center_y() - listing.center_y() + off_middle,
             );
-            let (field, _) = field_and_listing(&mut screen);
-            assert!(!overlap(words, field), "{view}: {reason:?}");
+            let all = reasons(&folder.shown.join(name(30)).display().to_string());
+            for (n, reason) in all.iter().enumerate() {
+                let answer = VfsError::Other {
+                    message: reason.clone(),
+                };
+                let typed = format!("new-{n}");
+                enter(&mut screen, &typed, Some(answer));
+                let _ = std::fs::rename(folder.shown.join(&typed), folder.shown.join(name(30)));
+                let when = format!("{view}, {off_middle} off the middle: {reason:?}");
+                assert_as_whole_as_the_room_allows(&mut screen, view, &when);
+            }
         }
     }
+}
+
+/// The card is clear of what it is about and inside the listing from side to
+/// side, its first line is in sight, and its end is cut off only if neither
+/// side has room for all of it.
+fn assert_as_whole_as_the_room_allows(screen: &mut Screen, view: &str, when: &str) {
+    let sizes = &screen.app.theme.sizes;
+    // The card's padding above and below, and its distance from the field.
+    let (pad, gap) = (sizes.pill_gap / 4.0, sizes.pill_gap / 4.0);
+    let (row, side_pad, clear) = (sizes.list_row, sizes.pill_gap, sizes.grid_tile_gap);
+    let (mut anchor, _) = field_and_listing(screen);
+    // In a list the card keeps off the whole row, not only the field.
+    if view == "list" {
+        anchor.y = anchor.center_y() - row / 2.0;
+        anchor.height = row;
+    }
+    let area = card_area(screen, view);
+    let (words, _) = card(screen).unwrap_or_else(|| panic!("{when}: no card"));
+    let at = format!("{when}: {words:?} by {anchor:?} in {area:?}");
+
+    assert!(words.x >= area.x - 0.5, "{at}: cut at the left");
+    let right = area.x + area.width;
+    assert!(
+        words.x + words.width <= right + 0.5,
+        "{at}: cut at the right"
+    );
+    assert!(
+        words.y >= area.y - 0.5,
+        "{at}: the first line is out of sight"
+    );
+
+    let above = anchor.y - gap - area.y;
+    let below = area.y + area.height - (anchor.y + anchor.height + gap);
+    let is_below = words.y >= anchor.y + anchor.height;
+    if inside(words, area) && !overlap(words, anchor) {
+        let away = if is_below {
+            words.y - (anchor.y + anchor.height)
+        } else {
+            anchor.y - (words.y + words.height)
+        };
+        assert!(away <= gap + pad + 1.0, "{at}: {away} px from the field");
+        return;
+    }
+    // Cut off. What is past its side of the field is not painted.
+    let needs = words.height + 2.0 * pad;
+    assert!(needs > above.max(below) + 0.5, "{at}: a side had room");
+    let (taken, other) = if is_below {
+        (below, above)
+    } else {
+        (above, below)
+    };
+    assert!(taken >= other - 1.0, "{at}: not on the larger side");
+    if !is_below {
+        assert!(words.y <= area.y + pad + 1.0, "{at}: room left unused");
+    }
+    // A long text uses the width there is, so its lines are few.
+    let widest = area.width - gap - clear - 2.0 * side_pad;
+    assert!(
+        words.width >= widest * 0.7,
+        "{at}: narrower than it need be"
+    );
 }
 
 #[test]
