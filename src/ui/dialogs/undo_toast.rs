@@ -36,6 +36,7 @@ use saola_theme::icon::{self, Icon};
 use saola_theme::{ColorExt, Surface, Theme, convert, motion, style};
 
 use crate::tr;
+use crate::ui::display_name;
 
 /// How often the strip re-renders while a toast is up — coarse enough to
 /// cost nothing (this is a fade, not `saola-capture::modules::toast`'s
@@ -43,6 +44,9 @@ use crate::tr;
 /// own comment), fine enough that the fade still reads as smooth motion
 /// rather than a series of visible steps.
 const TICK: Duration = Duration::from_millis(50);
+
+/// The most of a label that is shown, in `saola_theme::overflow` width units.
+const LABEL_UNITS: usize = 72;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Message {
@@ -136,7 +140,9 @@ pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Mes
         .align_x(Center)
         .align_y(Center);
 
-    let label = text(toast.label.clone())
+    // The strip has room for two lines in the narrowest window; a long file
+    // name is cut in its middle to fit.
+    let label = text(display_name::elide_middle(&toast.label, LABEL_UNITS))
         .size(t.typography.size.secondary)
         .font(convert::ui_font(t))
         .color(text_color);
@@ -151,16 +157,12 @@ pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Mes
     .padding(t.paddings.strip)
     .on_press(Message::UndoClicked);
 
-    let body = row![
-        icon_tile,
-        label,
-        container(undo)
-            .width(Fill)
-            .align_x(iced::alignment::Horizontal::Right)
-    ]
-    .spacing(t.sizes.pill_gap)
-    .align_y(Center)
-    .width(Fill);
+    // The label takes what the button leaves, so it can't push the button
+    // out of the strip.
+    let body = row![icon_tile, container(label).width(Fill), undo]
+        .spacing(t.sizes.pill_gap)
+        .align_y(Center)
+        .width(Fill);
 
     let life_rule = progress_bar(0.0..=1.0, life)
         .length(Fill)

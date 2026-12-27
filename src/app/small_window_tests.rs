@@ -1,5 +1,5 @@
 //! Words read whole in small windows: a refused name's reason, in both views
-//! (with the field in sight and nothing else moved).
+//! (with the field in sight and nothing else moved), and the undo notice.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -11,6 +11,7 @@ use iced_test::runtime::{Action, task};
 use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
 use skidbladnir::core::vfs::{Location, VfsError};
 use skidbladnir::keymap::Action as Key;
+use skidbladnir::ui::dialogs::undo_toast::Toast;
 use skidbladnir::ui::dirview;
 use skidbladnir::ui::explorer;
 use skidbladnir::{cli, config, core, tr};
@@ -229,6 +230,33 @@ fn reasons() -> Vec<String> {
         .collect();
     all.extend(longer);
     all
+}
+
+#[test]
+fn a_long_name_leaves_the_undo_button_in_the_notice() {
+    let folder = Folder::new(0);
+    let label = tr!(
+        "undo-label-renamed",
+        name = "quarterly report of the northern region, final version ".repeat(4) + ".odt"
+    );
+    for size in SIZES {
+        let mut screen = screen("list", &folder.shown, 3, size);
+        let now = std::time::Instant::now();
+        screen.app.undo_toast = Some(Toast::new(label.clone(), now));
+        screen.draw_again();
+        let alone = {
+            screen.resize(2000.0, size.1);
+            let width = screen.text_bounds(&tr!("undo-button")).expect("Undo").width;
+            screen.resize(size.0, size.1);
+            width
+        };
+        let undo = screen.text_bounds(&tr!("undo-button")).expect("Undo");
+        assert_eq!(undo.width, alone, "{size:?}: the button is squeezed");
+        let words = screen.find_starting("Renamed").expect("the notice");
+        assert!(!overlap(words, undo), "{size:?}");
+        // Two lines at most: the strip has room for no more.
+        assert!(words.height < 40.0, "{size:?}: {words:?}");
+    }
 }
 
 #[test]
