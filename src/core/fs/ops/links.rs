@@ -1,0 +1,601 @@
+//! A folder meets a link of the same name at the destination: the question
+//! ([`LinkConflict`]) and what its answers do.
+//!
+//! **Merge** puts the files into the folder the link leads to. They are
+//! written under that folder's real path and not through the link, so a link
+//! that changes later sends nothing elsewhere. It is refused when that folder
+//! is the source, inside it or around it.
+//!
+//! **Overwrite** puts the folder in the link's place. The copy is built under
+//! a [`PARTIAL_PREFIX`] name beside the link. Only when all of it is there is
+//! the link renamed aside, the copy given the name and the link removed. A
+//! step that fails undoes the ones before it. An error or a Cancel before
+//! that removes the copy and leaves the link alone. A Move on one disk
+//! renames the source folder into place instead, by the same steps. Any other
+//! Move removes its originals at the very end (`ExecContext::remove_moved`).
+//!
+//! The paths of the operation itself may go through the link that is being
+//! replaced and would lead somewhere else afterwards, so all of them are
+//! turned into real paths first (`ExecContext::settle_paths`).
+//!
+//! **Cancel** stops the operation, like Cancel in the progress strip.
+
+use std::path::PathBuf;
+
+use super::*;
+
+/// The folder `source` meets the link `dest`.
+#[derive(Debug, Clone)]
+pub struct LinkConflict {
+    pub source: Location,
+    pub dest: Location,
+    /// Where the link leads: the real path of the folder if Merge is
+    /// possible, otherwise what the link says. `None` if it can't be read.
+    pub leads_to: Option<PathBuf>,
+    pub merge: MergeOffer,
+}
+
+/// Whether the folder can be merged into what the link leads to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeOffer {
+    Possible,
+    /// It leads to a folder, but one that can't be read, or one that is the
+    /// source, inside it or around it.
+    Refused,
+    /// It leads to a file or nowhere, or that can't be told.
+    NoFolder,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinkChoice {
+    Merge,
+    Overwrite,
+    /// Stop the whole operation.
+    Cancel,
+}
+
+/// The answer to an [`OpEvent::LinkConflict`].
+#[derive(Debug, Clone, Copy)]
+pub struct LinkDecision {
+    pub choice: LinkChoice,
+    /// Do the same for every later folder that meets a link. A Merge that
+    /// isn't possible there is asked about again.
+    pub apply_to_all: bool,
+}
+
+/// A folder being built beside a link, to take its place.
+pub(super) struct Swap {
+    link: Location,
+    /// What the link said when the person was asked.
+    was: Option<PathBuf>,
+    /// The length of `ExecContext::moved` and `errors` when it began.
+    moved_before: usize,
+    errors_before: usize,
+}
+
+/// Why a folder didn't get a link's place.
+enum SwapFailed {
+    /// It couldn't be renamed. The link is as before.
+    NotRenamed(VfsError),
+    /// The link isn't the one the person was asked about, or couldn't be
+    /// moved aside. It is as before.
+    Refused(VfsError),
+    /// The link couldn't be put back. The error says where to look; nothing
+    /// may be removed.
+    Stranded(VfsError),
+}
+
+impl ExecContext {
+    /// Asks what to do with the folder `source`, whose name the link `dest`
+    /// has, and does it.
+    pub(super) async fn folder_meets_link(
+        &mut self,
+        source: Location,
+        dest: Location,
+        source_backend: &dyn Backend,
+    ) {
+        let link = self.dest_backend.read_link(&dest).await.ok();
+        let leads_to_folder = link
+            .as_ref()
+            .is_some_and(|link| link.leads_to == Some(EntryKind::Directory));
+        let place = if leads_to_folder {
+            self.merge_place(&source, &dest).await.ok()
+        } else {
+            None
+        };
+        let was = link.map(|link| link.path);
+        let conflict = LinkConflict {
+            source: source.clone(),
+            dest: dest.clone(),
+            leads_to: place
+                .as_ref()
+                .map(|place| place.path.clone())
+                .or_else(|| was.clone()),
+            merge: match (&place, leads_to_folder) {
+                (Some(_), _) => MergeOffer::Possible,
+                (None, true) => MergeOffer::Refused,
+                (None, false) => MergeOffer::NoFolder,
+            },
+        };
+        let choice = self.ask_about_link(conflict).await;
+        if self.is_cancelled() {
+            return;
+        }
+        let begun = match choice {
+            LinkChoice::Merge => {
+                self.merge_through(&source, &dest, place, source_backend)
+                    .await
+            }
+            LinkChoice::Overwrite => {
+                self.overwrite_link(&source, &dest, was, source_backend)
+                    .await
+            }
+            LinkChoice::Cancel => {
+                self.cancel.store(true, Ordering::Relaxed);
+                self.cancelled = true;
+                return;
+            }
+        };
+        if let Err(err) = begun {
+            self.errors.push((source, err));
+        }
+    }
+
+    /// The answer for one link: the remembered one where it can be done,
+    /// otherwise the person's. A question nobody can answer is a Cancel.
+    async fn ask_about_link(&mut self, conflict: LinkConflict) -> LinkChoice {
+        match self.remembered_link {
+            Some(LinkChoice::Merge) if conflict.merge != MergeOffer::Possible => {}
+            Some(choice) => return choice,
+            None => {}
+        }
+        let (reply, mut answer) = mpsc::channel(1);
+        if !send_event(&mut self.tx, OpEvent::LinkConflict { conflict, reply }).await {
+            return LinkChoice::Cancel;
+        }
+        let Some(decision) = answer.next().await else {
+            return LinkChoice::Cancel;
+        };
+        if decision.apply_to_all {
+            self.remembered_link = Some(decision.choice);
+        }
+        decision.choice
+    }
+
+    /// The real path of the folder that the link `dest` leads to, if `source`
+    /// can be merged into it.
+    async fn merge_place(&self, source: &Location, dest: &Location) -> Result<Location, VfsError> {
+        let backend = self.dest_backend.as_ref();
+        let place = backend.real_path(dest).await?;
+        if !is_real_directory(&backend.metadata(&place).await?) {
+            return Err(VfsError::NotADirectory {
+                location: place.to_string(),
+            });
+        }
+        if same_backend(source, dest) {
+            for (inner, outer) in [(&place, &self.root), (source, &place)] {
+                match backend.is_inside(inner, outer).await {
+                    Ok(false) => {}
+                    Ok(true) => {
+                        return Err(VfsError::Other {
+                            message: crate::tr!("link-merge-into-itself"),
+                        });
+                    }
+                    Err(err) => return Err(into_itself_unknown(&err)),
+                }
+            }
+        }
+        backend.list(&place).await?;
+        Ok(place)
+    }
+
+    /// Enters `source` with the folder behind the link `dest` as its
+    /// destination, if that is still `place`.
+    async fn merge_through(
+        &mut self,
+        source: &Location,
+        dest: &Location,
+        place: Option<Location>,
+        source_backend: &dyn Backend,
+    ) -> Result<(), VfsError> {
+        let children = source_backend.list(source).await?;
+        let now = self.merge_place(source, dest).await?;
+        if place.as_ref() != Some(&now) {
+            return Err(link_changed(dest));
+        }
+        self.open.push(OpenFolder {
+            source: source.clone(),
+            dest: now,
+            children: children.into_iter(),
+            swap: None,
+        });
+        Ok(())
+    }
+
+    /// Puts `source` in the place of the link `dest`: at once if one rename
+    /// can move it, otherwise by entering it with a new folder beside the
+    /// link as its destination ([`Self::finish_swap`] does the rest).
+    async fn overwrite_link(
+        &mut self,
+        source: &Location,
+        dest: &Location,
+        was: Option<PathBuf>,
+        source_backend: &dyn Backend,
+    ) -> Result<(), VfsError> {
+        if !self.dest_backend.caps().contains(Caps::RENAME_IN_PLACE) {
+            return Err(VfsError::Other {
+                message: crate::tr!("link-overwrite-unsupported"),
+            });
+        }
+        // Wherever the link leads: the paths may also go through `source`,
+        // which a Move takes away.
+        let (source, dest) = self.settle_paths(source, dest).await?;
+        let Some(parent) = dest.parent() else {
+            return Err(link_changed(&dest));
+        };
+        let children = source_backend.list(&source).await?;
+        if self.may_rename() && !self.on_two_disks(&source, &parent).await {
+            match self.swap_in(&source, &dest, was.as_deref()).await {
+                Ok(leftover) => {
+                    self.count_tree_done(&dest).await;
+                    return leftover.map_or(Ok(()), Err);
+                }
+                Err(SwapFailed::Refused(err) | SwapFailed::Stranded(err)) => return Err(err),
+                // Another disk, say. A copy can still do it.
+                Err(SwapFailed::NotRenamed(_)) => {}
+            }
+        }
+        for _ in 0..TEMP_NAME_ATTEMPTS {
+            let temp = parent.join(temp_name(PARTIAL_PREFIX));
+            match self.dest_backend.mkdir(&temp).await {
+                Ok(()) => {}
+                Err(VfsError::AlreadyExists { .. }) => continue,
+                Err(err) => {
+                    // It may have been made all the same.
+                    let _ = self.dest_backend.remove(&temp).await;
+                    return Err(err);
+                }
+            }
+            self.open.push(OpenFolder {
+                source,
+                dest: temp,
+                children: children.into_iter(),
+                swap: Some(Swap {
+                    link: dest,
+                    was,
+                    moved_before: self.moved.len(),
+                    errors_before: self.errors.len(),
+                }),
+            });
+            return Ok(());
+        }
+        Err(VfsError::AlreadyExists {
+            location: dest.to_string(),
+        })
+    }
+
+    /// Whether the two are known to be on different disks, where no rename
+    /// can work: then the link need not be touched to find that out.
+    async fn on_two_disks(&self, a: &Location, b: &Location) -> bool {
+        let backend = self.dest_backend.as_ref();
+        match (backend.identity(a).await, backend.identity(b).await) {
+            (Ok(Some(a)), Ok(Some(b))) => a.device != b.device,
+            _ => false,
+        }
+    }
+
+    /// Whether items may be moved by renaming them now. Not into a folder
+    /// that is still being built: if that is given up, the originals must
+    /// still be where they were.
+    pub(super) fn may_rename(&self) -> bool {
+        self.rename_moves && self.open.iter().all(|folder| folder.swap.is_none())
+    }
+
+    /// Everything in `folder` was dealt with. One that was built beside a
+    /// link now takes the link's place, if nothing is missing from it. `true`
+    /// if the folder is where it belongs.
+    pub(super) async fn finish_swap(&mut self, folder: &OpenFolder) -> bool {
+        let Some(swap) = &folder.swap else {
+            return true;
+        };
+        if self.is_cancelled() {
+            self.give_up_swap(folder).await;
+            return false;
+        }
+        let failed = if self.errors.len() > swap.errors_before {
+            VfsError::Other {
+                message: crate::tr!("link-overwrite-incomplete", name = file_name_of(&swap.link)),
+            }
+        } else {
+            match self
+                .swap_in(&folder.dest, &swap.link, swap.was.as_deref())
+                .await
+            {
+                Ok(leftover) => {
+                    if let Some(err) = leftover {
+                        self.errors.push((folder.source.clone(), err));
+                    }
+                    return true;
+                }
+                Err(SwapFailed::Stranded(err)) => {
+                    self.moved.truncate(swap.moved_before);
+                    self.errors.push((folder.source.clone(), err));
+                    return false;
+                }
+                Err(SwapFailed::NotRenamed(err) | SwapFailed::Refused(err)) => err,
+            }
+        };
+        self.errors.push((folder.source.clone(), failed));
+        self.give_up_swap(folder).await;
+        false
+    }
+
+    /// Leaves every folder the walk is in, and removes what was built to
+    /// take a link's place.
+    pub(super) async fn leave_open_folders(&mut self) {
+        while let Some(folder) = self.open.pop() {
+            self.give_up_swap(&folder).await;
+        }
+    }
+
+    /// Removes the unfinished copy, if `folder` was one, and forgets that its
+    /// originals were to be removed. Not stopped by a Cancel.
+    async fn give_up_swap(&mut self, folder: &OpenFolder) {
+        let Some(swap) = &folder.swap else {
+            return;
+        };
+        self.moved.truncate(swap.moved_before);
+        let (tx, _) = mpsc::channel(1); // nobody needs to hear of this
+        let mut removal = RemovalState {
+            cancel: Arc::new(AtomicBool::new(false)),
+            tx,
+            items_done: 0,
+            errors: Vec::new(),
+            omitted: 0,
+            cancelled: false,
+        };
+        remove_tree(
+            &mut removal,
+            self.dest_backend.as_ref(),
+            folder.dest.clone(),
+        )
+        .await;
+        if removal.failure_count() > 0 {
+            let message = crate::tr!("cancel-partial-left", name = file_name_of(&folder.dest));
+            self.errors
+                .push((folder.source.clone(), VfsError::Other { message }));
+        }
+    }
+
+    /// Whether `at` is a link that says `target`; any link will do if that
+    /// isn't known.
+    async fn is_link_to(&self, at: &Location, target: Option<&Path>) -> Result<bool, VfsError> {
+        let backend = self.dest_backend.as_ref();
+        if !backend.metadata(at).await?.is_symlink {
+            return Ok(false);
+        }
+        match target {
+            Some(target) => Ok(backend.read_link(at).await?.path == target),
+            None => Ok(true),
+        }
+    }
+
+    /// Gives the folder `from` the name of the link `link`, which goes.
+    /// Returns what to report if the link is still there under another name.
+    /// Every rename is a no-replace one, so nothing else is ever replaced.
+    async fn swap_in(
+        &self,
+        from: &Location,
+        link: &Location,
+        was: Option<&Path>,
+    ) -> Result<Option<VfsError>, SwapFailed> {
+        let backend = self.dest_backend.as_ref();
+        match self.is_link_to(link, was).await {
+            Ok(true) => {}
+            // Somebody deleted it meanwhile: the name is free.
+            Err(VfsError::NotFound { .. }) => {
+                let renamed = backend.rename_noreplace(from, link).await;
+                return renamed.map(|()| None).map_err(SwapFailed::NotRenamed);
+            }
+            Ok(false) => return Err(SwapFailed::Refused(link_changed(link))),
+            Err(err) => return Err(SwapFailed::Refused(err)),
+        }
+        let Some(parent) = link.parent() else {
+            return Err(SwapFailed::Refused(link_changed(link)));
+        };
+        let aside = parent.join(temp_name(REPLACED_PREFIX));
+        let moved_aside = backend.rename_noreplace(link, &aside).await;
+        // Looked at again under a name nobody else uses: only the link that
+        // the person was asked about may be removed below.
+        let failed = match (moved_aside, self.is_link_to(&aside, was).await) {
+            (Ok(()), Ok(true)) => None,
+            (Ok(()), Ok(false)) => Some(SwapFailed::Refused(link_changed(link))),
+            (Ok(()), Err(err)) | (Err(err), _) => Some(SwapFailed::Refused(err)),
+        };
+        let failed = match failed {
+            Some(failed) => failed,
+            None => match backend.rename_noreplace(from, link).await {
+                Ok(()) => match backend.metadata(link).await {
+                    Ok(entry) if is_real_directory(&entry) => {
+                        let kept = backend.remove(&aside).await.is_err();
+                        return Ok(kept.then(|| VfsError::Other {
+                            message: crate::tr!("link-kept", old = file_name_of(&aside)),
+                        }));
+                    }
+                    // Nothing may be removed while it can't be told where
+                    // the folder is.
+                    _ => return Err(SwapFailed::Stranded(link_stranded(from, link, &aside))),
+                },
+                Err(err) => SwapFailed::NotRenamed(err),
+            },
+        };
+        // Twice, so that one lost request doesn't cost the link its name.
+        let back = backend.rename_noreplace(&aside, link).await.is_ok()
+            || backend.rename_noreplace(&aside, link).await.is_ok();
+        // It may never have left its place. A link there doesn't show that:
+        // it can be another program's, with the old one still aside.
+        let is_aside = !matches!(
+            backend.metadata(&aside).await,
+            Err(VfsError::NotFound { .. })
+        );
+        if back || (!is_aside && matches!(self.is_link_to(link, was).await, Ok(true))) {
+            Err(failed)
+        } else {
+            Err(SwapFailed::Stranded(link_stranded(from, link, &aside)))
+        }
+    }
+
+    /// Every Overwrite of `dest` with a file or a link begins here. If `dest`
+    /// is a link that paths of this operation may go through, they are turned
+    /// into real ones first: afterwards the link leads elsewhere or is gone,
+    /// and a Move would remove an item nobody picked. Returns `source` and
+    /// `dest` as they are to be used from now on. (A folder that replaces a
+    /// link always settles the paths; see [`Self::overwrite_link`].)
+    pub(super) async fn before_replacing(
+        &mut self,
+        source: &Location,
+        dest: &Location,
+    ) -> Result<(Location, Location), VfsError> {
+        // Looked at now: the question may have been open for a while.
+        let is_link = match self.dest_backend.metadata(dest).await {
+            Ok(entry) => entry.is_symlink,
+            Err(VfsError::NotFound { .. }) => false,
+            Err(err) => return Err(err),
+        };
+        let leads_to = match self.dest_backend.read_link(dest).await {
+            Ok(link) if is_link => link.leads_to,
+            _ => None,
+        };
+        // No path goes through a link to a file. One that can't be followed
+        // now is treated like a link to a folder.
+        if !is_link || leads_to.is_some_and(|kind| kind != EntryKind::Directory) {
+            return Ok((source.clone(), dest.clone()));
+        }
+        self.settle_paths(source, dest).await
+    }
+
+    /// Turns every path this operation still uses into its real one, so that
+    /// none goes through a link that is about to be replaced. An item whose
+    /// folder is gone is reported and left out: its path could lead to
+    /// another item later. Changes nothing if anything else fails. Returns
+    /// `source` and `dest` the same way.
+    async fn settle_paths(
+        &mut self,
+        source: &Location,
+        dest: &Location,
+    ) -> Result<(Location, Location), VfsError> {
+        if self.settled {
+            return Ok((source.clone(), dest.clone()));
+        }
+        let mut real = RealPaths {
+            resolve: self.resolve.clone(),
+            must_know: self.dest_dir.clone(),
+            seen: Vec::new(),
+        };
+        let root = real.entry(&self.root).await?;
+        let new_dest = real.entry(dest).await?;
+        let dest_dir = real.folder(&self.dest_dir).await?;
+        let mut waiting = VecDeque::with_capacity(self.waiting.len());
+        let mut gone = Vec::new();
+        for source in &self.waiting {
+            match real.entry(source).await {
+                Ok(source) => waiting.push_back(source),
+                Err(err @ (VfsError::NotFound { .. } | VfsError::NotADirectory { .. })) => {
+                    gone.push((source.clone(), err));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        let mut open_dests = Vec::with_capacity(self.open.len());
+        for folder in &self.open {
+            open_dests.push(real.folder(&folder.dest).await?);
+        }
+
+        // The walk never follows a link in the source, so all it holds is
+        // spelled as the top-level folder plus real folders.
+        let old_root = std::mem::replace(&mut self.root, root);
+        let rebase = |at: &Location| match at.path.strip_prefix(&old_root.path) {
+            Ok(rest) if rest.as_os_str().is_empty() => self.root.clone(),
+            Ok(rest) => self.root.join(rest),
+            Err(_) => at.clone(),
+        };
+        let new_source = rebase(source);
+        for (folder, dest) in self.open.iter_mut().zip(open_dests) {
+            folder.source = rebase(&folder.source);
+            folder.dest = dest;
+        }
+        for moved in &mut self.moved {
+            moved.source = rebase(&moved.source);
+        }
+        self.waiting = waiting;
+        self.errors.extend(gone);
+        self.dest_dir = dest_dir;
+        self.settled = true;
+        Ok((new_source, new_dest))
+    }
+}
+
+/// Looks up real paths, each folder once.
+struct RealPaths {
+    resolve: Resolve,
+    /// A place whose backend has to know real paths. Another backend that
+    /// doesn't can't lead through the link either.
+    must_know: Location,
+    seen: Vec<(Location, Location)>,
+}
+
+impl RealPaths {
+    /// The real path of the item `at` itself: a link is not followed, the
+    /// folder it is in is.
+    async fn entry(&mut self, at: &Location) -> Result<Location, VfsError> {
+        match (at.parent(), at.path.file_name()) {
+            (Some(parent), Some(name)) => Ok(self.folder(&parent).await?.join(name)),
+            _ => self.folder(at).await,
+        }
+    }
+
+    async fn folder(&mut self, at: &Location) -> Result<Location, VfsError> {
+        if let Some((_, real)) = self.seen.iter().find(|(seen, _)| seen == at) {
+            return Ok(real.clone());
+        }
+        let backend = (self.resolve)(at).ok_or_else(|| no_backend(at))?;
+        let real = match backend.real_path(at).await {
+            Ok(real) => real,
+            Err(VfsError::Unsupported { .. }) if !same_backend(at, &self.must_know) => {
+                return Ok(at.clone());
+            }
+            Err(err) => return Err(err),
+        };
+        // Some servers answer with a path that still goes through a link.
+        let mut above = Some(real.clone());
+        while let Some(folder) = above {
+            if backend.metadata(&folder).await?.is_symlink {
+                return Err(VfsError::Other {
+                    message: crate::tr!("link-overwrite-path-unknown"),
+                });
+            }
+            above = folder.parent();
+        }
+        self.seen.push((at.clone(), real.clone()));
+        Ok(real)
+    }
+}
+
+/// The error for a link that is no longer the one the person was asked about.
+fn link_changed(link: &Location) -> VfsError {
+    VfsError::Other {
+        message: crate::tr!("link-changed", name = file_name_of(link)),
+    }
+}
+
+/// The error for a link that was moved aside and couldn't be put back.
+fn link_stranded(from: &Location, link: &Location, aside: &Location) -> VfsError {
+    VfsError::Other {
+        message: crate::tr!(
+            "link-overwrite-stranded",
+            name = file_name_of(link),
+            new = file_name_of(from),
+            old = file_name_of(aside)
+        ),
+    }
+}

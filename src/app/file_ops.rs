@@ -27,6 +27,13 @@ pub(super) struct PendingConflict {
     pub(super) apply_to_all: bool,
 }
 
+/// The question about a folder that meets a link, and where its answer goes.
+pub(super) struct PendingLinkConflict {
+    pub(super) conflict: ops::LinkConflict,
+    reply: futures::channel::mpsc::Sender<ops::LinkDecision>,
+    pub(super) apply_to_all: bool,
+}
+
 impl App {
     /// Translates one [`ops::OpEvent`] off the active op's stream into
     /// `App` state — `ui::dialogs::progress`/`conflict` never see a raw
@@ -96,6 +103,16 @@ impl App {
                     apply_to_all: false,
                 });
             }
+            ops::OpEvent::LinkConflict { conflict, reply } => {
+                // Also rules out an undo: a Merge or an Overwrite can't be
+                // taken back exactly.
+                self.active_op_had_conflict = true;
+                self.pending_link_conflict = Some(PendingLinkConflict {
+                    conflict,
+                    reply,
+                    apply_to_all: false,
+                });
+            }
             ops::OpEvent::Finished { errors, omitted } => {
                 // stderr keeps the raw line; the window gets the worded
                 // notice (`app::failures`).
@@ -148,6 +165,7 @@ impl App {
                 self.active_op = None;
                 self.active_op_progress = None;
                 self.pending_conflict = None;
+                self.pending_link_conflict = None;
                 if let Some(entry) = move_undo {
                     return self.push_undo(entry);
                 }
@@ -158,6 +176,7 @@ impl App {
                 self.active_op = None;
                 self.active_op_progress = None;
                 self.pending_conflict = None;
+                self.pending_link_conflict = None;
             }
         }
         Task::none()
@@ -176,6 +195,25 @@ impl App {
             choice,
             apply_to_all: pending.apply_to_all,
         });
+    }
+
+    /// [`Self::answer_conflict`] for a folder that meets a link.
+    pub(super) fn handle_link_conflict(&mut self, message: ui::dialogs::link_conflict::Message) {
+        match message {
+            ui::dialogs::link_conflict::Message::ApplyToAllToggled(value) => {
+                if let Some(pending) = self.pending_link_conflict.as_mut() {
+                    pending.apply_to_all = value;
+                }
+            }
+            ui::dialogs::link_conflict::Message::ChoiceSelected(choice) => {
+                if let Some(mut pending) = self.pending_link_conflict.take() {
+                    let _ = pending.reply.try_send(ops::LinkDecision {
+                        choice,
+                        apply_to_all: pending.apply_to_all,
+                    });
+                }
+            }
+        }
     }
 
     /// `Event::PasteRequested`'s handling: the internal clipboard
