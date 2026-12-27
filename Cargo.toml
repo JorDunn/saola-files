@@ -265,7 +265,11 @@ russh = { version = "0.52", optional = true, default-features = false, features 
 #   in `extensions.rs`; they would have to hold bytes;
 # - the calls: `client/rawsession.rs` and `client/session.rs` take
 #   `Into<String>`, `canonicalize` and `read_link` return `String`, and so
-#   does `DirEntry::file_name` (`client/fs/dir.rs:16`).
+#   does `DirEntry::file_name` (`client/fs/dir.rs:16`);
+# - file and folder handles, which the server chooses and may fill with any
+#   bytes, are `String` too: `protocol/handle.rs:7` (received), and `read.rs`,
+#   `write.rs`, `readdir.rs`, `close.rs`, `fstat.rs`, `fsetstat.rs` and
+#   `extensions.rs` (sent back).
 # Sending needs nothing more: `ser.rs` can already write a byte string.
 russh-sftp = { version = "2.4", optional = true, default-features = true }
 
