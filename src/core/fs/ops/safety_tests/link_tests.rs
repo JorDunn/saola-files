@@ -15,6 +15,9 @@ struct Steps {
     /// `real_path` answers with the path it was given, like a server that
     /// doesn't follow links there.
     blind: bool,
+    /// Another program's link takes the name of one that is moved aside, just
+    /// before that (`true`) or just after.
+    intruder: Option<(PathBuf, bool)>,
     /// Says that the source and the destination are on two disks.
     tells_disks: bool,
     /// Cancel is pressed while the folder of this name is listed, once the
@@ -164,7 +167,26 @@ impl Backend for Steps {
                 message: "Invalid cross-device link".to_owned(),
             });
         }
-        self.trip.call(LocalBackend::new().rename(from, to)).await
+        // A server's rename never replaces.
+        if self.remote && std::fs::symlink_metadata(&to.path).is_ok() {
+            return Err(VfsError::AlreadyExists {
+                location: to.to_string(),
+            });
+        }
+        let aside = name_starts(&to.path, REPLACED_PREFIX);
+        let intrude = |now_before: bool| {
+            if let Some((target, before)) = &self.intruder
+                && aside
+                && now_before == *before
+            {
+                let _ = std::fs::remove_file(&from.path);
+                link(target, &from.path);
+            }
+        };
+        intrude(true);
+        let renamed = self.trip.call(LocalBackend::new().rename(from, to)).await;
+        intrude(false);
+        renamed
     }
     async fn rename_noreplace(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
         if std::fs::symlink_metadata(&to.path).is_ok() {
@@ -244,6 +266,7 @@ impl Places {
             one_disk: self != Places::TwoDisks,
             can_rename: true,
             blind: false,
+            intruder: None,
             tells_disks: false,
             cancel_at_list: None,
             trip: Trip::never(),
@@ -1099,4 +1122,440 @@ async fn overwrite_with_trouble(
     }
     cleanup(root);
     trip.tripped()
+}
+
+/// What replaces the link in these tests, by the name of its folder.
+const REPLACEMENTS: [&str; 3] = ["link", "file", "folder"];
+
+/// `home/l` (a link to `home/other`, a file or a folder), and `dst/l`, a link
+/// to `home`. `home/other` has an `l` and a `z` of its own, which nobody picks.
+fn three_of_a_name(replacement: &str, third: &str) -> PathBuf {
+    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let home = root.join("home");
+    folder(home.join("other"));
+    folder(root.join("dst"));
+    link(&home, root.join("dst/l"));
+    match replacement {
+        "link" => link(home.join("other"), home.join("l")),
+        "file" => put(home.join("l"), NEW),
+        _ => fill(&home.join("l")),
+    }
+    match third {
+        "link" => link("precious", home.join("other/l")),
+        "file" => put(home.join("other/l"), OLD),
+        _ => folder(home.join("other/l")),
+    }
+    put(home.join("other/z"), OLD);
+    // Taken there too if `dst/l` is a copy of `home/l`.
+    if replacement == "folder" {
+        put(home.join("l/z"), OLD);
+    }
+    put(home.join("z"), NEW);
+    root
+}
+
+fn is_replacement(replacement: &str, at: &Path, home: &Path) -> bool {
+    match replacement {
+        "link" => std::fs::read_link(at).is_ok_and(|target| target == home.join("other")),
+        "file" => std::fs::symlink_metadata(at).is_ok_and(|meta| meta.is_file()) && read(at) == NEW,
+        _ => is_whole(at),
+    }
+}
+
+/// Pastes with Overwrite as the answer to everything.
+async fn overwrite_all(places: Places, kind: OpKind, sources: &[PathBuf], into: &Path) -> Went {
+    let backend = places.backend();
+    let on_link = |_: &LinkConflict| (LinkChoice::Overwrite, false);
+    let on_name = |_: &Conflict| (ConflictChoice::Overwrite, false);
+    paste_with(places, backend, kind, sources, into, on_link, on_name).await
+}
+
+#[tokio::test]
+async fn whatever_replaces_a_link_only_what_was_picked_is_moved() {
+    for places in TOGETHER {
+        for kind in KINDS {
+            for replacement in REPLACEMENTS {
+                for third in ["link", "file", "folder"] {
+                    for with_z in [false, true] {
+                        let what = format!("{places:?} {kind:?} {replacement} {third} {with_z}");
+                        let root = three_of_a_name(replacement, third);
+                        let (home, dst) = (root.join("home"), root.join("dst"));
+                        let mut sources = vec![dst.join("l/l")];
+                        if with_z {
+                            sources.push(dst.join("l/z"));
+                            // Keeps a Move from renaming it beforehand.
+                            put(dst.join("z"), OLD);
+                        }
+                        let other = snapshot(&home.join("other"));
+                        let went = overwrite_all(places, kind, &sources, &dst).await;
+                        assert!(went.errors.is_empty(), "{what}: {:?}", went.errors);
+                        assert_eq!(snapshot(&home.join("other")), other, "{what}");
+                        assert!(is_replacement(replacement, &dst.join("l"), &home), "{what}");
+                        let stays = kind == OpKind::Copy;
+                        assert_eq!(present(home.join("l")), stays, "{what}");
+                        assert_eq!(present(home.join("z")), stays || !with_z, "{what}");
+                        if with_z {
+                            assert_eq!(read(dst.join("z")), NEW, "{what}");
+                        }
+                        assert_eq!(temporaries(&dst), [""; 0], "{what}");
+                        cleanup(root);
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn whatever_replaces_a_link_later_items_land_where_they_should() {
+    for places in EVERYWHERE {
+        for kind in KINDS {
+            for replacement in REPLACEMENTS {
+                let what = format!("{places:?} {kind:?} {replacement}");
+                let root = three_of_a_name(replacement, "file");
+                let (home, dst) = (root.join("home"), root.join("dst"));
+                std::fs::remove_file(dst.join("l")).unwrap();
+                link(&dst, dst.join("l"));
+                put(dst.join("z"), OLD);
+                let other = snapshot(&home.join("other"));
+                let sources = [home.join("l"), home.join("z")];
+                let went = overwrite_all(places, kind, &sources, &dst.join("l")).await;
+                assert!(went.errors.is_empty(), "{what}: {:?}", went.errors);
+                assert_eq!(snapshot(&home.join("other")), other, "{what}");
+                assert!(is_replacement(replacement, &dst.join("l"), &home), "{what}");
+                assert_eq!(read(dst.join("z")), NEW, "{what}");
+                cleanup(root);
+            }
+        }
+    }
+}
+
+/// Deeper in a folder, where a Move removes its originals at the end.
+#[tokio::test]
+async fn a_link_replaced_inside_a_tree_keeps_the_originals_right() {
+    for places in TOGETHER {
+        for kind in KINDS {
+            let what = format!("{places:?} {kind:?}");
+            let root = std::fs::canonicalize(tempdir()).unwrap();
+            let (home, dst) = (root.join("home"), root.join("dst"));
+            // `dst/pack/l` leads to `home`; the pack is picked through it.
+            folder(home.join("pack"));
+            folder(home.join("other/pack"));
+            folder(dst.join("pack"));
+            for name in ["a", "z"] {
+                put(home.join("pack").join(name), NEW);
+                put(home.join("other/pack").join(name), OLD);
+            }
+            link(home.join("other"), home.join("pack/l"));
+            link("precious", home.join("other/pack/l"));
+            link(&home, dst.join("pack/l"));
+            let other = snapshot(&home.join("other"));
+            let went = overwrite_all(places, kind, &[dst.join("pack/l/pack")], &dst).await;
+            assert!(went.errors.is_empty(), "{what}: {:?}", went.errors);
+            assert_eq!(snapshot(&home.join("other")), other, "{what}");
+            for name in ["a", "z"] {
+                assert_eq!(read(dst.join("pack").join(name)), NEW, "{what} {name}");
+            }
+            assert_eq!(target_of(dst.join("pack/l")), home.join("other"), "{what}");
+            assert_eq!(present(home.join("pack")), kind == OpKind::Copy, "{what}");
+            cleanup(root);
+        }
+    }
+}
+
+/// The destination is reached through the folder that is moved away.
+#[tokio::test]
+async fn a_moved_folder_that_the_destination_was_spelled_through_replaces_a_link() {
+    for places in TOGETHER {
+        for target in ["home", "file"] {
+            let what = format!("{places:?} {target}");
+            let root = std::fs::canonicalize(folder_meets_link("x", target)).unwrap();
+            put(root.join("file"), OLD);
+            link(root.join("dst"), root.join("src/x/way"));
+            let into = root.join("src/x/way");
+            let went = overwrite_all(places, OpKind::Move, &[root.join("src/x")], &into).await;
+            assert!(went.errors.is_empty(), "{what}: {:?}", went.errors);
+            assert!(is_whole(&root.join("dst/x")), "{what}");
+            assert!(!present(root.join("src/x")), "{what}");
+            assert_eq!(temporaries(&root.join("dst")), [""; 0], "{what}");
+            cleanup(root);
+        }
+    }
+}
+
+/// An item that is gone doesn't stop the rest.
+#[tokio::test]
+async fn a_later_item_that_is_gone_is_reported_and_the_link_replaced() {
+    let root = three_of_a_name("file", "file");
+    let (home, dst) = (root.join("home"), root.join("dst"));
+    let sources = [dst.join("l/l"), dst.join("l/gone/z"), dst.join("l/z")];
+    let went = overwrite_all(Places::OneDisk, OpKind::Copy, &sources, &dst).await;
+    let [(at, VfsError::NotFound { .. })] = &went.errors[..] else {
+        panic!("{:?}", went.errors);
+    };
+    assert_eq!(at.path, sources[1]);
+    assert!(is_replacement("file", &dst.join("l"), &home));
+    assert_eq!(read(dst.join("z")), NEW);
+    cleanup(root);
+}
+
+/// Another program puts a link in place just before, or just after, the old
+/// one is moved aside.
+#[tokio::test]
+async fn a_link_that_another_program_puts_there_is_never_lost() {
+    for places in EVERYWHERE {
+        for kind in KINDS {
+            // The last one leads where the old one does.
+            for (before, target) in [(false, "theirs"), (true, "theirs"), (false, "home")] {
+                let what = format!("{places:?} {kind:?} before: {before} {target}");
+                let root = folder_meets_link("x", "home");
+                let theirs = root.join(target);
+                folder(&theirs);
+                let backend = Steps {
+                    intruder: Some((theirs.clone(), before)),
+                    ..places.backend()
+                };
+                let went = paste_with(
+                    places,
+                    backend,
+                    kind,
+                    &[root.join("src/x")],
+                    &root.join("dst"),
+                    |_| (LinkChoice::Overwrite, false),
+                    no_name_question,
+                )
+                .await;
+                let what = format!("{what}: {:?}", went.errors);
+                assert_eq!(target_of(root.join("dst/x")), theirs, "{what}");
+                assert!(is_whole(&root.join("src/x")), "{what}");
+                let left = temporaries(&root.join("dst"));
+                if before {
+                    assert_eq!(went.errors.len(), 1, "{what}");
+                    assert_eq!(went.errors[0].1, link_changed_error("x"), "{what}");
+                    assert_eq!(left, [""; 0], "{what}");
+                } else {
+                    assert!(!left.is_empty(), "{what}");
+                    let said = went.errors[0].1.to_string();
+                    for name in &left {
+                        assert!(said.contains(name.as_str()), "{what}: {left:?}");
+                    }
+                }
+                cleanup(root);
+            }
+        }
+    }
+}
+
+// ── random operations ────────────────────────────────────────────────────
+
+/// A small generator with a fixed seed, so that a failure comes back.
+struct Dice(u64);
+
+impl Dice {
+    fn roll(&mut self, sides: usize) -> usize {
+        self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut mixed = self.0;
+        mixed = (mixed ^ (mixed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        mixed = (mixed ^ (mixed >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        ((mixed ^ (mixed >> 31)) % sides as u64) as usize
+    }
+
+    fn pick<'a, T>(&mut self, from: &'a [T]) -> &'a T {
+        &from[self.roll(from.len())]
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum Item {
+    File(String),
+    Link(PathBuf),
+    Folder,
+}
+
+/// All there is under `root`, by real path.
+fn all_items(root: &Path) -> std::collections::BTreeMap<PathBuf, Item> {
+    let mut items = std::collections::BTreeMap::new();
+    let mut folders = vec![root.to_path_buf()];
+    while let Some(at) = folders.pop() {
+        for entry in std::fs::read_dir(at).unwrap() {
+            let path = entry.unwrap().path();
+            let kind = std::fs::symlink_metadata(&path).unwrap().file_type();
+            let item = if kind.is_symlink() {
+                Item::Link(target_of(&path))
+            } else if kind.is_dir() {
+                folders.push(path.clone());
+                Item::Folder
+            } else {
+                Item::File(String::from_utf8(read(&path)).unwrap())
+            };
+            items.insert(path, item);
+        }
+    }
+    items
+}
+
+/// `at` with the links in the folders above it followed.
+fn real_entry(at: &Path) -> Option<PathBuf> {
+    let parent = std::fs::canonicalize(at.parent()?).ok()?;
+    Some(parent.join(at.file_name()?))
+}
+
+/// Few names, so that they meet often.
+const NAMES: [&str; 3] = ["l", "x", "z"];
+
+/// A random tree: folders two deep, files that all differ, and links.
+fn random_tree(dice: &mut Dice) -> PathBuf {
+    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let mut folders: Vec<PathBuf> = ["a", "b", "c"].iter().map(|name| root.join(name)).collect();
+    folders.iter().for_each(folder);
+    for level in 0..2 {
+        for at in folders.clone() {
+            for name in NAMES {
+                let path = at.join(name);
+                if !present(&path) && dice.roll(4) == level {
+                    folder(&path);
+                    folders.push(path);
+                }
+            }
+        }
+    }
+    let mut files = Vec::new();
+    for at in &folders {
+        for name in NAMES {
+            let path = at.join(name);
+            if present(&path) {
+                continue;
+            }
+            match dice.roll(6) {
+                0 | 1 => {
+                    put(&path, format!("file {}", files.len()).as_bytes());
+                    files.push(path);
+                }
+                2 | 3 => link(dice.pick(&folders), &path),
+                4 if !files.is_empty() => link(dice.pick(&files), &path),
+                4 => link(root.join("gone"), &path),
+                _ => {}
+            }
+        }
+    }
+    root
+}
+
+/// A random spelling of an item, often through links.
+fn random_path(dice: &mut Dice, root: &Path) -> PathBuf {
+    let mut at = root.join(dice.pick(&["a", "b", "c"]));
+    for _ in 0..dice.roll(4) {
+        let next = at.join(dice.pick(&NAMES));
+        if next.is_dir() {
+            at = next;
+        }
+    }
+    at
+}
+
+/// Random operations on random trees full of links, also picked ones and
+/// ones in the spelling of the sources and the destination. What was not
+/// picked and not given up with an Overwrite is as before, no contents are
+/// lost, and nothing that wasn't picked is copied.
+#[tokio::test]
+async fn random_operations_touch_only_what_was_picked() {
+    let mut replaced_links = 0;
+    for seed in 0..1500 {
+        let mut dice = Dice(seed);
+        let root = random_tree(&mut dice);
+        let into = random_path(&mut dice, &root);
+        let mut sources = Vec::new();
+        for _ in 0..12 {
+            let source = random_path(&mut dice, &root).join(dice.pick(&NAMES));
+            if present(&source) && sources.len() < 3 && !sources.contains(&source) {
+                sources.push(source);
+            }
+        }
+        let kind = *dice.pick(&KINDS);
+        let places = *dice.pick(&TOGETHER);
+        let before = all_items(&root);
+        let picked: Vec<PathBuf> = sources.iter().filter_map(|at| real_entry(at)).collect();
+        let is_picked = |at: &Path| picked.iter().any(|picked| at.starts_with(picked));
+
+        // The items that an Overwrite was answered for, as they were then.
+        let given_up = std::cell::RefCell::new(Vec::new());
+        let give_up = |at: &Location| {
+            let real = real_entry(&at.path).expect("it exists");
+            let held = all_items(real.parent().unwrap()).remove(&real);
+            given_up.borrow_mut().push((real, held));
+        };
+        let dice = std::cell::RefCell::new(dice);
+        let went = paste_with(
+            places,
+            places.backend(),
+            kind,
+            &sources,
+            &into,
+            |asked| match dice.borrow_mut().roll(8) {
+                0 => (LinkChoice::Cancel, false),
+                1 | 2 if asked.merge == MergeOffer::Possible => (LinkChoice::Merge, false),
+                _ => {
+                    give_up(&asked.dest);
+                    (LinkChoice::Overwrite, false)
+                }
+            },
+            |asked| match dice.borrow_mut().roll(8) {
+                0 => (ConflictChoice::Skip, false),
+                1 => (ConflictChoice::RenameCopy, false),
+                _ => {
+                    give_up(&asked.dest);
+                    (ConflictChoice::Overwrite, false)
+                }
+            },
+        )
+        .await;
+        let after = all_items(&root);
+        let given_up = given_up.into_inner();
+        let what = || {
+            format!(
+                "seed {seed}, {places:?} {kind:?} {sources:?} into {into:?}\nerrors {:?}\n\
+                 given up {given_up:?}\nbefore {before:#?}\nafter {after:#?}",
+                went.errors
+            )
+        };
+
+        let is_given_up = |at: &Path| given_up.iter().any(|(gone, _)| gone == at);
+        for (at, item) in &before {
+            if (kind == OpKind::Copy || !is_picked(at)) && !is_given_up(at) {
+                assert_eq!(after.get(at), Some(item), "{at:?} changed\n{}", what());
+            }
+        }
+        let count = |items: &std::collections::BTreeMap<PathBuf, Item>, item: &Item| {
+            items.values().filter(|other| *other == item).count()
+        };
+        let mut may_spread = Vec::new();
+        for (_, item) in before.iter().filter(|(at, _)| is_picked(at)) {
+            may_spread.push(item);
+            // A link to a file is copied as that file.
+            if let Item::Link(target) = item {
+                may_spread.extend(before.get(target));
+            }
+        }
+        for item in before.values() {
+            if let Item::File(_) = item {
+                let lost = count(&after, item) == 0;
+                let agreed = given_up.iter().any(|(_, held)| held.as_ref() == Some(item));
+                assert!(!lost || agreed, "{item:?} is lost\n{}", what());
+                let spread = count(&after, item) > count(&before, item);
+                assert!(
+                    !spread || may_spread.contains(&item),
+                    "{item:?} was not picked\n{}",
+                    what()
+                );
+            }
+        }
+        let hidden = |at: &&PathBuf| at.to_string_lossy().contains(".midgard-files-");
+        assert_eq!(after.keys().find(hidden), None, "{}", what());
+        replaced_links += given_up
+            .iter()
+            .filter(|(_, held)| matches!(held, Some(Item::Link(_))))
+            .count();
+        cleanup(root);
+    }
+    assert!(replaced_links > 200, "only {replaced_links} links replaced");
 }

@@ -1531,6 +1531,14 @@ impl ExecContext {
             // and for a Move nothing to remove.
             ConflictChoice::Overwrite if same => self.count_unwritten(size),
             ConflictChoice::Overwrite => {
+                // From here on by paths that don't lead through `dest`.
+                let (source, dest) = match self.before_replacing(&source, &dest).await {
+                    Ok(real) => real,
+                    Err(err) => {
+                        self.errors.push((source, err));
+                        return;
+                    }
+                };
                 // A Move on one backend: the source itself takes the old
                 // file's place in one rename, keeping its own permissions
                 // and times. That rename replaces `dest` or changes nothing.
@@ -3028,7 +3036,7 @@ mod safety_tests {
             contents_only: false,
             errors: Vec::new(),
             cancelled: false,
-            dest_dir: Location::local("/nowhere"),
+            dest_dir: Location::local("/"),
             waiting: VecDeque::new(),
             settled: false,
         };

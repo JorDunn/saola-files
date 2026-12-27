@@ -227,6 +227,8 @@ impl ExecContext {
                 message: crate::tr!("link-overwrite-unsupported"),
             });
         }
+        // Wherever the link leads: the paths may also go through `source`,
+        // which a Move takes away.
         let (source, dest) = self.settle_paths(source, dest).await?;
         let Some(parent) = dest.parent() else {
             return Err(link_changed(&dest));
@@ -365,6 +367,19 @@ impl ExecContext {
         }
     }
 
+    /// Whether `at` is a link that says `target`; any link will do if that
+    /// isn't known.
+    async fn is_link_to(&self, at: &Location, target: Option<&Path>) -> Result<bool, VfsError> {
+        let backend = self.dest_backend.as_ref();
+        if !backend.metadata(at).await?.is_symlink {
+            return Ok(false);
+        }
+        match target {
+            Some(target) => Ok(backend.read_link(at).await?.path == target),
+            None => Ok(true),
+        }
+    }
+
     /// Gives the folder `from` the name of the link `link`, which goes.
     /// Returns what to report if the link is still there under another name.
     /// Every rename is a no-replace one, so nothing else is ever replaced.
@@ -375,33 +390,26 @@ impl ExecContext {
         was: Option<&Path>,
     ) -> Result<Option<VfsError>, SwapFailed> {
         let backend = self.dest_backend.as_ref();
-        match backend.metadata(link).await {
-            Ok(entry) if entry.is_symlink => {}
+        match self.is_link_to(link, was).await {
+            Ok(true) => {}
             // Somebody deleted it meanwhile: the name is free.
             Err(VfsError::NotFound { .. }) => {
                 let renamed = backend.rename_noreplace(from, link).await;
                 return renamed.map(|()| None).map_err(SwapFailed::NotRenamed);
             }
-            Ok(_) => return Err(SwapFailed::Refused(link_changed(link))),
+            Ok(false) => return Err(SwapFailed::Refused(link_changed(link))),
             Err(err) => return Err(SwapFailed::Refused(err)),
-        }
-        if let Some(was) = was {
-            match backend.read_link(link).await {
-                Ok(now) if now.path == was => {}
-                Ok(_) => return Err(SwapFailed::Refused(link_changed(link))),
-                Err(err) => return Err(SwapFailed::Refused(err)),
-            }
         }
         let Some(parent) = link.parent() else {
             return Err(SwapFailed::Refused(link_changed(link)));
         };
         let aside = parent.join(temp_name(REPLACED_PREFIX));
         let moved_aside = backend.rename_noreplace(link, &aside).await;
-        // Looked at again under a name nobody else uses: only a link may be
-        // removed below.
-        let failed = match (moved_aside, backend.metadata(&aside).await) {
-            (Ok(()), Ok(entry)) if entry.is_symlink => None,
-            (Ok(()), Ok(_)) => Some(SwapFailed::Refused(link_changed(link))),
+        // Looked at again under a name nobody else uses: only the link that
+        // the person was asked about may be removed below.
+        let failed = match (moved_aside, self.is_link_to(&aside, was).await) {
+            (Ok(()), Ok(true)) => None,
+            (Ok(()), Ok(false)) => Some(SwapFailed::Refused(link_changed(link))),
             (Ok(()), Err(err)) | (Err(err), _) => Some(SwapFailed::Refused(err)),
         };
         let failed = match failed {
@@ -424,17 +432,53 @@ impl ExecContext {
         // Twice, so that one lost request doesn't cost the link its name.
         let back = backend.rename_noreplace(&aside, link).await.is_ok()
             || backend.rename_noreplace(&aside, link).await.is_ok();
-        // It may never have left its place.
-        if back || matches!(backend.metadata(link).await, Ok(entry) if entry.is_symlink) {
+        // It may never have left its place. A link there doesn't show that:
+        // it can be another program's, with the old one still aside.
+        let is_aside = !matches!(
+            backend.metadata(&aside).await,
+            Err(VfsError::NotFound { .. })
+        );
+        if back || (!is_aside && matches!(self.is_link_to(link, was).await, Ok(true))) {
             Err(failed)
         } else {
             Err(SwapFailed::Stranded(link_stranded(from, link, &aside)))
         }
     }
 
+    /// Every Overwrite of `dest` with a file or a link begins here. If `dest`
+    /// is a link that paths of this operation may go through, they are turned
+    /// into real ones first: afterwards the link leads elsewhere or is gone,
+    /// and a Move would remove an item nobody picked. Returns `source` and
+    /// `dest` as they are to be used from now on. (A folder that replaces a
+    /// link always settles the paths; see [`Self::overwrite_link`].)
+    pub(super) async fn before_replacing(
+        &mut self,
+        source: &Location,
+        dest: &Location,
+    ) -> Result<(Location, Location), VfsError> {
+        // Looked at now: the question may have been open for a while.
+        let is_link = match self.dest_backend.metadata(dest).await {
+            Ok(entry) => entry.is_symlink,
+            Err(VfsError::NotFound { .. }) => false,
+            Err(err) => return Err(err),
+        };
+        let leads_to = match self.dest_backend.read_link(dest).await {
+            Ok(link) if is_link => link.leads_to,
+            _ => None,
+        };
+        // No path goes through a link to a file. One that can't be followed
+        // now is treated like a link to a folder.
+        if !is_link || leads_to.is_some_and(|kind| kind != EntryKind::Directory) {
+            return Ok((source.clone(), dest.clone()));
+        }
+        self.settle_paths(source, dest).await
+    }
+
     /// Turns every path this operation still uses into its real one, so that
-    /// none goes through a link that is about to be replaced. Changes nothing
-    /// if that fails. Returns `source` and `dest` the same way.
+    /// none goes through a link that is about to be replaced. An item whose
+    /// folder is gone is reported and left out: its path could lead to
+    /// another item later. Changes nothing if anything else fails. Returns
+    /// `source` and `dest` the same way.
     async fn settle_paths(
         &mut self,
         source: &Location,
@@ -452,8 +496,15 @@ impl ExecContext {
         let new_dest = real.entry(dest).await?;
         let dest_dir = real.folder(&self.dest_dir).await?;
         let mut waiting = VecDeque::with_capacity(self.waiting.len());
+        let mut gone = Vec::new();
         for source in &self.waiting {
-            waiting.push_back(real.entry(source).await?);
+            match real.entry(source).await {
+                Ok(source) => waiting.push_back(source),
+                Err(err @ (VfsError::NotFound { .. } | VfsError::NotADirectory { .. })) => {
+                    gone.push((source.clone(), err));
+                }
+                Err(err) => return Err(err),
+            }
         }
         let mut open_dests = Vec::with_capacity(self.open.len());
         for folder in &self.open {
@@ -477,6 +528,7 @@ impl ExecContext {
             moved.source = rebase(&moved.source);
         }
         self.waiting = waiting;
+        self.errors.extend(gone);
         self.dest_dir = dest_dir;
         self.settled = true;
         Ok((new_source, new_dest))

@@ -85,7 +85,8 @@ conflict-skip = Skip
 conflict-apply-to-all = Apply to all conflicts in this operation
 
 # A folder is pasted where a link has its name (src/ui/dialogs/link_conflict.rs).
-link-conflict-title = “{ $name }” is a link
+# The name comes last: in a small window the end of a long one is cut off.
+link-conflict-title = A link has this name: “{ $name }”
 # `$target` is where the link leads.
 link-conflict-body = You are pasting a folder with the same name into { $folder }. The link leads to { $target }.
 link-conflict-body-unknown = You are pasting a folder with the same name into { $folder }. It can't be read where the link leads.

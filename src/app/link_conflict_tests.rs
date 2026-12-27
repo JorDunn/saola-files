@@ -44,6 +44,8 @@ fn conflict(merge: MergeOffer) -> LinkConflict {
     }
 }
 
+/// How the title begins, before the name.
+const TITLE: &str = "A link has this name";
 const FOR_ALL: &str = "Do this for every folder that meets a link";
 
 #[test]
@@ -145,7 +147,7 @@ fn all_of_the_question_can_be_read_in_a_small_window() {
                 for text in about.into_iter().chain([about_overwrite]) {
                     screen.assert_readable(text, ground, &when);
                 }
-                for start in ["“", "You are pasting"] {
+                for start in [TITLE, "You are pasting"] {
                     let shown = screen.find_starting(start).expect("there");
                     screen.resize(size.0, 2000.0);
                     let whole = screen.find_starting(start).expect("there");
@@ -153,6 +155,37 @@ fn all_of_the_question_can_be_read_in_a_small_window() {
                     let missing = whole.height - shown.height;
                     assert!(missing < 0.1, "{when}: {start} is cut off");
                 }
+            }
+        }
+    }
+}
+
+/// The name may be cut off when its letters are wide, but not what it is.
+#[test]
+fn the_widest_name_leaves_the_title_readable() {
+    let (mut screen, _answers) = asking(conflict(MergeOffer::Possible), (1100.0, 720.0));
+    let line = screen.find_starting(TITLE).expect("there").height;
+    let name = "W".repeat(255);
+    let path = format!("/{name}/{name}");
+    for size in [(480.0, 360.0), (420.0, 360.0)] {
+        for merge in [
+            MergeOffer::Possible,
+            MergeOffer::Refused,
+            MergeOffer::NoFolder,
+        ] {
+            let mut conflict = conflict(merge);
+            conflict.source = Location::local(&path);
+            conflict.dest = conflict.source.clone();
+            conflict.leads_to = Some(PathBuf::from(&path));
+            let (mut screen, _answers) = asking(conflict, size);
+            let when = format!("{size:?} {merge:?}");
+            let window = Rectangle::with_size(Size::new(size.0, size.1));
+            let title = screen.find_starting(TITLE).expect("there");
+            assert!(title.is_within(&window), "{when}: {title:?}");
+            assert!(title.height > line - 0.1, "{when}: {title:?}, line {line}");
+            for button in ["Overwrite", "Cancel"] {
+                let bounds = screen.text_bounds(button).expect("there");
+                assert!(bounds.is_within(&window), "{when}: {button} {bounds:?}");
             }
         }
     }
