@@ -273,21 +273,31 @@ impl App {
         })
     }
 
-    /// `Message::UndoFinished`: word a failure, and put back the entry for
+    /// `Message::UndoFinished`: word a failure, say when a new file was kept
+    /// in the trash because something had been written to it, and put back the entry for
     /// whatever a stuck bulk-rename undo left away from its original names.
     pub(super) fn handle_undo_finished(
         &mut self,
         incident: Incident,
-        result: Result<(), String>,
+        result: Result<undo::Undone, String>,
         retry: Option<undo::UndoEntry>,
     ) -> Task<Message> {
-        if let Err(err) = result {
-            eprintln!("skidbladnir: couldn't undo: {err}");
-            self.report_failures(
-                incident,
-                Operation::Undo,
-                vec![Failure::new(OsString::new(), err)],
-            );
+        match result {
+            Ok(undo::Undone::Reverted) => {}
+            Ok(undo::Undone::KeptInTrash(name)) => {
+                // Shown in the failure band, like the "read-only copy"
+                // notice; it words itself, so the cause is unused.
+                let notice = Failure::new(name, String::new());
+                self.report_failures(incident, Operation::UndoKeptInTrash, vec![notice]);
+            }
+            Err(err) => {
+                eprintln!("skidbladnir: couldn't undo: {err}");
+                self.report_failures(
+                    incident,
+                    Operation::Undo,
+                    vec![Failure::new(OsString::new(), err)],
+                );
+            }
         }
         if let Some(entry) = retry {
             self.push_undo(entry);

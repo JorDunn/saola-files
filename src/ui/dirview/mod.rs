@@ -83,6 +83,7 @@ use saola_theme::{Surface, Theme};
 use crate::config::{Config, CustomAction, SortKey, View};
 use crate::core::apps::AppsDb;
 use crate::core::failure::{Failure, Incident, Operation};
+use crate::core::fs::create::NewKind;
 use crate::core::fs::entry::FileEntry;
 use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
@@ -187,7 +188,7 @@ pub enum Message {
     /// selects and starts renaming the freshly created entry, so the human
     /// can type its real name immediately instead of "New Folder" then a
     /// second F2.
-    CreateResult(Incident, Location, OsString, Result<(), VfsError>),
+    CreateResult(Incident, Location, NewKind, OsString, Result<(), VfsError>),
     // --- features (alphabetical) ---
     /// Right-click placement and selection for the context menu — see
     /// `context.rs`.
@@ -247,8 +248,9 @@ pub enum Event {
     Renamed(Location, Location),
     /// A successful New Folder/New File (Ctrl+Shift+N / the context menu)
     /// just landed at `Location` (Stage 10) — the undo counterpart to
-    /// [`Event::Renamed`], pushing a `core::fs::undo::UndoEntry::New`.
-    Created(Location),
+    /// [`Event::Renamed`]. The kind says which undo entry it becomes
+    /// (`core::fs::undo::UndoEntry::created`).
+    Created(Location, NewKind),
     /// Ctrl+Z: pop and invert the most recent invertible op. Bubbled
     /// rather than handled here because the undo stack itself is
     /// App-owned, shared state (CLAUDE.md: "Shared caches … live on the
@@ -630,8 +632,8 @@ impl DirectoryView {
             Message::RenameResult(dir_location, old_name, result) => {
                 self.on_rename_result(dir_location, old_name, result)
             }
-            Message::CreateResult(incident, dir, name, result) => {
-                self.on_create_result(incident, dir, name, result)
+            Message::CreateResult(incident, dir, kind, name, result) => {
+                self.on_create_result(incident, dir, kind, name, result)
             }
             // --- features (alphabetical) ---
             Message::Context(inner) => self.on_context(inner),
