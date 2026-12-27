@@ -15,6 +15,7 @@
 //! The `impl DirectoryView` block at the bottom holds the receiving end:
 //! `apply_watch_events` and the `Message::WatchRefreshed` arm.
 
+use std::collections::HashMap;
 use std::time::Duration;
 
 use iced::Subscription;
@@ -145,20 +146,7 @@ impl DirectoryView {
             return (Task::none(), None);
         }
         let marks = self.marks();
-        for (name, entry) in results {
-            match entry {
-                Some(entry) => self.upsert_entry(entry),
-                // Vanished again before the fetch completed (a
-                // create-then-immediate-delete race) — nothing to
-                // insert, and any watched `Removed` for it either
-                // already ran or is still in flight and will.
-                //
-                // Gone because this view is renaming it: the row stays
-                // until the result or the report gives it the new name.
-                None if self.sent_renames.is_running(&location, &name) => {}
-                None => self.remove_entry_by_name(&name),
-            }
-        }
+        self.apply_details(&location, results);
         self.doubt_sent_renames(&marks);
         self.recompute_visible();
         self.follow(&marks);
@@ -178,6 +166,7 @@ impl DirectoryView {
             .any(|event| matches!(event, DirEvent::Overflow))
         {
             self.sent_renames.reports_lost();
+            self.details.forget_removed();
             return self.load();
         }
 
@@ -200,10 +189,13 @@ impl DirectoryView {
                     to_fetch.insert(from.clone());
                 }
                 to_fetch.insert(to.clone());
+                self.details.void(from);
+                self.details.present(to);
                 continue;
             }
             match event {
                 DirEvent::Created(name) | DirEvent::Changed(name) => {
+                    self.details.present(&name);
                     to_fetch.insert(name);
                 }
                 // About a file that had the name before this view gave it to
@@ -224,6 +216,7 @@ impl DirectoryView {
                     to_fetch.extend([from, to]);
                 }
                 DirEvent::Removed(name) => {
+                    self.details.removed(&name, self.listing_awaited());
                     self.remove_entry_by_name(&name);
                     self.selection.forget(&name);
                     // An item held under this name is gone too.
@@ -232,6 +225,8 @@ impl DirectoryView {
                 DirEvent::Renamed { from, to } => {
                     self.selection.rename(&from, to.clone());
                     let _ = self.selection.release(&from);
+                    self.details.removed(&from, self.listing_awaited());
+                    self.details.present(&to);
                     self.remove_entry_by_name(&from);
                     to_fetch.insert(to);
                 }
@@ -252,28 +247,8 @@ impl DirectoryView {
         self.recompute_visible();
         self.follow(&marks);
 
-        if to_fetch.is_empty() {
-            return refocus;
-        }
-
-        let location = self.location.clone();
-        let message_location = self.location.clone();
-        let fetch = Task::perform(
-            async move {
-                let backend = crate::modules::resolve(&location);
-                let mut results = Vec::with_capacity(to_fetch.len());
-                for name in to_fetch {
-                    let entry = match &backend {
-                        Some(backend) => backend.metadata(&location.join(&name)).await.ok(),
-                        None => None,
-                    };
-                    results.push((name, entry));
-                }
-                results
-            },
-            move |results| Message::WatchRefreshed(message_location.clone(), results),
-        );
-        Task::batch([refocus, fetch])
+        self.details.want(to_fetch);
+        Task::batch([refocus, self.read_details()])
     }
 
     /// Removes `name` from `entries` if present — the synchronous half of
@@ -285,18 +260,27 @@ impl DirectoryView {
         self.entries.retain(|entry| entry.name.as_os_str() != name);
     }
 
-    /// Inserts `entry`, or overwrites the existing row with the same name
-    /// — the shared tail of applying a `DirEvent::Created`/`Changed`/
-    /// rename's "to" half once its metadata has come back.
-    fn upsert_entry(&mut self, entry: FileEntry) {
-        match self
-            .entries
-            .iter_mut()
-            .find(|existing| existing.name == entry.name)
-        {
-            Some(existing) => *existing = entry,
-            None => self.entries.push(entry),
-        }
+    /// Puts `results` into the rows: a name with details is added or
+    /// replaced, one without is removed. One pass over the rows, however
+    /// many files changed.
+    fn apply_details(&mut self, location: &Location, results: Vec<(OsString, Option<FileEntry>)>) {
+        let mut fresh: HashMap<OsString, Option<FileEntry>> = results.into_iter().collect();
+        // Gone because this view is renaming it: the row stays until the
+        // result or the report gives it the new name.
+        fresh
+            .retain(|name, entry| entry.is_some() || !self.sent_renames.is_running(location, name));
+        self.entries
+            .retain_mut(|existing| match fresh.remove(&existing.name) {
+                None => true,
+                Some(Some(entry)) => {
+                    *existing = entry;
+                    true
+                }
+                Some(None) => false,
+            });
+        // What is left was not listed. Vanished again before it was read (a
+        // create-then-delete race): there is nothing to add.
+        self.entries.extend(fresh.into_values().flatten());
     }
 }
 

@@ -83,7 +83,7 @@ impl DirectoryView {
     /// might bubble `Event::ThumbnailsNeeded`. Directories/symlinks/
     /// entries with no `modified` (nothing to validate a cache entry
     /// against) are skipped, not just deprioritized.
-    fn thumbnail_candidates(&self) -> Vec<ThumbCandidate> {
+    pub fn thumbnail_candidates(&self) -> Vec<ThumbCandidate> {
         if !self.caps().contains(Caps::THUMBNAILS) {
             return Vec::new();
         }

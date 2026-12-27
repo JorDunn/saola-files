@@ -73,7 +73,8 @@ impl DirectoryView {
         }
         self.end_reveal(tr!("show-reason-left"));
         self.awaited_target = AwaitedTarget::Overtaken;
-        self.list_if_stopped()
+        let list = self.list_if_stopped();
+        Task::batch([list, self.read_details()])
     }
 
     /// A request stops the listing before it, which may have been the

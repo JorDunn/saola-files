@@ -55,6 +55,7 @@
 mod bulk_rename;
 pub mod context;
 mod cursor;
+mod details;
 mod grid;
 mod keys;
 mod list;
@@ -65,6 +66,7 @@ mod old_rows;
 mod pointer;
 mod prefs;
 mod rename;
+mod reread;
 mod reveal;
 mod rows;
 mod selection;
@@ -78,7 +80,7 @@ mod typeahead;
 mod watch;
 
 use std::ffi::OsString;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
 use iced::widget::{Id, scrollable};
@@ -199,6 +201,16 @@ pub enum Message {
     /// Right-click placement and selection for the context menu — see
     /// `context.rs`.
     Context(context::Message),
+    /// The answer of the view's own read of file details, with that read's
+    /// number: applied as a [`Message::WatchRefreshed`] unless it is out of
+    /// date (`details.rs`).
+    DetailsRead(u64, Location, Vec<(OsString, Option<FileEntry>)>),
+    /// The answer to the reading with this number: a [`Message::Listed`]
+    /// that is ignored when it is out of date (`reread.rs`).
+    Read(Arc<u64>, Location, Result<Vec<FileEntry>, VfsError>),
+    /// Read these files of the folder again, and ask for thumbnails from
+    /// what is read.
+    ReadDetails(Vec<OsString>),
     /// The listing's scrolling area changed size. Needed besides
     /// `Scrolled`, which says nothing when everything fits.
     ListingResized(Size),
@@ -459,6 +471,16 @@ pub struct DirectoryView {
     /// Whether `entries` is a listing of `location`: false from leaving a
     /// folder until the next one has listed, and after a failed listing.
     rows_ready: bool,
+    /// The number of the last reading started, and of the newest one that
+    /// has landed (`reread.rs`).
+    readings: u64,
+    newest_landed: u64,
+    /// The numbered readings that have not answered, each with its folder.
+    /// One is on the way for as long as its number is alive: an aborted or
+    /// dropped one stops counting by itself.
+    listings: Vec<(Location, Weak<u64>)>,
+    /// The reads of the details of files that changed (`details.rs`).
+    details: details::DetailsReads,
     /// The list is being scrolled to the open rename field, which gets the
     /// focus when that is reported; see `sent_rename.rs`.
     refocus_on_scroll: bool,
@@ -512,6 +534,10 @@ impl DirectoryView {
             awaited_target: old_rows::AwaitedTarget::default(),
             old_rows: None,
             rows_ready: false,
+            readings: 0,
+            newest_landed: 0,
+            listings: Vec::new(),
+            details: details::DetailsReads::default(),
             reveal: None,
             show_report: None,
             refocus_on_scroll: false,
@@ -670,7 +696,10 @@ impl DirectoryView {
     /// The message match `update` wraps.
     fn dispatch(&mut self, message: Message) -> (Task<Message>, Option<Event>) {
         match message {
-            Message::Listed(location, result) => self.on_listed(location, result),
+            Message::Listed(location, result) => {
+                let (task, event) = self.on_listed(location, result);
+                (Task::batch([task, self.read_details()]), event)
+            }
             Message::TargetResolved(location, select, result) => {
                 self.on_target_resolved(location, select, result)
             }
@@ -702,8 +731,16 @@ impl DirectoryView {
             }
             // --- features (alphabetical) ---
             Message::Context(inner) => self.on_context(inner),
+            Message::DetailsRead(number, location, results) => {
+                self.on_details_read(number, location, results)
+            }
             Message::ListingResized(size) => self.on_listing_resized(size),
             Message::ListingShown(size) => self.on_listing_shown(size),
+            Message::Read(number, location, result) => self.on_read(number, location, result),
+            Message::ReadDetails(names) => {
+                self.details.want(names);
+                (self.read_details(), None)
+            }
             Message::OldRowsExpired(since) => {
                 self.on_old_rows_expired(since);
                 (Task::none(), None)

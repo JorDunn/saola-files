@@ -69,6 +69,7 @@ impl DirectoryView {
         self.rows_ready = false;
         self.sent_renames.reports_lost();
         self.summary.forget_listing();
+        self.details.leave();
         let entries = std::mem::take(&mut self.entries);
         let visible = std::mem::take(&mut self.visible);
         if entries.is_empty() {
