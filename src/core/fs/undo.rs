@@ -52,7 +52,7 @@ use std::path::Path;
 
 use futures::StreamExt;
 
-use crate::core::failure::naming_only_the_file;
+use crate::core::failure::{name_in_a_reason, naming_only_the_file};
 use crate::core::fs::bulk_rename;
 use crate::core::fs::create::NewKind;
 use crate::core::fs::entry::EntryKind;
@@ -350,6 +350,12 @@ fn resolve(location: &Location) -> Result<Box<dyn Backend>, String> {
         .ok_or_else(|| tr!("error-no-backend", scheme = location.scheme.as_str()))
 }
 
+/// The name of `location` for a reason; the log gets the whole path.
+fn named(location: &Location) -> String {
+    eprintln!("skidbladnir: couldn't undo: {location}");
+    name_in_a_reason(&display_name(location))
+}
+
 /// Undoes New File: takes the file at `created` away without ever deleting
 /// something written into it.
 ///
@@ -376,14 +382,14 @@ async fn take_back_new_file(
     let words = naming_only_the_file;
     let entry = backend.metadata(created).await.map_err(words)?;
     if entry.kind != EntryKind::File {
-        return Err(tr!("undo-new-replaced", name = display_name(created)));
+        return Err(tr!("undo-new-replaced", name = named(created)));
     }
 
     if created.is_local() && backend.caps().contains(Caps::TRASH) {
         let id = move_to_trash(created, trash_root).await.map_err(|err| {
             tr!(
                 "undo-new-file-not-trashed",
-                name = display_name(created),
+                name = named(created),
                 reason = naming_only_the_file(err)
             )
         })?;
@@ -396,7 +402,7 @@ async fn take_back_new_file(
     }
 
     if !reads_as_empty(backend, created).await.map_err(words)? {
-        return Err(tr!("undo-new-file-changed", name = display_name(created)));
+        return Err(tr!("undo-new-file-changed", name = named(created)));
     }
     backend.remove(created).await.map_err(words)?;
     Ok(Undone::Reverted)
@@ -443,7 +449,7 @@ async fn remove_new_folder(backend: &dyn Backend, created: &Location) -> Result<
         .map_err(naming_only_the_file)?;
     // `remove` would delete a file or a symlink that took the name.
     if entry.kind != EntryKind::Directory {
-        return Err(tr!("undo-new-replaced", name = display_name(created)));
+        return Err(tr!("undo-new-replaced", name = named(created)));
     }
     let Err(err) = backend.remove(created).await else {
         return Ok(());
@@ -456,10 +462,7 @@ async fn remove_new_folder(backend: &dyn Backend, created: &Location) -> Result<
             .await
             .is_ok_and(|items| !items.is_empty())
     {
-        return Err(tr!(
-            "undo-new-folder-not-empty",
-            name = display_name(created)
-        ));
+        return Err(tr!("undo-new-folder-not-empty", name = named(created)));
     }
     Err(naming_only_the_file(err))
 }

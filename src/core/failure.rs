@@ -43,6 +43,8 @@ use std::ffi::OsString;
 use std::io;
 use std::path::Path;
 
+use unicode_segmentation::UnicodeSegmentation;
+
 use crate::core::vfs::{Location, VfsError};
 use crate::tr;
 
@@ -290,7 +292,7 @@ fn other_reason(message: &str) -> Reason {
 
 /// The reason as a lower-case phrase that completes a sentence
 /// ("... : permission denied.").
-fn reason_text(reason: &Reason) -> String {
+fn reason_text(reason: &Reason, cut: &dyn Fn(&str) -> String) -> String {
     match reason {
         Reason::PermissionDenied => tr!("failure-reason-permission-denied"),
         Reason::NotFound => tr!("failure-reason-not-found"),
@@ -306,7 +308,7 @@ fn reason_text(reason: &Reason) -> String {
         Reason::ProgramMissing => tr!("failure-reason-program-missing"),
         // The sentence supplies its own full stop.
         Reason::Other(message) => {
-            let message = without_folders(message);
+            let message = without_folders(message, cut);
             let words = message.trim().trim_end_matches('.').trim_end();
             if words.is_empty() {
                 tr!("failure-reason-unknown")
@@ -321,34 +323,87 @@ fn reason_text(reason: &Reason) -> String {
     }
 }
 
-/// The name of the file at `location` (a path or a `scheme://` address), in
-/// quotes so the notice can tell it from the words around it and shorten it.
-fn quoted_name(location: &str) -> Option<String> {
-    let name = Path::new(location).file_name()?.to_string_lossy();
-    Some(tr!("failure-quoted-name", name = name.as_ref()))
+/// How many graphemes at the end of a name [`shorten_name`] looks in for the
+/// dot that starts its extension, `.tar.gz` included.
+const EXTENSION_REACH: usize = 12;
+
+/// `name` with at most `keep` graphemes (what a reader sees as one character)
+/// left of it, cut from the middle. The end keeps half, and never less than
+/// the extension.
+pub fn shorten_name(name: &str, keep: usize) -> String {
+    let graphemes: Vec<&str> = name.graphemes(true).collect();
+    let count = graphemes.len();
+    if count <= keep {
+        return name.to_owned();
+    }
+    // A dot that begins the name does not start an extension.
+    let reach = count.saturating_sub(EXTENSION_REACH).max(1);
+    let extension = graphemes
+        .iter()
+        .skip(reach)
+        .position(|g| *g == ".")
+        .map_or(0, |at| count - reach - at);
+    let tail = (keep / 2).max(extension.min(keep));
+    let mut out: String = graphemes.iter().take(keep - tail).copied().collect();
+    out.push('\u{2026}');
+    out.extend(graphemes.iter().skip(count - tail).copied());
+    out
+}
+
+/// The most of a name that a reason worded here keeps. Such a reason is
+/// passed on as plain text, so its name can't be shortened to fit later.
+const NAME_IN_A_REASON: usize = 32;
+
+/// The name of the file at `location` (a path or a `scheme://` address).
+fn file_name(location: &str) -> Option<String> {
+    Some(
+        Path::new(location)
+            .file_name()?
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn quoted(name: &str) -> String {
+    tr!("failure-quoted-name", name = name)
 }
 
 /// An operating system error reads "<path>: <what is wrong> (os error N)".
-/// A long path would push what is wrong out of sight, so only the file is
-/// named. Any other message is kept as it is.
-fn without_folders(message: &str) -> String {
+/// Only the file is named: the folders say nothing about what went wrong.
+/// Any other message is kept as it is.
+fn without_folders(message: &str, cut: &dyn Fn(&str) -> String) -> String {
     let is_path = message.starts_with('/') || message.contains("://");
     if is_path
         && message.trim_end().ends_with(')')
         && message.contains("(os error ")
         && let Some((location, words)) = message.rsplit_once(": ")
-        && let Some(name) = quoted_name(location)
+        && let Some(name) = file_name(location)
     {
-        return format!("{name}: {words}");
+        return format!("{}: {words}", quoted(&cut(&name)));
     }
     message.to_owned()
 }
 
+/// A file name as a reason shows it: short, in quotes, and with nothing in
+/// it that would break the sentence.
+pub fn name_in_a_reason(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect();
+    shorten_name(&name, NAME_IN_A_REASON)
+}
+
 /// `err` in words that name only the file, not the folders above it. For the
 /// undo engine, which reports plain text: a full path in front of "already
-/// exists" left no room for those words.
+/// exists" left no room for those words. The full error goes to the log.
 pub fn naming_only_the_file(err: VfsError) -> String {
-    let short = |location: String| quoted_name(&location).unwrap_or(location);
+    eprintln!("skidbladnir: couldn't undo: {err}");
+    let cut = |name: &str| name_in_a_reason(name);
+    let short = |location: String| match file_name(&location) {
+        Some(name) => quoted(&cut(&name)),
+        None => location,
+    };
     match err {
         VfsError::NotFound { location } => VfsError::NotFound {
             location: short(location),
@@ -366,7 +421,7 @@ pub fn naming_only_the_file(err: VfsError) -> String {
             location: short(location),
         },
         VfsError::Other { message } => VfsError::Other {
-            message: without_folders(&message),
+            message: without_folders(&message, &cut),
         },
         other => other,
     }
@@ -375,13 +430,25 @@ pub fn naming_only_the_file(err: VfsError) -> String {
 
 /// One failure as one sentence ending in a full stop.
 pub fn describe(operation: Operation, failure: &Failure) -> String {
-    let name = failure.target.to_string_lossy();
-    let name = name.as_ref();
+    describe_with(operation, failure, &str::to_owned)
+}
+
+/// [`describe`] with every name it puts into the sentence passed through
+/// `cut` first. For a window that has to make room: the names are shortened
+/// before the sentence is built, so nothing ever searches the finished
+/// sentence for them (a name may hold any character, and any wording).
+pub fn describe_with(
+    operation: Operation,
+    failure: &Failure,
+    cut: &dyn Fn(&str) -> String,
+) -> String {
+    let name = cut(&failure.target.to_string_lossy());
+    let name = name.as_str();
     let destination = failure
         .destination
         .as_ref()
-        .map(|d| d.to_string_lossy().into_owned());
-    let reason = reason_text(&reason(&failure.cause));
+        .map(|d| cut(&d.to_string_lossy()));
+    let reason = reason_text(&reason(&failure.cause), cut);
     let reason = reason.as_str();
 
     match (operation, destination.as_deref()) {
@@ -516,6 +583,44 @@ mod tests {
         VfsError::Other {
             message: message.to_owned(),
         }
+    }
+
+    // --- names ---
+
+    #[test]
+    fn a_shortened_name_keeps_both_ends_and_its_extension() {
+        assert_eq!(shorten_name("short.txt", 9), "short.txt");
+        assert_eq!(shorten_name("abcdefghij.tar.gz", 10), "abc….tar.gz");
+        assert_eq!(shorten_name(".hidden-file-name", 8), ".hid…name");
+        // An accent stays on its letter, a flag stays whole.
+        for piece in ["e\u{301}", "🇸🇪"] {
+            let cut = shorten_name(&piece.repeat(30), 7);
+            assert_eq!(cut, format!("{}…{}", piece.repeat(4), piece.repeat(3)));
+        }
+    }
+
+    #[test]
+    fn an_undo_reason_names_only_the_file() {
+        let folder = "/home/someone/a folder";
+        let taken = VfsError::AlreadyExists {
+            location: format!("{folder}/a.txt"),
+        };
+        assert_eq!(naming_only_the_file(taken), "“a.txt” already exists");
+        let system = other(&format!(
+            "{folder}/a.txt: Directory not empty (os error 39)"
+        ));
+        assert_eq!(
+            naming_only_the_file(system),
+            "“a.txt”: Directory not empty (os error 39)"
+        );
+        let long = VfsError::AlreadyExists {
+            location: format!("{folder}/{}.txt", "n".repeat(200)),
+        };
+        let words = naming_only_the_file(long);
+        assert!(
+            words.chars().count() < 80 && words.contains(".txt”"),
+            "{words}"
+        );
     }
 
     // --- reason: every VfsError variant, plus the errno text cases ---

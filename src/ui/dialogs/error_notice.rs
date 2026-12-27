@@ -49,8 +49,10 @@
 //!
 //! A failed 100k-item delete must not hold or format 100k failures. A
 //! notice stores a total count and at most [`MAX_DETAIL_LINES`] failures
-//! (the rest are dropped on arrival), and its text is built once per report,
-//! not per frame.
+//! (the rest are dropped on arrival), and its headline and detail lines are
+//! counted once per report. Drawing builds the sentences of the few notices
+//! and lines on screen again, to shorten their names to the width; the
+//! search for that length runs only when the width or the text changes.
 //!
 //! Many failed actions must not pile up either. Beyond [`MAX_NOTICES`], the
 //! two oldest failure notices of the same operation become one: their counts
@@ -69,17 +71,17 @@
 //! and the Esc routing. Like the other dialogs this module holds no clock
 //! and ticks nothing.
 
-use std::ffi::OsStr;
-
 use iced::widget::text::Wrapping;
-use iced::widget::{button, column, container, keyed_column, responsive, row, scrollable, text};
-use iced::{Center, Element, Fill, Shrink, Size};
+use iced::widget::{
+    Space, button, column, container, keyed_column, responsive, row, scrollable, text,
+};
+use iced::{Center, Element, Fill, Padding, Shrink};
 use saola_theme::icon::{self, Icon};
-use saola_theme::{ColorExt, Surface, Theme, convert, overflow, style, widget};
+use saola_theme::{ColorExt, Surface, Theme, convert, style};
 
 use crate::core::failure::{self, Failure, Incident, Operation, Summary};
 use crate::tr;
-use crate::ui::display_name;
+use crate::ui::fitted_sentence::FittedSentence;
 use crate::ui::fresh_pointer::FreshPointer;
 
 /// Failures kept (and detail lines drawn) per notice; the rest are counted
@@ -90,14 +92,6 @@ pub const MAX_DETAIL_LINES: usize = 8;
 /// same operation are put together. Three is the style guide's limit for
 /// stacked notification popups.
 pub const MAX_NOTICES: usize = 3;
-
-/// Width reserved for the Details button when working out how much of the
-/// headline fits: its label is the longer of two translated words, so its
-/// width is not known up front. This is a local fixed column width, a
-/// generous guess rather than a measurement, pending a saola-theme token
-/// for it; the precedent is the fixed `SIZE_COLUMN`/`DATE_COLUMN` in
-/// `ui/dirview/list.rs`.
-const DETAILS_COLUMN: f32 = 120.0;
 
 /// Names one notice as it stands: a notice that changes gets a new id, so
 /// a click meant for the old text can't dismiss the new one.
@@ -384,7 +378,15 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
         let details_height = size.height
             - shown as f32 * t.sizes.ops_strip
             - if earlier > 0 { line_height } else { 0.0 };
-        let details_size = Size::new(size.width, details_height.max(0.0));
+        let details_height = details_height.max(0.0);
+        // Long sentences make tall strips. Together they leave the list's
+        // header and a row free, and scroll when that is not enough. An open
+        // Details list was asked for and may cover those too.
+        let most_height = if slot.notices.iter().any(|notice| notice.expanded) {
+            size.height
+        } else {
+            (size.height - (BODY_STRIPS - 1) as f32 * t.sizes.ops_strip).max(t.sizes.ops_strip)
+        };
 
         // Keyed, so a notice keeps its button state (which one is pressed,
         // whether the pointer may use it) when others come and go.
@@ -394,10 +396,17 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
                 .enumerate()
                 .map(|(index, notice)| {
                     let below = shown - 1 - index;
-                    (notice.id.0, notice_view(t, notice, below, details_size))
+                    (notice.id.0, notice_view(t, notice, below, details_height))
                 }),
         )
         .width(Fill);
+        let strips = container(
+            scrollable(strips)
+                .style(style::scrollable::rest(t, Surface::Paper))
+                .spacing(t.sizes.gap_tight)
+                .width(Fill),
+        )
+        .max_height(most_height);
 
         if earlier == 0 {
             return strips.into();
@@ -419,103 +428,53 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
     .into()
 }
 
-/// Lines of a sentence before its names are cut, and before the sentence
-/// itself is: the strip's height holds three.
-const WANTED_LINES: usize = 2;
-const MOST_LINES: usize = 3;
-
-/// The fewest width units a cut name keeps.
-const LEAST_NAME: usize = 12;
-
-/// `sentence` made to fit a notice with lines of `line_units` (see
-/// `saola_theme::overflow`). What is wrong usually comes last, so it is the
-/// names that give way: each quoted name, and each path, is cut in the
-/// middle, no further than needed. Only a sentence still too long with its
-/// names at their shortest loses its end.
-fn fitted(sentence: &str, line_units: usize) -> String {
-    let fits = |text: &str, lines: usize| {
-        let units = line_units.saturating_mul(lines);
-        overflow::truncate(text, units) == text
-    };
-    let mut longest = sentence.chars().count().saturating_mul(2);
-    let mut out = sentence.to_owned();
-    while !fits(&out, WANTED_LINES) && longest > LEAST_NAME {
-        longest = (longest * 3 / 4).max(LEAST_NAME);
-        out = with_names_cut(sentence, longest);
-    }
-    let out = display_name::readable(OsStr::new(&out));
-    overflow::truncate(&out, line_units.saturating_mul(MOST_LINES))
-}
-
-/// `sentence` with every name in “quotes” and every word holding a `/` cut
-/// to `units`.
-fn with_names_cut(sentence: &str, units: usize) -> String {
-    let cut_paths = |text: &str| {
-        text.split(' ')
-            .map(|word| match word.contains('/') {
-                true => display_name::elide_middle(word, units),
-                false => word.to_owned(),
-            })
-            .collect::<Vec<_>>()
-            .join(" ")
-    };
-    let mut out = String::new();
-    let mut rest = sentence;
-    while let Some((before, after)) = rest.split_once('“') {
-        let Some((name, after)) = after.split_once('”') else {
-            break;
-        };
-        out.push_str(&cut_paths(before));
-        out.push('“');
-        out.push_str(&display_name::elide_middle(name, units));
-        out.push('”');
-        rest = after;
-    }
-    out.push_str(&cut_paths(rest));
-    out
-}
-
-/// One notice: an optional Details card above a `footer_strip` holding the
-/// glyph, the headline, a Details toggle (only when more than one thing
-/// failed) and the close button. `below` is how many notices are drawn under
-/// it. `size` is the window's width and the most height the Details card may
-/// take; it scrolls when it needs more.
+/// One notice: an optional Details card above a strip holding the glyph, the
+/// headline, a Details toggle (only when more than one thing failed) and the
+/// close button. `below` is how many notices are drawn under it. `height` is
+/// the most the Details card may take; it scrolls when it needs more.
 ///
-/// A long sentence wraps, and its long names are cut ([`fitted`]).
+/// A long sentence wraps and its names are shortened ([`FittedSentence`]).
+/// What is left is drawn whole, and the strip is as tall as it needs.
 fn notice_view<'a>(
     t: &'a Theme,
     notice: &'a Notice,
     below: usize,
-    size: Size,
+    height: f32,
 ) -> Element<'a, Message> {
     let has_details = !notice.summary.details.is_empty();
     let font = convert::ui_font(t);
     let font_size = t.typography.size.secondary;
     let glyph = icon::icon(Icon::Info, t.sizes.icon_row, t.on_paper.primary.into_iced());
 
-    // What the strip spends its width on besides the headline: its own
-    // padding, the glyph, the close button (glyph + the button's
-    // padding), the gaps between children, and the Details button.
-    let strip_padding = t.sizes.popover_padding;
-    let close_width = t.sizes.icon_row + 2.0 * t.paddings.strip[1];
-    let children = if has_details { 4.0 } else { 3.0 };
-    let reserved = strip_padding
-        + t.sizes.icon_row
-        + close_width
-        + (children - 1.0) * t.sizes.pill_gap
-        + if has_details { DETAILS_COLUMN } else { 0.0 };
-    let headline_units = overflow::unit_budget(size.width - reserved, font_size);
+    // One failure's sentence names things, so it is built from the failure;
+    // the count headline of several names nothing.
+    let single = match notice.failures.first() {
+        Some(failure) if !has_details => Some(failure),
+        _ => None,
+    };
+    let headline = FittedSentence::new(
+        move |cut| match single {
+            Some(failure) => failure::describe_with(notice.operation, failure, cut),
+            None => notice.summary.headline.clone(),
+        },
+        font_size,
+        font,
+    );
 
-    let headline = text(fitted(&notice.summary.headline, headline_units))
-        .size(font_size)
-        .font(font)
-        .wrapping(Wrapping::WordOrGlyph)
-        .width(Fill);
-
-    let mut strip = row![glyph, headline]
+    // As tall as the theme's footer strip, or as the sentence if it is taller:
+    // `widget::footer_strip` has a fixed height, so this is its own recipe
+    // with the height as a least one.
+    let edge = t.sizes.pill_gap / 2.0;
+    let least_height = Space::new().height(t.sizes.ops_strip - 2.0 * edge);
+    let mut strip = row![least_height, glyph, headline]
         .spacing(t.sizes.pill_gap)
         .align_y(Center)
         .width(Fill);
+    // The spacer takes no width, so it must not add a gap either.
+    strip = strip.padding(Padding {
+        left: -t.sizes.pill_gap,
+        ..Padding::ZERO
+    });
 
     if has_details {
         let label = if notice.expanded {
@@ -547,21 +506,22 @@ fn notice_view<'a>(
         .for_item(notice.id.0, below),
     );
 
-    let strip = widget::footer_strip(t, Surface::Paper, strip);
+    let strip = container(strip)
+        .style(style::container::card(t, Surface::Paper))
+        .width(Fill)
+        .padding([edge, t.sizes.popover_padding / 2.0]);
 
     if has_details && notice.expanded {
-        let card_padding = t.sizes.popover_padding;
-        let line_units = overflow::unit_budget(size.width - card_padding, font_size);
         let mut lines: Vec<Element<'_, Message>> = notice
-            .summary
-            .details
+            .failures
             .iter()
-            .map(|line| {
-                text(fitted(line, line_units))
-                    .size(font_size)
-                    .font(font)
-                    .wrapping(Wrapping::WordOrGlyph)
-                    .into()
+            .map(|failure| {
+                FittedSentence::new(
+                    move |cut| failure::describe_with(notice.operation, failure, cut),
+                    font_size,
+                    font,
+                )
+                .into()
             })
             .collect();
         if notice.total > notice.failures.len() {
@@ -578,15 +538,17 @@ fn notice_view<'a>(
         let card = container(
             scrollable(column(lines).spacing(t.sizes.gap_tight).width(Fill))
                 .style(style::scrollable::rest(t, Surface::Paper))
+                // Beside the lines, not over their ends.
+                .spacing(t.sizes.gap_tight)
                 .width(Fill),
         )
         .style(style::container::card(t, Surface::Paper))
         .width(Fill)
-        .max_height(size.height)
+        .max_height(height)
         .padding([t.sizes.pill_gap / 2.0, t.sizes.popover_padding / 2.0]);
         column![card, strip].width(Fill).into()
     } else {
-        strip
+        strip.into()
     }
 }
 

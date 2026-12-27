@@ -171,20 +171,45 @@ impl Screen {
         }));
     }
 
-    /// The first text on screen that starts with `prefix`, whatever follows.
-    pub(super) fn text_starting(&mut self, prefix: &str) -> Option<String> {
-        let prefix = prefix.to_owned();
-        let mut find = Selector::find(move |candidate: Candidate<'_>| match candidate {
-            Candidate::Text { content, .. } if content.starts_with(&prefix) => {
-                Some(content.to_owned())
+    /// Every text laid out that starts with `prefix`, with where it is,
+    /// seen or scrolled away, in drawing order.
+    pub(super) fn texts_starting(&mut self, prefix: &str) -> Vec<(Rectangle, String)> {
+        struct Texts<'a>(&'a str, Vec<(Rectangle, String)>);
+        impl Operation for Texts<'_> {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
             }
-            _ => None,
-        });
-        self.with_ui(|ui, renderer| ui.operate(renderer, &mut black_box(&mut find)));
-        match find.finish() {
-            Outcome::Some(found) => found,
-            _ => None,
+            fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+                if text.starts_with(self.0) {
+                    self.1.push((bounds, text.to_owned()));
+                }
+            }
         }
+        let mut texts = Texts(prefix, Vec::new());
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut texts));
+        texts.1
+    }
+
+    /// The smallest box as wide as a strip, and at least `height` tall, that
+    /// holds all of `inner`.
+    pub(super) fn strip_around(&mut self, inner: Rectangle, height: f32) -> Option<Rectangle> {
+        struct Boxes(Vec<Rectangle>);
+        impl Operation for Boxes {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn container(&mut self, _id: Option<&Id>, bounds: Rectangle) {
+                self.0.push(bounds);
+            }
+        }
+        let mut boxes = Boxes(Vec::new());
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut boxes));
+        let half = self.size.width / 2.0;
+        boxes
+            .0
+            .into_iter()
+            .filter(|b| b.width > half && b.height >= height && inner.is_within(b))
+            .min_by(|a, b| a.height.total_cmp(&b.height))
     }
 
     /// Where `text` is drawn, whole or in part inside the window.

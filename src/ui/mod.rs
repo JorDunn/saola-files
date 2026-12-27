@@ -11,6 +11,7 @@ pub mod dialogs;
 pub mod dirview;
 pub mod display_name;
 pub mod explorer;
+pub mod fitted_sentence;
 pub mod fresh_pointer;
 pub mod header;
 pub mod menu_placement;
