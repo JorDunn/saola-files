@@ -142,15 +142,17 @@ impl UndoEntry {
     pub fn label(&self) -> String {
         match self {
             UndoEntry::Move { pairs } => match pairs.as_slice() {
-                [] => "Nothing to undo".to_owned(), // defensive — never pushed empty
-                [(from, _)] => format!("Moved \"{}\"", display_name(from)),
-                many => format!("Moved {} items", many.len()),
+                [] => tr!("undo-label-nothing"), // defensive — never pushed empty
+                [(from, _)] => tr!("undo-label-moved", name = display_name(from)),
+                many => tr!("undo-label-moved-many", count = many.len()),
             },
-            UndoEntry::Rename { from, .. } => format!("Renamed \"{}\"", display_name(from)),
+            UndoEntry::Rename { from, .. } => tr!("undo-label-renamed", name = display_name(from)),
             UndoEntry::BulkRename { moves, .. } => tr!("undo-bulk-rename", count = moves.len()),
-            UndoEntry::Trash { original, .. } => format!("Deleted \"{}\"", display_name(original)),
+            UndoEntry::Trash { original, .. } => {
+                tr!("undo-label-deleted", name = display_name(original))
+            }
             UndoEntry::New { created } | UndoEntry::NewFile { created } => {
-                format!("Created \"{}\"", display_name(created))
+                tr!("undo-label-created", name = display_name(created))
             }
         }
     }
@@ -276,7 +278,7 @@ pub async fn apply_in(entry: UndoEntry, trash_root: Option<&Path>) -> Result<Und
             match tokio::task::spawn_blocking(move || crate::core::fs::trash::restore(&id)).await {
                 Ok(Ok(_path)) => Ok(()),
                 Ok(Err(err)) => Err(err.to_string()),
-                Err(join_err) => Err(format!("internal error undoing a delete: {join_err}")),
+                Err(join_err) => Err(tr!("undo-delete-internal", detail = join_err.to_string())),
             }
         }
     }
@@ -306,7 +308,7 @@ async fn undo_bulk_rename(
 ) -> (Result<(), String>, Option<UndoEntry>) {
     let Some(backend) = crate::modules::resolve(dir) else {
         return (
-            Err(format!("no backend for scheme \"{}\"", dir.scheme)),
+            Err(tr!("error-no-backend", scheme = dir.scheme.as_str())),
             None,
         );
     };
@@ -334,7 +336,7 @@ async fn rename_back(from: &Location, to: &Location) -> Result<(), String> {
         return Ok(());
     }
     let Some(backend) = crate::modules::resolve(from) else {
-        return Err(format!("no backend for scheme \"{}\"", from.scheme));
+        return Err(tr!("error-no-backend", scheme = from.scheme.as_str()));
     };
     backend
         .rename_noreplace(from, to)

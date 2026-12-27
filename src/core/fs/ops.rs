@@ -424,7 +424,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
     let dest_dir = request.dest_dir;
     let Some(dest_backend) = crate::modules::resolve(&dest_dir) else {
         let err = VfsError::Other {
-            message: format!("no backend for scheme \"{}\"", dest_dir.scheme),
+            message: crate::tr!("error-no-backend", scheme = dest_dir.scheme.as_str()),
         };
         send_event(
             &mut tx,
@@ -964,7 +964,7 @@ impl ExecContext {
                 self.errors.push((
                     source.clone(),
                     VfsError::Other {
-                        message: format!("no backend for scheme \"{}\"", source.scheme),
+                        message: crate::tr!("error-no-backend", scheme = source.scheme.as_str()),
                     },
                 ));
                 return;
@@ -1518,7 +1518,7 @@ async fn stream_into(
     transfer: &mut Transfer<'_>,
 ) -> Result<CopyOutcome, VfsError> {
     let write_err = |dest: &Location| VfsError::Other {
-        message: format!("writing {dest} failed"),
+        message: crate::tr!("vfs-write-failed", location = dest.to_string()),
     };
 
     let mut buffer: Vec<u8> = Vec::with_capacity(COPY_CHUNK_BYTES);
@@ -1828,9 +1828,18 @@ async fn unique_rename_dest(dest_backend: &dyn Backend, dest: &Location) -> Loca
     let (stem, extension) = split_extension(&dest.path);
     for n in 1..1000u32 {
         let candidate_name = if n == 1 {
-            format!("{stem} (copy){extension}")
+            crate::tr!(
+                "copy-name",
+                stem = stem.as_str(),
+                extension = extension.as_str()
+            )
         } else {
-            format!("{stem} (copy {n}){extension}")
+            crate::tr!(
+                "copy-name-numbered",
+                stem = stem.as_str(),
+                n = n.to_string(),
+                extension = extension.as_str()
+            )
         };
         let Some(parent) = dest.parent() else {
             break;

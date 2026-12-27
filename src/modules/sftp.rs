@@ -96,6 +96,7 @@ use crate::core::remote::{AuthStage, ConnectEvent, ConnectRequest, HostKeyPrompt
 use crate::core::vfs::{
     Backend, Caps, DirEvent, FsStats, Location, ReadStream, VfsError, WriteOptions, WriteSink,
 };
+use crate::tr;
 
 /// Default SSH port when the URI/authority didn't specify one — the same
 /// default OpenSSH itself uses.
@@ -400,11 +401,11 @@ impl Backend for SftpBackend {
 
     async fn statfs(&self, location: &Location) -> Result<FsStats, VfsError> {
         if !self.statfs {
-            return Err(unsupported("reporting free space"));
+            return Err(unsupported(&tr!("vfs-operation-free-space")));
         }
         match self.sftp.fs_info(wire_path(location)).await {
             Ok(Some(raw)) => Ok(fs_stats_from(&raw)),
-            Ok(None) => Err(unsupported("reporting free space")),
+            Ok(None) => Err(unsupported(&tr!("vfs-operation-free-space"))),
             Err(err) => Err(sftp_error(location, err)),
         }
     }
@@ -538,10 +539,10 @@ fn sftp_error(location: &Location, err: SftpError) -> VfsError {
                 location: location.to_string(),
             },
             StatusCode::OpUnsupported => VfsError::Unsupported {
-                operation: "that operation".to_owned(),
+                operation: tr!("vfs-operation-other"),
             },
             StatusCode::NoConnection | StatusCode::ConnectionLost => VfsError::Unavailable {
-                message: format!("{location}: the connection to the server was lost"),
+                message: tr!("sftp-connection-lost", location = location.to_string()),
             },
             _ => VfsError::Other {
                 message: format!("{location}: {err}"),
@@ -770,7 +771,11 @@ fn writer_result(
 ) -> Result<(), VfsError> {
     match joined {
         Err(err) => Err(VfsError::Other {
-            message: format!("internal error writing {location}: {err}"),
+            message: tr!(
+                "vfs-internal-writing",
+                location = location.to_string(),
+                detail = err.to_string()
+            ),
         }),
         Ok(Err(err)) => Err(VfsError::Other {
             message: format!("{location}: {err}"),
@@ -781,7 +786,7 @@ fn writer_result(
 
 fn channel_closed(location: &Location) -> VfsError {
     VfsError::Other {
-        message: format!("write channel to {location} closed"),
+        message: tr!("vfs-write-channel-closed", location = location.to_string()),
     }
 }
 
@@ -841,11 +846,14 @@ impl client::Handler for ClientHandler {
             // this is a hard reject with no prompt, per the module doc
             // comment: there is no sane "trust anyway" default here.
             Ok(Err(err)) => {
-                self.set_reject_reason(format!("known_hosts check failed: {err}"));
+                self.set_reject_reason(tr!("sftp-known-hosts-failed", detail = err.to_string()));
                 return Ok(false);
             }
             Err(join_err) => {
-                self.set_reject_reason(format!("internal error checking known_hosts: {join_err}"));
+                self.set_reject_reason(tr!(
+                    "sftp-known-hosts-internal",
+                    detail = join_err.to_string()
+                ));
                 return Ok(false);
             }
         }
@@ -867,7 +875,7 @@ impl client::Handler for ClientHandler {
         )
         .await
         {
-            self.set_reject_reason("nobody was listening for the host-key prompt".to_owned());
+            self.set_reject_reason(tr!("sftp-no-host-key-listener"));
             return Ok(false);
         }
 
@@ -887,11 +895,11 @@ impl client::Handler for ClientHandler {
                 Ok(true)
             }
             Ok(Some(false)) | Ok(None) => {
-                self.set_reject_reason("the host key was not trusted".to_owned());
+                self.set_reject_reason(tr!("sftp-host-key-rejected"));
                 Ok(false)
             }
             Err(_elapsed) => {
-                self.set_reject_reason("timed out waiting for host-key confirmation".to_owned());
+                self.set_reject_reason(tr!("sftp-host-key-timed-out"));
                 Ok(false)
             }
         }
@@ -954,7 +962,7 @@ fn home_dir() -> Option<PathBuf> {
 
 fn cancelled_error() -> VfsError {
     VfsError::Unavailable {
-        message: "connection cancelled".to_owned(),
+        message: tr!("remote-cancelled"),
     }
 }
 
@@ -969,7 +977,12 @@ fn connect_error(
             message: format!("{host}:{port}: {reason}"),
         },
         None => VfsError::Unavailable {
-            message: format!("could not reach {host}:{port}: {err}"),
+            message: tr!(
+                "sftp-unreachable",
+                host = host,
+                port = port.to_string(),
+                detail = err.to_string()
+            ),
         },
     }
 }
@@ -1074,7 +1087,7 @@ async fn authenticate(
     .await;
     if !delivered {
         return Err(VfsError::Unavailable {
-            message: "nobody was listening for the password prompt".to_owned(),
+            message: tr!("sftp-no-password-listener"),
         });
     }
     let password = match tokio::time::timeout(PROMPT_TIMEOUT, reply_rx.next()).await {
@@ -1126,7 +1139,7 @@ pub(crate) async fn connect(
         Ok(Err(err)) => return Err(connect_error(&host, port, err, &reject_reason)),
         Err(_elapsed) => {
             return Err(VfsError::Unavailable {
-                message: format!("timed out connecting to {host}:{port}"),
+                message: tr!("sftp-timed-out", host = host, port = port.to_string()),
             });
         }
     };
@@ -1152,7 +1165,11 @@ pub(crate) async fn connect(
     let sftp = SftpSession::new(channel.into_stream())
         .await
         .map_err(|err| VfsError::Unavailable {
-            message: format!("sftp subsystem on {host} failed to start: {err}"),
+            message: tr!(
+                "sftp-subsystem-failed",
+                host = host.as_str(),
+                detail = err.to_string()
+            ),
         })?;
 
     // One cheap round trip to learn whether `statvfs@openssh.com` works;
@@ -1164,6 +1181,53 @@ pub(crate) async fn connect(
         sftp: Arc::new(sftp),
         statfs,
     })
+}
+
+#[cfg(test)]
+mod wording_tests {
+    use super::*;
+    use russh_sftp::protocol::Status;
+
+    #[test]
+    fn errors_read_as_they_did_before_the_catalogue() {
+        let at = Location::parse("sftp://host/{ $x }");
+        assert_eq!(cancelled_error().to_string(), "connection cancelled");
+        assert_eq!(
+            channel_closed(&at).to_string(),
+            "write channel to sftp://host/{ $x } closed"
+        );
+        let status = |status_code| {
+            SftpError::Status(Status {
+                id: 0,
+                status_code,
+                error_message: String::new(),
+                language_tag: String::new(),
+            })
+        };
+        assert_eq!(
+            sftp_error(&at, status(StatusCode::ConnectionLost)).to_string(),
+            "sftp://host/{ $x }: the connection to the server was lost"
+        );
+        assert_eq!(
+            sftp_error(&at, status(StatusCode::OpUnsupported)).to_string(),
+            "This location doesn't support that operation"
+        );
+        let failed = writer_result(&at, Ok(Err(std::io::Error::other("disk full"))));
+        assert_eq!(
+            failed.map_err(|error| error.to_string()),
+            Err("sftp://host/{ $x }: disk full".to_owned())
+        );
+        let reason = Arc::new(Mutex::new(Some("why".to_owned())));
+        assert_eq!(
+            connect_error("h", 22, russh::Error::Disconnect, &reason).to_string(),
+            "h:22: why"
+        );
+        let none = Arc::new(Mutex::new(None));
+        assert_eq!(
+            connect_error("h", 22, russh::Error::Disconnect, &none).to_string(),
+            format!("could not reach h:22: {}", russh::Error::Disconnect)
+        );
+    }
 }
 
 #[cfg(test)]

@@ -1,6 +1,6 @@
 # skidbladnir — English (en-US) message catalogue.
 #
-# One message per user-visible string in src/ui/ and src/app/. Looked up with
+# One message per user-visible string in src/. Looked up with
 # `tr!("id")` / `tr!("id", name = value)` (see src/i18n.rs). Rules:
 #
 # - Ids are kebab-case, prefixed by the surface that owns them. Strings that
@@ -417,6 +417,103 @@ statusbar-trash-items =
        *[other] { $count } items in the trash
     }
 statusbar-trash-unavailable = Couldn't read the trash
+
+## Sidebar places
+##
+## Built in `src/core/places.rs`. Bookmarks and saved servers keep the names
+## the person gave them.
+
+place-home = Home
+place-desktop = Desktop
+place-downloads = Downloads
+place-documents = Documents
+place-music = Music
+place-pictures = Pictures
+place-videos = Videos
+place-trash = Trash
+
+## What the undo toast says was done
+
+undo-label-nothing = Nothing to undo
+undo-label-moved = Moved "{ $name }"
+undo-label-moved-many =
+    { $count ->
+        [one] Moved { $count } item
+       *[other] Moved { $count } items
+    }
+undo-label-renamed = Renamed "{ $name }"
+undo-label-deleted = Deleted "{ $name }"
+undo-label-created = Created "{ $name }"
+undo-delete-internal = internal error undoing a delete: { $detail }
+
+## File sizes
+##
+## `{ $size }` is already formatted: whole bytes below 1024, one decimal
+## place above (src/core/fs/format.rs).
+
+size-bytes = { $size } B
+size-kilobytes = { $size } KB
+size-megabytes = { $size } MB
+size-gigabytes = { $size } GB
+size-terabytes = { $size } TB
+
+## Errors from a backend (src/core/vfs.rs, src/modules/)
+##
+## `{ $location }` is a path or address and `{ $detail }` is what the system
+## or the server said; neither is translated. `{ $detail }` stays at the end:
+## src/core/failure.rs reads the OS error number there.
+
+vfs-not-found = { $location } doesn't exist
+vfs-permission-denied = You don't have permission to open { $location }
+vfs-already-exists = { $location } already exists
+vfs-not-a-folder = { $location } isn't a folder
+vfs-is-a-folder = { $location } is a folder
+vfs-unsupported = This location doesn't support { $operation }
+
+# The `{ $operation }` of the two "doesn't support" sentences.
+vfs-operation-links = creating links
+vfs-operation-permissions = changing permissions
+vfs-operation-free-space = reporting free space
+vfs-operation-other = that operation
+
+vfs-internal-working = internal error working on { $location }: { $detail }
+vfs-internal-writing = internal error writing { $location }: { $detail }
+vfs-write-channel-closed = write channel to { $location } closed
+vfs-write-failed = writing { $location } failed
+
+## Connecting to a server (src/core/remote.rs, src/modules/sftp.rs)
+
+remote-cancelled = connection cancelled
+remote-not-compiled = no backend for scheme "{ $scheme }" (this build was compiled without it)
+sftp-connection-lost = { $location }: the connection to the server was lost
+sftp-unreachable = could not reach { $host }:{ $port }: { $detail }
+sftp-timed-out = timed out connecting to { $host }:{ $port }
+sftp-subsystem-failed = sftp subsystem on { $host } failed to start: { $detail }
+sftp-known-hosts-failed = known_hosts check failed: { $detail }
+sftp-known-hosts-internal = internal error checking known_hosts: { $detail }
+sftp-no-host-key-listener = nobody was listening for the host-key prompt
+sftp-host-key-rejected = the host key was not trusted
+sftp-host-key-timed-out = timed out waiting for host-key confirmation
+sftp-no-password-listener = nobody was listening for the password prompt
+
+## The local trash (src/core/fs/trash.rs)
+
+trash-no-home = no $HOME to resolve a trash directory from
+trash-bad-record = { $path } isn't a valid .trashinfo file
+trash-no-file-name = { $path } has no file name to trash
+trash-no-directory = couldn't create a trash directory on { $path } ({ $reason }) — delete permanently instead
+trash-not-a-directory = { $path } exists and isn't a directory
+trash-no-free-slot = couldn't find a free trash slot for { $name }
+trash-status-unreadable = couldn't read /proc/self/status: { $detail }
+trash-no-user-id = couldn't parse the current user id from /proc/self/status
+
+## Other errors and names from the file engine
+
+# The name of the second file when a person keeps both. `{ $extension }`
+# includes its dot and is empty when the file has none.
+copy-name = { $stem } (copy){ $extension }
+copy-name-numbered = { $stem } (copy { $n }){ $extension }
+clipboard-internal = internal error talking to the Wayland clipboard: { $detail }
 
 ## Keyboard shortcuts
 ##

@@ -21,6 +21,7 @@ use std::path::{Path, PathBuf};
 
 use crate::config::SavedServer;
 use crate::core::vfs::Location;
+use crate::tr;
 
 /// What kind of shortcut a [`Place`] is — the sidebar reads this to pick
 /// an icon ([`crate::icons::for_place`]); nothing else in `core/`
@@ -328,26 +329,38 @@ pub fn build(
     servers: &[SavedServer],
 ) -> Vec<Place> {
     let mut places = vec![Place {
-        label: "Home".to_owned(),
+        label: tr!("place-home"),
         location: Location::local(home.to_path_buf()),
         kind: PlaceKind::Home,
     }];
 
-    let mut push_dir = |label: &str, kind: PlaceKind, dir: &Option<PathBuf>| {
+    let mut push_dir = |label: String, kind: PlaceKind, dir: &Option<PathBuf>| {
         if let Some(dir) = dir {
             places.push(Place {
-                label: label.to_owned(),
+                label,
                 location: Location::local(dir.clone()),
                 kind,
             });
         }
     };
-    push_dir("Desktop", PlaceKind::Desktop, &user_dirs.desktop);
-    push_dir("Downloads", PlaceKind::Downloads, &user_dirs.download);
-    push_dir("Documents", PlaceKind::Documents, &user_dirs.documents);
-    push_dir("Music", PlaceKind::Music, &user_dirs.music);
-    push_dir("Pictures", PlaceKind::Pictures, &user_dirs.pictures);
-    push_dir("Videos", PlaceKind::Videos, &user_dirs.videos);
+    push_dir(tr!("place-desktop"), PlaceKind::Desktop, &user_dirs.desktop);
+    push_dir(
+        tr!("place-downloads"),
+        PlaceKind::Downloads,
+        &user_dirs.download,
+    );
+    push_dir(
+        tr!("place-documents"),
+        PlaceKind::Documents,
+        &user_dirs.documents,
+    );
+    push_dir(tr!("place-music"), PlaceKind::Music, &user_dirs.music);
+    push_dir(
+        tr!("place-pictures"),
+        PlaceKind::Pictures,
+        &user_dirs.pictures,
+    );
+    push_dir(tr!("place-videos"), PlaceKind::Videos, &user_dirs.videos);
 
     for bookmark in bookmarks {
         places.push(Place {
@@ -358,7 +371,7 @@ pub fn build(
     }
 
     places.push(Place {
-        label: "Trash".to_owned(),
+        label: tr!("place-trash"),
         location: trash_location(),
         kind: PlaceKind::Trash,
     });

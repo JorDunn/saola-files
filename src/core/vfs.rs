@@ -19,6 +19,7 @@ use futures::sink::Sink;
 use futures::stream::BoxStream;
 
 use crate::core::fs::entry::FileEntry;
+use crate::tr;
 
 /// Where a directory view is pointed: a URI-shaped triple, kept structured
 /// (not a pre-formatted `String`) so backends can compare/join paths
@@ -200,23 +201,36 @@ pub enum VfsError {
     },
 }
 
+/// What a person reads, from the message catalogue. A log line that includes
+/// an error therefore shows the same words; the rest of the line stays
+/// literal (`docs/decisions/i18n.md`).
 impl fmt::Display for VfsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            VfsError::NotFound { location } => write!(f, "{location} doesn't exist"),
+        let text = match self {
+            VfsError::NotFound { location } => {
+                tr!("vfs-not-found", location = location.as_str())
+            }
             VfsError::PermissionDenied { location } => {
-                write!(f, "You don't have permission to open {location}")
+                tr!("vfs-permission-denied", location = location.as_str())
             }
-            VfsError::AlreadyExists { location } => write!(f, "{location} already exists"),
-            VfsError::NotADirectory { location } => write!(f, "{location} isn't a folder"),
-            VfsError::IsADirectory { location } => write!(f, "{location} is a folder"),
-            VfsError::Unavailable { message } => write!(f, "{message}"),
+            VfsError::AlreadyExists { location } => {
+                tr!("vfs-already-exists", location = location.as_str())
+            }
+            VfsError::NotADirectory { location } => {
+                tr!("vfs-not-a-folder", location = location.as_str())
+            }
+            VfsError::IsADirectory { location } => {
+                tr!("vfs-is-a-folder", location = location.as_str())
+            }
             VfsError::Unsupported { operation } => {
-                write!(f, "This location doesn't support {operation}")
+                tr!("vfs-unsupported", operation = operation.as_str())
             }
-            VfsError::CrossDevice { message } => write!(f, "{message}"),
-            VfsError::Other { message } => write!(f, "{message}"),
-        }
+            // Worded by whoever made the error.
+            VfsError::Unavailable { message }
+            | VfsError::CrossDevice { message }
+            | VfsError::Other { message } => return f.write_str(message),
+        };
+        f.write_str(&text)
     }
 }
 
@@ -474,7 +488,7 @@ pub trait Backend: Send + Sync {
     /// Needs [`Caps::SYMLINK`]; the default says [`VfsError::Unsupported`].
     async fn symlink(&self, _target: &Path, _link: &Location) -> Result<(), VfsError> {
         Err(VfsError::Unsupported {
-            operation: "creating links".to_owned(),
+            operation: tr!("vfs-operation-links"),
         })
     }
 
@@ -484,7 +498,7 @@ pub trait Backend: Send + Sync {
     /// [`Caps::SET_PERMISSIONS`]; the default says [`VfsError::Unsupported`].
     async fn set_permissions(&self, _location: &Location, _mode: u32) -> Result<(), VfsError> {
         Err(VfsError::Unsupported {
-            operation: "changing permissions".to_owned(),
+            operation: tr!("vfs-operation-permissions"),
         })
     }
 
@@ -493,7 +507,7 @@ pub trait Backend: Send + Sync {
     /// [`VfsError::Unsupported`].
     async fn statfs(&self, _location: &Location) -> Result<FsStats, VfsError> {
         Err(VfsError::Unsupported {
-            operation: "reporting free space".to_owned(),
+            operation: tr!("vfs-operation-free-space"),
         })
     }
 

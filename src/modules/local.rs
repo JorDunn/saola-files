@@ -182,7 +182,11 @@ where
     match tokio::task::spawn_blocking(f).await {
         Ok(result) => result,
         Err(join_err) => Err(VfsError::Other {
-            message: format!("internal error working on {location}: {join_err}"),
+            message: crate::tr!(
+                "vfs-internal-working",
+                location = location.to_string(),
+                detail = join_err.to_string()
+            ),
         }),
     }
 }
@@ -592,7 +596,10 @@ impl Sink<Vec<u8>> for WriterSink {
         Pin::new(&mut self.tx)
             .poll_ready(cx)
             .map_err(|_| VfsError::Other {
-                message: format!("write channel to {} closed", self.location),
+                message: crate::tr!(
+                    "vfs-write-channel-closed",
+                    location = self.location.to_string()
+                ),
             })
     }
 
@@ -600,7 +607,10 @@ impl Sink<Vec<u8>> for WriterSink {
         Pin::new(&mut self.tx)
             .start_send(item)
             .map_err(|_| VfsError::Other {
-                message: format!("write channel to {} closed", self.location),
+                message: crate::tr!(
+                    "vfs-write-channel-closed",
+                    location = self.location.to_string()
+                ),
             })
     }
 
@@ -608,7 +618,10 @@ impl Sink<Vec<u8>> for WriterSink {
         Pin::new(&mut self.tx)
             .poll_flush(cx)
             .map_err(|_| VfsError::Other {
-                message: format!("write channel to {} closed", self.location),
+                message: crate::tr!(
+                    "vfs-write-channel-closed",
+                    location = self.location.to_string()
+                ),
             })
     }
 
@@ -632,7 +645,11 @@ impl Sink<Vec<u8>> for WriterSink {
                     // extends to background work (see `run_blocking`'s
                     // identical posture for the read/list/mkdir side).
                     Err(err) => Poll::Ready(Err(VfsError::Other {
-                        message: format!("internal error writing {}: {err}", self.location),
+                        message: crate::tr!(
+                            "vfs-internal-writing",
+                            location = self.location.to_string(),
+                            detail = err.to_string()
+                        ),
                     })),
                     // The writer hit an I/O error: durable-on-close means
                     // the caller must hear about it.
