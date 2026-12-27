@@ -857,7 +857,7 @@ impl Backend for FakeBackend {
             target: target.to_path_buf(),
             link: link.clone(),
         });
-        self.require(Caps::SYMLINK, "creating links")
+        self.require(Caps::SYMLINK, &tr!("vfs-operation-links"))
     }
 
     async fn set_permissions(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
@@ -865,14 +865,14 @@ impl Backend for FakeBackend {
             location: location.clone(),
             mode,
         });
-        self.require(Caps::SET_PERMISSIONS, "changing permissions")
+        self.require(Caps::SET_PERMISSIONS, &tr!("vfs-operation-permissions"))
     }
 
     async fn statfs(&self, location: &Location) -> Result<FsStats, VfsError> {
         self.record(FakeCall::Statfs {
             location: location.clone(),
         });
-        self.require(Caps::STATFS, "reporting free space")?;
+        self.require(Caps::STATFS, &tr!("vfs-operation-free-space"))?;
         self.stats.ok_or_else(|| VfsError::Other {
             message: format!("FakeBackend has no space numbers for {location}"),
         })
