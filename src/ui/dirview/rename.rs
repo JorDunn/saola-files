@@ -142,6 +142,11 @@ async fn rename_item(from: &Location, to: &Location) -> Result<(), VfsError> {
 }
 
 impl DirectoryView {
+    /// What is said under the listing about the open name field.
+    pub(super) fn rename_note(&self) -> Option<&str> {
+        self.rename.as_ref()?.error.as_deref()
+    }
+
     /// `update`'s `Message::RenameChanged` arm, moved here verbatim.
     pub(super) fn on_rename_changed(&mut self, value: String) -> (Task<Message>, Option<Event>) {
         if let Some(state) = self.rename.as_mut() {

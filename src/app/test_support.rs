@@ -10,7 +10,7 @@
 use iced::advanced::clipboard;
 use iced::advanced::renderer::Headless;
 use iced::advanced::widget::Id;
-use iced::advanced::widget::operation::{Operation, Outcome, Scrollable, black_box};
+use iced::advanced::widget::operation::{Focusable, Operation, Outcome, Scrollable, black_box};
 use iced::futures::{FutureExt, StreamExt};
 use iced::{Event, Pixels, Point, Rectangle, Size, Task, Vector, keyboard, mouse, window};
 use iced_test::Selector;
@@ -320,6 +320,11 @@ impl Screen {
         self.redraw();
     }
 
+    /// Draws again, so that what the last change of layout asks for happens.
+    pub(super) fn draw_again(&mut self) {
+        self.redraw();
+    }
+
     /// The id of the text field that would take the next key.
     pub(super) fn focused_field(&mut self) -> Option<Id> {
         let mut find = iced::advanced::widget::operation::focusable::find_focused();
@@ -328,6 +333,29 @@ impl Screen {
             Outcome::Some(id) => Some(id),
             _ => None,
         }
+    }
+
+    /// Where the text field with the focus is, in layout coordinates.
+    pub(super) fn focused_bounds(&mut self) -> Option<Rectangle> {
+        struct Focused(Option<Rectangle>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                _id: Option<&Id>,
+                bounds: Rectangle,
+                state: &mut dyn Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
+        let mut focused = Focused(None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut focused));
+        focused.0
     }
 
     /// How far down each scrollable is, in drawing order.

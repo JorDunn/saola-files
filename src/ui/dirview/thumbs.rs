@@ -20,14 +20,26 @@ impl DirectoryView {
         &mut self,
         viewport: scrollable::Viewport,
     ) -> (Task<Message>, Option<Event>) {
+        // A listing that only changed height reports too, at the offset it had.
+        let moved = self
+            .scroll
+            .is_none_or(|old| old.absolute_offset() != viewport.absolute_offset());
         self.scroll = Some(viewport);
-        (self.refocus_after_scroll(), self.thumbnail_event())
+        let refocus = if moved {
+            self.refocus_after_scroll()
+        } else {
+            Task::none()
+        };
+        (refocus, self.thumbnail_event())
     }
 
     /// `update`'s `Message::ListingResized` arm.
     pub(super) fn on_listing_resized(&mut self, size: Size) -> (Task<Message>, Option<Event>) {
-        self.listing_size = Some(size);
-        (Task::none(), self.thumbnail_event())
+        let before = self.listing_size.replace(size);
+        (
+            self.keep_rename_field_in_view(before),
+            self.thumbnail_event(),
+        )
     }
 
     /// `update`'s `Message::ListingShown` arm.

@@ -36,6 +36,7 @@ use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::tr_static;
 
+use super::note::note_line;
 use super::rename::RENAME_INPUT_ID;
 use super::rows::drawn_rows;
 use super::{DirectoryView, Message, row_icon, thumbnail_for};
@@ -263,9 +264,17 @@ pub(super) fn view<'a>(
             .width(Fill)
             .height(Fill);
 
-        sensor(body)
+        let listing = sensor(body)
             .on_show(Message::ListingShown)
-            .on_resize(Message::ListingResized)
+            .on_resize(Message::ListingResized);
+
+        // Always a column, so the listing keeps its state (how far it is
+        // scrolled, which field has the focus) when the line comes and goes.
+        column![listing]
+            .extend(state.rename_note().map(|note| {
+                let tile = t.sizes.grid_tile + t.sizes.grid_tile_label;
+                note_line(t, s, note, size.height, tile)
+            }))
             .into()
     })
     .into()
@@ -394,13 +403,8 @@ fn tile<'a>(
 }
 
 /// The inline-rename presentation of one tile: same glyph, a `text_input`
-/// in place of the name label below it. No error-message slot the way
-/// `list.rs::renaming_row`'s date column has (a tile has no second text
-/// line to spare) — a rejected rename's message still lands in the field
-/// via `RenameState::error`, it just isn't rendered here; the field stays
-/// open either way, so nothing is silently lost, only the specific reason
-/// isn't shown in grid view. Worth a follow-up if this proves confusing in
-/// practice; not blocking for this stage.
+/// in place of the name label below it. Why a name was refused is said under
+/// the grid (`note.rs`).
 fn renaming_tile<'a>(
     t: &'a Theme,
     s: Surface,

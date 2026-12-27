@@ -61,6 +61,7 @@ mod list;
 mod listing;
 pub mod menu;
 mod navigation;
+mod note;
 mod old_rows;
 mod pointer;
 mod prefs;

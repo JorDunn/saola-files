@@ -14,7 +14,7 @@
 use iced::advanced::widget::operation::{Operation, Scrollable};
 use iced::widget::Id;
 use iced::widget::scrollable::AbsoluteOffset;
-use iced::{Rectangle, Task, Vector};
+use iced::{Rectangle, Size, Task, Vector};
 use saola_theme::tokens::Sizes;
 
 use crate::config::View;
@@ -52,6 +52,71 @@ fn reveal_offset(top: f32, height: f32, offset: f32, viewport: f32) -> Option<f3
         return None;
     };
     (target != offset).then_some(target)
+}
+
+/// How far a listing that lost height, from `before` to `now`, has to scroll so
+/// that the name field of item `index` is not cut off by it. `None` if the
+/// field stays whole, or none of it was in sight: the person scrolled away
+/// from it.
+fn field_offset(
+    mode: View,
+    index: usize,
+    width: f32,
+    offset: f32,
+    before: f32,
+    now: f32,
+    sizes: &Sizes,
+) -> Option<f32> {
+    let (item, height) = item_span(mode, index, width, sizes);
+    // In a tile the field takes the label's place, under the glyph.
+    let (top, height) = match mode {
+        View::List => (item, height),
+        View::Grid => (item + sizes.grid_tile, sizes.grid_tile_label),
+    };
+    let was_seen = top < offset + before && top + height > offset;
+    reveal_offset(top, height, offset, now).filter(|_| was_seen)
+}
+
+/// [`field_offset`], carried out on the listing whose id is `target`.
+struct KeepField {
+    target: Id,
+    mode: View,
+    index: usize,
+    before: f32,
+}
+
+impl<T> Operation<T> for KeepField {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation<T>)) {
+        operate(self);
+    }
+
+    fn scrollable(
+        &mut self,
+        id: Option<&Id>,
+        bounds: Rectangle,
+        _content_bounds: Rectangle,
+        translation: Vector,
+        state: &mut dyn Scrollable,
+    ) {
+        if id != Some(&self.target) {
+            return;
+        }
+        let offset = field_offset(
+            self.mode,
+            self.index,
+            bounds.width,
+            translation.y,
+            self.before,
+            bounds.height,
+            &Sizes::default(),
+        );
+        if let Some(y) = offset {
+            state.scroll_to(AbsoluteOffset {
+                x: None,
+                y: Some(y),
+            });
+        }
+    }
 }
 
 /// Scrolls the listing whose id is `target` until item `index` is visible.
@@ -99,6 +164,31 @@ impl DirectoryView {
         }
     }
 
+    /// The listing lost height, from `before`, while a refused name's reason is
+    /// shown under it (or the window shrank): the field stays in sight. In
+    /// every other case nothing scrolls.
+    pub(super) fn keep_rename_field_in_view(
+        &mut self,
+        before: Option<Size>,
+    ) -> Task<super::Message> {
+        let refused = self
+            .rename_note()
+            .and_then(|_| self.rename_state())
+            .and_then(|rename| self.row_of(&rename.original));
+        let (Some(index), Some(before)) = (refused, before) else {
+            return Task::none();
+        };
+        // iced keeps the focus by place in the list, so rows that move when
+        // it scrolls lose it: it is given back when the scroll is reported.
+        self.refocus_on_scroll = true;
+        iced::advanced::widget::operate(KeepField {
+            target: self.scroll_id.clone(),
+            mode: self.view_mode,
+            index,
+            before: before.height,
+        })
+    }
+
     /// The task that brings the item on row `index` into view.
     pub(super) fn reveal_row(&self, index: usize) -> Task<super::Message> {
         iced::advanced::widget::operate(Reveal {
@@ -135,6 +225,20 @@ mod tests {
     fn an_item_taller_than_the_viewport_shows_its_top() {
         assert_eq!(reveal_offset(200.0, 100.0, 0.0, 50.0), Some(200.0));
         assert_eq!(reveal_offset(200.0, 100.0, 200.0, 50.0), None);
+    }
+
+    #[test]
+    fn a_shrinking_grid_keeps_only_a_field_that_was_in_sight() {
+        let sizes = Sizes::default();
+        let width = 2.0 * (sizes.grid_tile + sizes.grid_tile_gap);
+        // Item 0's field is drawn from 108 to 142.
+        let field_offset =
+            |offset, before, now| field_offset(View::Grid, 0, width, offset, before, now, &sizes);
+        assert_eq!(field_offset(0.0, 200.0, 150.0), None);
+        assert_eq!(field_offset(0.0, 200.0, 120.0), Some(22.0));
+        // Scrolled away before: left alone.
+        assert_eq!(field_offset(0.0, 100.0, 80.0), None);
+        assert_eq!(field_offset(150.0, 200.0, 100.0), None);
     }
 
     #[test]
