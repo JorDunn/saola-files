@@ -57,9 +57,10 @@
 //!   from any other ([`Backend::identity`]). The look comes after the push,
 //!   so an undo asked for within that moment goes by names alone.
 //! - A refused undo puts every name it could not settle in doubt, for the
-//!   entries below it ([`UndoStack::distrust`]). An entry leaves an item
-//!   under a doubted name alone unless it is known to be its own; where the
-//!   backend can't tell (SFTP), or the look failed, that is always.
+//!   entries below it ([`UndoStack::distrust`]). With a folder's name, so is
+//!   everything in it. An entry leaves an item under a doubted name alone
+//!   unless it is known to be its own; where the backend can't tell (SFTP),
+//!   or the look failed, that is always.
 //! - Without a doubt, a different item alone refuses nothing for a rename, a
 //!   move or New File: most editors save by writing a new file over the old
 //!   one. It is safe to go ahead, because these never replace or delete
@@ -245,8 +246,8 @@ pub fn can_undo_rename(from: &Location, to: &Location) -> bool {
 struct Known {
     /// Which item it is, where that could be told.
     id: Option<FileId>,
-    /// An undo that involved the name was refused, so another item may be
-    /// there now.
+    /// An undo that involved the name, or a folder it is in, was refused, so
+    /// another item may be there now.
     doubted: bool,
 }
 
@@ -339,13 +340,23 @@ impl UndoStack {
     }
 
     /// An undo involving `names` was refused, so something unexpected may be
-    /// under them. Every entry that would act on one of them, and can't
-    /// tell that its own item is there, is refused when its turn comes.
+    /// under them, or in them if they are folders. Every entry that would
+    /// act on an item there, and can't tell that it is its own, is refused
+    /// when its turn comes.
     pub fn distrust(&mut self, names: &[Location]) {
-        let names: HashSet<&Location> = names.iter().collect();
+        let names: HashSet<_> = names
+            .iter()
+            .map(|name| (&name.scheme, &name.authority, name.path.as_path()))
+            .collect();
         for (_, step) in &mut self.steps {
             for location in step.entry.held_at() {
-                if names.contains(&location) {
+                // `ancestors` starts with the path itself. It goes by whole
+                // names, so `project2` is not in `project`.
+                let doubted = location
+                    .path
+                    .ancestors()
+                    .any(|path| names.contains(&(&location.scheme, &location.authority, path)));
+                if doubted {
                     step.known.entry(location).or_default().doubted = true;
                 }
             }
@@ -1605,6 +1616,175 @@ mod tests {
         );
         assert!(dir.join("unknown").is_dir());
         assert_eq!(apply(stack.pop_step().unwrap()).await, Ok(Undone::Reverted));
+        cleanup(dir);
+    }
+
+    /// Undoes the newest step as the app does: what it could not settle is put in
+    /// doubt for the rest of `stack`.
+    async fn undo_top(stack: &mut UndoStack, trash: &Path) -> Result<Undone, String> {
+        let applied = apply_step_in(stack.pop_step().unwrap(), Some(trash)).await;
+        stack.distrust(&applied.unsettled);
+        applied.result
+    }
+
+    /// Something is done in `project`, then `project` itself is renamed,
+    /// moved or trashed.
+    #[tokio::test]
+    async fn after_a_refused_undo_of_a_folder_the_items_in_another_one_are_left_alone() {
+        let inside = ["rename", "file", "bulk", "move"];
+        for folder in ["rename", "move", "trash"] {
+            for (kind, now) in inside
+                .iter()
+                .flat_map(|kind| ["as it was", "another", "back"].map(|now| (*kind, now)))
+            {
+                let what = format!("{kind} inside, then {folder}; the name is {now}");
+                let dir = tempdir();
+                let trash = dir.join("Trash");
+                let (project, new) = (dir.join("project"), dir.join("project/new"));
+                std::fs::create_dir_all(dir.join("else")).unwrap();
+                std::fs::create_dir(&project).unwrap();
+                std::fs::write(&new, b"").unwrap();
+                let at = |name: &str| Location::local(dir.join(name));
+                let mut stack = UndoStack::new();
+                stack.push(
+                    identified(match kind {
+                        "rename" => UndoEntry::Rename {
+                            from: at("project/old"),
+                            to: at("project/new"),
+                        },
+                        "file" => UndoEntry::created(NewKind::File, at("project/new")),
+                        "bulk" => UndoEntry::BulkRename {
+                            dir: at("project"),
+                            moves: vec![("new".into(), "old".into())],
+                        },
+                        _ => UndoEntry::Move {
+                            pairs: vec![(at("else/new"), at("project/new"))],
+                        },
+                    })
+                    .await,
+                );
+                let (held, entry) = match folder {
+                    "trash" => {
+                        let id = trash::trash_into(&project, &trash).unwrap();
+                        let original = at("project");
+                        let held = id.files_path().to_path_buf();
+                        (held, UndoEntry::Trash { id, original })
+                    }
+                    _ => {
+                        let to = if folder == "rename" { "p" } else { "else/p" };
+                        std::fs::rename(&project, dir.join(to)).unwrap();
+                        let (from, to) = (at("project"), at(to));
+                        let held = to.path.clone();
+                        let entry = match folder {
+                            "rename" => UndoEntry::Rename { from, to },
+                            _ => UndoEntry::Move {
+                                pairs: vec![(from, to)],
+                            },
+                        };
+                        (held, entry)
+                    }
+                };
+                stack.push(identified(entry).await);
+
+                if now != "as it was" {
+                    std::fs::create_dir(&project).unwrap();
+                    std::fs::write(&new, b"").unwrap();
+                }
+                let before = inode(&new);
+                let undone = undo_top(&mut stack, &trash).await;
+                assert_eq!(undone.is_err(), now != "as it was", "{what}: {undone:?}");
+                if now == "back" {
+                    std::fs::remove_dir_all(&project).unwrap();
+                    std::fs::rename(&held, &project).unwrap();
+                }
+
+                let undone = undo_top(&mut stack, &trash).await;
+                if now == "another" {
+                    assert_eq!(inode(&new), before, "{what}: it was touched");
+                    let error = undone.expect_err(&what);
+                    assert!(error.contains("“new” has"), "{what}: {error}");
+                } else {
+                    assert_eq!(undone, Ok(Undone::Reverted), "{what}");
+                    assert!(!new.exists(), "{what}: nothing was undone");
+                }
+                cleanup(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_doubted_folder_puts_only_what_is_inside_it_in_doubt() {
+        let server = "sftp://me@host/srv/project";
+        let inside = Location::parse(&format!("{server}/sub/new"));
+        let rename = |to: &Location| UndoEntry::Rename {
+            from: to.parent().unwrap().join("old"),
+            to: to.clone(),
+        };
+        let is_doubted = |entry: UndoEntry| {
+            let held = entry.held_at();
+            let mut stack = UndoStack::new();
+            stack.push(entry);
+            stack.distrust(&[Location::parse(server)]);
+            let step = stack.pop_step().unwrap();
+            held.iter()
+                .map(|at| step.known.get(at).is_some_and(|known| known.doubted))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(is_doubted(rename(&inside)), [true]);
+        assert_eq!(is_doubted(rename(&Location::parse(server))), [true]);
+        for other in [
+            "sftp://me@host/srv/project2/new",
+            "sftp://me@host/srv/project2",
+            "sftp://me@host/srv",
+            "sftp://me@other/srv/project/new",
+            "/srv/project/new",
+        ] {
+            assert_eq!(
+                is_doubted(rename(&Location::parse(other))),
+                [false],
+                "{other}"
+            );
+        }
+        // Moved into the folder, it is inside. Moved out of it, it is not:
+        // what is held is still the entry's own item.
+        let outside = Location::parse("sftp://me@host/srv/new");
+        let pairs = vec![
+            (outside.clone(), inside.clone()),
+            (inside.clone(), outside.clone()),
+        ];
+        assert_eq!(is_doubted(UndoEntry::Move { pairs }), [true, false]);
+
+        // A server can't say which item it is, so it is left alone.
+        let mut stack = UndoStack::new();
+        stack.push(rename(&inside));
+        stack.distrust(&[Location::parse(server)]);
+        let known = stack.pop_step().unwrap().known;
+        let disk = Disk::default();
+        let checked = check_same(&disk, &inside, &inside, &known, Check::IfDoubted);
+        let unsure = "“new” may be a different item by now, so it was left alone";
+        assert_eq!(checked.await, Err(unsure.to_owned()));
+    }
+
+    /// Its own item goes back under its old name, whichever folder that is
+    /// in by now, and never over anything.
+    #[tokio::test]
+    async fn an_item_moved_out_of_a_doubted_folder_is_still_put_back() {
+        let dir = tempdir();
+        let at = |name: &str| Location::local(dir.join(name));
+        for name in ["project", "p"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        std::fs::write(dir.join("new"), b"mine").unwrap();
+        let mut stack = UndoStack::new();
+        let pairs = vec![(at("project/new"), at("new"))];
+        stack.push(identified(UndoEntry::Move { pairs }).await);
+        let (from, to) = (at("project"), at("p"));
+        stack.push(identified(UndoEntry::Rename { from, to }).await);
+
+        let trash = dir.join("Trash");
+        assert!(undo_top(&mut stack, &trash).await.is_err());
+        assert_eq!(undo_top(&mut stack, &trash).await, Ok(Undone::Reverted));
+        assert_eq!(std::fs::read(dir.join("project/new")).unwrap(), b"mine");
         cleanup(dir);
     }
 
