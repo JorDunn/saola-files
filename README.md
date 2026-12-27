@@ -42,6 +42,7 @@ skidbladnir [OPTIONS] [PATH|URI]
   --select <PATH>     reveal PATH (same as passing a file positional)
   --config-dir <DIR>  read files.toml from DIR instead of the standard
                        resolution chain
+  --dbus-service      used by D-Bus: wait for a request, then open its folder
   -V, --version       print version and exit
   -h, --help          print usage and exit
 ```
@@ -58,6 +59,42 @@ its `PATH|URI`/`--select` to the running instance over D-Bus and exits
 immediately — there is never a second window. This is why a second
 `skidbladnir ~/Downloads` while one is already open just re-navigates the
 existing window instead of opening another.
+
+### Show in folder
+
+"Show in folder" in a browser or another program calls
+`org.freedesktop.FileManager1` on D-Bus. If the app runs, it answers in its
+window. If no file manager runs, D-Bus starts one: the package installs
+`resources/io.nodetwo.Midgard.Files.FileManager1.service` in
+`/usr/share/dbus-1/services/`, which runs `skidbladnir --dbus-service`. One
+window opens at the requested place, and the process ends with that window. If
+no request arrives within ten seconds, it ends without opening one.
+
+**With another file manager installed.** Nautilus and others install a service
+file for the same bus name. Which one D-Bus starts depends on the bus:
+
+- `dbus-broker` 34 or later (the default on Arch Linux) reads a folder in
+  file-name order and keeps the first file for a name. `io.nodetwo…` sorts
+  before `org.freedesktop…`, so this app is started.
+- The reference `dbus-daemon` keeps the first file in the order the disk
+  returns them, so either can win. Choose one yourself, as below.
+
+This applies to every desktop session on the computer, not only Midgard.
+
+**To choose a file manager yourself**, on either bus, create
+`~/.local/share/dbus-1/services/org.freedesktop.FileManager1.service`. That
+folder comes before `/usr/share`. For Nautilus:
+
+```ini
+[D-BUS Service]
+Name=org.freedesktop.FileManager1
+Exec=/usr/bin/nautilus --gapplication-service
+```
+
+For this app, use `Exec=/usr/bin/skidbladnir --dbus-service`. Log out and in
+again for the change to apply. A file manager that already runs and holds the
+name still answers first. The setting for opening folders (`xdg-mime`, next
+section) is separate.
 
 ### Desktop entry
 

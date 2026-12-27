@@ -53,6 +53,12 @@ package() {
   ln -s "$pkgname" "$pkgdir/usr/bin/midgard-files"
   install -Dm644 resources/io.nodetwo.Midgard.Files.desktop \
     "$pkgdir/usr/share/applications/io.nodetwo.Midgard.Files.desktop"
+  # Lets D-Bus start the app for "show in folder". The file is deliberately
+  # not named after the bus name it provides: nautilus owns that path, and
+  # dbus-broker takes the first of several by file name (README, "Show in
+  # folder").
+  install -Dm644 resources/io.nodetwo.Midgard.Files.FileManager1.service \
+    "$pkgdir/usr/share/dbus-1/services/io.nodetwo.Midgard.Files.FileManager1.service"
   install -Dm644 LICENSE-MIT "$pkgdir/usr/share/licenses/$pkgname/LICENSE-MIT"
   install -Dm644 LICENSE-APACHE "$pkgdir/usr/share/licenses/$pkgname/LICENSE-APACHE"
 }

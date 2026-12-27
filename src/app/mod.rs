@@ -23,6 +23,7 @@ mod file_ops;
 mod navigation;
 mod properties;
 mod remote_open;
+mod service;
 mod session;
 mod sniff;
 mod statusbar;
@@ -53,6 +54,7 @@ use bulk_rename::PendingBulkRename;
 use connect::PendingConnect;
 use file_ops::PendingConflict;
 use properties::PendingProperties;
+pub(crate) use service::Service;
 use thumbs::{THUMB_LRU_CAPACITY, THUMB_MAX_CONCURRENT};
 
 #[derive(Debug, Clone)]
@@ -163,6 +165,9 @@ pub(crate) enum Message {
     ),
     /// A step of opening a file that has no local path (`remote_open.rs`).
     RemoteOpen(remote_open::OpenMessage),
+    /// `app::service`: D-Bus started this process, but the request it was
+    /// started for has not come. Means nothing once a window is open.
+    ServiceRequestOverdue,
     /// Session-state events (`session.rs`): window resizes.
     Session(session::Message),
     /// A batch of background content-sniff head reads finished
@@ -409,6 +414,10 @@ pub(crate) struct App {
     /// The permanent-delete question currently showing, if any, holding the
     /// items it asks about. A modal: listed in [`App::keyboard_target`].
     pending_delete: Option<ui::dialogs::confirm_delete::ConfirmDelete>,
+    /// Stops the listing the last D-Bus request (or the start itself) is
+    /// waiting for, so it can't land after a newer request and move the
+    /// view back (`app::dbus`).
+    dbus_listing: iced::task::Handle,
     /// The failure notices in the footer band. Each persists until
     /// dismissed; see `ui::dialogs::error_notice` and `failures`.
     error_notice: ui::dialogs::error_notice::Slot,
@@ -499,6 +508,7 @@ impl App {
         // Apply this folder's saved view settings to the first view.
         session.view_updated(view_id, &mut view);
 
+        let (task, dbus_listing) = task.abortable();
         let app = App {
             theme: Theme::saola(),
             surface,
@@ -539,6 +549,7 @@ impl App {
             pending_bulk_rename: None,
             confirm_permanent_delete: config.confirm_permanent_delete,
             pending_delete: None,
+            dbus_listing,
             error_notice: ui::dialogs::error_notice::Slot::default(),
             free_space: statusbar::FreeSpace::default(),
             incidents: failures::Incidents::default(),
@@ -661,6 +672,7 @@ impl App {
             Message::ErrorNotice(inner) => self.handle_error_notice(inner),
             Message::FreeSpace(id, location, result) => self.on_free_space(id, location, result),
             Message::RemoteOpen(inner) => self.handle_remote_open(inner),
+            Message::ServiceRequestOverdue => Task::none(),
             Message::Session(inner) => self.handle_session_message(inner),
             Message::SniffReady(outcomes) => self.handle_sniff_ready(outcomes),
             Message::UndoFinished(incident, result, retry) => {

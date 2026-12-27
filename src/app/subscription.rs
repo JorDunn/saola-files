@@ -8,7 +8,7 @@
 
 use iced::Subscription;
 
-use skidbladnir::{integration, ui};
+use skidbladnir::{cli, integration, ui};
 
 use super::{App, KeyboardTarget, Message, directory_message};
 
@@ -121,8 +121,7 @@ impl App {
         // activation` (which never changes after `Self::new`) rather than
         // being unconditional. See `integration::dbus::subscription`'s own
         // doc comment for the full acquire-or-forward handshake this runs.
-        let dbus = Subscription::run_with(self.activation.clone(), integration::dbus::subscription)
-            .map(Message::Dbus);
+        let dbus = dbus_subscription(&self.activation);
 
         Subscription::batch([
             keyboard,
@@ -137,4 +136,11 @@ impl App {
             self.session_subscription(),
         ])
     }
+}
+
+/// The D-Bus stream. A function of its own because `app::service` runs it
+/// before there is an `App`; built the same way in both places, iced sees
+/// one subscription and keeps the same worker (and bus names) running.
+pub(super) fn dbus_subscription(activation: &cli::Cli) -> Subscription<Message> {
+    Subscription::run_with(activation.clone(), integration::dbus::subscription).map(Message::Dbus)
 }

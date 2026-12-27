@@ -357,7 +357,9 @@ saola-theme = { git = "https://github.com/JorDunn/saola-theme", tag = "saola-the
 # transitively (iced's own `tokio` feature only pulls in `iced_futures`'
 # executor integration, not `tokio::sync`), so this is requested explicitly
 # rather than relied on.
-tokio = { version = "1", features = ["sync"] }
+# `time` added 2026-12-26: `app::service` gives up waiting for a D-Bus
+# request after a fixed time (`tokio::time::sleep`, one timer, no new crate).
+tokio = { version = "1", features = ["sync", "time"] }
 
 # Config parsing. Surveyed 2026-08-08: the family standard is hand-walked
 # parsing over a real parser's loose document type. capture (the newest

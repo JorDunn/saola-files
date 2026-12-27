@@ -29,6 +29,15 @@
 //! never constructing a second async runtime. Flagged here rather than
 //! silently accepted.
 //!
+//! # Started by D-Bus
+//!
+//! The package installs a D-Bus service file that runs `skidbladnir
+//! --dbus-service` when `org.freedesktop.FileManager1` is called and nobody
+//! owns it. This module does the same thing then as in an ordinary start:
+//! the handlers are served first and the names claimed after, because D-Bus
+//! delivers every call it kept waiting the moment the name has an owner.
+//! `app::service` opens the window when the first [`Event`] arrives.
+//!
 //! # The two interfaces
 //!
 //! - `org.freedesktop.FileManager1` at `/org/freedesktop/FileManager1` —
@@ -361,7 +370,7 @@ pub fn subscription(cli: &Cli) -> BoxStream<'static, Event> {
 /// The worker [`subscription`] spawns — see [`Acquired`]'s three arms for
 /// the whole decision tree.
 async fn worker(cli: Cli, tx: mpsc::Sender<Event>) {
-    match acquire(tx).await {
+    match acquire(zbus::connection::Builder::session(), tx).await {
         Acquired::Primary(connection) => {
             // Holding `connection` here — inside a future that never
             // resolves — is what keeps its `ObjectServer` (and the
@@ -398,21 +407,29 @@ enum Acquired {
     Unavailable,
 }
 
-async fn acquire(events: mpsc::Sender<Event>) -> Acquired {
-    match try_build(&events).await {
+/// `bus` says which bus to join: [`worker`] passes the session bus, the
+/// tests a private one.
+async fn acquire(
+    bus: zbus::Result<zbus::connection::Builder<'_>>,
+    events: mpsc::Sender<Event>,
+) -> Acquired {
+    match try_build(bus, &events).await {
         Ok(connection) => {
             // Best-effort, decoupled from the outcome above: also claim
             // the standard `FileManager1` name so external tools that
             // don't know about `io.nodetwo.Midgard.Files1` can reach us too.
-            // `DoNotQueue` only (no replacement flags — same reasoning as
-            // `try_build`'s comment) — a failure here (nothing else
-            // *should* provide this interface on this desktop, but
-            // "should" isn't "does") is silently accepted; the app's own
-            // `io.nodetwo.Midgard.Files1` surface above is unaffected either
-            // way.
-            let _ = connection
-                .request_name_with_flags(FDO_NAME, RequestNameFlags::DoNotQueue.into())
-                .await;
+            // No flags at all: no replacement (same reasoning as
+            // `try_build`'s comment), and *queue* when another file manager
+            // holds the name. When that one quits, the name comes here. If
+            // it did not, D-Bus would start a second `skidbladnir
+            // --dbus-service` for the next call, which would find this
+            // instance running and exit without having answered.
+            // (`BitFlags::default()` is not empty; see the gotcha above.
+            // Two different flags and-ed together are.) A failure is
+            // silently accepted; the app's own `io.nodetwo.Midgard.Files1`
+            // surface above is unaffected either way.
+            let no_flags = RequestNameFlags::DoNotQueue & RequestNameFlags::ReplaceExisting;
+            let _ = connection.request_name_with_flags(FDO_NAME, no_flags).await;
             Acquired::Primary(connection)
         }
         Err(zbus::Error::NameTaken) => Acquired::Taken,
@@ -422,9 +439,11 @@ async fn acquire(events: mpsc::Sender<Event>) -> Acquired {
 
 /// Builds the primary connection: requests [`FILES_NAME`] and serves both
 /// interfaces at their respective paths.
-async fn try_build(events: &mpsc::Sender<Event>) -> zbus::Result<zbus::Connection> {
-    zbus::connection::Builder::session()?
-        .name(FILES_NAME)?
+async fn try_build(
+    bus: zbus::Result<zbus::connection::Builder<'_>>,
+    events: &mpsc::Sender<Event>,
+) -> zbus::Result<zbus::Connection> {
+    bus?.name(FILES_NAME)?
         // See the module doc comment's "verified zbus gotcha" section:
         // left at their defaults, these two flags would let a *later*
         // launch steal this name away from an already-running primary
@@ -758,6 +777,116 @@ mod tests {
             Err(zbus::Error::NameTaken) => TestOutcome::Taken,
             Err(_) => TestOutcome::Unavailable,
         }
+    }
+
+    // -- against a private bus ----------------------------------------------
+
+    /// A `dbus-daemon` of the test's own, never the session bus. It offers
+    /// no services to start, so a name without an owner is an error.
+    struct PrivateBus {
+        daemon: std::process::Child,
+        address: String,
+        dir: PathBuf,
+    }
+
+    impl PrivateBus {
+        /// `test` names the scratch directory. `None` where `dbus-daemon`
+        /// is not installed.
+        fn start(test: &str) -> Option<Self> {
+            use std::io::BufRead;
+            let dir = std::env::temp_dir().join(format!("skid-{test}-{}", std::process::id()));
+            std::fs::create_dir_all(&dir).expect("a scratch directory");
+            let config = dir.join("bus.conf");
+            let text = format!(
+                "<busconfig><type>session</type><listen>unix:dir={}</listen>\
+                 <policy context=\"default\"><allow send_destination=\"*\"/>\
+                 <allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>",
+                dir.display()
+            );
+            std::fs::write(&config, text).expect("the bus configuration is written");
+            let mut daemon = std::process::Command::new("dbus-daemon")
+                .arg("--nofork")
+                .arg("--print-address")
+                .arg(format!("--config-file={}", config.display()))
+                .stdout(std::process::Stdio::piped())
+                .spawn()
+                .inspect_err(|_| drop(std::fs::remove_dir_all(&dir)))
+                .ok()?;
+            let mut address = String::new();
+            let stdout = daemon.stdout.take().expect("stdout is piped");
+            std::io::BufReader::new(stdout)
+                .read_line(&mut address)
+                .expect("the bus prints its address");
+            Some(PrivateBus {
+                daemon,
+                address: address.trim().to_owned(),
+                dir,
+            })
+        }
+
+        fn builder(&self) -> zbus::Result<zbus::connection::Builder<'_>> {
+            zbus::connection::Builder::address(self.address.as_str())
+        }
+    }
+
+    impl Drop for PrivateBus {
+        fn drop(&mut self) {
+            let _ = self.daemon.kill();
+            let _ = self.daemon.wait();
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_running_app_answers_once_another_file_manager_quits() {
+        let Some(bus) = PrivateBus::start("queue") else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let other = bus.builder().unwrap().build().await.unwrap();
+        other.request_name(FDO_NAME).await.unwrap();
+
+        let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let Acquired::Primary(_app) = acquire(bus.builder(), tx).await else {
+            panic!("nobody else holds {FILES_NAME}");
+        };
+        // The other file manager keeps the name while it runs...
+        let owner = |c: zbus::Connection| async move {
+            let bus = zbus::fdo::DBusProxy::new(&c).await.unwrap();
+            bus.get_name_owner(FDO_NAME.try_into().unwrap()).await.ok()
+        };
+        let its_name = other.unique_name().map(|name| name.to_string());
+        assert_eq!(owner(other.clone()).await.map(|n| n.to_string()), its_name);
+
+        // ...and this app has it from then on.
+        other.release_name(FDO_NAME).await.unwrap();
+        other
+            .call_method(
+                Some(FDO_NAME),
+                FDO_PATH,
+                Some(FDO_NAME),
+                "ShowFolders",
+                &(vec!["file:///etc"], ""),
+            )
+            .await
+            .expect("the running app answers");
+        assert_eq!(
+            rx.next().await,
+            Some(Event::Browse(Location::local("/etc")))
+        );
+    }
+
+    #[tokio::test]
+    async fn a_second_instance_finds_the_app_name_taken() {
+        let Some(bus) = PrivateBus::start("second") else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let (tx, _rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let first = acquire(bus.builder(), tx.clone()).await;
+        assert!(matches!(first, Acquired::Primary(_)));
+        let second = acquire(bus.builder(), tx).await;
+        assert!(matches!(second, Acquired::Taken));
     }
 
     // -- forwarding precedence ------------------------------------------------
