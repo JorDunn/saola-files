@@ -43,6 +43,7 @@ skidbladnir [OPTIONS] [PATH|URI]
   --select <PATH>     reveal PATH (same as passing a file positional)
   --config-dir <DIR>  read files.toml from DIR instead of the standard
                        resolution chain
+  --dbus-service      used by D-Bus: wait for a request, then open its folder
   -V, --version       print version and exit
   -h, --help          print usage and exit
 ```
@@ -59,6 +60,42 @@ its `PATH|URI`/`--select` to the running instance over D-Bus and exits
 immediately — there is never a second window. This is why a second
 `skidbladnir ~/Downloads` while one is already open just re-navigates the
 existing window instead of opening another.
+
+### Show in folder
+
+"Show in folder" in a browser or another program calls
+`org.freedesktop.FileManager1` on D-Bus. If the app runs, it answers in its
+window. If no file manager runs, D-Bus starts one: the package installs
+`resources/io.nodetwo.Midgard.Files.FileManager1.service` in
+`/usr/share/dbus-1/services/`, which runs `skidbladnir --dbus-service`. One
+window opens at the requested place, and the process ends with that window. If
+no request arrives within ten seconds, it ends without opening one.
+
+**With another file manager installed.** Nautilus and others install a service
+file for the same bus name. Which one D-Bus starts depends on the bus:
+
+- `dbus-broker` 34 or later (the default on Arch Linux) reads a folder in
+  file-name order and keeps the first file for a name. `io.nodetwo…` sorts
+  before `org.freedesktop…`, so this app is started.
+- The reference `dbus-daemon` keeps the first file in the order the disk
+  returns them, so either can win. Choose one yourself, as below.
+
+This applies to every desktop session on the computer, not only Midgard.
+
+**To choose a file manager yourself**, on either bus, create
+`~/.local/share/dbus-1/services/org.freedesktop.FileManager1.service`. That
+folder comes before `/usr/share`. For Nautilus:
+
+```ini
+[D-BUS Service]
+Name=org.freedesktop.FileManager1
+Exec=/usr/bin/nautilus --gapplication-service
+```
+
+For this app, use `Exec=/usr/bin/skidbladnir --dbus-service`. Log out and in
+again for the change to apply. A file manager that already runs and holds the
+name still answers first. The setting for opening folders (`xdg-mime`, next
+section) is separate.
 
 ### Desktop entry
 
@@ -229,6 +266,21 @@ list view (there is no "next column over").
 | `undo` | `ctrl+z` | Undo |
 | `properties` | `alt+enter` | Properties |
 | `open_context_menu` | `menu`, `shift+menu`, `shift+f10` | Open context menu |
+
+A permanent delete on this computer refuses a folder that holds a path too long
+for the system, or folders nested more than 512 deep: it deletes nothing from
+it and says why. A server's own limit on paths isn't known in advance: there, an item the
+server refuses is reported and the rest is deleted. An item in the trash that
+is nested too deeply can be restored but not emptied from the app.
+
+Cancel stops a copy, or a move that has to copy, at once: the partial copy of
+the file in progress is discarded. A delete, or a move to the trash, stops
+before its next item. A Cancel that arrives while the last file is being
+finished changes nothing: the operation is reported as finished. When a folder
+is moved to another disk and everything has been copied, its originals are
+removed even if you cancel; the progress strip says so, and Cancel then only
+stops the items after that folder. Errors from before a Cancel, and from that
+removal, are still shown, with a line saying that you cancelled.
 
 Not in the table, so not rebindable: text editing inside inputs (the focused
 field consumes those keys), **Escape** closing the popover, rename box or

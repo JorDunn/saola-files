@@ -78,7 +78,7 @@ impl<T> Operation<T> for Reveal {
             return;
         }
         // `update()` has no `Theme`; these are the tokens `view` draws with
-        // (see `grid::columns_for_scroll`).
+        // (see `grid::columns_for_width`).
         let (top, height) = item_span(self.mode, self.index, bounds.width, &Sizes::default());
         if let Some(y) = reveal_offset(top, height, translation.y, bounds.height) {
             state.scroll_to(AbsoluteOffset {
@@ -94,13 +94,18 @@ impl DirectoryView {
     /// (an empty folder).
     pub(super) fn reveal_cursor(&self) -> Task<super::Message> {
         match self.selection.cursor() {
-            Some(index) => iced::advanced::widget::operate(Reveal {
-                target: self.scroll_id.clone(),
-                mode: self.view_mode,
-                index,
-            }),
+            Some(index) => self.reveal_row(index),
             None => Task::none(),
         }
+    }
+
+    /// The task that brings the item on row `index` into view.
+    pub(super) fn reveal_row(&self, index: usize) -> Task<super::Message> {
+        iced::advanced::widget::operate(Reveal {
+            target: self.scroll_id.clone(),
+            mode: self.view_mode,
+            index,
+        })
     }
 }
 

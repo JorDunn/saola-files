@@ -11,10 +11,11 @@
 //! columns" rule.
 
 use iced::widget::{
-    Space, button, column, container, mouse_area, row, scrollable, text, text_input,
+    Space, button, column, container, mouse_area, row, scrollable, sensor, text, text_input,
 };
 use iced::{Element, Fill, Length};
 use saola_theme::icon::{self, Icon};
+use saola_theme::tokens::Sizes;
 use saola_theme::{ColorExt, Surface, Theme, convert, style};
 
 use crate::config::SortKey;
@@ -24,7 +25,9 @@ use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::tr_static;
 
+use super::note::NoteBeside;
 use super::rename::RENAME_INPUT_ID;
+use super::rows::drawn_rows;
 use super::{DirectoryView, Message, row_icon, thumbnail_for};
 
 /// Extra rows rendered above/below the on-screen slice so a fast scroll
@@ -32,8 +35,8 @@ use super::{DirectoryView, Message, row_icon, thumbnail_for};
 /// updates the range.
 const OVERSCAN_ROWS: usize = 4;
 
-/// How many rows to render before the first `Scrolled` event arrives
-/// (nothing has reported a viewport height yet).
+/// How many rows count as drawn before the listing has reported its height
+/// (only the thumbnail requests can ask that early).
 const INITIAL_ROWS: usize = 64;
 
 /// Column widths. Layout-specific to this file manager's row shape, not a
@@ -90,31 +93,6 @@ fn name_unit_budget(list_width: f32, font: f32, pill_gap: f32, icon_row: f32) ->
     saola_theme::overflow::unit_budget(available, font)
 }
 
-/// How many *width units* of a failed rename's message fit where the date
-/// normally sits (`renaming_row`'s trailing cell).
-///
-/// Unlike [`name_unit_budget`] this one needs no measurement and no
-/// `responsive`: the cell is `container(..).width(Length::Fixed(
-/// DATE_COLUMN))`, a fixed 168 px whatever the window does. Nothing is
-/// subtracted from it — that container carries no padding of its own, and
-/// the row's `padding([0, pill_gap])` sits *outside* all three columns, so
-/// the full 168 px is the cell's to spend.
-///
-/// `font` is the caller's `typography.size.secondary`, which is what the
-/// trailing text is actually set at (the same size the date it replaces
-/// uses, so a row mid-rename doesn't change type size when a submit
-/// fails). It's set in the *mono* face, whose advance runs a little wider
-/// than the 0.55 em average `unit_budget` is calibrated on for the
-/// proportional UI face; there is no mono-specific budget upstream yet, and
-/// inventing a local fudge factor would be exactly the local restyling
-/// CLAUDE.md forbids, so the residue is left to `Wrapping::None` at the
-/// call site — see the note there.
-///
-/// Pure function of one `f32`, testable without a `Theme` or a renderer.
-fn error_unit_budget(font: f32) -> usize {
-    saola_theme::overflow::unit_budget(DATE_COLUMN, font)
-}
-
 pub(super) fn view<'a>(
     state: &'a DirectoryView,
     t: &'a Theme,
@@ -129,7 +107,8 @@ pub(super) fn view<'a>(
         // `Element<'a, _>` must.
         return empty_state_owned(t, s, err.to_string());
     }
-    if state.entries.is_empty() {
+    let drawn = state.drawn();
+    if drawn.entries.is_empty() {
         let message = if state.loading {
             tr_static!("status-loading")
         } else {
@@ -163,20 +142,25 @@ pub(super) fn view<'a>(
         );
 
         let row_height = t.sizes.list_row;
-        let total = state.visible.len();
-        let (first, last) = visible_range(state, row_height, total);
+        let total = drawn.visible.len();
+        let offset = state
+            .scroll
+            .map_or(0.0, |viewport| viewport.absolute_offset().y);
+        // The column header is `list_row` tall and does not scroll.
+        let height = (size.height - row_height).max(0.0);
+        let (first, last) = drawn_items(total, offset, Some(height), &t.sizes);
 
         let before = Space::new().height(row_height * first as f32);
         let after = Space::new().height(row_height * total.saturating_sub(last) as f32);
 
-        let rows = state
+        let rows = drawn
             .visible
             .get(first..last)
             .unwrap_or(&[])
             .iter()
             .enumerate()
             .filter_map(|(offset, &entry_index)| {
-                state.entries.get(entry_index).map(|entry| {
+                drawn.entries.get(entry_index).map(|entry| {
                     entry_row(
                         state,
                         t,
@@ -204,6 +188,10 @@ pub(super) fn view<'a>(
             .width(Fill)
             .height(Fill);
 
+        let body = sensor(body)
+            .on_show(Message::ListingShown)
+            .on_resize(Message::ListingResized);
+
         column![header_row(state, t, s), body]
             .width(Fill)
             .height(Fill)
@@ -212,24 +200,22 @@ pub(super) fn view<'a>(
     .into()
 }
 
-/// Which slice of `visible` is on (or near) screen, from the last known
-/// scroll viewport. Before any `Scrolled` event has landed, renders a
-/// first screenful so the initial frame isn't blank.
-fn visible_range(state: &DirectoryView, row_height: f32, total: usize) -> (usize, usize) {
-    if row_height <= 0.0 {
-        return (0, total.min(INITIAL_ROWS));
-    }
-    let Some(viewport) = state.scroll else {
-        return (0, total.min(INITIAL_ROWS));
-    };
-    let offset = viewport.absolute_offset().y.max(0.0);
-    let visible_rows = (viewport.bounds().height / row_height).ceil().max(0.0) as usize;
-    let first = ((offset / row_height).floor() as usize).saturating_sub(OVERSCAN_ROWS);
-    let last = (first
-        .saturating_add(visible_rows)
-        .saturating_add(OVERSCAN_ROWS * 2))
-    .min(total);
-    (first.min(last), last)
+/// Which slice of `visible` is drawn, given the scroll offset and the
+/// height of the scrolling area (not counting the column header).
+pub(super) fn drawn_items(
+    total: usize,
+    offset: f32,
+    height: Option<f32>,
+    sizes: &Sizes,
+) -> (usize, usize) {
+    drawn_rows(
+        total,
+        offset,
+        height,
+        sizes.list_row,
+        OVERSCAN_ROWS,
+        INITIAL_ROWS,
+    )
 }
 
 fn header_row<'a>(state: &'a DirectoryView, t: &'a Theme, s: Surface) -> Element<'a, Message> {
@@ -391,13 +377,14 @@ fn entry_row<'a>(
     // still in flight) falls back to the glyph exactly as before this
     // stage. Scaled to the same `sizes.icon_row` box the glyph already
     // draws in — no separate thumbnail-specific size token needed here.
-    let icon: Element<'a, Message> = match thumbnail_for(state, thumb_cache, entry) {
+    let icon: Element<'a, Message> = match thumbnail_for(state.drawn().location, thumb_cache, entry)
+    {
         Some(handle) => iced::widget::image(handle.handle())
             .width(t.sizes.icon_row)
             .height(t.sizes.icon_row)
             .into(),
         None => icon::icon(
-            row_icon(state.location(), entry, mime_db),
+            row_icon(state.drawn().location, entry, mime_db),
             t.sizes.icon_row,
             icon_color.into_iced(),
         )
@@ -484,20 +471,21 @@ fn entry_row<'a>(
             .width(Fill)
             .height(t.sizes.list_row)
             .padding(0)
-            .on_press(Message::RowClicked(visible_index)),
+            .on_press(state.row_press(Message::RowClicked(visible_index))),
     )
-    .on_right_press(Message::Context(super::context::Message::RowPressed(
-        visible_index,
-    )))
+    .on_right_press(
+        state.row_press(Message::Context(super::context::Message::RowPressed(
+            visible_index,
+        ))),
+    )
     .into()
 }
 
 /// The inline-rename presentation of one row: the ordinary glyph, plus a
 /// `text_input` in place of the name label. Size/date columns stay put so
-/// the row's width/height don't jump while editing; the date column shows
-/// `rename.error` instead of the entry's date when a previous submit
-/// failed (CLAUDE.md's capability-honest wording — a rejected rename is
-/// worded inline, never a color change or a modal).
+/// the row's width/height don't jump while editing. Why a name was refused
+/// is said on a card beside the row (`note.rs`): a narrow window leaves the
+/// field itself no width to go by.
 fn renaming_row<'a>(
     t: &'a Theme,
     s: Surface,
@@ -525,37 +513,9 @@ fn renaming_row<'a>(
         .spacing(t.sizes.pill_gap)
         .align_y(iced::Center);
 
-    // A rename error is arbitrary-length prose about an arbitrary-length
-    // path ("<location> already exists", "<location> is a folder" — see
-    // `VfsError`'s `Display`), and it lands in a cell sized for a 16-
-    // character timestamp. Untruncated it wrapped to two or three lines,
-    // which pushed this row past `sizes.list_row` and put every spacer
-    // offset in `view()` out by the difference — the same fixed-row-height
-    // contract the name column's truncation protects, broken from the
-    // other end of the row.
-    //
-    // So: the same two belts, for the same two reasons (see `entry_row`'s
-    // long note). `truncate` is §7's honest elision — one `…`, no motion,
-    // budget counted in width units; `Wrapping::None` is the hard
-    // one-line guarantee covering what a unit budget can't see. The date
-    // is left alone: `format_system_time` is a fixed 16 characters, well
-    // inside the budget, so running it through `truncate` would only cost
-    // an allocation.
-    //
-    // Severity stays carried by wording, never color (CLAUDE.md: three
-    // colors, never a fourth) — an elided message is still the same
-    // message, and the full one is one keystroke away since the field
-    // stays open to retry.
-    let trailing_text = match &rename.error {
-        Some(error) => {
-            saola_theme::overflow::truncate(error, error_unit_budget(t.typography.size.secondary))
-        }
-        None => date_text(entry),
-    };
-    let trailing = text(trailing_text)
+    let date = text(date_text(entry))
         .size(t.typography.size.secondary)
-        .font(convert::mono_font(t))
-        .wrapping(iced::widget::text::Wrapping::None);
+        .font(convert::mono_font(t));
     let size = text(size_text(entry))
         .size(t.typography.size.secondary)
         .font(convert::mono_font(t));
@@ -569,7 +529,7 @@ fn renaming_row<'a>(
                 ..iced::Padding::ZERO
             })
             .align_x(iced::alignment::Horizontal::Right),
-        container(trailing).width(Length::Fixed(DATE_COLUMN)),
+        container(date).width(Length::Fixed(DATE_COLUMN)),
     ]
     .align_y(iced::Center)
     .padding([0.0, t.sizes.pill_gap]);
@@ -577,10 +537,15 @@ fn renaming_row<'a>(
     // `align_y` so a row mid-rename sits on the same centre line as the
     // ordinary rows around it (a `container` — unlike a `button` — does
     // align its child, so this is all that's needed here).
-    container(content)
+    let row = container(content)
         .width(Fill)
         .height(t.sizes.list_row)
-        .align_y(iced::Center)
+        .align_y(iced::Center);
+    // The column header is one row tall too.
+    NoteBeside::new(row, state.rename_note(), t)
+        .headroom(t.sizes.list_row)
+        // Past the row's padding, the glyph and the gap after it.
+        .inset(t.sizes.pill_gap + t.sizes.icon_row + t.sizes.pill_gap)
         .into()
 }
 
@@ -676,58 +641,6 @@ mod tests {
         assert_eq!(budget(200.0), 4);
         assert_eq!(budget(0.0), 4);
         assert_eq!(budget(-50.0), 4);
-    }
-
-    #[test]
-    fn rename_error_budget_at_todays_tokens() {
-        // `DATE_COLUMN` 168, `typography.size.secondary` 12.5 — the
-        // shipped values. 168 / (12.5 × 0.55) = 24.4, floored to 24.
-        //
-        // Fixed, not measured: this cell doesn't grow with the window, so
-        // unlike the name budget there's nothing here for `responsive` to
-        // do. What this pins is the pairing of *our* column width with
-        // upstream's calibration — a `DATE_COLUMN` change, a token bump, or
-        // an upstream drift in `unit_budget`'s average advance/floor all
-        // surface here rather than on screen.
-        assert_eq!(error_unit_budget(12.5), 24);
-        // A wider column buys more message; a degenerate font size still
-        // lands on upstream's floor rather than panicking or budgeting 0.
-        assert!(saola_theme::overflow::unit_budget(336.0, 12.5) > error_unit_budget(12.5));
-        assert_eq!(error_unit_budget(0.0), 4);
-        assert_eq!(error_unit_budget(-12.5), 4);
-    }
-
-    #[test]
-    fn a_long_rename_error_elides_inside_the_date_column() {
-        // A message made of a path, such as `VfsError::AlreadyExists` (a
-        // colliding rename now says "That name is taken" instead, for the
-        // reason shown here): its `Display` is "{location} already exists", and
-        // `location` is a whole absolute path (`modules::local::io_error`
-        // words it against the `from` `Location`). At 24 units that's 23
-        // characters of path plus the single `…` — the reader sees where
-        // the failure is about, not a three-line wrap.
-        let cut = |s: &str| saola_theme::overflow::truncate(s, error_unit_budget(12.5));
-
-        assert_eq!(
-            cut("/home/jordan/Documents/notes/report-2026-final.txt already exists"),
-            "/home/jordan/Documents/…"
-        );
-        // `VfsError::IsADirectory` — what renaming a file onto an existing
-        // folder produces, and the message the on-screen verification of
-        // this change actually shows.
-        assert_eq!(
-            cut("/home/jordan/Documents/notes/ok.txt is a folder"),
-            "/home/jordan/Documents/…"
-        );
-        // `submit_rename`'s own locally-worded rejection is short enough to
-        // survive whole — no stray ellipsis on the common case.
-        assert_eq!(cut("Enter a valid name"), "Enter a valid name");
-        // So is the taken-name message, in full.
-        assert_eq!(cut("That name is taken"), "That name is taken");
-        // And the date this cell normally shows (a fixed 16 characters
-        // from `format_system_time`) is comfortably inside the same budget,
-        // which is why `renaming_row` doesn't bother truncating it.
-        assert_eq!(cut("2026-08-11 09:41"), "2026-08-11 09:41");
     }
 
     #[test]

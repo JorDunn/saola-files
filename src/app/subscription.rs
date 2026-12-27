@@ -9,7 +9,9 @@
 use iced::Subscription;
 
 use skidbladnir::core::remote::{ConnectEvent, ConnectId};
-use skidbladnir::{integration, ui};
+use skidbladnir::{cli, integration, ui};
+
+use integration::dbus::{Activation, Gate};
 
 use super::{App, KeyboardTarget, Message, directory_message};
 
@@ -44,7 +46,8 @@ impl App {
             // `ConfirmDelete` listens for the question's own few keys.
             KeyboardTarget::FocusedView
             | KeyboardTarget::ConfirmDelete
-            | KeyboardTarget::NoticeOnly => iced::keyboard::listen().map(Message::Keyboard),
+            | KeyboardTarget::Dialog(_)
+            | KeyboardTarget::NoticeOnly => super::escape::keyboard_subscription(),
             KeyboardTarget::Nobody => Subscription::none(),
         };
 
@@ -128,8 +131,7 @@ impl App {
         // activation` (which never changes after `Self::new`) rather than
         // being unconditional. See `integration::dbus::subscription`'s own
         // doc comment for the full acquire-or-forward handshake this runs.
-        let dbus = Subscription::run_with(self.activation.clone(), integration::dbus::subscription)
-            .map(Message::Dbus);
+        let dbus = dbus_subscription(&self.activation, &self.dbus_gate);
 
         Subscription::batch([
             keyboard,
@@ -150,4 +152,15 @@ impl App {
 /// requires; see the watch streams above).
 fn connect_message((id, event): (ConnectId, ConnectEvent)) -> Message {
     Message::ConnectEvent(id, event)
+}
+
+/// The D-Bus stream. A function of its own because `app::service` runs it
+/// before there is an `App`; built the same way in both places, iced sees
+/// one subscription and keeps the same worker (and bus names) running.
+pub(super) fn dbus_subscription(cli: &cli::Cli, gate: &Gate) -> Subscription<Message> {
+    let activation = Activation {
+        cli: cli.clone(),
+        gate: gate.clone(),
+    };
+    Subscription::run_with(activation, integration::dbus::subscription).map(Message::Dbus)
 }

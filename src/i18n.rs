@@ -1,5 +1,6 @@
-//! The message catalogue: every user-visible string in `src/ui/` and
-//! `src/app/` is an id looked up here, never a literal at the call site.
+//! The message catalogue: every user-visible string is an id looked up here,
+//! never a literal at the call site. `core/` and `modules/` call it directly;
+//! it depends on neither iced nor `ui/`.
 //!
 //! English only for now (`i18n/en-US/files.ftl`, embedded in the binary).
 //! The survey behind the choice of Fluent is in `docs/decisions/i18n.md`.
@@ -17,7 +18,8 @@
 //!
 //! Ids must be string *literals* so the tests can find them: one test
 //! checks every id used in the source exists in the catalogue, another
-//! fails if a user-visible literal appears in `src/ui/` or `src/app/`.
+//! fails if a user-visible literal appears in `src/ui/`, `src/app/`,
+//! `src/core/` or `src/modules/`.
 //! Where an id has to live in a `static` table (the context menu), wrap it
 //! in [`msg!`] — it returns the literal unchanged but marks it for the
 //! tests — and resolve it later with [`lookup`].
@@ -321,8 +323,8 @@ mod tests {
             "no backend for scheme \"ftp\""
         );
         assert_eq!(
-            tr!("error-create-failed", location = "/tmp/x"),
-            "creating /tmp/x failed"
+            tr!("error-create-left", reason = "permission denied"),
+            "permission denied, and a file may be left under that name"
         );
         assert_eq!(
             tr!("error-trash-internal", detail = "boom"),
@@ -365,6 +367,118 @@ mod tests {
         assert_eq!(
             tr!("properties-mode", symbolic = "rwxr-xr-x", octal = "755"),
             "rwxr-xr-x (755)"
+        );
+    }
+
+    /// The sentences of `core/` and `modules/`, as they read when they were
+    /// literals there.
+    #[test]
+    fn lower_layer_messages_keep_their_original_wording() {
+        let plain = [
+            ("undo-label-nothing", "Nothing to undo"),
+            ("vfs-operation-links", "creating links"),
+            ("vfs-operation-permissions", "changing permissions"),
+            ("vfs-operation-free-space", "reporting free space"),
+            ("vfs-operation-other", "that operation"),
+            ("remote-cancelled", "connection cancelled"),
+            (
+                "sftp-no-host-key-listener",
+                "nobody was listening for the host-key prompt",
+            ),
+            ("sftp-host-key-rejected", "the host key was not trusted"),
+            (
+                "sftp-host-key-timed-out",
+                "timed out waiting for host-key confirmation",
+            ),
+            (
+                "sftp-no-password-listener",
+                "nobody was listening for the password prompt",
+            ),
+            (
+                "trash-no-home",
+                "no $HOME to resolve a trash directory from",
+            ),
+            (
+                "trash-no-user-id",
+                "couldn't parse the current user id from /proc/self/status",
+            ),
+        ];
+        for (id, text) in plain {
+            assert_eq!(lookup(id, None), text, "{id}");
+        }
+        assert_eq!(
+            tr!("undo-delete-internal", detail = "d"),
+            "internal error undoing a delete: d"
+        );
+        assert_eq!(
+            tr!("vfs-internal-working", location = "/l", detail = "d"),
+            "internal error working on /l: d"
+        );
+        assert_eq!(
+            tr!("vfs-internal-writing", location = "/l", detail = "d"),
+            "internal error writing /l: d"
+        );
+        assert_eq!(
+            tr!("vfs-write-failed", location = "/l"),
+            "writing /l failed"
+        );
+        assert_eq!(
+            tr!("remote-not-compiled", scheme = "sftp"),
+            "no backend for scheme \"sftp\" (this build was compiled without it)"
+        );
+        assert_eq!(
+            tr!("sftp-timed-out", host = "h", port = "2222"),
+            "timed out connecting to h:2222"
+        );
+        assert_eq!(
+            tr!("sftp-subsystem-failed", host = "h", detail = "d"),
+            "sftp subsystem on h failed to start: d"
+        );
+        assert_eq!(
+            tr!("sftp-known-hosts-failed", detail = "d"),
+            "known_hosts check failed: d"
+        );
+        assert_eq!(
+            tr!("sftp-known-hosts-internal", detail = "d"),
+            "internal error checking known_hosts: d"
+        );
+        assert_eq!(
+            tr!("trash-no-file-name", path = "/p"),
+            "/p has no file name to trash"
+        );
+        assert_eq!(
+            tr!("trash-no-directory", path = "/p", reason = "r"),
+            "couldn't create a trash directory on /p (r) \u{2014} delete permanently instead"
+        );
+        assert_eq!(
+            tr!("trash-not-a-directory", path = "/p"),
+            "/p exists and isn't a directory"
+        );
+        assert_eq!(
+            tr!("trash-no-free-slot", name = "n"),
+            "couldn't find a free trash slot for n"
+        );
+        assert_eq!(
+            tr!("trash-status-unreadable", detail = "d"),
+            "couldn't read /proc/self/status: d"
+        );
+        assert_eq!(
+            tr!("clipboard-internal", detail = "d"),
+            "internal error talking to the Wayland clipboard: d"
+        );
+        assert_eq!(
+            tr!("copy-name", stem = "a", extension = ".txt"),
+            "a (copy).txt"
+        );
+        assert_eq!(tr!("copy-name", stem = "a", extension = ""), "a (copy)");
+        assert_eq!(
+            tr!(
+                "copy-name-numbered",
+                stem = "a",
+                n = "1000",
+                extension = ".txt"
+            ),
+            "a (copy 1000).txt"
         );
     }
 
@@ -609,7 +723,7 @@ mod tests {
 
     /// The production part of a file, with test-only code blanked out.
     ///
-    /// - A column-0 `#[cfg(test)]` directly followed by `mod tests` is the
+    /// - A column-0 `#[cfg(test)]` directly followed by `mod tests {` is the
     ///   trailing test module: it and everything after it is dropped.
     /// - Any other `#[cfg(test)]` item (a `mod x;` line, or a fn/impl/mod
     ///   with a body) is dropped on its own; production code after it is
@@ -627,9 +741,11 @@ mod tests {
                 continue;
             }
             let trailing_tests = lines[i] == "#[cfg(test)]"
-                && lines
-                    .get(i + 1)
-                    .is_some_and(|next| next.trim_start().starts_with("mod tests"));
+                && lines.get(i + 1).is_some_and(|next| {
+                    // `mod tests;` ends on its own line and hides nothing
+                    // else, so it is an ordinary item below.
+                    next.trim_start().starts_with("mod tests") && !next.trim_end().ends_with(';')
+                });
             if trailing_tests {
                 out.extend(std::iter::repeat_n("", lines.len() - i));
                 break;
@@ -768,11 +884,186 @@ mod tests {
         "environment variable name, not text shown to a user",
     )];
 
+    /// The rest of the allowlist: text in `core/` and `modules/` that is never
+    /// translated, as (file suffix, reason, literals).
+    const UNTRANSLATED: &[(&str, &str, &[&str])] = &[
+        (
+            "src/core/apps.rs",
+            "desktop-entry and mimeapps.list syntax",
+            &[
+                "[Desktop Entry]",
+                "Name",
+                "Exec",
+                "Terminal",
+                "NoDisplay",
+                "Hidden",
+                "MimeType",
+                "[Default Applications]",
+                "[Added Associations]",
+                "[Removed Associations]",
+                "%F",
+                "%U",
+                "%D",
+                "%N",
+            ],
+        ),
+        (
+            "src/core/apps.rs",
+            "environment variable names",
+            &[
+                "XDG_CONFIG_HOME",
+                "XDG_CONFIG_DIRS",
+                "XDG_DATA_HOME",
+                "XDG_DATA_DIRS",
+                "HOME",
+                "TERMINAL",
+            ],
+        ),
+        (
+            "src/core/failure.rs",
+            "the OS error suffix that is searched for",
+            &["(os error {errno})", "(os error "],
+        ),
+        (
+            "src/core/fs/trash.rs",
+            "the .trashinfo format, /proc and trash directory names",
+            &[
+                "[Trash Info]\\nPath={encoded_path}\\nDeletionDate={}\\n",
+                ".Trash",
+                ".Trash-{uid}",
+                "Uid:",
+                "Trash",
+                "Path=",
+                "DeletionDate=",
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            ],
+        ),
+        (
+            "src/core/fs/trash.rs",
+            "environment variable names",
+            &["XDG_DATA_HOME", "HOME"],
+        ),
+        (
+            "src/core/open_copy.rs",
+            "environment variable names",
+            &["XDG_CACHE_HOME", "HOME"],
+        ),
+        (
+            "src/core/places.rs",
+            "user-dirs.dirs keys and environment variable names",
+            &[
+                "XDG_DESKTOP_DIR",
+                "XDG_DOWNLOAD_DIR",
+                "XDG_TEMPLATES_DIR",
+                "XDG_PUBLICSHARE_DIR",
+                "XDG_DOCUMENTS_DIR",
+                "XDG_MUSIC_DIR",
+                "XDG_PICTURES_DIR",
+                "XDG_VIDEOS_DIR",
+                "$HOME",
+                "XDG_CONFIG_HOME",
+            ],
+        ),
+        (
+            "src/core/state.rs",
+            "log only: warnings about the state file",
+            &[
+                "last-location is not a string \u{2014} ignored",
+                "window size is missing or out of range \u{2014} using the default",
+                "folder is not an array of tables \u{2014} ignored",
+                "a folder entry is malformed \u{2014} skipped",
+                "state could not be serialised",
+            ],
+        ),
+        (
+            "src/core/state.rs",
+            "environment variable names",
+            &["XDG_STATE_HOME", "HOME"],
+        ),
+        (
+            "src/core/thumbs.rs",
+            "environment variable names and PNG chunk keys",
+            &[
+                "XDG_CACHE_HOME",
+                "HOME",
+                "Thumb::URI",
+                "Thumb::MTime",
+                "Thumb::Size",
+                "X-Skidbladnir::MTimeNanos",
+            ],
+        ),
+        (
+            "src/core/thumbs.rs",
+            "log only, and a Debug rendering",
+            &["cache path has no parent", "ThumbHandle(..)"],
+        ),
+        (
+            "src/core/udisks.rs",
+            "D-Bus signal and property names",
+            &[
+                "PropertiesChanged",
+                "HintIgnore",
+                "IdLabel",
+                "Drive",
+                "Removable",
+                "MountPoints",
+            ],
+        ),
+        (
+            "src/core/vfs.rs",
+            "FakeBackend, the test double",
+            &[
+                "FakeBackend can't read {location}",
+                "FakeBackend can't write {location}",
+                "FakeBackend can't mkdir {location}",
+                "FakeBackend can't rename {from}",
+                "FakeBackend can't remove {location}",
+                "FakeBackend can't set times on {location}",
+                "FakeBackend has no space numbers for {location}",
+            ],
+        ),
+        (
+            "src/modules/sftp.rs",
+            "environment variable names",
+            &["USER", "HOME"],
+        ),
+    ];
+
+    /// `text` without its `{...}` format placeholders, so that a variable name
+    /// is not read as a word: `"{location}: {err}"` has nothing to translate.
+    /// `{{` and `}}` are braces that are shown, not placeholders: what they
+    /// enclose is read like any other text.
+    fn without_placeholders(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some(at) = rest.find(['{', '}']) {
+            let (before, found) = rest.split_at(at);
+            out.push_str(before);
+            if found.starts_with("{{") || found.starts_with("}}") {
+                out.push_str(&found[..1]);
+                rest = &found[2..];
+                continue;
+            }
+            // `\u{..}` is a character, not a placeholder.
+            let placeholder = found.starts_with('{') && !before.ends_with("\\u");
+            match found.find('}') {
+                Some(end) if placeholder => rest = &found[end + 1..],
+                _ => {
+                    out.push_str(&found[..1]);
+                    rest = &found[1..];
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
     /// Heuristic for "a human reads this": it has a letter, and either a
     /// space, a leading capital, or a typographic character. Identifiers
     /// ("inode/directory", "skidbladnir-rename-input") pass; "Name", "Open
     /// with…" and "No known app" do not.
     fn looks_user_visible(text: &str) -> bool {
+        let text = &without_placeholders(text);
         let has_letter = text.chars().any(|c| c.is_alphabetic());
         let first_letter_upper = text
             .chars()
@@ -785,57 +1076,159 @@ mod tests {
                 || text.contains("\\u{"))
     }
 
-    #[test]
-    fn no_user_visible_literals_in_ui_or_app() {
-        let mut stray = Vec::new();
-        for file in files_under("src/ui")
-            .into_iter()
-            .chain(files_under("src/app"))
-        {
-            if file
-                .file_name()
-                .is_some_and(|name| name == "test_support.rs")
+    /// The literals of one source file that read like text for a person,
+    /// with their line numbers, before the allowlist is applied.
+    fn visible_literals(source: &str) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        for literal in literals(&production_part(source)) {
+            // Log text, id markers and embedded assets are not
+            // user-visible.
+            if follows(
+                &literal,
+                &[
+                    "tr!(",
+                    "tr_static!(",
+                    "msg!(",
+                    "eprintln!(",
+                    "println!(",
+                    "include_bytes!(",
+                    "include_str!(",
+                ],
+            ) || !looks_user_visible(&literal.text)
             {
+                continue;
+            }
+            let line_start = literal.before.rfind('\n').map_or(0, |at| at + 1);
+            if literal.before[line_start..].trim_start().starts_with("#[") {
+                continue;
+            }
+            found.push((literal.line, literal.text));
+        }
+        found
+    }
+
+    /// Whether `source` has a `mod name;` line, with or without visibility.
+    fn declares(source: &str, name: &str) -> bool {
+        source.lines().map(str::trim).any(|line| {
+            let Some(item) = line.strip_suffix(';') else {
+                return false;
+            };
+            let mut words = item.split_whitespace().rev();
+            !line.starts_with("//") && words.next() == Some(name) && words.next() == Some("mod")
+        })
+    }
+
+    /// Whether a file (a path from the crate root) is compiled for tests
+    /// only: the `mod` line that includes it is under `#[cfg(test)]`, or the
+    /// file with that line is itself test-only. A file or folder name alone
+    /// proves nothing, and a file whose `mod` line is not found is scanned.
+    fn test_only(file: &Path, read: &dyn Fn(&Path) -> Option<String>) -> bool {
+        let (mut module, mut folder) = (file.file_stem(), file.parent());
+        if module.is_some_and(|stem| stem == "mod") {
+            module = folder.and_then(Path::file_name);
+            folder = folder.and_then(Path::parent);
+        }
+        let Some(module) = module.and_then(std::ffi::OsStr::to_str) else {
+            return false;
+        };
+        // The declaring file is the module of the nearest folder that has
+        // one. A folder made by an inline `mod x {}` has none.
+        while let Some(dir) = folder {
+            let parent = [
+                dir.join("mod.rs"),
+                dir.with_extension("rs"),
+                dir.join("lib.rs"),
+            ]
+            .into_iter()
+            .filter(|candidate| candidate != file)
+            .find_map(|candidate| read(&candidate).map(|source| (candidate, source)));
+            if let Some((parent, source)) = parent {
+                return declares(&source, module)
+                    && (!declares(&production_part(&source), module) || test_only(&parent, read));
+            }
+            folder = dir.parent();
+        }
+        false
+    }
+
+    /// Both allowlists as one list of (file suffix, literal).
+    fn allowlist() -> Vec<(&'static str, &'static str)> {
+        let single = ALLOWED_LITERALS
+            .iter()
+            .map(|(suffix, text, _)| (*suffix, *text));
+        let grouped = UNTRANSLATED
+            .iter()
+            .flat_map(|(suffix, _, texts)| texts.iter().map(move |text| (*suffix, *text)));
+        single.chain(grouped).collect()
+    }
+
+    /// What a scan of some files found wrong.
+    struct Audit {
+        /// Text for a person that is not in the catalogue.
+        stray: Vec<String>,
+        /// Allowlist entries that excused nothing.
+        unused: Vec<String>,
+    }
+
+    /// Scans (path, source) pairs against an allowlist.
+    fn audit(files: &[(&str, &str)], allowed: &[(&str, &str)]) -> Audit {
+        let mut used = vec![false; allowed.len()];
+        let mut stray = Vec::new();
+        for (path, source) in files {
+            for (line, text) in visible_literals(source) {
+                let mut excused = false;
+                for (index, (suffix, entry)) in allowed.iter().enumerate() {
+                    if path.ends_with(suffix) && *entry == text {
+                        used[index] = true;
+                        excused = true;
+                    }
+                }
+                if !excused {
+                    stray.push(format!("{path}:{line}: {text:?}"));
+                }
+            }
+        }
+        let unused = allowed
+            .iter()
+            .zip(used)
+            .filter(|(_, used)| !used)
+            .map(|((suffix, entry), _)| format!("{suffix}: {entry:?}"))
+            .collect();
+        Audit { stray, unused }
+    }
+
+    #[test]
+    fn no_user_visible_literals() {
+        let mut sources = Vec::new();
+        for file in ["src/ui", "src/app", "src/core", "src/modules"]
+            .into_iter()
+            .flat_map(files_under)
+        {
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let relative = file.strip_prefix(manifest).unwrap_or(&file);
+            let read = |path: &Path| std::fs::read_to_string(manifest.join(path)).ok();
+            if test_only(relative, &read) {
                 continue;
             }
             let Ok(source) = std::fs::read_to_string(&file) else {
                 continue;
             };
-            let shown = file.to_string_lossy().into_owned();
-            for literal in literals(&production_part(&source)) {
-                // Log text, id markers and embedded assets are not
-                // user-visible.
-                if follows(
-                    &literal,
-                    &[
-                        "tr!(",
-                        "tr_static!(",
-                        "msg!(",
-                        "eprintln!(",
-                        "println!(",
-                        "include_bytes!(",
-                        "include_str!(",
-                    ],
-                ) || !looks_user_visible(&literal.text)
-                {
-                    continue;
-                }
-                let line_start = literal.before.rfind('\n').map_or(0, |at| at + 1);
-                if literal.before[line_start..].trim_start().starts_with("#[") {
-                    continue;
-                }
-                let allowed = ALLOWED_LITERALS
-                    .iter()
-                    .any(|(suffix, text, _)| shown.ends_with(suffix) && *text == literal.text);
-                if !allowed {
-                    stray.push(format!("{shown}:{}: {:?}", literal.line, literal.text));
-                }
-            }
+            sources.push((file.to_string_lossy().into_owned(), source));
         }
+        let files: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|(path, source)| (path.as_str(), source.as_str()))
+            .collect();
+        let found = audit(&files, &allowlist());
         assert!(
-            stray.is_empty(),
+            found.stray.is_empty(),
             "user-visible literals must go through tr!/msg! and i18n/en-US/files.ftl:\n{}",
-            stray.join("\n")
+            found.stray.join("\n")
+        );
+        assert!(
+            found.unused.is_empty(),
+            "allowlist entries that match nothing; remove them:\n{}",
+            found.unused.join("\n")
         );
     }
 
@@ -853,6 +1246,8 @@ mod tests {
             "Open with\u{2026}",
             "no backend here",
             "Rename\\u{2026}",
+            "{bytes} B",
+            "{stem} (copy){extension}",
         ] {
             assert!(looks_user_visible(prose), "{prose}");
         }
@@ -860,10 +1255,124 @@ mod tests {
             "inode/directory",
             "skidbladnir-rename-input",
             "{}:{}",
+            "{location}: {err}",
+            "{size:.1} {label}",
             "/",
             "sftp",
         ] {
             assert!(!looks_user_visible(ident), "{ident}");
         }
+    }
+
+    #[test]
+    fn refusal_literals_in_a_trait_default_are_reported() {
+        let source = "\
+async fn symlink(&self) -> Result<(), VfsError> {
+    Err(VfsError::Unsupported { operation: \"creating links\".to_owned() })
+}
+async fn set_permissions(&self) -> Result<(), VfsError> {
+    Err(VfsError::Unsupported { operation: \"changing permissions\".to_owned() })
+}
+async fn statfs(&self) -> Result<FsStats, VfsError> {
+    Err(VfsError::Unsupported { operation: \"reporting free space\".into() })
+}
+";
+        let found = audit(&[("src/core/vfs.rs", source)], &allowlist());
+        assert_eq!(
+            found.stray,
+            [
+                "src/core/vfs.rs:2: \"creating links\"",
+                "src/core/vfs.rs:5: \"changing permissions\"",
+                "src/core/vfs.rs:8: \"reporting free space\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn escaped_braces_do_not_hide_text() {
+        for prose in ["{{no home}}", "{{{name}}} is gone", "{{Trash}}"] {
+            assert!(looks_user_visible(prose), "{prose}");
+        }
+        for ident in ["{{}}", "{{{name}}}", "{{{}:{}}}"] {
+            assert!(!looks_user_visible(ident), "{ident}");
+        }
+    }
+
+    #[test]
+    fn an_allowlist_entry_that_matches_nothing_is_reported() {
+        let found = audit(
+            &[("src/core/a.rs", "let a = \"Used here\";")],
+            &[
+                ("src/core/a.rs", "Used here"),
+                ("src/core/a.rs", "Gone now"),
+                ("src/core/b.rs", "Used here"),
+            ],
+        );
+        assert!(found.stray.is_empty(), "{:?}", found.stray);
+        assert_eq!(
+            found.unused,
+            [
+                "src/core/a.rs: \"Gone now\"",
+                "src/core/b.rs: \"Used here\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_files_declared_for_tests_are_skipped() {
+        let sources = [
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            (
+                "src/a.rs",
+                "\
+#[cfg(test)]
+pub(in crate::a) mod test_support;
+mod depth_tests;
+#[cfg(test)]
+mod tests {
+    mod renames;
+}
+",
+            ),
+            ("src/a/test_support.rs", "mod fake;\n"),
+            ("src/b.rs", "mod tests;\n"),
+            ("src/b/tests/mod.rs", "mod real;\n"),
+        ];
+        let read = |path: &Path| {
+            sources
+                .iter()
+                .find(|(name, _)| path == Path::new(name))
+                .map(|(_, source)| (*source).to_owned())
+        };
+        for skipped in [
+            "src/a/test_support.rs",
+            "src/a/test_support/fake.rs",
+            "src/a/tests/renames.rs",
+        ] {
+            assert!(test_only(Path::new(skipped), &read), "{skipped}");
+        }
+        for scanned in [
+            "src/a.rs",
+            "src/a/depth_tests.rs",
+            "src/b/tests/mod.rs",
+            "src/b/tests/real.rs",
+            "src/c/test_support.rs",
+        ] {
+            assert!(!test_only(Path::new(scanned), &read), "{scanned}");
+        }
+    }
+
+    #[test]
+    fn a_test_module_in_its_own_file_hides_nothing_after_it() {
+        let source = "\
+#[cfg(test)]
+mod tests;
+fn after() { let a = \"Still seen\"; }
+";
+        let texts: Vec<String> = literals(&production_part(source))
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(texts, ["Still seen"]);
     }
 }

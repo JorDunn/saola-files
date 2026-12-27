@@ -20,11 +20,11 @@
 //!
 //! `update()` needs the count too (Up/Down move the cursor by a whole tile
 //! row) and can't see the closure's `Size`, so it goes through
-//! [`columns_for_scroll`] instead — same arithmetic, width taken from the
-//! last reported scroll viewport.
+//! [`columns_for_width`] instead — same arithmetic, width taken from the
+//! listing size last reported.
 
 use iced::widget::{
-    Space, button, column, container, mouse_area, row, scrollable, text, text_input,
+    Space, button, column, container, mouse_area, row, scrollable, sensor, text, text_input,
 };
 use iced::{Center, Element, Fill, Length};
 use saola_theme::icon;
@@ -36,11 +36,13 @@ use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::tr_static;
 
+use super::note::NoteBeside;
 use super::rename::RENAME_INPUT_ID;
+use super::rows::drawn_rows;
 use super::{DirectoryView, Message, row_icon, thumbnail_for};
 
-/// The width `columns_for_scroll` assumes before any scroll viewport has
-/// been reported — the grid's analogue of `INITIAL_ROWS` below, and used
+/// The width `columns_for_width` assumes before the listing has
+/// reported its size — the grid's analogue of `INITIAL_ROWS` below, and used
 /// only by the update-side path (`view` always has a real measurement).
 ///
 /// 866 px is roughly what this view's content area works out to at the
@@ -58,7 +60,8 @@ const INITIAL_GRID_WIDTH: f32 = 866.0;
 /// entries).
 const OVERSCAN_ROWS: usize = 2;
 
-/// Tile-rows rendered before the first `Scrolled` event arrives.
+/// Tile-rows that count as drawn before the listing has reported its height
+/// (only the thumbnail requests can ask that early).
 const INITIAL_ROWS: usize = 6;
 
 /// How many `tile`-wide tiles fit across `width` — the number that used to
@@ -124,30 +127,47 @@ pub(super) fn tile_row_top(row: usize, sizes: &Sizes) -> f32 {
     sizes.grid_tile_gap + row as f32 * stride
 }
 
-/// Tiles per row for the update-side cursor math
+/// Tiles per row for the update side: the cursor math
 /// (`DirectoryView::row_step`, which steps Up/Down by a whole visual row in
-/// grid mode).
+/// grid mode) and the thumbnail requests.
 ///
-/// `update()` never sees the `responsive` closure's `Size`, so the width
-/// comes from the last scroll viewport instead: iced's `Scrollable`
-/// republishes `on_scroll` on `RedrawRequested` whenever its bounds change,
-/// so this is stale for at most one frame after a resize — and a one-frame
-/// stale column count costs, at worst, one arrow key landing a row off
-/// before the next redraw corrects it. `None` (nothing has been laid out
+/// `update()` never sees the `responsive` closure's `Size`, so the width is
+/// the one the listing last reported (`DirectoryView::listing_width`), stale
+/// for at most a frame after a resize. `None` (nothing has been laid out
 /// yet) falls back to [`INITIAL_GRID_WIDTH`].
 ///
 /// The tokens come from `saola_theme::tokens::Sizes::default()` rather than
-/// from a `Theme` because `update()` has no `Theme` to read (the same
-/// constraint `mod.rs`'s `PAGE_ROWS`/`THUMB_ROW_HEIGHT_GUESS` document) —
-/// but unlike those two this is not a guess: `App` builds exactly one
-/// theme, `Theme::saola()`, whose `sizes` field *is* `Sizes::default()`, so
-/// these are the same numbers `view` reads from `&Theme` a few lines below.
-/// If skidbladnir ever grows runtime theming, this is the call site that
-/// has to start taking a `&Theme` instead.
-pub(super) fn columns_for_scroll(scroll: Option<scrollable::Viewport>) -> usize {
+/// from a `Theme` because `update()` has no `Theme` to read — but this is
+/// not a guess: `App` builds exactly one theme, `Theme::saola()`, whose
+/// `sizes` field *is* `Sizes::default()`, so these are the same numbers
+/// `view` reads from `&Theme` below. If skidbladnir ever grows runtime
+/// theming, this is the call site that has to start taking a `&Theme`.
+pub(super) fn columns_for_width(width: Option<f32>) -> usize {
     let sizes = Sizes::default();
-    let width = scroll.map_or(INITIAL_GRID_WIDTH, |viewport| viewport.bounds().width);
-    column_count(width, sizes.grid_tile, sizes.grid_tile_gap)
+    column_count(
+        width.unwrap_or(INITIAL_GRID_WIDTH),
+        sizes.grid_tile,
+        sizes.grid_tile_gap,
+    )
+}
+
+/// The band of tile rows drawn — the grid-row analogue of
+/// `list.rs::drawn_items`.
+pub(super) fn drawn_tile_rows(
+    total_rows: usize,
+    offset: f32,
+    height: Option<f32>,
+    sizes: &Sizes,
+) -> (usize, usize) {
+    let row_height = tile_row_top(1, sizes) - tile_row_top(0, sizes);
+    drawn_rows(
+        total_rows,
+        offset,
+        height,
+        row_height,
+        OVERSCAN_ROWS,
+        INITIAL_ROWS,
+    )
 }
 
 pub(super) fn view<'a>(
@@ -160,7 +180,8 @@ pub(super) fn view<'a>(
     if let Some(err) = &state.error {
         return empty_state_owned(t, s, err.to_string());
     }
-    if state.entries.is_empty() {
+    let drawn = state.drawn();
+    if drawn.entries.is_empty() {
         let message = if state.loading {
             tr_static!("status-loading")
         } else {
@@ -187,11 +208,15 @@ pub(super) fn view<'a>(
         // grid than the one being drawn — see the module docs.
         let columns = column_count(size.width, t.sizes.grid_tile, t.sizes.grid_tile_gap);
 
-        let total = state.visible.len();
+        let total = drawn.visible.len();
         let first_top = tile_row_top(0, &t.sizes);
         let tile_row_height = tile_row_top(1, &t.sizes) - first_top;
         let total_rows = total.div_ceil(columns);
-        let (first_row, last_row) = visible_row_range(state, tile_row_height, total_rows);
+        let offset = state
+            .scroll
+            .map_or(0.0, |viewport| viewport.absolute_offset().y);
+        let (first_row, last_row) =
+            drawn_tile_rows(total_rows, offset, Some(size.height), &t.sizes);
 
         let before = Space::new().height(tile_row_top(first_row, &t.sizes) - first_top);
         let after =
@@ -200,14 +225,14 @@ pub(super) fn view<'a>(
         let rows = (first_row..last_row).map(move |row_index| {
             let start = row_index.saturating_mul(columns);
             let end = start.saturating_add(columns).min(total);
-            let tiles = state
+            let tiles = drawn
                 .visible
                 .get(start..end)
                 .unwrap_or(&[])
                 .iter()
                 .enumerate()
                 .filter_map(|(offset, &entry_index)| {
-                    state
+                    drawn
                         .entries
                         .get(entry_index)
                         .map(|entry| tile(state, t, s, mime_db, thumb_cache, start + offset, entry))
@@ -232,35 +257,19 @@ pub(super) fn view<'a>(
         })
         .width(Fill);
 
-        scrollable(body_column)
+        let body = scrollable(body_column)
             .id(state.scroll_id.clone())
             .on_scroll(Message::Scrolled)
             .style(style::scrollable::rest(t, s))
             .width(Fill)
-            .height(Fill)
+            .height(Fill);
+
+        sensor(body)
+            .on_show(Message::ListingShown)
+            .on_resize(Message::ListingResized)
             .into()
     })
     .into()
-}
-
-/// Which band of tile-rows is on (or near) screen — the grid-row analogue
-/// of `list.rs`'s `visible_range`, working in row units instead of
-/// individual item indices.
-fn visible_row_range(state: &DirectoryView, row_height: f32, total_rows: usize) -> (usize, usize) {
-    if row_height <= 0.0 {
-        return (0, total_rows.min(INITIAL_ROWS));
-    }
-    let Some(viewport) = state.scroll else {
-        return (0, total_rows.min(INITIAL_ROWS));
-    };
-    let offset = viewport.absolute_offset().y.max(0.0);
-    let visible_rows = (viewport.bounds().height / row_height).ceil().max(0.0) as usize;
-    let first = ((offset / row_height).floor() as usize).saturating_sub(OVERSCAN_ROWS);
-    let last = (first
-        .saturating_add(visible_rows)
-        .saturating_add(OVERSCAN_ROWS * 2))
-    .min(total_rows);
-    (first.min(last), last)
 }
 
 fn tile<'a>(
@@ -296,18 +305,19 @@ fn tile<'a>(
     } else {
         t.on(s).primary
     };
-    let glyph: Element<'a, Message> = match thumbnail_for(state, thumb_cache, entry) {
-        Some(handle) => iced::widget::image(handle.handle())
-            .width(t.sizes.grid_tile)
-            .height(t.sizes.grid_tile)
+    let glyph: Element<'a, Message> =
+        match thumbnail_for(state.drawn().location, thumb_cache, entry) {
+            Some(handle) => iced::widget::image(handle.handle())
+                .width(t.sizes.grid_tile)
+                .height(t.sizes.grid_tile)
+                .into(),
+            None => icon::icon(
+                row_icon(state.drawn().location, entry, mime_db),
+                t.sizes.icon_bare,
+                icon_color.into_iced(),
+            )
             .into(),
-        None => icon::icon(
-            row_icon(state.location(), entry, mime_db),
-            t.sizes.icon_bare,
-            icon_color.into_iced(),
-        )
-        .into(),
-    };
+        };
 
     // Two belts for one job, because each covers what the other can't.
     // `truncate` is the *style guide's* answer to a name that doesn't fit
@@ -374,22 +384,19 @@ fn tile<'a>(
             .width(Length::Fixed(t.sizes.grid_tile))
             .height(Length::Fixed(t.sizes.grid_tile + t.sizes.grid_tile_label))
             .padding(t.sizes.pill_gap / 2.0)
-            .on_press(Message::RowClicked(visible_index)),
+            .on_press(state.row_press(Message::RowClicked(visible_index))),
     )
-    .on_right_press(Message::Context(super::context::Message::RowPressed(
-        visible_index,
-    )))
+    .on_right_press(
+        state.row_press(Message::Context(super::context::Message::RowPressed(
+            visible_index,
+        ))),
+    )
     .into()
 }
 
 /// The inline-rename presentation of one tile: same glyph, a `text_input`
-/// in place of the name label below it. No error-message slot the way
-/// `list.rs::renaming_row`'s date column has (a tile has no second text
-/// line to spare) — a rejected rename's message still lands in the field
-/// via `RenameState::error`, it just isn't rendered here; the field stays
-/// open either way, so nothing is silently lost, only the specific reason
-/// isn't shown in grid view. Worth a follow-up if this proves confusing in
-/// practice; not blocking for this stage.
+/// in place of the name label below it. Why a name was refused is said on a
+/// card beside the field (`note.rs`).
 fn renaming_tile<'a>(
     t: &'a Theme,
     s: Surface,
@@ -418,7 +425,7 @@ fn renaming_tile<'a>(
             .height(Length::Fixed(t.sizes.grid_tile))
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(Center),
-        field,
+        NoteBeside::new(field, state.rename_note(), t),
     ]
     .width(Length::Fixed(t.sizes.grid_tile))
     .align_x(Center);
@@ -539,18 +546,18 @@ mod tests {
     }
 
     #[test]
-    fn columns_for_scroll_falls_back_to_the_initial_window() {
+    fn columns_for_width_falls_back_to_the_initial_window() {
         // The update-side path, before any viewport has been reported: it
         // must agree with what `view` would compute at the same width, and
         // must never be the old hardcoded placeholder by coincidence of
         // reading a stale constant.
         assert_eq!(
-            columns_for_scroll(None),
+            columns_for_width(None),
             columns(INITIAL_GRID_WIDTH),
             "the pre-layout fallback has to be the measured count at the \
              default window, not a number of its own"
         );
-        assert!(columns_for_scroll(None) >= 1);
+        assert!(columns_for_width(None) >= 1);
     }
 
     #[test]

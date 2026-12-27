@@ -7,14 +7,14 @@ use std::ffi::OsString;
 
 use iced::Task;
 
-use core::clipboard_interop;
+use core::clipboard_interop::{self, SystemClipboard};
 use core::failure::{Failure, Incident, Operation};
 use core::fs::{ops, undo};
 use core::vfs::{Caps, Location, VfsError};
 use skidbladnir::{core, modules, tr, ui};
 
 use super::failures::{self, failed};
-use super::{App, Message};
+use super::{App, Message, file_work};
 
 /// See `App::pending_conflict`'s doc comment.
 pub(super) struct PendingConflict {
@@ -24,6 +24,13 @@ pub(super) struct PendingConflict {
     /// through `ui::dialogs::conflict::view` each frame, since that module
     /// holds no state of its own (CLAUDE.md's "ui:: is free of app-window
     /// concerns" posture extended to this dialog too).
+    pub(super) apply_to_all: bool,
+}
+
+/// The question about a folder that meets a link, and where its answer goes.
+pub(super) struct PendingLinkConflict {
+    pub(super) conflict: ops::LinkConflict,
+    reply: futures::channel::mpsc::Sender<ops::LinkDecision>,
     pub(super) apply_to_all: bool,
 }
 
@@ -56,6 +63,7 @@ impl App {
             }
             ops::OpEvent::FileStarted { name } => {
                 if let Some(progress) = self.active_op_progress.as_mut() {
+                    progress.removing = None;
                     progress.current_name = Some(name);
                 }
             }
@@ -64,18 +72,42 @@ impl App {
                 bytes_done,
             } => {
                 if let Some(progress) = self.active_op_progress.as_mut() {
+                    progress.removing = None;
                     progress.files_done = files_done;
                     progress.bytes_done = bytes_done;
+                }
+            }
+            ops::OpEvent::CancelledWithErrors => {
+                // Its own notice, reported first so the errors lie on top.
+                if let Some(request) = &self.active_op {
+                    let operation = Operation::Cancelled(request.kind);
+                    let folder = Failure::at(&request.dest_dir, String::new());
+                    self.report_new(operation, vec![folder]);
+                }
+            }
+            ops::OpEvent::Removing { done, total, more } => {
+                if let Some(progress) = self.active_op_progress.as_mut() {
+                    progress.removing = Some((done, total, more));
                 }
             }
             ops::OpEvent::Trashed { original, id } => {
                 // The same entry (and toast) the pre-engine trash path
                 // pushed per item; see `core::fs::undo`.
-                self.push_undo(undo::UndoEntry::Trash { id, original });
+                return self.push_undo(undo::UndoEntry::Trash { id, original });
             }
             ops::OpEvent::Conflict { conflict, reply } => {
                 self.active_op_had_conflict = true;
                 self.pending_conflict = Some(PendingConflict {
+                    conflict,
+                    reply,
+                    apply_to_all: false,
+                });
+            }
+            ops::OpEvent::LinkConflict { conflict, reply } => {
+                // Also rules out an undo: a Merge or an Overwrite can't be
+                // taken back exactly.
+                self.active_op_had_conflict = true;
+                self.pending_link_conflict = Some(PendingLinkConflict {
                     conflict,
                     reply,
                     apply_to_all: false,
@@ -112,6 +144,11 @@ impl App {
                     if request.kind != ops::OpKind::Move || had_conflict {
                         return None;
                     }
+                    // Cancelled after a failure: nothing says which of the
+                    // others were moved before that.
+                    if request.cancel_requested() && !errors.is_empty() {
+                        return None;
+                    }
                     let pairs: Vec<(Location, Location)> = request
                         .sources
                         .iter()
@@ -128,8 +165,9 @@ impl App {
                 self.active_op = None;
                 self.active_op_progress = None;
                 self.pending_conflict = None;
+                self.pending_link_conflict = None;
                 if let Some(entry) = move_undo {
-                    self.push_undo(entry);
+                    return self.push_undo(entry);
                 }
             }
             ops::OpEvent::Cancelled => {
@@ -138,6 +176,7 @@ impl App {
                 self.active_op = None;
                 self.active_op_progress = None;
                 self.pending_conflict = None;
+                self.pending_link_conflict = None;
             }
         }
         Task::none()
@@ -158,23 +197,39 @@ impl App {
         });
     }
 
+    /// [`Self::answer_conflict`] for a folder that meets a link.
+    pub(super) fn handle_link_conflict(&mut self, message: ui::dialogs::link_conflict::Message) {
+        match message {
+            ui::dialogs::link_conflict::Message::ApplyToAllToggled(value) => {
+                if let Some(pending) = self.pending_link_conflict.as_mut() {
+                    pending.apply_to_all = value;
+                }
+            }
+            ui::dialogs::link_conflict::Message::ChoiceSelected(choice) => {
+                if let Some(mut pending) = self.pending_link_conflict.take() {
+                    let _ = pending.reply.try_send(ops::LinkDecision {
+                        choice,
+                        apply_to_all: pending.apply_to_all,
+                    });
+                }
+            }
+        }
+    }
+
     /// `Event::PasteRequested`'s handling: the internal clipboard
     /// (`core::fs::ops::Clipboard`, "authoritative" per CLAUDE.md) wins
     /// when it has contents; an *empty* internal clipboard falls back to a
     /// best-effort read of the foreign (Wayland) clipboard (Stage 10) —
-    /// `core::clipboard_interop::read`, which never blocks this call (it's
+    /// `SystemClipboard::read`, which never blocks this call (it's
     /// dispatched as its own `Task::perform`, landing later as
     /// `Message::ForeignPasteReady`) and never fails loudly (a foreign
     /// read that finds nothing, or can't reach a compositor at all, just
     /// resolves to `Message::Noop` — the same silent no-op an empty
-    /// internal clipboard already was before this stage). While another op
-    /// is already running, both paths are a no-op — Stage 8 deliberately
-    /// doesn't queue a second op (see the Stage 8 handoff for what a real
-    /// queue would need).
+    /// internal clipboard already was before this stage). While other file
+    /// work is running the paste is refused with a notice, not queued. The
+    /// foreign clipboard is still read then, because only what is on it says
+    /// whether there is anything to refuse.
     pub(super) fn start_paste(&mut self, dest_dir: Location) -> Task<Message> {
-        if self.active_op.is_some() {
-            return Task::none();
-        }
         if let Some(clipboard_op) = self.clipboard.op() {
             let sources = self.clipboard.locations().to_vec();
             if !sources.is_empty() {
@@ -182,14 +237,19 @@ impl App {
                     ops::ClipboardOp::Copy => ops::OpKind::Copy,
                     ops::ClipboardOp::Cut => ops::OpKind::Move,
                 };
-                if clipboard_op == ops::ClipboardOp::Cut {
+                // A refused paste leaves the cut files on the clipboard.
+                let retired = if clipboard_op == ops::ClipboardOp::Cut && !self.file_work_busy() {
                     self.clipboard.clear();
-                }
-                return self.submit_paste_op(kind, sources, dest_dir);
+                    self.retire_system_entry()
+                } else {
+                    Task::none()
+                };
+                let pasted = self.submit_paste_op(kind, sources, dest_dir);
+                return Task::batch([pasted, retired]);
             }
         }
 
-        Task::perform(clipboard_interop::read(), move |foreign| match foreign {
+        Task::perform(self.system_clipboard.read(), move |foreign| match foreign {
             Some(clipboard_interop::ForeignClipboard { op, locations })
                 if !locations.is_empty() =>
             {
@@ -199,25 +259,44 @@ impl App {
         })
     }
 
+    /// Cut files are pasted once: takes them off the system clipboard too,
+    /// so no other program pastes them again. A failure is only logged; this
+    /// app never reads its own entry back.
+    fn retire_system_entry(&self) -> Task<Message> {
+        Task::perform(self.system_clipboard.retire(), |result| {
+            if let Err(err) = result {
+                eprintln!("skidbladnir: couldn't clear the system clipboard: {err}");
+            }
+            Message::Noop
+        })
+    }
+
     /// Builds and submits the actual [`ops::OpRequest`] — the tail end
     /// both `Self::start_paste`'s internal-clipboard path and
     /// `Message::ForeignPasteReady`'s foreign-clipboard path funnel
     /// through, so there is exactly one place an op is ever actually
-    /// started from a paste (Stage 10). Re-checks `active_op.is_some()`
-    /// (already checked once in `start_paste`, before the foreign-read
-    /// `Task` was even dispatched) because a foreign read is asynchronous:
-    /// another paste — or any other op — could have started in the
-    /// meantime.
+    /// started from a paste (Stage 10), and one place it is refused while
+    /// other file work runs: a foreign read is asynchronous, so work can
+    /// have started since the person asked.
     pub(super) fn submit_paste_op(
         &mut self,
         kind: ops::OpKind,
         sources: Vec<Location>,
         dest_dir: Location,
     ) -> Task<Message> {
-        // A running bulk rename is busy too (same folder, same names).
-        if self.active_op.is_some() || self.bulk_rename_running || sources.is_empty() {
+        if sources.is_empty() {
             return Task::none();
         }
+        if self.file_work_busy() {
+            let refused: Vec<(Location, VfsError)> = sources
+                .into_iter()
+                .map(|source| (source, file_work::busy()))
+                .collect();
+            let (operation, failures) = failures::op_failures(kind, &dest_dir, &refused);
+            self.report_refusal(operation, failures);
+            return Task::none();
+        }
+        self.file_work.note_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
         self.active_op_had_conflict = false;
@@ -231,13 +310,30 @@ impl App {
     /// separately, keeping `undo_toast`'s "always reflects the current
     /// top of the stack" invariant (see `App::undo_toast`'s own doc
     /// comment) in exactly one place.
-    pub(super) fn push_undo(&mut self, entry: undo::UndoEntry) {
-        let label = entry.label();
-        self.undo_stack.push(entry);
+    ///
+    /// The returned task looks up which items the entry is about, so that
+    /// undoing it later can't act on others that took their names.
+    pub(super) fn push_undo(&mut self, entry: undo::UndoEntry) -> Task<Message> {
+        let id = self.push_undo_step(entry.clone().into());
+        Task::perform(undo::identify(entry), move |identities| {
+            Message::UndoIdentified(id, identities)
+        })
+    }
+
+    /// [`Self::push_undo`] for a step whose items were looked up before.
+    fn push_undo_step(&mut self, step: undo::UndoStep) -> undo::StepId {
         self.undo_toast = Some(ui::dialogs::undo_toast::Toast::new(
-            label,
+            step.label(),
             std::time::Instant::now(),
         ));
+        self.undo_stack.push(step)
+    }
+
+    /// Every undo request (shortcut, toast button) comes through here. The
+    /// undo counts as file work until [`Self::handle_undo_finished`] is done.
+    pub(super) fn start_undo(&mut self) -> Task<Message> {
+        let undo = self.undo_newest();
+        self.hold(undo)
     }
 
     /// Ctrl+Z / the undo toast's own "Undo" button: pops the most recent
@@ -248,14 +344,13 @@ impl App {
     /// entry just popped (`Self::push_undo`'s invariant). A failure is
     /// worded to stderr, the same posture every other backend failure in
     /// this file already takes.
-    pub(super) fn start_undo(&mut self) -> Task<Message> {
+    fn undo_newest(&mut self) -> Task<Message> {
         // Undo moves files, so it waits for whatever else is moving or
         // removing them. An undo during a delete could put a file into the
         // folder being deleted, or swap names so the wrong file goes; one
         // during a bulk rename could pick the same temporary names. Checked
         // before popping, so the entry stays on the stack for a later try.
-        // Every undo request (shortcut, toast button) comes through here.
-        let busy = self.removal_busy();
+        let busy = self.file_work_busy();
         if busy && !self.undo_stack.is_empty() {
             let busy = VfsError::Other {
                 message: tr!("error-op-busy"),
@@ -263,25 +358,31 @@ impl App {
             self.report_refusal(Operation::Undo, vec![Failure::new(OsString::new(), busy)]);
             return Task::none();
         }
-        let Some(entry) = self.undo_stack.pop() else {
+        let Some(step) = self.undo_stack.pop_step() else {
             return Task::none();
         };
         self.undo_toast = None;
         let incident = self.new_incident();
-        Task::perform(undo::apply_with_retry(entry), move |(result, retry)| {
-            Message::UndoFinished(incident, result, retry)
+        Task::perform(undo::apply_step(step), move |applied| {
+            Message::UndoFinished(incident, applied)
         })
     }
 
     /// `Message::UndoFinished`: word a failure, say when a new file was kept
     /// in the trash because something had been written to it, and put back the entry for
     /// whatever a stuck bulk-rename undo left away from its original names.
+    /// After a refused undo, older entries that would act on the same names
+    /// are no longer trusted blindly (`UndoStack::distrust`).
     pub(super) fn handle_undo_finished(
         &mut self,
         incident: Incident,
-        result: Result<undo::Undone, String>,
-        retry: Option<undo::UndoEntry>,
+        applied: undo::Applied,
     ) -> Task<Message> {
+        let undo::Applied {
+            result,
+            retry,
+            unsettled,
+        } = applied;
         match result {
             Ok(undo::Undone::Reverted) => {}
             Ok(undo::Undone::KeptInTrash(name)) => {
@@ -299,8 +400,9 @@ impl App {
                 );
             }
         }
-        if let Some(entry) = retry {
-            self.push_undo(entry);
+        self.undo_stack.distrust(&unsettled);
+        if let Some(step) = retry {
+            self.push_undo_step(step);
         }
         Task::none()
     }
@@ -313,10 +415,9 @@ impl App {
     /// every item's backend claims `Caps::TRASH` (and is local, since the
     /// freedesktop trash is a local-filesystem concept); otherwise the op is
     /// a permanent delete, which asks first (`confirm_delete.rs`) unless
-    /// `confirm-permanent-delete` is off. Like paste, a second op is refused
-    /// while one is running, or while a bulk rename is (the queue is a later
-    /// task) — here with a worded notice, because a silently ignored Delete
-    /// press looks like a bug.
+    /// `confirm-permanent-delete` is off. Refused with a worded notice while
+    /// other file work runs, because a silently ignored Delete press looks
+    /// like a bug.
     ///
     /// Every delete request comes through here. One that arrives while the
     /// question is up is dropped: nothing acts behind it, and the items it
@@ -345,9 +446,7 @@ impl App {
                     .is_some_and(|backend| backend.caps().contains(Caps::TRASH)),
             })
             .collect();
-        // A running bulk rename is busy too: a delete could take files out from
-        // under the batch.
-        let busy = self.removal_busy();
+        let busy = self.file_work_busy();
         let kind = match plan_removal(mode, &facts, busy) {
             RemovalPlan::Trash => ops::OpKind::Trash,
             RemovalPlan::Delete if self.confirm_permanent_delete => {
@@ -360,7 +459,7 @@ impl App {
                         RemovalPlan::Trash => Operation::Trash,
                         _ => Operation::Delete,
                     };
-                    self.refuse_removal(operation, &locations);
+                    self.refuse_busy(operation, &locations);
                 }
                 return Task::none();
             }
@@ -369,27 +468,10 @@ impl App {
         Task::none()
     }
 
-    /// Whether something that moves or removes files is already running, so
-    /// a removal or an undo has to be turned down.
-    pub(super) fn removal_busy(&self) -> bool {
-        self.active_op.is_some() || self.bulk_rename_running
-    }
-
-    /// The worded notice for a removal turned down by [`Self::removal_busy`].
-    pub(super) fn refuse_removal(&mut self, operation: Operation, locations: &[Location]) {
-        let busy = VfsError::Other {
-            message: tr!("error-op-busy"),
-        };
-        let failures = locations
-            .iter()
-            .map(|location| Failure::at(location, busy.clone()))
-            .collect();
-        self.report_refusal(operation, failures);
-    }
-
     /// Hands a trash or delete to the ops engine. The caller has already
-    /// checked [`Self::removal_busy`] and, for a delete, has its answer.
+    /// checked [`Self::file_work_busy`] and, for a delete, has its answer.
     pub(super) fn submit_removal(&mut self, kind: ops::OpKind, locations: Vec<Location>) {
+        self.file_work.note_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
         self.active_op_had_conflict = false;
@@ -410,7 +492,7 @@ pub(super) struct ItemFacts {
 pub(super) enum RemovalPlan {
     Trash,
     Delete,
-    /// Nothing to do, or another op (or a bulk rename) is running.
+    /// Nothing to do, or other file work is running.
     Refuse,
 }
 
@@ -439,19 +521,18 @@ pub(super) fn plan_removal(
 /// `Event::CopyRequested`/`CutRequested`'s foreign-clipboard half (Stage
 /// 10): writes `locations` to the Wayland clipboard alongside the
 /// existing `self.clipboard.set_copy`/`set_cut` call that already updates
-/// this app's *internal* clipboard. A free function (not an `App` method)
-/// since it touches no `App` state — plain `Task::perform` composition,
-/// the same shape `directory_task`/`trash_task` already use. A failure
+/// this app's *internal* clipboard. A failure
 /// (most commonly: no Wayland compositor) is worded to stderr; this app's
 /// own internal clipboard/paste already worked before this stage existed
 /// and keeps working regardless of whether this succeeds.
 pub(super) fn write_foreign_clipboard(
+    system_clipboard: &SystemClipboard,
     incident: Incident,
     op: ops::ClipboardOp,
     locations: Vec<Location>,
 ) -> Task<Message> {
     Task::perform(
-        clipboard_interop::write(op, locations),
+        system_clipboard.write(op, locations),
         move |result| match result {
             Ok(()) => Message::Noop,
             Err(err) => {
@@ -466,10 +547,105 @@ pub(super) fn write_foreign_clipboard(
     )
 }
 
+/// The clipboard a new `App` uses. A test build gets one in memory: the real
+/// one belongs to the person at the screen.
+pub(super) fn system_clipboard() -> SystemClipboard {
+    #[cfg(not(test))]
+    let desktop = clipboard_interop::WaylandDesktop;
+    #[cfg(test)]
+    let desktop = clipboard_interop::MemoryDesktop::default();
+    SystemClipboard::new(desktop)
+}
+
 #[cfg(test)]
 mod tests {
+    use clipboard_interop::{Desktop, MemoryDesktop, URI_LIST_MIME};
+    use futures::StreamExt;
+    use iced_test::runtime::{Action, task};
+    use ui::dirview::{DeleteMode, Event};
+
     use super::*;
-    use ui::dirview::DeleteMode;
+    use skidbladnir::{cli, config};
+
+    /// An app on a clipboard the test can look at.
+    struct Bench {
+        app: App,
+        desktop: MemoryDesktop,
+    }
+
+    impl Bench {
+        fn new() -> Bench {
+            let config = config::Config::default();
+            let (mut app, _) = App::new(config, cli::Cli::default(), Default::default());
+            let desktop = MemoryDesktop::default();
+            app.system_clipboard = SystemClipboard::new(desktop.clone());
+            Bench { app, desktop }
+        }
+
+        /// Handles `event` and everything that follows from it.
+        async fn event(&mut self, event: Event) {
+            let id = self.app.focused;
+            let mut tasks = vec![self.app.handle_directory_event(id, event)];
+            while let Some(task) = tasks.pop() {
+                let Some(mut actions) = task::into_stream(task) else {
+                    continue;
+                };
+                while let Some(action) = actions.next().await {
+                    if let Action::Output(message) = action {
+                        tasks.push(self.app.update(message));
+                    }
+                }
+            }
+        }
+
+        /// Pastes and returns the sources of the op that started, if any,
+        /// as if it had finished.
+        async fn paste(&mut self) -> Option<Vec<Location>> {
+            let dest = Location::local("/nonexistent/dest");
+            self.event(Event::PasteRequested(dest)).await;
+            let request = self.app.active_op.take()?;
+            Some(request.sources)
+        }
+    }
+
+    #[tokio::test]
+    async fn cut_items_are_pasted_once_here_and_nowhere_else() {
+        for item in [
+            Location::parse("sftp://me@host/nonexistent/x"),
+            Location::local("/nonexistent/x"),
+        ] {
+            let mut bench = Bench::new();
+            let items = vec![item.clone()];
+            bench.event(Event::CutRequested(items.clone())).await;
+            let offered = bench.desktop.contents(URI_LIST_MIME).is_some();
+            assert_eq!(offered, item.is_local(), "{item}");
+            assert_eq!(bench.paste().await, Some(items), "{item}");
+            assert!(bench.desktop.types().unwrap().is_empty(), "{item}");
+            assert_eq!(bench.paste().await, None, "{item}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pasting_cut_items_keeps_what_another_program_copied_meanwhile() {
+        let mut bench = Bench::new();
+        let items = vec![Location::local("/nonexistent/x")];
+        bench.event(Event::CutRequested(items.clone())).await;
+        let theirs = (URI_LIST_MIME.to_owned(), b"file:///theirs".to_vec());
+        bench.desktop.offer(vec![theirs]).unwrap();
+        assert_eq!(bench.paste().await, Some(items));
+        let theirs = vec![Location::local("/theirs")];
+        assert_eq!(bench.paste().await, Some(theirs));
+    }
+
+    #[tokio::test]
+    async fn copied_server_items_are_pasted_here_again_and_never_offered() {
+        let mut bench = Bench::new();
+        let items = vec![Location::parse("sftp://me@host/nonexistent/x")];
+        bench.event(Event::CopyRequested(items.clone())).await;
+        assert_eq!(bench.desktop.contents(URI_LIST_MIME), None);
+        assert_eq!(bench.paste().await, Some(items.clone()));
+        assert_eq!(bench.paste().await, Some(items));
+    }
 
     const LOCAL_TRASH: ItemFacts = ItemFacts {
         is_local: true,

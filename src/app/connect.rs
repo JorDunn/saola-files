@@ -9,11 +9,11 @@ use iced::Task;
 use core::failure::{Cause, Failure, Operation};
 use core::fs::entry::EntryKind;
 use core::remote;
-use core::vfs::{Backend, Location, VfsError, split_authority};
+use core::vfs::{Backend, Location, SSH_PORT, VfsError, split_authority};
 use skidbladnir::{config, core, modules, tr, ui};
 use ui::display_name::{elide_middle, readable};
 
-use super::{App, Message};
+use super::{App, Message, directory_task};
 
 /// Why a connect dialog is open, and so what happens when the attempt ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -109,28 +109,36 @@ impl App {
     /// server can't land on another. Everything turned down is said in a
     /// notice (which holds only a few, however many addresses arrive).
     pub(super) fn open_address(&mut self, location: Location, arrival: Arrival) -> Task<Message> {
-        let refusal = if !names_a_server(&location) {
+        let invalid = if !names_a_server(&location) {
             Some(tr!("address-invalid"))
-        } else if !remote::can_connect(&location.scheme) {
-            let scheme = location.scheme.as_str();
-            Some(tr!("address-unsupported", scheme = scheme))
-        } else if self.remote.pooled(&location).is_some() {
-            return self.arrive(location, arrival);
-        } else if let Some(pending) = &self.pending_connect {
-            let same = pending
-                .request
-                .as_ref()
-                .is_some_and(|request| request.location == location);
-            if same {
-                return Task::none();
-            }
-            Some(tr!("address-busy"))
+        } else if has_bare_colon(&location) {
+            Some(tr!("address-colon"))
         } else {
             None
         };
-        if let Some(reason) = refusal {
+        if let Some(reason) = invalid {
             self.report_address(&location, reason.into());
             return Task::none();
+        }
+        let pooled = self.remote.pooled(&location).is_some();
+        // The address already being connected to, sent again: nothing to do.
+        let connecting = self
+            .pending_connect
+            .as_ref()
+            .and_then(|pending| pending.request.as_ref())
+            .is_some_and(|request| request.location == location);
+        if (connecting && !pooled) || self.turned_down(&location) {
+            return Task::none();
+        }
+        if !remote::can_connect(&location.scheme) {
+            let scheme = location.scheme.as_str();
+            let reason = tr!("address-unsupported", scheme = scheme);
+            self.report_address(&location, reason.into());
+            return Task::none();
+        }
+        self.supersede_listing(&location);
+        if pooled {
+            return self.arrive(location, arrival);
         }
         let uri = location.to_string();
         let task = self.open_connect_dialog(Some(uri), false);
@@ -159,29 +167,35 @@ impl App {
     fn arrive(&mut self, location: Location, arrival: Arrival) -> Task<Message> {
         self.address_seq += 1;
         let seq = self.address_seq;
-        self.trash_active = false;
+        self.leave_trash();
         let named = location.path.file_name().is_some();
-        // Where the person is now, to tell later whether they moved.
-        let from = ui::explorer::find(&self.views, self.focused)
-            .map_or_else(|| location.clone(), |view| view.location().clone());
         match arrival {
-            Arrival::Open if named => Task::perform(is_file(location), move |(location, file)| {
-                Message::AddressProbed(seq, from.clone(), location, file)
-            }),
-            Arrival::Reveal if named => self.show_in_parent(location),
+            Arrival::Open if named => {
+                // A listing still on its way for an earlier request must not
+                // move the view while the server is being asked.
+                let waiting = match ui::explorer::find_mut(&mut self.views, self.focused) {
+                    Some(view) => directory_task(self.focused, view.overtake_target()),
+                    None => Task::none(),
+                };
+                // Where the person is now, to tell later whether they moved.
+                let from = ui::explorer::find(&self.views, self.focused)
+                    .map_or_else(|| location.clone(), |view| view.location().clone());
+                let probe = Task::perform(is_file(location), move |(location, file)| {
+                    Message::AddressProbed(seq, from.clone(), location, file)
+                });
+                Task::batch([waiting, probe])
+            }
+            Arrival::Reveal if named => self.show_in_folder(location),
             _ => self.navigate_active(location),
         }
     }
 
-    fn show_in_parent(&mut self, location: Location) -> Task<Message> {
-        let (Some(parent), Some(name)) = (location.parent(), location.path.file_name()) else {
-            return self.navigate_active(location);
-        };
-        let task = self.navigate_active(parent);
-        if let Some(view) = ui::explorer::find_mut(&mut self.views, self.focused) {
-            view.select_when_listed(name.to_os_string());
-        }
-        task
+    /// Lists the folder that holds `location` and selects it, as a D-Bus
+    /// "show this item" does; an item that is not there is reported.
+    fn show_in_folder(&mut self, location: Location) -> Task<Message> {
+        let (reveal, listing) = self.reveal_active(location).abortable();
+        self.dbus_listing = listing;
+        reveal
     }
 
     /// `Message::AddressProbed`'s handling. Dropped silently when a later
@@ -204,7 +218,7 @@ impl App {
             self.report_address(&location, tr!("address-moved-on").into());
             Task::none()
         } else if is_file {
-            self.show_in_parent(location)
+            self.show_in_folder(location)
         } else {
             self.navigate_active(location)
         }
@@ -237,9 +251,12 @@ impl App {
         // typed.
         pending.connect.uri = location.to_string();
         pending.connect.server = location.authority.as_deref().map(|authority| {
-            let (user, _, _) = split_authority(authority);
+            // The split the backend dials with, shown in separate fields so
+            // no host can be read as holding the port.
+            let (user, host, port) = split_authority(authority);
             ui::dialogs::connect::Server {
-                host: readable(OsStr::new(host_and_port(authority))),
+                host: readable(OsStr::new(host)),
+                port: port.or((location.scheme == "sftp").then_some(SSH_PORT)),
                 user: user.map(|user| readable(OsStr::new(user))),
             }
         });
@@ -431,10 +448,18 @@ fn names_a_server(location: &Location) -> bool {
         let (user, host, _) = split_authority(authority);
         authority.chars().all(|c| c.is_ascii_graphic())
             && !host.is_empty()
-            && !host.starts_with(':')
             && host.len() <= MAX_HOST_BYTES
             && user.is_none_or(|user| user.len() <= MAX_USER_BYTES)
     })
+}
+
+/// Whether the host still holds a `:` once the port is split off and is not
+/// in square brackets. An IPv6 address written that way could mean one of two
+/// servers, so it is refused.
+fn has_bare_colon(location: &Location) -> bool {
+    let authority = location.authority.as_deref().unwrap_or_default();
+    let (_, host, _) = split_authority(authority);
+    host.contains(':') && !(host.starts_with('[') && host.ends_with(']'))
 }
 
 /// [`names_a_file`] against the pooled backend.
@@ -565,8 +590,11 @@ mod tests {
 
         #[test]
         fn starting_with_an_address_connects_from_the_home_folder() {
-            let app = app_with("sftp://u@host/srv");
-            assert_eq!(pending(&app).expect("an attempt").0, "sftp://u@host/srv");
+            let app = app_with("sftp://u@start.test/srv");
+            assert_eq!(
+                pending(&app).expect("an attempt").0,
+                "sftp://u@start.test/srv"
+            );
             assert!(here(&app).is_local());
             assert!(!here(&app).path.to_string_lossy().contains("sftp:"));
             assert!(notices(&app).is_empty());
@@ -574,32 +602,32 @@ mod tests {
 
         #[test]
         fn a_password_in_the_address_is_nowhere_in_the_dialog() {
-            let app = app_with("sftp://u:hunter2@host/srv");
+            let app = app_with("sftp://u:hunter2@password.test/srv");
             let dialog = app.pending_connect.as_ref().expect("a dialog");
-            assert_eq!(dialog.connect.uri, "sftp://u@host/srv");
+            assert_eq!(dialog.connect.uri, "sftp://u@password.test/srv");
             let server = dialog.connect.server.as_ref().expect("a server");
-            assert_eq!(server.host, "host");
+            assert_eq!(server.host, "password.test");
             assert_eq!(server.user.as_deref(), Some("u"));
         }
 
         #[test]
         fn a_refused_address_is_reported_and_the_window_stays() {
-            let mut app = app_with("sftp://u@host/srv");
+            let mut app = app_with("sftp://u@refused.test/srv");
             let before = here(&app);
             deliver(&mut app, refused());
             assert!(app.pending_connect.is_none());
             assert_eq!(here(&app), before);
             let reason = "host:22: the host key was not trusted";
-            assert_eq!(notices(&app), [notice("host", Some("u"), reason)]);
+            assert_eq!(notices(&app), [notice("refused.test", Some("u"), reason)]);
         }
 
         #[test]
         fn a_cancelled_address_is_reported() {
-            let mut app = app_with("sftp://u@host/srv");
+            let mut app = app_with("sftp://u@cancel.test/srv");
             let _ = app.handle_connect_message(ui::dialogs::connect::Message::CancelRequested);
             assert!(app.pending_connect.is_none());
             let reason = "the connection was cancelled";
-            assert_eq!(notices(&app), [notice("host", Some("u"), reason)]);
+            assert_eq!(notices(&app), [notice("cancel.test", Some("u"), reason)]);
         }
 
         #[test]
@@ -616,17 +644,18 @@ mod tests {
             browse(&mut app, "sftp://u@second/");
             assert_eq!(pending(&app), attempt);
             assert!(answer.try_recv().is_err(), "the prompt is still unanswered");
-            let reason = "close the connection window first, then try again";
-            assert_eq!(notices(&app), [notice("second", Some("u"), reason)]);
+            let said = "Couldn't show “sftp://u@second/”: the connection dialog is open. \
+                        Finish or cancel it, then ask again.";
+            assert_eq!(notices(&app), [vec![said.to_owned()]]);
             let _ = app.handle_connect_message(ui::dialogs::connect::Message::AuthSubmitted);
             assert_eq!(answer.try_recv().ok(), Some(Some("secret".to_owned())));
         }
 
         #[test]
         fn the_same_address_again_is_not_a_failure() {
-            let mut app = app_with("sftp://u@host/srv");
+            let mut app = app_with("sftp://u@again.test/srv");
             let attempt = pending(&app);
-            browse(&mut app, "sftp://u@host/srv");
+            browse(&mut app, "sftp://u@again.test/srv");
             assert_eq!(pending(&app), attempt);
             assert!(notices(&app).is_empty());
         }
@@ -654,10 +683,10 @@ mod tests {
 
         #[test]
         fn a_connected_address_opens_it() {
-            let mut app = app_with("sftp://u@host/");
+            let mut app = app_with("sftp://u@opens.test/");
             connected(&mut app);
             assert!(app.pending_connect.is_none());
-            assert_eq!(here(&app), Location::parse("sftp://u@host/"));
+            assert_eq!(here(&app), Location::parse("sftp://u@opens.test/"));
         }
 
         fn entry(name: &str) -> FileEntry {
@@ -684,49 +713,66 @@ mod tests {
                 .collect()
         }
 
+        /// Delivers the listing of `address`'s folder, holding `names`, as a
+        /// "show this item" asks for it, and returns what is selected.
+        fn revealed(app: &mut App, address: &str, names: &[&str]) -> Vec<std::ffi::OsString> {
+            let location = Location::parse(address);
+            let parent = location.parent().expect("a folder");
+            let name = location.path.file_name().map(ToOwned::to_owned);
+            let listing = names.iter().map(|name| entry(name)).collect();
+            let message = ui::dirview::Message::TargetResolved(parent, name, Ok(listing));
+            let _ = app.update_view(app.focused, message);
+            ui::explorer::find(&app.views, app.focused)
+                .expect("the focused view")
+                .selected_entries()
+                .iter()
+                .map(|e| e.name.clone())
+                .collect()
+        }
+
         #[test]
         fn an_address_naming_a_file_selects_it_in_its_folder() {
-            let mut app = app_with("sftp://u@host/srv/a.txt");
+            let address = "sftp://u@file.test/srv/a.txt";
+            let mut app = app_with(address);
             connected(&mut app);
-            let target = Location::parse("sftp://u@host/srv/a.txt");
+            let target = Location::parse(address);
             let _ = app.handle_address_probed(app.address_seq, here(&app), target, true);
-            assert_eq!(here(&app), Location::parse("sftp://u@host/srv"));
-            assert_eq!(selected_after_listing(&mut app, &["a.txt", "b"]), ["a.txt"]);
+            assert_eq!(revealed(&mut app, address, &["a.txt", "b"]), ["a.txt"]);
+            assert_eq!(here(&app), Location::parse("sftp://u@file.test/srv"));
         }
 
         #[test]
         fn show_items_selects_the_item_once_connected() {
+            let address = "sftp://u@reveal.test/srv/b";
             let mut app = app();
-            let event = skidbladnir::integration::dbus::Event::Reveal(Location::parse(
-                "sftp://u@host/srv/b",
-            ));
+            let event = skidbladnir::integration::dbus::Event::Reveal(Location::parse(address));
             let _ = app.handle_dbus_event(event);
             connected(&mut app);
-            assert_eq!(here(&app), Location::parse("sftp://u@host/srv"));
-            assert_eq!(selected_after_listing(&mut app, &["a", "b"]), ["b"]);
+            assert_eq!(revealed(&mut app, address, &["a", "b"]), ["b"]);
+            assert_eq!(here(&app), Location::parse("sftp://u@reveal.test/srv"));
         }
 
         #[test]
         fn a_late_answer_leaves_a_person_who_moved_on_alone() {
-            let mut app = app_with("sftp://u@host/");
+            let mut app = app_with("sftp://u@moved.test/");
             connected(&mut app);
-            browse(&mut app, "sftp://u@host/srv/a");
+            browse(&mut app, "sftp://u@moved.test/srv/a");
             let from = here(&app);
-            let _ = app.navigate_active(Location::parse("sftp://u@host/elsewhere"));
-            let target = Location::parse("sftp://u@host/srv/a");
+            let _ = app.navigate_active(Location::parse("sftp://u@moved.test/elsewhere"));
+            let target = Location::parse("sftp://u@moved.test/srv/a");
             let _ = app.handle_address_probed(app.address_seq, from, target, false);
-            assert_eq!(here(&app), Location::parse("sftp://u@host/elsewhere"));
+            assert_eq!(here(&app), Location::parse("sftp://u@moved.test/elsewhere"));
             let reason = "you moved on before the server answered";
-            assert_eq!(notices(&app), [notice("host", Some("u"), reason)]);
+            assert_eq!(notices(&app), [notice("moved.test", Some("u"), reason)]);
         }
 
         #[test]
         fn a_late_answer_does_not_drop_a_rename() {
-            let mut app = app_with("sftp://u@host/");
+            let mut app = app_with("sftp://u@rename.test/");
             connected(&mut app);
             let _ = selected_after_listing(&mut app, &["a"]);
             let from = here(&app);
-            browse(&mut app, "sftp://u@host/srv");
+            browse(&mut app, "sftp://u@rename.test/srv");
             for message in [
                 ui::dirview::Message::RowClicked(0),
                 ui::dirview::Message::Action(skidbladnir::keymap::Action::Rename),
@@ -738,7 +784,7 @@ mod tests {
                     .is_some_and(|view| view.rename_state().is_some())
             };
             assert!(renaming(&app), "the setup opens a rename");
-            let target = Location::parse("sftp://u@host/srv");
+            let target = Location::parse("sftp://u@rename.test/srv");
             let _ = app.handle_address_probed(app.address_seq, from.clone(), target, false);
             assert!(renaming(&app));
             assert_eq!(here(&app), from);
@@ -780,6 +826,31 @@ mod tests {
                 ),
                 "{what}: {bounds:?} shows only {visible:?}"
             );
+        }
+
+        /// As [`assert_whole`], or, in a window too short for that, `text` is
+        /// laid out whole and the notice's card scrolls past it.
+        fn assert_reachable(screen: &mut Screen, text: &str, scrolls: bool, what: &str) {
+            let (bounds, visible) = screen
+                .find_bounds(text)
+                .unwrap_or_else(|| panic!("{what}: not drawn"));
+            let visible = visible.unwrap_or_else(|| panic!("{what}: not in view"));
+            if scrolls && visible.height + 0.5 < bounds.height {
+                screen.move_to(visible.center());
+                screen.event(iced::Event::Mouse(iced::mouse::Event::WheelScrolled {
+                    delta: iced::mouse::ScrollDelta::Lines { x: 0.0, y: -100.0 },
+                }));
+                // Everything in the card is one column, so what follows the
+                // text coming into view means all of it can be read.
+                let reason = "Reason: host:22: the host key was not trusted.";
+                let last = screen.find_bounds(reason).and_then(|(_, shown)| shown);
+                assert!(
+                    last.is_some(),
+                    "{what}: the card can't be scrolled to its end"
+                );
+                return;
+            }
+            assert_whole(screen, text, what);
         }
 
         fn prompts() -> [(&'static str, remote::ConnectEvent); 3] {
@@ -834,6 +905,8 @@ mod tests {
             }
         }
 
+        /// A notice about [`long_address`] that opens by itself shows the
+        /// whole host or none of it, and one click away shows all of it.
         #[test]
         fn a_notice_shows_the_whole_host_at_any_window_size() {
             for (width, height) in SIZES {
@@ -841,21 +914,213 @@ mod tests {
                 deliver(&mut app, refused());
                 let mut screen = Screen::new(app, width, height);
                 let what = format!("notice at {width}x{height}");
-                assert_whole(&mut screen, &long_host(), &what);
+                if screen.find(&long_host()).is_none() {
+                    assert!(width < 900.0, "{what}: room enough to open by itself");
+                    screen.click("Details");
+                }
+                let scrolls = height < 400.0;
+                assert_reachable(&mut screen, &long_host(), scrolls, &what);
+                screen.click("Hide details");
+                assert!(screen.find(&long_host()).is_none(), "{what}: not closed");
+            }
+        }
+
+        #[test]
+        fn an_address_notice_that_opens_by_itself_leaves_a_file_row() {
+            let show = |width: f32, height: f32, before: usize, after: usize| {
+                let mut screen = Screen::new(app(), width, height);
+                let id = screen.app.focused;
+                screen.update(crate::app::directory_message((
+                    id,
+                    ui::dirview::Message::TargetResolved(
+                        Location::local("/nonexistent"),
+                        None,
+                        Ok(vec![entry("first-row.txt")]),
+                    ),
+                )));
+                let older = |app: &mut App, count: usize| {
+                    for operation in [Operation::Copy, Operation::Move, Operation::Delete]
+                        .into_iter()
+                        .take(count)
+                    {
+                        let cause = Cause::from("older".to_owned());
+                        app.report_new(operation, vec![Failure::new("f", cause)]);
+                    }
+                };
+                older(&mut screen.app, before);
+                let location = Location::parse(&long_address());
+                screen.app.report_address(&location, "no".to_owned().into());
+                older(&mut screen.app, after);
+                screen.find("first-row.txt").map(|bounds| bounds.height)
+            };
+            let whole = {
+                let mut screen = Screen::new(app(), 900.0, 4000.0);
+                let id = screen.app.focused;
+                screen.update(crate::app::directory_message((
+                    id,
+                    ui::dirview::Message::TargetResolved(
+                        Location::local("/nonexistent"),
+                        None,
+                        Ok(vec![entry("first-row.txt")]),
+                    ),
+                )));
+                screen.find("first-row.txt").expect("a row").height
+            };
+            // The sizes `a_short_window_still_shows_a_file_row` checks.
+            for height in [320.0, 360.0, 400.0, 480.0, 720.0] {
+                for (before, after) in [(0, 0), (1, 0), (3, 0), (0, 1), (0, 3)] {
+                    let what = format!("height {height}, {before} before, {after} after");
+                    let row = show(900.0, height, before, after)
+                        .unwrap_or_else(|| panic!("{what}: no row"));
+                    assert!(row + 0.1 >= whole, "{what}: {row} of {whole}");
+                }
             }
         }
 
         #[test]
         fn a_newer_address_notice_shows_its_host_above_older_notices() {
-            let (width, height) = SIZES[0];
-            let mut app = app_with(&long_address());
-            for operation in [Operation::Copy, Operation::Move, Operation::Trash] {
-                let cause = Cause::from("older".to_owned());
-                app.report_new(operation, vec![Failure::new("f", cause)]);
+            for (width, height) in SIZES {
+                let mut app = app_with(&long_address());
+                for operation in [Operation::Copy, Operation::Move, Operation::Trash] {
+                    let cause = Cause::from("older".to_owned());
+                    app.report_new(operation, vec![Failure::new("f", cause)]);
+                }
+                deliver(&mut app, refused());
+                let mut screen = Screen::new(app, width, height);
+                let what = format!("notice over three others at {width}x{height}");
+                if screen.find(&long_host()).is_none() {
+                    assert!(width < 900.0, "{what}: room enough to open by itself");
+                    screen.click("Details");
+                }
+                // The older notices give the host their room.
+                assert!(screen.find_starting("Couldn't copy").is_none(), "{what}");
+                assert!(screen.find_starting("…and 3 earlier").is_some(), "{what}");
+                assert_reachable(&mut screen, &long_host(), height < 400.0, &what);
             }
-            deliver(&mut app, refused());
-            let mut screen = Screen::new(app, width, height);
-            assert_whole(&mut screen, &long_host(), "notice over three others");
+        }
+
+        /// Addresses whose host and port could be read two ways.
+        const BARE_COLONS: [&str; 10] = [
+            "sftp://u@2001:db8::a:5/",
+            "sftp://2001:db8::a/",
+            "sftp://::1/",
+            "sftp://u@::1:22/",
+            "sftp://fe80::1%eth0:22/",
+            "sftp://host:abc/",
+            "sftp://host:/",
+            "sftp://host:99999/",
+            "sftp://a:b:22/",
+            "sftp://[::1]:x/",
+        ];
+
+        #[test]
+        fn an_outside_address_with_a_bare_colon_in_its_host_is_refused() {
+            for address in BARE_COLONS {
+                let mut app = app();
+                browse(&mut app, address);
+                assert!(app.pending_connect.is_none(), "{address}");
+                let said = notices(&app).concat().join(" ");
+                assert!(said.contains("has a colon in it"), "{address}: {said}");
+            }
+        }
+
+        /// Checks the dialog of the attempt in flight against what the
+        /// backend will dial, and returns that.
+        fn shown_is_dialled(app: &App, address: &str) -> (String, u16) {
+            let dialog = app.pending_connect.as_ref().expect("a dialog");
+            let request = dialog.request.as_ref().expect("an attempt");
+            let authority = request.location.authority.as_deref().unwrap_or_default();
+            let (user, host, port) = skidbladnir::modules::sftp::parse_authority(authority);
+            let server = dialog.connect.server.as_ref().expect("a server");
+            assert_eq!(server.host, host, "host of {address:?}");
+            assert_eq!(server.port, Some(port), "port of {address:?}");
+            assert_eq!(server.user, user, "user of {address:?}");
+            (host, port)
+        }
+
+        #[test]
+        fn every_prompt_shows_the_host_and_port_that_are_dialled() {
+            let typed = [
+                "sftp://host/",
+                "sftp://u@host:2222/",
+                "sftp://u@host:022/",
+                "sftp://host:+22/",
+                "sftp://a@b@host/",
+                "sftp://u@[2001:db8::a]:5/",
+                "sftp://[::1]/",
+            ];
+            for address in typed.into_iter().chain(BARE_COLONS) {
+                let mut app = app();
+                // Typed in the window: nothing is refused.
+                let _ = app.open_connect_dialog(Some(address.to_owned()), true);
+                let (host, port) = shown_is_dialled(&app, address);
+                let (trust, _) = futures::channel::mpsc::channel(1);
+                let prompt = remote::HostKeyPrompt {
+                    host: host.clone(),
+                    port,
+                    key_type: "ssh-ed25519".into(),
+                    fingerprint: "SHA256:abc".into(),
+                };
+                deliver(
+                    &mut app,
+                    remote::ConnectEvent::HostKeyPrompt {
+                        prompt,
+                        reply: trust,
+                    },
+                );
+                let mut screen = Screen::new(app, 900.0, 600.0);
+                assert!(screen.find(&host).is_some(), "{address}: no host");
+                let port = format!("Port {port}");
+                assert!(screen.find(&port).is_some(), "{address}: no {port}");
+            }
+        }
+
+        #[test]
+        fn random_addresses_show_the_host_and_port_that_are_dialled() {
+            const PIECES: [&str; 14] = [
+                "a", "host", ".", ":", "::", "@", "[", "]", "22", "65536", "+", "-", "%", "0",
+            ];
+            let mut app = app();
+            let mut dialled = 0;
+            for seed in [1_u64, 0x9E37_79B9, 0xDEAD_BEEF] {
+                // xorshift: the same addresses on every run.
+                let mut state = seed;
+                let mut next = move |below: usize| {
+                    state ^= state << 13;
+                    state ^= state >> 7;
+                    state ^= state << 17;
+                    (state % below as u64) as usize
+                };
+                for _ in 0..1500 {
+                    let authority: String = (0..1 + next(7))
+                        .filter_map(|_| PIECES.get(next(PIECES.len())))
+                        .copied()
+                        .collect();
+                    let address = format!("sftp://{authority}/");
+
+                    let _ = app.open_connect_dialog(Some(address.clone()), true);
+                    if app
+                        .pending_connect
+                        .as_ref()
+                        .is_some_and(|p| p.request.is_some())
+                    {
+                        shown_is_dialled(&app, &address);
+                        dialled += 1;
+                    }
+
+                    app.close_connect_dialog();
+                    browse(&mut app, &address);
+                    if app.pending_connect.is_some() {
+                        let (host, _) = shown_is_dialled(&app, &address);
+                        assert!(
+                            !host.contains(':') || host.starts_with('[') && host.ends_with(']'),
+                            "{address}: {host}"
+                        );
+                        app.close_connect_dialog();
+                    }
+                }
+            }
+            assert!(dialled > 3000, "the generator makes addresses: {dialled}");
         }
 
         #[test]
@@ -895,17 +1160,47 @@ mod tests {
             );
         }
 
+        /// The newest "show in folder" request wins, without a word about
+        /// the one it replaced.
+        #[test]
+        fn a_newer_request_silently_replaces_an_address_still_on_its_way() {
+            let item = "sftp://u@newer.test/old/item";
+            let mut app = app_with("sftp://u@newer.test/");
+            connected(&mut app);
+            let start = here(&app);
+            let reveal = skidbladnir::integration::dbus::Event::Reveal(Location::parse(item));
+            let _ = app.handle_dbus_event(reveal);
+            browse(&mut app, "sftp://u@newer.test/new");
+            // The older listing lands while the newer one is looked at.
+            assert!(revealed(&mut app, item, &["item"]).is_empty());
+            assert_eq!(here(&app), start);
+            let new = Location::parse("sftp://u@newer.test/new");
+            let probed = app.address_seq;
+            let _ = app.handle_address_probed(probed, start, new.clone(), false);
+            assert_eq!(here(&app), new);
+
+            // A folder here replaces an address just as quietly.
+            browse(&mut app, "sftp://u@newer.test/later");
+            let probed = app.address_seq;
+            let local = skidbladnir::integration::dbus::Event::Browse(Location::local("/tmp"));
+            let _ = app.handle_dbus_event(local);
+            let later = Location::parse("sftp://u@newer.test/later");
+            let _ = app.handle_address_probed(probed, new, later, false);
+            assert_eq!(here(&app), Location::local("/tmp"));
+            assert!(notices(&app).is_empty());
+        }
+
         #[test]
         fn only_the_latest_address_is_opened() {
-            let mut app = app_with("sftp://u@host/");
+            let mut app = app_with("sftp://u@latest.test/");
             connected(&mut app);
-            browse(&mut app, "sftp://u@host/one");
+            browse(&mut app, "sftp://u@latest.test/one");
             let first = app.address_seq;
-            browse(&mut app, "sftp://u@host/two");
-            let one = Location::parse("sftp://u@host/one");
+            browse(&mut app, "sftp://u@latest.test/two");
+            let one = Location::parse("sftp://u@latest.test/one");
             let _ = app.handle_address_probed(first, here(&app), one, false);
-            assert_eq!(here(&app), Location::parse("sftp://u@host/"));
-            let two = Location::parse("sftp://u@host/two");
+            assert_eq!(here(&app), Location::parse("sftp://u@latest.test/"));
+            let two = Location::parse("sftp://u@latest.test/two");
             let _ = app.handle_address_probed(app.address_seq, here(&app), two.clone(), false);
             assert_eq!(here(&app), two);
         }

@@ -55,17 +55,24 @@
 mod bulk_rename;
 pub mod context;
 mod cursor;
+mod details;
 mod grid;
 mod keys;
 mod list;
 mod listing;
 pub mod menu;
 mod navigation;
+mod note;
+mod old_rows;
 mod pointer;
 mod prefs;
 mod rename;
+mod reread;
 mod reveal;
+mod rows;
 mod selection;
+mod sent_rename;
+mod show;
 pub mod summary;
 #[cfg(test)]
 mod test_support;
@@ -74,11 +81,11 @@ mod typeahead;
 mod watch;
 
 use std::ffi::OsString;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
 use iced::widget::{Id, scrollable};
-use iced::{Element, Subscription, Task, keyboard};
+use iced::{Element, Size, Subscription, Task, keyboard};
 use saola_theme::{Surface, Theme};
 
 use crate::config::{Config, CustomAction, SortKey, View};
@@ -97,6 +104,9 @@ use crate::ui::right_click::RightClick;
 pub(super) use thumbs::{row_icon, thumbnail_for};
 // The bulk-rename dialog is opened with this payload (`Event::BulkRenameRequested`).
 pub use bulk_rename::BulkRenameRequest;
+pub use note::NOTE_ID;
+pub use rename::{RENAME_INPUT_ID, event_without_view};
+pub use sent_rename::SentRename;
 
 /// Messages this view's `update` consumes. `Listed`/`TargetResolved`
 /// arrive from the backend calls `load`/`open_target`/`open_select` kick
@@ -177,15 +187,14 @@ pub enum Message {
     RenameSubmitted,
     /// Escape: abandon the inline rename without touching the backend.
     RenameCancelled,
-    /// The rename `Message::RenameSubmitted` kicks off.
-    /// `location` is the directory it was issued against — guarded against
-    /// staleness exactly like `Message::Listed`'s (a navigation racing
-    /// ahead of a slow rename drops the stale result rather than mutating
-    /// a directory that's no longer on screen).
-    RenameResult(Location, OsString, Result<(), VfsError>),
+    /// How a rename that was sent ended. It carries that rename, because the
+    /// field it came from may be closed or about something else by now; see
+    /// `sent_rename.rs`. The owner always hears of it, wherever the view is.
+    RenameResult(SentRename, Result<(), VfsError>),
     /// What `create_new` made for a New Folder/New File, under the name
-    /// really used (the listing's first free one can be taken on disk). Same staleness guard as `RenameResult`; on success
-    /// the view reloads and — via `pending_select`/`pending_rename` — both
+    /// really used (the listing's first free one can be taken on disk). The
+    /// owner always hears of it, wherever the view is; on success in the
+    /// folder still shown, the view reloads and — via `pending_select`/`pending_rename` — both
     /// selects and starts renaming the freshly created entry, so the human
     /// can type its real name immediately instead of "New Folder" then a
     /// second F2.
@@ -194,6 +203,29 @@ pub enum Message {
     /// Right-click placement and selection for the context menu — see
     /// `context.rs`.
     Context(context::Message),
+    /// The answer of the view's own read of file details, with that read's
+    /// number: applied as a [`Message::WatchRefreshed`] unless it is out of
+    /// date (`details.rs`).
+    DetailsRead(u64, Location, Vec<(OsString, Option<FileEntry>)>),
+    /// The answer to the reading with this number: a [`Message::Listed`]
+    /// that is ignored when it is out of date (`reread.rs`).
+    Read(Arc<u64>, Location, Result<Vec<FileEntry>, VfsError>),
+    /// Read these files of the folder again, and ask for thumbnails from
+    /// what is read.
+    ReadDetails(Vec<OsString>),
+    /// The listing's scrolling area changed size. Needed besides
+    /// `Scrolled`, which says nothing when everything fits.
+    ListingResized(Size),
+    /// The listing's scrolling area was built, so it starts unscrolled:
+    /// first draw, a view-mode switch, or a return from another screen.
+    ListingShown(Size),
+    /// The rows of the folder left at this time have been on screen long
+    /// enough; see `old_rows.rs`.
+    OldRowsExpired(std::time::Instant),
+    /// What `watch.rs` sends: a [`Message::Watch`] batch with the folder it
+    /// is about. A batch can still be queued when the view leaves, and must
+    /// not touch the same names in the next folder.
+    WatchedIn(Location, Vec<DirEvent>),
 }
 
 /// What the owner (the app, via `ui::explorer`) decides to act on. The
@@ -244,7 +276,7 @@ pub enum Event {
     /// purely so `App` can push a `core::fs::undo::UndoEntry::Rename` onto
     /// its (App-owned, not per-view — CLAUDE.md) undo stack; this view
     /// already applied the rename to its own `entries`/`selection` before
-    /// this fires (`Message::RenameResult`'s `Ok` arm), so nothing here
+    /// this fires, if it still shows that folder, so nothing here
     /// changes what's on screen.
     Renamed(Location, Location),
     /// A successful New Folder/New File (Ctrl+Shift+N / the context menu)
@@ -286,6 +318,9 @@ pub enum Event {
     /// selected: open the bulk-rename dialog for them. One selected item
     /// keeps the inline rename.
     BulkRenameRequested(BulkRenameRequest),
+    /// New Folder or New File was asked for. The owner starts it with
+    /// [`DirectoryView::create_new`], or refuses while other file work runs.
+    CreateRequested(NewKind),
     /// An operation this view started failed (today: New Folder / New File
     /// could not be created). The owner decides how to show it; see
     /// `ui::dialogs::error_notice`.
@@ -294,6 +329,10 @@ pub enum Event {
     /// for this view's own directory. Carries only the location; `App`
     /// fetches its metadata through the backend.
     FolderPropertiesRequested(Location),
+    /// A changed, valid name was submitted in the inline rename field. The
+    /// owner starts the rename with [`DirectoryView::submit_rename`], or
+    /// refuses while other file work runs and leaves the field open.
+    RenameRequested,
 }
 
 /// One thumbnail candidate bubbled via [`Event::ThumbnailsNeeded`] —
@@ -329,6 +368,8 @@ pub enum DeleteMode {
 
 pub struct DirectoryView {
     location: Location,
+    /// Rows of `location` and nothing else: empty while a new folder is
+    /// loading (`old_rows.rs`), so no action can reach another folder's.
     entries: Vec<FileEntry>,
     /// Sorted, hidden-filtered indices into `entries` — the single source
     /// of row order. Rebuilt by `recompute_visible` whenever `entries`,
@@ -355,6 +396,8 @@ pub struct DirectoryView {
     /// Type-to-select state — see `typeahead`'s module docs.
     type_ahead: typeahead::TypeAhead,
     scroll: Option<scrollable::Viewport>,
+    /// The size of the listing's scrolling area as last drawn.
+    listing_size: Option<Size>,
     loading: bool,
     /// Set when the last `list()`/`open_*` call failed; `view()` renders
     /// this as a worded empty state instead of the row list — the
@@ -403,6 +446,9 @@ pub struct DirectoryView {
     /// then type its name".
     pending_rename: bool,
     // --- features (alphabetical) ---
+    /// Whether something is in front of this view; see
+    /// [`Self::set_covered`].
+    covered: bool,
     /// The resolved shortcut table (`files.toml`'s `[keys]` over the
     /// defaults), shared with every other view through one `Arc`.
     keymap: Arc<Keymap>,
@@ -416,12 +462,39 @@ pub struct DirectoryView {
     /// Where the latest right button press landed, held between the
     /// position message and the row/empty message that follows it.
     last_press: Option<iced::Point>,
+    /// Whether a folder this view was asked to show is still being listed.
+    awaited_target: old_rows::AwaitedTarget,
+    /// A "show in folder" request waiting for its listing (`show.rs`).
+    reveal: Option<show::Reveal>,
+    /// How the last such request ended, until the app takes it.
+    show_report: Option<show::Report>,
+    /// The rows of the folder just left, for drawing only.
+    old_rows: Option<old_rows::OldRows>,
+    /// Whether `entries` is a listing of `location`: false from leaving a
+    /// folder until the next one has listed, and after a failed listing.
+    rows_ready: bool,
+    /// The number of the last reading started, and of the newest one that
+    /// has landed (`reread.rs`).
+    readings: u64,
+    newest_landed: u64,
+    /// The numbered readings that have not answered, each with its folder.
+    /// One is on the way for as long as its number is alive: an aborted or
+    /// dropped one stops counting by itself.
+    listings: Vec<(Location, Weak<u64>)>,
+    /// The reads of the details of files that changed (`details.rs`).
+    details: details::DetailsReads,
+    /// The list is being scrolled to the open rename field, which gets the
+    /// focus when that is reported; see `sent_rename.rs`.
+    refocus_on_scroll: bool,
     /// The status bar's cached facts (selection totals, refresh stamp);
     /// see `summary.rs`.
     summary: summary::Cache,
     /// The listing's scrollable, so `reveal.rs` can scroll this view's and
     /// no other.
     scroll_id: Id,
+    /// The inline renames that will still be heard of; see
+    /// `sent_rename.rs`.
+    sent_renames: sent_rename::SentRenames,
 }
 
 impl DirectoryView {
@@ -443,6 +516,7 @@ impl DirectoryView {
             path_edit: None,
             type_ahead: typeahead::TypeAhead::new(),
             scroll: None,
+            listing_size: None,
             loading: false,
             error: None,
             pending_select: None,
@@ -454,12 +528,24 @@ impl DirectoryView {
             rename: None,
             pending_rename: false,
             // --- features (alphabetical) ---
+            covered: false,
             keymap: Arc::clone(&config.keys),
             listed: false,
             menu_anchor: None,
             last_press: None,
+            awaited_target: old_rows::AwaitedTarget::default(),
+            old_rows: None,
+            rows_ready: false,
+            readings: 0,
+            newest_landed: 0,
+            listings: Vec::new(),
+            details: details::DetailsReads::default(),
+            reveal: None,
+            show_report: None,
+            refocus_on_scroll: false,
             summary: summary::Cache::default(),
             scroll_id: Id::unique(),
+            sent_renames: sent_rename::SentRenames::default(),
         }
     }
 
@@ -612,7 +698,10 @@ impl DirectoryView {
     /// The message match `update` wraps.
     fn dispatch(&mut self, message: Message) -> (Task<Message>, Option<Event>) {
         match message {
-            Message::Listed(location, result) => self.on_listed(location, result),
+            Message::Listed(location, result) => {
+                let (task, event) = self.on_listed(location, result);
+                (Task::batch([task, self.read_details()]), event)
+            }
             Message::TargetResolved(location, select, result) => {
                 self.on_target_resolved(location, select, result)
             }
@@ -624,7 +713,11 @@ impl DirectoryView {
             Message::BreadcrumbClicked(location) => self.on_breadcrumb_clicked(location),
             Message::PathInputChanged(value) => self.on_path_input_changed(value),
             Message::PathSubmitted => self.on_path_submitted(),
-            Message::Watch(events) => (self.apply_watch_events(events), None),
+            Message::Watch(events) => {
+                let task = self.apply_watch_events(events);
+                // Removed files pull others into view.
+                (task, self.thumbnail_event())
+            }
             Message::WatchRefreshed(location, results) => {
                 self.on_watch_refreshed(location, results)
             }
@@ -632,16 +725,34 @@ impl DirectoryView {
 
             // ── Stage 8: rename / new folder / new file ─────────────────
             Message::RenameChanged(value) => self.on_rename_changed(value),
-            Message::RenameSubmitted => (self.submit_rename(), None),
+            Message::RenameSubmitted => self.on_rename_submitted(),
             Message::RenameCancelled => self.on_rename_cancelled(),
-            Message::RenameResult(dir_location, old_name, result) => {
-                self.on_rename_result(dir_location, old_name, result)
-            }
+            Message::RenameResult(sent, result) => self.on_rename_result(sent, result),
             Message::CreateResult(incident, dir, kind, name, result) => {
                 self.on_create_result(incident, dir, kind, name, result)
             }
             // --- features (alphabetical) ---
             Message::Context(inner) => self.on_context(inner),
+            Message::DetailsRead(number, location, results) => {
+                self.on_details_read(number, location, results)
+            }
+            Message::ListingResized(size) => self.on_listing_resized(size),
+            Message::ListingShown(size) => self.on_listing_shown(size),
+            Message::Read(number, location, result) => self.on_read(number, location, result),
+            Message::ReadDetails(names) => {
+                self.details.want(names);
+                (self.read_details(), None)
+            }
+            Message::OldRowsExpired(since) => {
+                self.on_old_rows_expired(since);
+                (Task::none(), None)
+            }
+            Message::WatchedIn(location, events) => {
+                if location != self.location {
+                    return (Task::none(), None);
+                }
+                self.dispatch(Message::Watch(events))
+            }
         }
     }
 

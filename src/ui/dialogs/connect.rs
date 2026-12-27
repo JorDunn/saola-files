@@ -109,6 +109,8 @@ pub enum Phase {
 /// The server an attempt is talking to, ready to draw.
 pub struct Server {
     pub host: String,
+    /// `None` for a scheme with no port of its own and none written.
+    pub port: Option<u16>,
     pub user: Option<String>,
 }
 
@@ -177,7 +179,7 @@ pub fn view<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message> {
                 Phase::Auth(AuthStage::Password { user }, _) => Some(readable(OsStr::new(user))),
                 _ => server.user.clone(),
             };
-            server_block(t, &server.host, user)
+            server_block(t, server, user)
         }
         None => title().into(),
     };
@@ -199,8 +201,12 @@ pub fn view<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message> {
 }
 
 /// Which server is asking: the host on lines of its own, wrapped by
-/// character so it is never cut, then the user.
-fn server_block<'a>(t: &'a Theme, host: &'a str, user: Option<String>) -> Element<'a, Message> {
+/// character so it is never cut, then the port on its own line, then the user.
+fn server_block<'a>(
+    t: &'a Theme,
+    server: &'a Server,
+    user: Option<String>,
+) -> Element<'a, Message> {
     let label = |words: String| {
         text(words)
             .size(t.typography.size.secondary)
@@ -216,7 +222,14 @@ fn server_block<'a>(t: &'a Theme, host: &'a str, user: Option<String>) -> Elemen
             .width(Fill)
     };
 
-    let mut block = column![label(tr!("connect-server-label")), name(host.to_owned())];
+    let mut block = column![
+        label(tr!("connect-server-label")),
+        name(server.host.clone())
+    ];
+    if let Some(port) = server.port {
+        // As text: a number would be grouped ("2,222").
+        block = block.push(label(tr!("connect-port", port = port.to_string())));
+    }
     if let Some(user) = user {
         block = block
             .push(label(tr!("connect-user-label")))

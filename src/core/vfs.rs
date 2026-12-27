@@ -19,7 +19,8 @@ use async_trait::async_trait;
 use futures::sink::Sink;
 use futures::stream::BoxStream;
 
-use crate::core::fs::entry::FileEntry;
+use crate::core::fs::entry::{EntryKind, FileEntry};
+use crate::tr;
 
 /// Where a directory view is pointed: a URI-shaped triple, kept structured
 /// (not a pre-formatted `String`) so backends can compare/join paths
@@ -166,6 +167,9 @@ fn without_password(authority: &str) -> String {
     }
 }
 
+/// The port an `sftp://` address means when it names none.
+pub const SSH_PORT: u16 = 22;
+
 /// `[user@]host[:port]` as `(user, host, port)`. The user ends at the
 /// *last* `@`, so what is shown as the server is what gets connected to.
 /// A port that is not a number is left as part of the host.
@@ -272,6 +276,12 @@ pub enum VfsError {
     CrossDevice {
         message: String,
     },
+    /// Folders nested deeper than this app works with
+    /// (`core::fs::MAX_WALK_DEPTH`).
+    TooDeep,
+    /// A file name, or the whole path to something, is longer than the
+    /// system accepts. Without the location, which would be a page of text.
+    PathTooLong,
     /// Catch-all for I/O errors that don't map onto a more specific
     /// variant above; still human-worded, never a raw `io::Error` dump.
     Other {
@@ -279,23 +289,38 @@ pub enum VfsError {
     },
 }
 
+/// What a person reads, from the message catalogue. A log line that includes
+/// an error therefore shows the same words; the rest of the line stays
+/// literal (`docs/decisions/i18n.md`).
 impl fmt::Display for VfsError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            VfsError::NotFound { location } => write!(f, "{location} doesn't exist"),
+        let text = match self {
+            VfsError::NotFound { location } => {
+                tr!("vfs-not-found", location = location.as_str())
+            }
             VfsError::PermissionDenied { location } => {
-                write!(f, "You don't have permission to open {location}")
+                tr!("vfs-permission-denied", location = location.as_str())
             }
-            VfsError::AlreadyExists { location } => write!(f, "{location} already exists"),
-            VfsError::NotADirectory { location } => write!(f, "{location} isn't a folder"),
-            VfsError::IsADirectory { location } => write!(f, "{location} is a folder"),
-            VfsError::Unavailable { message } => write!(f, "{message}"),
+            VfsError::AlreadyExists { location } => {
+                tr!("vfs-already-exists", location = location.as_str())
+            }
+            VfsError::NotADirectory { location } => {
+                tr!("vfs-not-a-folder", location = location.as_str())
+            }
+            VfsError::IsADirectory { location } => {
+                tr!("vfs-is-a-folder", location = location.as_str())
+            }
             VfsError::Unsupported { operation } => {
-                write!(f, "This location doesn't support {operation}")
+                tr!("vfs-unsupported", operation = operation.as_str())
             }
-            VfsError::CrossDevice { message } => write!(f, "{message}"),
-            VfsError::Other { message } => write!(f, "{message}"),
-        }
+            VfsError::TooDeep => tr!("vfs-too-deep"),
+            VfsError::PathTooLong => tr!("vfs-path-too-long"),
+            // Worded by whoever made the error.
+            VfsError::Unavailable { message }
+            | VfsError::CrossDevice { message }
+            | VfsError::Other { message } => return f.write_str(message),
+        };
+        f.write_str(&text)
     }
 }
 
@@ -338,6 +363,18 @@ pub struct FsStats {
     pub available: u64,
 }
 
+/// Tells one file, folder or symlink from another, from
+/// [`Backend::identity`]: a rename on the same filesystem keeps it, and
+/// whatever takes the name later has a different one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    pub device: u64,
+    pub inode: u64,
+    /// When it was created, where the filesystem says. Inode numbers are
+    /// used again after a delete, often at once; this tells those apart.
+    pub created: Option<SystemTime>,
+}
+
 /// A chunk stream from [`Backend::read`]. Chunks are plain `Vec<u8>` (no
 /// `bytes::Bytes` dependency yet — nothing downstream needs zero-copy
 /// slicing this stage; revisit if the ops engine wants it).
@@ -367,6 +404,17 @@ pub type ReadStream = BoxStream<'static, Result<Vec<u8>, VfsError>>;
 /// engine asks for it only where a crash would otherwise lose data (a Move
 /// removing its source, an Overwrite replacing the old file).
 pub type WriteSink = Pin<Box<dyn Sink<Vec<u8>, Error = VfsError> + Send>>;
+
+/// What [`Backend::read_link`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkTarget {
+    /// The stored target, exactly as written: often relative, and not
+    /// necessarily there.
+    pub path: PathBuf,
+    /// What the link leads to in the end, through further links. `None` when
+    /// there is nothing there: a broken link, or one that leads to itself.
+    pub leads_to: Option<EntryKind>,
+}
 
 /// How [`Backend::write_with`] opens its file. `Default` is what plain
 /// [`Backend::write`] does: create or truncate, no flush to stable storage.
@@ -409,6 +457,16 @@ pub trait Backend: Send + Sync {
     fn caps(&self) -> Caps;
 
     async fn list(&self, location: &Location) -> Result<Vec<FileEntry>, VfsError>;
+
+    /// [`Self::list`], and whether it had to leave out an item that it could
+    /// not read or use. For callers that add up what a folder holds. A
+    /// backend whose `list` never leaves anything out keeps this one.
+    async fn list_reporting_gaps(
+        &self,
+        location: &Location,
+    ) -> Result<(Vec<FileEntry>, bool), VfsError> {
+        Ok((self.list(location).await?, false))
+    }
 
     async fn metadata(&self, location: &Location) -> Result<FileEntry, VfsError>;
 
@@ -496,6 +554,22 @@ pub trait Backend: Send + Sync {
             && location.path.starts_with(&folder.path))
     }
 
+    /// The path of the existing item at `location` with every symlink on the
+    /// way followed, one at the end too. SFTP gives the server's canonical
+    /// path. The default says [`VfsError::Unsupported`].
+    async fn real_path(&self, _location: &Location) -> Result<Location, VfsError> {
+        Err(VfsError::Unsupported {
+            operation: tr!("vfs-operation-real-path"),
+        })
+    }
+
+    /// What tells the item at `location` from any other that may take its
+    /// name later. A symlink is not followed. `Ok(None)`, the default, when
+    /// this backend can't say: SFTP reports no inode numbers.
+    async fn identity(&self, _location: &Location) -> Result<Option<FileId>, VfsError> {
+        Ok(None)
+    }
+
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError>;
 
     /// Rename `from` to `to`, whatever is at `to`: the local backend
@@ -553,7 +627,20 @@ pub trait Backend: Send + Sync {
     /// Needs [`Caps::SYMLINK`]; the default says [`VfsError::Unsupported`].
     async fn symlink(&self, _target: &Path, _link: &Location) -> Result<(), VfsError> {
         Err(VfsError::Unsupported {
-            operation: "creating links".to_owned(),
+            operation: tr!("vfs-operation-links"),
+        })
+    }
+
+    /// The target of the symbolic link `link`, and what it leads to. The
+    /// target can be handed to [`Self::symlink`] to make the same link again.
+    /// The default says [`VfsError::Unsupported`].
+    ///
+    /// Never a guess: a target that isn't known byte for byte, or whose kind
+    /// can't be told (permission denied, a lost connection), is an error. The
+    /// caller may be about to remove the only link that has it right.
+    async fn read_link(&self, _link: &Location) -> Result<LinkTarget, VfsError> {
+        Err(VfsError::Unsupported {
+            operation: tr!("vfs-operation-read-links"),
         })
     }
 
@@ -563,7 +650,7 @@ pub trait Backend: Send + Sync {
     /// [`Caps::SET_PERMISSIONS`]; the default says [`VfsError::Unsupported`].
     async fn set_permissions(&self, _location: &Location, _mode: u32) -> Result<(), VfsError> {
         Err(VfsError::Unsupported {
-            operation: "changing permissions".to_owned(),
+            operation: tr!("vfs-operation-permissions"),
         })
     }
 
@@ -572,7 +659,7 @@ pub trait Backend: Send + Sync {
     /// [`VfsError::Unsupported`].
     async fn statfs(&self, _location: &Location) -> Result<FsStats, VfsError> {
         Err(VfsError::Unsupported {
-            operation: "reporting free space".to_owned(),
+            operation: tr!("vfs-operation-free-space"),
         })
     }
 
@@ -607,6 +694,13 @@ impl Backend for std::sync::Arc<dyn Backend> {
         self.as_ref().list(location).await
     }
 
+    async fn list_reporting_gaps(
+        &self,
+        location: &Location,
+    ) -> Result<(Vec<FileEntry>, bool), VfsError> {
+        self.as_ref().list_reporting_gaps(location).await
+    }
+
     async fn metadata(&self, location: &Location) -> Result<FileEntry, VfsError> {
         self.as_ref().metadata(location).await
     }
@@ -633,6 +727,14 @@ impl Backend for std::sync::Arc<dyn Backend> {
 
     async fn is_inside(&self, location: &Location, folder: &Location) -> Result<bool, VfsError> {
         self.as_ref().is_inside(location, folder).await
+    }
+
+    async fn real_path(&self, location: &Location) -> Result<Location, VfsError> {
+        self.as_ref().real_path(location).await
+    }
+
+    async fn identity(&self, location: &Location) -> Result<Option<FileId>, VfsError> {
+        self.as_ref().identity(location).await
     }
 
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError> {
@@ -662,6 +764,10 @@ impl Backend for std::sync::Arc<dyn Backend> {
 
     async fn symlink(&self, target: &Path, link: &Location) -> Result<(), VfsError> {
         self.as_ref().symlink(target, link).await
+    }
+
+    async fn read_link(&self, link: &Location) -> Result<LinkTarget, VfsError> {
+        self.as_ref().read_link(link).await
     }
 
     async fn set_permissions(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
@@ -914,7 +1020,15 @@ impl Backend for FakeBackend {
             target: target.to_path_buf(),
             link: link.clone(),
         });
-        self.require(Caps::SYMLINK, "creating links")
+        self.require(Caps::SYMLINK, &tr!("vfs-operation-links"))
+    }
+
+    /// Holds no links, so there is never one to read.
+    async fn read_link(&self, link: &Location) -> Result<LinkTarget, VfsError> {
+        self.require(Caps::SYMLINK, &tr!("vfs-operation-read-links"))?;
+        Err(VfsError::NotFound {
+            location: link.to_string(),
+        })
     }
 
     async fn set_permissions(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
@@ -922,14 +1036,14 @@ impl Backend for FakeBackend {
             location: location.clone(),
             mode,
         });
-        self.require(Caps::SET_PERMISSIONS, "changing permissions")
+        self.require(Caps::SET_PERMISSIONS, &tr!("vfs-operation-permissions"))
     }
 
     async fn statfs(&self, location: &Location) -> Result<FsStats, VfsError> {
         self.record(FakeCall::Statfs {
             location: location.clone(),
         });
-        self.require(Caps::STATFS, "reporting free space")?;
+        self.require(Caps::STATFS, &tr!("vfs-operation-free-space"))?;
         self.stats.ok_or_else(|| VfsError::Other {
             message: format!("FakeBackend has no space numbers for {location}"),
         })
@@ -1132,6 +1246,8 @@ mod tests {
             VfsError::CrossDevice {
                 message: "that is on another disk".to_owned(),
             },
+            VfsError::TooDeep,
+            VfsError::PathTooLong,
             VfsError::Other {
                 message: "something else went wrong".to_owned(),
             },
@@ -1270,6 +1386,8 @@ mod tests {
         let backend = BareBackend;
         let here = Location::local("/x");
         assert!(is_unsupported(backend.symlink(Path::new("t"), &here).await));
+        assert!(is_unsupported(backend.read_link(&here).await));
+        assert!(is_unsupported(backend.real_path(&here).await));
         assert!(is_unsupported(backend.set_permissions(&here, 0o644).await));
         assert!(is_unsupported(backend.statfs(&here).await));
     }
@@ -1333,6 +1451,13 @@ mod tests {
         assert_eq!(
             Backend::symlink(&inner, Path::new("t"), &here).await,
             Ok(())
+        );
+        assert_eq!(
+            Backend::read_link(&inner, &here).await,
+            Err(VfsError::NotFound {
+                location: "/x".to_owned()
+            }),
+            "the default body would say `Unsupported`"
         );
         assert_eq!(Backend::statfs(&inner, &here).await, Ok(stats));
         // A missed `set_permissions` forwarder would answer `Unsupported`

@@ -13,6 +13,7 @@ use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::{Location, VfsError};
 use crate::tr;
 
+use super::old_rows::AwaitedTarget;
 use super::{DirectoryView, Event, Message};
 
 impl DirectoryView {
@@ -27,11 +28,18 @@ impl DirectoryView {
             return (Task::none(), None);
         }
         self.loading = false;
+        self.old_rows = None;
+        self.rows_ready = result.is_ok();
         match result {
-            Ok(entries) => {
+            Ok(mut entries) => {
+                self.drop_removed_from(&mut entries);
                 self.listed = true;
+                self.error = None;
+                let marks = self.marks();
                 self.entries = entries;
+                self.doubt_sent_renames(&marks);
                 self.recompute_visible();
+                self.follow(&marks);
                 let task = self.apply_pending_select();
                 (task, self.thumbnail_event())
             }
@@ -51,9 +59,30 @@ impl DirectoryView {
         select: Option<OsString>,
         result: Result<Vec<FileEntry>, VfsError>,
     ) -> (Task<Message>, Option<Event>) {
-        self.location = location.clone();
-        self.pending_select = select;
-        self.update(Message::Listed(location, result))
+        if std::mem::take(&mut self.awaited_target) == AwaitedTarget::Overtaken {
+            return (Task::none(), None);
+        }
+        // Something may have been opened for typing while the folder was
+        // being listed. Leaving now would throw it away.
+        if self.reveal.is_some() && self.is_typing() {
+            self.end_reveal(tr!("show-reason-typing"));
+            let list = self.list_if_stopped();
+            return (Task::batch([list, self.read_details()]), None);
+        }
+        let reveal = self.reveal.take();
+        if location != self.location {
+            // Leaves the old folder behind like any other change of folder
+            // (selection, rename, menus). The task would fetch the listing
+            // that is already here, so it is dropped, which never starts it.
+            let _ = self.enter(location.clone());
+        }
+        let Some(reveal) = reveal else {
+            self.pending_select = select;
+            return self.update(Message::Listed(location, result));
+        };
+        let (task, event) = self.update(Message::Listed(location, result));
+        let event = self.select_revealed(reveal).or(event);
+        (task, event)
     }
 
     /// `update`'s `Message::BreadcrumbClicked` arm, moved here verbatim.
@@ -112,7 +141,9 @@ impl DirectoryView {
         config: &Config,
     ) -> (Self, Task<Message>) {
         let probed = Location::local(PathBuf::from(&target));
-        let view = Self::new(probed.clone(), config);
+        let mut view = Self::new(probed.clone(), config);
+        view.loading = true;
+        view.expect_target();
 
         let task = Task::perform(
             async move {
@@ -168,6 +199,7 @@ impl DirectoryView {
     /// `location`, clear per-directory state, and kick off the listing.
     /// Never called from within `update()` itself — see the module docs.
     pub fn navigate(&mut self, location: Location) -> Task<Message> {
+        let expire = self.set_rows_aside();
         self.history.push(self.location.clone());
         // Visiting anywhere new invalidates the redo stack — same as a
         // browser: you can't "forward" into a page you reached by
@@ -183,13 +215,7 @@ impl DirectoryView {
         self.open_with_open = false;
         self.rename = None;
         self.pending_rename = false;
-        self.load()
-    }
-
-    /// Selects `name` once the listing now loading lands (call after
-    /// [`Self::navigate`]).
-    pub fn select_when_listed(&mut self, name: OsString) {
-        self.pending_select = Some(name);
+        Task::batch([expire, self.load()])
     }
 
     /// `Action::HistoryBack`: pop the most recent `back` entry, push the
@@ -220,6 +246,7 @@ impl DirectoryView {
     /// already did that) — unlike `navigate`, which is the "went somewhere
     /// new" path and always clears `forward`.
     fn enter(&mut self, target: Location) -> Task<Message> {
+        let expire = self.set_rows_aside();
         self.location = target;
         self.selection.clear();
         self.pending_select = None;
@@ -230,6 +257,13 @@ impl DirectoryView {
         self.open_with_open = false;
         self.rename = None;
         self.pending_rename = false;
+        Task::batch([expire, self.load()])
+    }
+
+    /// Lists the current folder, for a view whose first listing was stopped.
+    pub fn list_again(&mut self) -> Task<Message> {
+        // A stopped listing of the start target never answers.
+        self.awaited_target = AwaitedTarget::default();
         self.load()
     }
 
@@ -237,6 +271,7 @@ impl DirectoryView {
     pub(super) fn load(&mut self) -> Task<Message> {
         self.loading = true;
         self.listed = false;
+        let number = self.number_listing();
         let location_for_task = self.location.clone();
         let location_for_message = self.location.clone();
         Task::perform(
@@ -252,7 +287,7 @@ impl DirectoryView {
                     }),
                 }
             },
-            move |result| Message::Listed(location_for_message.clone(), result),
+            move |result| Message::Read(number, location_for_message, result),
         )
     }
 
@@ -332,7 +367,8 @@ mod tests {
             Ok(vec![file("stale")]),
         ));
         assert!(event.is_none());
-        assert_eq!(view.entries, vec![file("a")]); // untouched by the stale response
+        assert!(view.entries.is_empty()); // not the stale response's rows
+        assert!(view.is_loading());
     }
 
     #[test]

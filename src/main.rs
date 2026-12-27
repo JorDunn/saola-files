@@ -16,7 +16,7 @@ mod app;
 use iced::{Size, window};
 use saola_theme::{Theme, convert};
 
-use app::App;
+use app::{App, Service};
 use skidbladnir::core::state;
 use skidbladnir::{cli, config};
 
@@ -28,7 +28,7 @@ fn main() -> iced::Result {
             std::process::exit(2);
         }
     };
-    let args = match invocation {
+    let (args, service) = match invocation {
         cli::Invocation::Version => {
             println!("skidbladnir {}", env!("CARGO_PKG_VERSION"));
             return Ok(());
@@ -37,7 +37,8 @@ fn main() -> iced::Result {
             println!("{}", cli::USAGE);
             return Ok(());
         }
-        cli::Invocation::Run(args) => args,
+        cli::Invocation::Run(args) => (args, false),
+        cli::Invocation::Service(args) => (args, true),
     };
 
     let config_path = config::Config::resolve_path(args.config_dir.as_deref());
@@ -55,6 +56,29 @@ fn main() -> iced::Result {
     // exception — see saola-theme's convert.rs.)
     let ui_font = convert::ui_font(&Theme::saola());
 
+    if service {
+        // Started by D-Bus: no window until the request arrives. That needs
+        // iced's `daemon`, because `application` always opens a window first.
+        return iced::daemon(
+            move || {
+                Service::new(
+                    config.clone(),
+                    args.clone(),
+                    state.clone(),
+                    window_settings(window_size),
+                )
+            },
+            Service::update,
+            Service::view,
+        )
+        .theme(Service::theme)
+        .style(Service::style)
+        .subscription(Service::subscription)
+        .title("Files")
+        .default_font(ui_font)
+        .run();
+    }
+
     iced::application(
         move || App::new(config.clone(), args.clone(), state.clone()),
         App::update,
@@ -69,7 +93,15 @@ fn main() -> iced::Result {
     .subscription(App::subscription)
     .title("Files")
     .default_font(ui_font)
-    .window(window::Settings {
+    .window(window_settings(window_size))
+    .run()
+}
+
+/// The one window's settings, shared by an ordinary start and a start
+/// through D-Bus.
+fn window_settings(size: Size) -> window::Settings {
+    window::Settings {
+        size,
         // niri draws no decorations and Saola windows draw their own
         // header; there is no taskbar, so minimise must not exist.
         decorations: false,
@@ -92,7 +124,5 @@ fn main() -> iced::Result {
         },
         min_size: Some(app::MIN_WINDOW_SIZE),
         ..window::Settings::default()
-    })
-    .window_size(window_size)
-    .run()
+    }
 }

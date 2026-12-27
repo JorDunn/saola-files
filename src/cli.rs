@@ -14,6 +14,8 @@
 //!   --select <PATH>     reveal PATH (same as passing a file positional)
 //!   --config-dir <DIR>  read files.toml from DIR instead of the standard
 //!                       chain
+//!   --dbus-service      started by D-Bus: open a window only once a
+//!                       "show in folder" request arrives
 //!   -V, --version       print version and exit
 //!   -h, --help          print usage and exit
 //! ```
@@ -43,6 +45,10 @@ use crate::core::vfs::Location;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Invocation {
     Run(Cli),
+    /// `--dbus-service`: D-Bus started this process to answer a
+    /// `FileManager1` call, so the call says what to open, not the
+    /// arguments. The [`Cli`] never holds a target or a `--select`.
+    Service(Cli),
     Version,
     Help,
 }
@@ -95,6 +101,7 @@ Usage: skidbladnir [OPTIONS] [PATH|URI]
                       An sftp://[user@]host[:port]/path address connects first
   --select <PATH>     reveal PATH (open its parent with it selected)
   --config-dir <DIR>  read files.toml from DIR
+  --dbus-service      used by D-Bus: wait for a request, then open its folder
   -V, --version       print version and exit
   -h, --help          print this help and exit";
 
@@ -104,6 +111,7 @@ Usage: skidbladnir [OPTIONS] [PATH|URI]
 /// argument vectors directly.
 pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, String> {
     let mut cli = Cli::default();
+    let mut service = false;
     let mut args = args.into_iter();
 
     while let Some(arg) = args.next() {
@@ -113,6 +121,7 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Str
         match arg.to_str() {
             Some("-V" | "--version") => return Ok(Invocation::Version),
             Some("-h" | "--help") => return Ok(Invocation::Help),
+            Some("--dbus-service") => service = true,
             Some("--select") => {
                 let value = args
                     .next()
@@ -152,6 +161,12 @@ pub fn parse(args: impl IntoIterator<Item = OsString>) -> Result<Invocation, Str
         }
     }
 
+    if service {
+        if cli.target.is_some() || cli.select.is_some() {
+            return Err("--dbus-service takes no path".to_owned());
+        }
+        return Ok(Invocation::Service(cli));
+    }
     Ok(Invocation::Run(cli))
 }
 
@@ -244,6 +259,46 @@ mod tests {
         assert!(parse_strs(&["--frobnicate"]).is_err());
         assert!(parse_strs(&["-x"]).is_err());
         assert_eq!(run(&["-"]).target, Some(OsString::from("-")));
+    }
+
+    #[test]
+    fn dbus_service_waits_for_a_request_and_takes_no_path() {
+        assert_eq!(
+            parse_strs(&["--dbus-service", "--config-dir=/tmp/conf"]),
+            Ok(Invocation::Service(Cli {
+                config_dir: Some(PathBuf::from("/tmp/conf")),
+                ..Cli::default()
+            }))
+        );
+        assert!(parse_strs(&["--dbus-service", "/tmp"]).is_err());
+        assert!(parse_strs(&["--select", "/tmp/a", "--dbus-service"]).is_err());
+    }
+
+    /// The packaged D-Bus service file and this parser have to agree, and
+    /// its *file name* is what makes it win on dbus-broker, which takes the
+    /// first of several files for one bus name in file-name order.
+    #[test]
+    fn the_packaged_service_file_starts_service_mode_and_sorts_before_nautilus() {
+        let name = "io.nodetwo.Midgard.Files.FileManager1.service";
+        assert!(name < "org.freedesktop.FileManager1.service");
+        let file = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("resources")
+            .join(name);
+        let text = std::fs::read_to_string(file).expect("the service file exists");
+        assert!(
+            text.lines()
+                .any(|l| l == "Name=org.freedesktop.FileManager1")
+        );
+        let exec = text
+            .lines()
+            .find_map(|l| l.strip_prefix("Exec="))
+            .expect("the service file has an Exec line");
+        let words: Vec<&str> = exec.split(' ').collect();
+        assert_eq!(words[0], "/usr/bin/skidbladnir");
+        assert_eq!(
+            parse_strs(&words[1..]),
+            Ok(Invocation::Service(Cli::default()))
+        );
     }
 
     #[test]

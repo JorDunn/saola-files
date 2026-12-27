@@ -46,9 +46,10 @@ impl App {
     pub(super) fn navigate_view(&mut self, id: ViewId, location: Location) -> Task<Message> {
         if location == core::places::trash_location() {
             self.trash_active = true;
-            return trash_task(self.trash_view.load());
+            let listing = self.cover_view(id);
+            return Task::batch([listing, trash_task(self.trash_view.load())]);
         }
-        self.trash_active = false;
+        self.leave_trash();
 
         // Stage 14: a remote location this session hasn't connected to
         // yet (a sidebar server row, or a manually-typed `sftp://…`
@@ -69,6 +70,24 @@ impl App {
         let task = view.navigate(location);
         let session_task = self.session_view_updated(id);
         Task::batch([directory_task(id, task), session_task])
+    }
+
+    /// The Trash view is about to cover view `id`: a request it still waits
+    /// for ends here, with a notice, instead of being selected unseen.
+    pub(super) fn cover_view(&mut self, id: ViewId) -> Task<Message> {
+        match ui::explorer::find_mut(&mut self.views, id) {
+            Some(view) => directory_task(id, view.give_up_reveal()),
+            None => Task::none(),
+        }
+    }
+
+    /// Puts the folder view back in place of the Trash view. A question to
+    /// empty the trash is closed unanswered, so it isn't waiting there the
+    /// next time.
+    pub(super) fn leave_trash(&mut self) {
+        self.trash_active = false;
+        let cancel = ui::trashview::Message::EmptyCancelClicked;
+        let _ = self.trash_view.update(cancel);
     }
 
     /// The owner's response to an `Event` from the view with id `id` — the view only
@@ -177,12 +196,22 @@ impl App {
             ui::dirview::Event::CopyRequested(locations) => {
                 self.clipboard.set_copy(locations.clone());
                 let incident = self.new_incident();
-                write_foreign_clipboard(incident, ops::ClipboardOp::Copy, locations)
+                write_foreign_clipboard(
+                    &self.system_clipboard,
+                    incident,
+                    ops::ClipboardOp::Copy,
+                    locations,
+                )
             }
             ui::dirview::Event::CutRequested(locations) => {
                 self.clipboard.set_cut(locations.clone());
                 let incident = self.new_incident();
-                write_foreign_clipboard(incident, ops::ClipboardOp::Cut, locations)
+                write_foreign_clipboard(
+                    &self.system_clipboard,
+                    incident,
+                    ops::ClipboardOp::Cut,
+                    locations,
+                )
             }
             ui::dirview::Event::PasteRequested(dest_dir) => self.start_paste(dest_dir),
             ui::dirview::Event::DeleteRequested(locations, mode) => {
@@ -190,13 +219,12 @@ impl App {
             }
             ui::dirview::Event::Renamed(from, to) => {
                 if undo::can_undo_rename(&from, &to) {
-                    self.push_undo(undo::UndoEntry::Rename { from, to });
+                    return self.push_undo(undo::UndoEntry::Rename { from, to });
                 }
                 Task::none()
             }
             ui::dirview::Event::Created(created, kind) => {
-                self.push_undo(undo::UndoEntry::created(kind, created));
-                Task::none()
+                self.push_undo(undo::UndoEntry::created(kind, created))
             }
             ui::dirview::Event::UndoRequested => self.start_undo(),
             ui::dirview::Event::ThumbnailsNeeded(candidates) => {
@@ -209,6 +237,7 @@ impl App {
             ui::dirview::Event::App(action) => self.handle_app_action(action),
             // --- features (alphabetical) ---
             ui::dirview::Event::BulkRenameRequested(request) => self.open_bulk_rename(request),
+            ui::dirview::Event::CreateRequested(kind) => self.start_create(id, kind),
             ui::dirview::Event::Failed(incident, operation, failures) => {
                 self.report_failures(incident, operation, failures);
                 Task::none()
@@ -218,9 +247,10 @@ impl App {
                 // dialog path as the D-Bus `ShowItemProperties` call.
                 Task::perform(
                     super::properties::resolve_dbus_properties(vec![location]),
-                    Message::DbusPropertiesResolved,
+                    |(items, failures)| Message::DbusPropertiesResolved(items, failures),
                 )
             }
+            ui::dirview::Event::RenameRequested => self.start_rename(id),
         }
     }
 
@@ -273,10 +303,10 @@ mod tests {
     use skidbladnir::core::vfs::Location;
     use skidbladnir::keymap::Action;
     use skidbladnir::ui::dirview;
-    use skidbladnir::{cli, config, core};
+    use skidbladnir::{cli, config, core, ui};
 
     use crate::app::test_support::Screen;
-    use crate::app::{App, directory_message};
+    use crate::app::{App, Message, directory_message};
 
     const NONE: Modifiers = Modifiers::empty();
 
@@ -609,5 +639,177 @@ mod tests {
             dirview::Message::Action(Action::SelectAll),
         )));
         assert_eq!(offset(&mut screen), before);
+    }
+
+    // ── while the next folder is still loading ──────────────────────────
+
+    const NEXT: &str = "/nowhere-178/next";
+
+    /// The view's own message, as the widgets and tasks send it.
+    fn to_view(app: &App, message: dirview::Message) -> Message {
+        directory_message((app.focused, message))
+    }
+
+    /// A window on a local folder whose rows are all selected. Local, so
+    /// that every way to change folder works without a connection; it does
+    /// not exist, and no listing ever arrives unless a test sends it.
+    fn local_app() -> App {
+        let mut app = app_of(vec!["a".to_owned(), "b".to_owned()], false);
+        let rows = ["a", "b"].map(|name| FileEntry {
+            name: name.into(),
+            kind: EntryKind::File,
+            size: 1,
+            modified: None,
+            is_symlink: false,
+            mode: None,
+        });
+        let start = Location::local("/nowhere-178/start");
+        for message in [
+            dirview::Message::TargetResolved(start, None, Ok(rows.into())),
+            dirview::Message::Action(Action::SelectAll),
+        ] {
+            let message = to_view(&app, message);
+            let _ = app.update(message);
+        }
+        app
+    }
+
+    #[test]
+    fn no_way_to_change_folder_lets_the_old_rows_be_deleted() {
+        let next = || Location::local(NEXT);
+        let place = |message| Message::Explorer(ui::explorer::Message::Sidebar(message));
+        type Go = Box<dyn Fn(&mut App)>;
+        let ways: Vec<(&str, Go)> = vec![
+            (
+                "a place",
+                Box::new(move |app| {
+                    let _ = app.update(place(ui::sidebar::Message::PlaceClicked(next())));
+                }),
+            ),
+            (
+                "a mount",
+                Box::new(move |app| {
+                    let _ = app.update(place(ui::sidebar::Message::MountClicked(next())));
+                }),
+            ),
+            (
+                "a breadcrumb",
+                Box::new(move |app| {
+                    let message = to_view(app, dirview::Message::BreadcrumbClicked(next()));
+                    let _ = app.update(message);
+                }),
+            ),
+            (
+                "a typed path",
+                Box::new(|app| {
+                    for message in [
+                        dirview::Message::Action(Action::EditPath),
+                        dirview::Message::PathInputChanged(NEXT.to_owned()),
+                        dirview::Message::PathSubmitted,
+                    ] {
+                        let message = to_view(app, message);
+                        let _ = app.update(message);
+                    }
+                }),
+            ),
+            (
+                "up",
+                Box::new(|app| {
+                    let message = to_view(app, dirview::Message::Action(Action::Ascend));
+                    let _ = app.update(message);
+                }),
+            ),
+            (
+                "a D-Bus request",
+                Box::new(move |app| {
+                    let event = skidbladnir::integration::dbus::Event::Browse(next());
+                    let _ = app.update(Message::Dbus(event));
+                }),
+            ),
+        ];
+        for (way, go) in ways {
+            let mut app = local_app();
+            go(&mut app);
+            let view = app.focused_view().expect("a view");
+            assert_ne!(view.location(), &Location::local("/nowhere-178/start"));
+            assert!(view.is_loading(), "{way}");
+            for action in [Action::SelectAll, Action::PermanentDelete] {
+                let message = to_view(&app, dirview::Message::Action(action));
+                let _ = app.update(message);
+            }
+            assert!(app.pending_delete.is_none(), "{way}: asked to delete");
+        }
+    }
+
+    #[test]
+    fn a_late_dbus_item_does_not_take_the_person_out_of_a_newer_folder() {
+        let mut app = local_app();
+        let item = Location::local("/nowhere-178/shown/item");
+        let event = skidbladnir::integration::dbus::Event::Reveal(item);
+        let _ = app.update(Message::Dbus(event));
+        let message = to_view(
+            &app,
+            dirview::Message::BreadcrumbClicked(Location::local(NEXT)),
+        );
+        let _ = app.update(message);
+        let shown = Location::local("/nowhere-178/shown");
+        let late = dirview::Message::TargetResolved(shown, Some("item".into()), Ok(vec![]));
+        let message = to_view(&app, late);
+        let _ = app.update(message);
+        let view = app.focused_view().expect("a view");
+        assert_eq!(view.location(), &Location::local(NEXT));
+    }
+
+    /// Runs `task` until its message that takes the old rows off the screen.
+    async fn time_limit(task: iced::Task<Message>) -> Message {
+        use futures::StreamExt;
+        use iced_test::runtime::{Action, task};
+        let mut stream = task::into_stream(task).expect("a task");
+        while let Some(action) = stream.next().await {
+            if let Action::Output(message) = action
+                && let Message::Explorer(ui::explorer::Message::Directory(
+                    _,
+                    dirview::Message::OldRowsExpired(_),
+                )) = message
+            {
+                return message;
+            }
+        }
+        panic!("the old rows have no time limit");
+    }
+
+    // A real runtime: leaving a folder starts a listing and a timer.
+    #[tokio::test]
+    async fn a_slow_folder_says_it_is_loading_and_its_old_rows_are_only_a_picture() {
+        for grid in [false, true] {
+            let mut screen = screen(3, grid);
+            let message = to_view(
+                &screen.app,
+                dirview::Message::BreadcrumbClicked(Location::local(NEXT)),
+            );
+            let task = screen.app.update(message);
+            // Still drawn, but neither button does anything to them.
+            for button in [
+                mouse::Button::Left,
+                mouse::Button::Left,
+                mouse::Button::Right,
+            ] {
+                let row = screen.find("file-001").expect("the old row");
+                screen.move_to(row.center());
+                screen.click_here(button);
+                let view = screen.app.focused_view().expect("a view");
+                assert_eq!(view.selected_count(), 0, "grid {grid}");
+                assert!(!view.menu_open(), "grid {grid}");
+                assert_eq!(view.location(), &Location::local(NEXT), "grid {grid}");
+            }
+
+            let expired = time_limit(task).await;
+            screen.update(expired);
+            screen.event(Event::Window(iced::window::Event::Focused));
+            assert!(screen.find("file-001").is_none(), "grid {grid}");
+            // Said in the middle of the listing (and in the status bar).
+            let said = screen.find("Loading…").expect("the loading text");
+            assert!(said.center_y() < 600.0, "grid {grid}: {said:?}");
+        }
     }
 }
