@@ -1489,6 +1489,14 @@ mod tests {
             listed.dedup();
             assert_eq!(listed.len(), count, "a name twice: {:#?}", self.log);
 
+            // An old listing without the new name can cost the selection.
+            if let Some((sent, Pending::Done(_))) = &self.rename
+                && !self.reports.iter().any(|(_, own)| *own)
+                && !self.view.has_entry(&sent.new_name)
+            {
+                self.renamed_is_picked = false;
+            }
+
             let selected = self.selected();
             assert!(selected.len() <= 1, "{selected:?}: {:#?}", self.log);
             let Some((name, file)) = selected.first() else {
