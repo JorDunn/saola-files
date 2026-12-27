@@ -70,8 +70,15 @@ impl App {
                 pending.properties.size_files = files;
                 pending.properties.size_bytes = bytes;
             }
-            size::SizeEvent::Finished { files, bytes }
+            size::SizeEvent::Finished { files, bytes, .. }
             | size::SizeEvent::Cancelled { files, bytes } => {
+                pending.properties.size_incomplete = matches!(
+                    event,
+                    size::SizeEvent::Finished {
+                        complete: false,
+                        ..
+                    }
+                );
                 pending.properties.size_files = files;
                 pending.properties.size_bytes = bytes;
                 pending.properties.size_done = true;

@@ -184,6 +184,7 @@ properties-size-and-count =
         [one] { $count } item
        *[other] { $count } items
     }
+properties-size-partial = { $size } (some items could not be read)
 properties-items-selected = { $count } items selected
 properties-location = Location
 properties-kind = Kind

@@ -111,7 +111,13 @@ pub enum SizeEvent {
     /// rather than jumping once at the end.
     Progress { files: usize, bytes: u64 },
     /// The walk finished on its own (every root visited, no cancel).
-    Finished { files: usize, bytes: u64 },
+    /// `complete` is false when something could not be read and is therefore
+    /// not in the totals.
+    Finished {
+        files: usize,
+        bytes: u64,
+        complete: bool,
+    },
     /// `SizeRequest::request_cancel` was called before the walk finished.
     /// Carries the partial totals at the moment it stopped, so a cancelled
     /// dialog still shows "however far we got" rather than reverting to
@@ -153,6 +159,7 @@ async fn execute(request: SizeRequest, mut tx: mpsc::Sender<SizeEvent>) {
         SizeEvent::Finished {
             files: totals.files,
             bytes: totals.bytes,
+            complete: !totals.left_out,
         }
     };
     // Must-deliver, same as `ops::send_event`'s `Finished`/`Cancelled`
@@ -169,13 +176,15 @@ async fn execute(request: SizeRequest, mut tx: mpsc::Sender<SizeEvent>) {
 struct Totals {
     files: usize,
     bytes: u64,
+    /// Something could not be read, so the totals are too low.
+    left_out: bool,
 }
 
 /// Counts `root` and everything in it into `totals`, emitting a best-effort
 /// `SizeEvent::Progress` after every file. Errors (a permission-denied
-/// subdirectory, a backend that's gone away) just stop counting *that*
-/// branch: an undercounted total reads as "however much we could actually
-/// see", never aborts the whole dialog. So do folders nested deeper than
+/// subdirectory, a server name that can't be used exactly, a backend that's
+/// gone away) stop counting *that* branch and mark the totals as incomplete;
+/// they never abort the whole dialog. So do folders nested deeper than
 /// [`MAX_WALK_DEPTH`].
 async fn walk(
     root: &Location,
@@ -184,6 +193,7 @@ async fn walk(
     tx: &mut mpsc::Sender<SizeEvent>,
 ) {
     let Some(backend) = crate::modules::resolve(root) else {
+        totals.left_out = true;
         return;
     };
     // Still to be counted, and how many folders it is inside. A list instead
@@ -194,6 +204,7 @@ async fn walk(
             return;
         }
         let Ok(meta) = backend.metadata(&location).await else {
+            totals.left_out = true;
             continue;
         };
         if meta.kind == EntryKind::Directory {
@@ -205,6 +216,8 @@ async fn walk(
                         .iter()
                         .map(|child| (location.join(&child.name), depth + 1)),
                 );
+            } else {
+                totals.left_out = true;
             }
         } else {
             totals.files += 1;
@@ -293,7 +306,11 @@ mod tests {
 
         assert!(matches!(
             events.last(),
-            Some(SizeEvent::Finished { files: 1, bytes: 5 })
+            Some(SizeEvent::Finished {
+                files: 1,
+                bytes: 5,
+                complete: true
+            })
         ));
 
         cleanup(root);
@@ -314,7 +331,8 @@ mod tests {
             events.last(),
             Some(SizeEvent::Finished {
                 files: 2,
-                bytes: 11
+                bytes: 11,
+                complete: true
             })
         ));
         // Progress events counted up along the way, not just a single
@@ -345,10 +363,15 @@ mod tests {
             .unwrap();
         // `run` starts the walk on the worker, as in the app.
         let events = runtime.block_on(async { drain(run(&request)).await });
-        // The 3 bytes at the end of `fits`, and `first` in `deep`.
+        // The 3 bytes at the end of `fits`, and `first` in `deep`. What is
+        // past the limit was not read, and the result says so.
         assert_eq!(
             events.last(),
-            Some(&SizeEvent::Finished { files: 2, bytes: 5 })
+            Some(&SizeEvent::Finished {
+                files: 2,
+                bytes: 5,
+                complete: false
+            })
         );
     }
 
@@ -372,7 +395,8 @@ mod tests {
             events.last(),
             Some(SizeEvent::Finished {
                 files: 2,
-                bytes: 15
+                bytes: 15,
+                complete: true
             })
         ));
 
@@ -432,7 +456,31 @@ mod tests {
         let events = drain(run(&request)).await;
         assert!(matches!(
             events.last(),
-            Some(SizeEvent::Finished { files: 0, bytes: 0 })
+            Some(SizeEvent::Finished {
+                files: 0,
+                bytes: 0,
+                complete: false
+            })
         ));
+    }
+
+    #[tokio::test]
+    async fn an_item_that_cannot_be_read_makes_the_total_incomplete() {
+        let root = tempdir();
+        std::fs::write(root.join("a.txt"), b"hello").unwrap();
+        let roots = ["a.txt", "gone"].map(|name| Location::local(root.join(name)));
+
+        let request = SizeRequest::new(SizeIdSource::default().alloc(), roots.to_vec());
+        let events = drain(run(&request)).await;
+
+        assert_eq!(
+            events.last(),
+            Some(&SizeEvent::Finished {
+                files: 1,
+                bytes: 5,
+                complete: false
+            })
+        );
+        cleanup(root);
     }
 }
