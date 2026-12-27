@@ -35,11 +35,11 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use crate::core::places::encode_percent;
+use crate::core::places::file_uri;
+use crate::core::vfs::Location;
 
 /// `files.toml` `terminal` → `$TERMINAL` → this, in that order (CLAUDE.md's
 /// stated chain). Alacritty is Saola's own terminal (style guide §9).
@@ -531,7 +531,13 @@ fn expand_tokens(tokens: &[String], targets: &[PathBuf]) -> Vec<OsString> {
     for token in tokens {
         match token.as_str() {
             "%f" | "%F" => argv.extend(targets.iter().map(|t| t.clone().into_os_string())),
-            "%u" | "%U" => argv.extend(targets.iter().map(|t| file_uri(t))),
+            "%u" | "%U" => argv.extend(
+                targets
+                    .iter()
+                    // Always `Some`: these paths are on this computer.
+                    .filter_map(|t| file_uri(&Location::local(t)))
+                    .map(OsString::from),
+            ),
             "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {
                 // Dropped — see this function's docs.
             }
@@ -539,15 +545,6 @@ fn expand_tokens(tokens: &[String], targets: &[PathBuf]) -> Vec<OsString> {
         }
     }
     argv
-}
-
-/// The `file://` address for `%u`/`%U` expansion, made from the exact bytes
-/// of the path.
-fn file_uri(path: &Path) -> OsString {
-    OsString::from(format!(
-        "file://{}",
-        encode_percent(path.as_os_str().as_bytes())
-    ))
 }
 
 // ── terminal resolution + spawning ──────────────────────────────────────
@@ -640,6 +637,7 @@ pub fn open_terminal_here(terminal: &OsStr, is_dir: bool, path: &Path) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt as _;
 
     // ── `.desktop` parsing ───────────────────────────────────────────────
 

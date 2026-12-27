@@ -299,8 +299,7 @@ fn hex_value(byte: u8) -> Option<u8> {
 /// round-tripping what [`decode_percent`] produces.
 ///
 /// `pub(crate)`: see [`decode_percent`]'s doc comment — `core::fs::trash`
-/// encodes `.trashinfo` `Path=` values with it, and `core::apps` the
-/// addresses it hands to other programs.
+/// is the second caller, encoding `.trashinfo` `Path=` values.
 pub(crate) fn encode_percent(bytes: &[u8]) -> String {
     let mut out = String::with_capacity(bytes.len());
     for &byte in bytes {
