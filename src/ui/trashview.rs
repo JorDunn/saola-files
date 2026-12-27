@@ -40,6 +40,7 @@ use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style};
 
 use crate::core::failure::Incident;
 use crate::core::fs::entry::EntryKind;
+use crate::core::fs::format::format_record_date;
 use crate::core::fs::trash::{self, TrashedItem, Undeleted};
 use crate::core::vfs::VfsError;
 use crate::{tr, tr_static};
@@ -56,11 +57,10 @@ use crate::{tr, tr_static};
 /// would be font-measurement-dependent and no honest budget could be
 /// computed for the labels beside them.
 ///
-/// `DATE_COLUMN` carries `TrashedItem::deletion_date` — the `.trashinfo`'s
-/// raw `YYYY-MM-DDThh:mm:ss`, always exactly 19 characters, in the mono
-/// face at `typography.size.secondary`. 168 px is what `list.rs`'s own date
-/// column already spends on the same face at the same size for a 16-
-/// character stamp, so it clears this longer one with room to spare.
+/// `DATE_COLUMN` carries `TrashedItem::deletion_date`, shown as the list
+/// shows dates: 16 characters in the mono face at
+/// `typography.size.secondary`, in the same 168 px `list.rs` gives its own
+/// date column.
 const DATE_COLUMN: f32 = 168.0;
 /// `RESTORE_COLUMN` carries the row's Restore button, whose natural width
 /// is `2 × paddings.strip[1]` (20) + `sizes.icon_row` (16) +
@@ -540,7 +540,7 @@ fn item_row<'a>(
     .wrapping(iced::widget::text::Wrapping::None);
     let labels = column![name_text, original].spacing(2.0).width(Fill);
 
-    let date = text(item.deletion_date.clone())
+    let date = text(format_record_date(&item.deletion_date))
         .size(t.typography.size.secondary)
         .font(convert::mono_font(t))
         .color(t.on(s).secondary.into_iced());

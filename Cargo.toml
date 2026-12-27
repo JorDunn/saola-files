@@ -108,6 +108,22 @@ image = "0.25"
 # for `AsyncFd` — no second runtime, per CLAUDE.md's "one async runtime").
 inotify = "0.11"
 
+# Local-time file dates (`core::fs::format`, `core::fs::trash`). Surveyed
+# 2026-12-26, all pure Rust: `jiff` (chosen) reads `TZ`, `/etc/localtime`
+# and the system's zone database, handles the repeated and skipped hour, and
+# takes a zone as a value, so tests need no environment variables. `chrono`
+# reads the system zone too but needs `iana-time-zone` beside it and hands
+# zones out as a type, not a value, unless `chrono-tz` bundles a database.
+# `tz-rs` is small, but naming a zone and formatting are left to the caller.
+# `time` cannot read zone rules: its `local-offset` calls libc and refuses in
+# multi-threaded programs. Default features off so that no database is
+# compiled in: the system's is the one that is kept up to date.
+jiff = { version = "1.1", default-features = false, features = [
+    "std",
+    "tz-system",
+    "tzdb-zoneinfo",
+] }
+
 # `core::thumbs` (Stage 11) — writing the freedesktop thumbnail spec's
 # required `tEXt` metadata chunks (`Thumb::URI`/`Thumb::MTime`) and reading
 # them back to validate a cached entry. Surveyed 2026-08-09: `image`'s own

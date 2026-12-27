@@ -30,9 +30,9 @@
 //! as of this stage); this module itself doesn't branch on capabilities at
 //! all, because it only ever runs for the one backend that claims it.
 //!
-//! **Known, stated gap:** `DeletionDate=` is written in UTC, not true
-//! local wall-clock time — see [`format_deletion_date_now`]'s doc comment
-//! for why, and why it's cosmetic rather than a correctness bug.
+//! `DeletionDate=` is local time, as the spec requires. Records written by
+//! versions up to 0.2.0 hold UTC and look the same, so they are shown as
+//! written.
 //!
 //! **Known, stated gap:** [`list`]/[`empty`] only ever look at the *home*
 //! trash (`$XDG_DATA_HOME/Trash`) — see [`list`]'s doc comment. [`trash`]
@@ -49,9 +49,13 @@ use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
+
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
 
 use crate::core::fs::entry::EntryKind;
+use crate::core::fs::format::local_zone;
 use crate::core::places::{decode_percent, encode_percent};
 use crate::core::vfs::{Location, VfsError};
 use crate::modules::local::rename_noreplace_blocking;
@@ -97,11 +101,9 @@ pub struct TrashedItem {
     pub id: TrashId,
     /// Where it came from — restoring puts it back exactly here.
     pub original_path: PathBuf,
-    /// The `.trashinfo`'s raw `DeletionDate=` value — already
-    /// `YYYY-MM-DDThh:mm:ss`-shaped, so `ui::trashview` renders it as-is
-    /// rather than re-parsing it (see the module doc comment's UTC-not-
-    /// local-time gap: it's display-only either way, nothing here parses
-    /// it back).
+    /// The `.trashinfo`'s raw `DeletionDate=` value: local time,
+    /// `YYYY-MM-DDThh:mm:ss`. Display it with
+    /// [`format_record_date`](crate::core::fs::format::format_record_date).
     pub deletion_date: String,
     pub kind: EntryKind,
     pub size: u64,
@@ -229,12 +231,12 @@ pub fn delete_permanently(path: &Path) -> Result<(), VfsError> {
 /// via the public [`trash`] wrapper, which CLAUDE.md's "never
 /// `std::env::set_var` in a test" rule rules out redirecting.
 pub(crate) fn trash_into(path: &Path, home_trash: &Path) -> Result<TrashId, VfsError> {
-    trash_to(path, resolve_trash_target(path, home_trash)?)
+    trash_to(path, resolve_trash_target(path, home_trash)?, local_zone())
 }
 
 /// [`trash_into`] once the trash directory is known, so a test can play
 /// another disk's trash.
-fn trash_to(path: &Path, target: TrashTarget) -> Result<TrashId, VfsError> {
+fn trash_to(path: &Path, target: TrashTarget, zone: &TimeZone) -> Result<TrashId, VfsError> {
     let name = path.file_name().ok_or_else(|| VfsError::Other {
         message: format!("{} has no file name to trash", path.display()),
     })?;
@@ -247,7 +249,7 @@ fn trash_to(path: &Path, target: TrashTarget) -> Result<TrashId, VfsError> {
     let encoded_path = encode_percent(path_field_source.as_os_str().as_bytes());
     let contents = format!(
         "[Trash Info]\nPath={encoded_path}\nDeletionDate={}\n",
-        format_deletion_date_now()
+        deletion_date_in(SystemTime::now(), zone)
     );
     move_into_slot(path, &files_path, &info_path, &contents)?;
 
@@ -795,50 +797,20 @@ impl TrashInfo {
     }
 }
 
-/// Formats "now" as `YYYY-MM-DDThh:mm:ss`, the trash spec's `DeletionDate=`
-/// shape. **Written in UTC, not true local wall-clock time** — `std` has
-/// no timezone-database access without either an `unsafe`
-/// `libc::localtime_r` FFI call or a `chrono`-class dependency, and
-/// neither is justified for one informational timestamp field nothing in
-/// this module ever parses back (`list`/`ui::trashview` just display the
-/// raw string). A future stage could add proper local-time support if
-/// precise wall-clock display becomes an actual requirement; until then
-/// this is a stated, cosmetic gap, not a silent one.
-fn format_deletion_date_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let time_of_day = secs % 86_400;
-    let (hour, minute, second) = (
-        time_of_day / 3600,
-        (time_of_day % 3600) / 60,
-        time_of_day % 60,
-    );
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
-}
-
-/// Howard Hinnant's `civil_from_days` — the exact algorithm
-/// `ui::dirview::list::civil_from_days` already uses for the same reason
-/// (a dependency-free days-since-epoch → calendar-date conversion),
-/// re-implemented here (not shared) because `core/` must not import `ui/`
-/// (CLAUDE.md's layering rule) and this is 8 lines of well-known integer
-/// arithmetic, not business logic worth threading a shared module through
-/// the layer boundary for. <http://howardhinnant.github.io/date_algorithms.html>
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
+/// `time` as `YYYY-MM-DDThh:mm:ss` in `zone`, the trash spec's
+/// `DeletionDate=` shape.
+fn deletion_date_in(time: SystemTime, zone: &TimeZone) -> String {
+    let timestamp = Timestamp::try_from(time).unwrap_or(Timestamp::UNIX_EPOCH);
+    let local = zone.to_datetime(timestamp);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        local.year(),
+        local.month(),
+        local.day(),
+        local.hour(),
+        local.minute(),
+        local.second()
+    )
 }
 
 /// Turns a `std::io::Error` into a human-worded [`VfsError`] keyed by
@@ -922,24 +894,61 @@ mod tests {
         assert_eq!(data_home_from(None, None), None);
     }
 
-    // ── civil_from_days / format_deletion_date_now ──────────────────────
+    // ── DeletionDate ────────────────────────────────────────────────────
 
-    #[test]
-    fn civil_from_days_matches_known_dates() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
-        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    /// US Eastern, spelled as a rule so the test needs no zone database.
+    fn eastern() -> TimeZone {
+        TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap()
+    }
+
+    fn deletion_date_at(utc: &str) -> String {
+        let time: SystemTime = utc.parse::<jiff::Timestamp>().unwrap().try_into().unwrap();
+        deletion_date_in(time, &eastern())
     }
 
     #[test]
-    fn format_deletion_date_now_matches_the_spec_shape() {
-        let formatted = format_deletion_date_now();
-        assert_eq!(formatted.len(), 19, "got {formatted:?}");
-        assert_eq!(formatted.as_bytes()[4], b'-');
-        assert_eq!(formatted.as_bytes()[7], b'-');
-        assert_eq!(formatted.as_bytes()[10], b'T');
-        assert_eq!(formatted.as_bytes()[13], b':');
-        assert_eq!(formatted.as_bytes()[16], b':');
+    fn a_deletion_date_is_local_time_on_both_sides_of_a_clock_change() {
+        assert_eq!(
+            deletion_date_at("2026-12-26T22:30:45Z"),
+            "2026-12-26T17:30:45"
+        );
+        // The hour from 02:00 on 8 March does not exist.
+        assert_eq!(
+            deletion_date_at("2026-03-08T06:59:59Z"),
+            "2026-03-08T01:59:59"
+        );
+        assert_eq!(
+            deletion_date_at("2026-03-08T07:00:00Z"),
+            "2026-03-08T03:00:00"
+        );
+        // The hour from 01:00 on 1 November happens twice.
+        assert_eq!(
+            deletion_date_at("2026-11-01T05:30:00Z"),
+            "2026-11-01T01:30:00"
+        );
+        assert_eq!(
+            deletion_date_at("2026-11-01T06:30:00Z"),
+            "2026-11-01T01:30:00"
+        );
+    }
+
+    #[test]
+    fn trashing_writes_the_deletion_date_in_the_zone_given() {
+        let root = tempdir();
+        let path = root.join("name");
+        std::fs::write(&path, b"x").unwrap();
+        let target = resolve_trash_target(&path, &root.join("Trash")).unwrap();
+        // 14 hours from UTC, so a date written in UTC cannot pass.
+        let zone = TimeZone::fixed(jiff::tz::offset(14));
+
+        let before = deletion_date_in(SystemTime::now(), &zone);
+        let id = trash_to(&path, target, &zone).unwrap();
+        let after = deletion_date_in(SystemTime::now(), &zone);
+
+        let record = std::fs::read_to_string(&id.info_path).unwrap();
+        let written = TrashInfo::parse(&record).unwrap().deletion_date;
+        assert!(before <= written && written <= after, "{written}");
+        cleanup(root);
     }
 
     // ── TrashInfo parsing ────────────────────────────────────────────────
@@ -1302,7 +1311,7 @@ mod tests {
         let path = topdir.join("name");
         std::fs::write(&path, b"old").unwrap();
         let target = resolve_topdir_trash(&topdir, 1000).unwrap();
-        let id = trash_to(&path, target).unwrap();
+        let id = trash_to(&path, target, &TimeZone::UTC).unwrap();
         let record = std::fs::read_to_string(&id.info_path).unwrap();
         assert!(record.contains("Path=name\n"), "{record}");
         std::fs::write(&path, b"new").unwrap();
