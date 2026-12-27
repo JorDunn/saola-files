@@ -269,7 +269,9 @@ pub async fn apply_in(entry: UndoEntry, trash_root: Option<&Path>) -> Result<Und
             remove_new_folder(backend.as_ref(), &created).await
         }
         UndoEntry::Rename { from, to } => rename_back(&to, &from).await,
-        UndoEntry::BulkRename { dir, moves } => undo_bulk_rename(&dir, &moves).await.0,
+        UndoEntry::BulkRename { dir, moves } => {
+            return undo_bulk_rename(&dir, &moves).await.result;
+        }
         UndoEntry::Trash { id, .. } => {
             // `restore` is blocking `std::fs` I/O (see `core::fs::trash`'s
             // own module doc comment on why it's allowed to be) — run on a
@@ -286,41 +288,69 @@ pub async fn apply_in(entry: UndoEntry, trash_root: Option<&Path>) -> Result<Und
     .map(|()| Undone::Reverted)
 }
 
-/// [`apply`], but also hands back an entry to push onto the stack again
-/// when an undo of a bulk rename could not finish, covering exactly the
-/// items still away from their original names, so a later Ctrl+Z can retry.
-/// Every other kind of entry returns `None`.
-pub async fn apply_with_retry(entry: UndoEntry) -> (Result<Undone, String>, Option<UndoEntry>) {
+/// [`apply`], with what else its owner has to know.
+pub async fn apply_with_retry(entry: UndoEntry) -> Applied {
     match entry {
-        UndoEntry::BulkRename { dir, moves } => {
-            let (result, retry) = undo_bulk_rename(&dir, &moves).await;
-            (result.map(|()| Undone::Reverted), retry)
+        UndoEntry::BulkRename { dir, moves } => undo_bulk_rename(&dir, &moves).await,
+        other => {
+            let pair = match &other {
+                UndoEntry::Rename { from, to } => Some((to.clone(), from.clone())),
+                _ => None,
+            };
+            let result = apply(other).await;
+            let renamed = pair.filter(|_| result.is_ok()).into_iter().collect();
+            Applied {
+                result,
+                retry: None,
+                renamed,
+            }
         }
-        other => (apply(other).await, None),
     }
+}
+
+/// How an undo ended.
+#[derive(Debug, Clone)]
+pub struct Applied {
+    pub result: Result<Undone, String>,
+    /// An entry to push back when an undo of a bulk rename could not
+    /// finish, covering exactly the items still away from their original
+    /// names, so a later Ctrl+Z can retry.
+    pub retry: Option<UndoEntry>,
+    /// `(where it was, where it is now)` of the items known to have been
+    /// renamed, also by an undo that failed part way. Moves between folders
+    /// are not listed.
+    pub renamed: Vec<(Location, Location)>,
 }
 
 /// Inverts a [`UndoEntry::BulkRename`] through `bulk_rename::undo` (planner,
 /// checked renames, stop-at-stuck rollback), turning what it left behind
-/// into the result and an optional retry entry.
-async fn undo_bulk_rename(
-    dir: &Location,
-    moves: &[(OsString, OsString)],
-) -> (Result<(), String>, Option<UndoEntry>) {
+/// into the result, an optional retry entry and the renames it made.
+async fn undo_bulk_rename(dir: &Location, moves: &[(OsString, OsString)]) -> Applied {
     let Some(backend) = crate::modules::resolve(dir) else {
-        return (
-            Err(tr!("error-no-backend", scheme = dir.scheme.as_str())),
-            None,
-        );
+        return Applied {
+            result: Err(tr!("error-no-backend", scheme = dir.scheme.as_str())),
+            retry: None,
+            renamed: Vec::new(),
+        };
     };
     let outcome = bulk_rename::undo(backend.as_ref(), dir, moves).await;
     let retry = (!outcome.remaining.is_empty()).then(|| UndoEntry::BulkRename {
         dir: dir.clone(),
         moves: outcome.remaining,
     });
-    match outcome.error {
-        Some(error) => (Err(error), retry),
-        None => (Ok(()), retry),
+    let renamed = outcome
+        .renamed
+        .iter()
+        .map(|(before, now)| (dir.join(before), dir.join(now)))
+        .collect();
+    let result = match outcome.error {
+        Some(error) => Err(error),
+        None => Ok(Undone::Reverted),
+    };
+    Applied {
+        result,
+        retry,
+        renamed,
     }
 }
 

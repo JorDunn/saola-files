@@ -2,8 +2,12 @@
 //! have changed, and whose backend can't report changes, is read again.
 //!
 //! What the work may change is noted when it starts, so it is read again
-//! however it ends: done, failed half-way or cancelled. A watched folder is
-//! left to its watcher.
+//! however it ends: done, failed part way or cancelled. A watched folder is
+//! left to its watcher. Readings from before the end are out of date.
+//!
+//! When the work has ended, the selection goes with every item that is known
+//! to have been renamed, before the new listing is there. A name whose item
+//! can't be known is dropped from it (`ui/dirview/reread.rs`).
 //!
 //! - Work that runs as a task carries its [`Changed`] in its
 //!   [`Held`](super::file_work::Held) ([`App::hold_changing`]).
@@ -21,6 +25,7 @@ use iced::Task;
 
 use skidbladnir::core::fs::{ops, undo};
 use skidbladnir::core::vfs::{Caps, Location};
+use skidbladnir::ui::dirview::Replaced;
 use skidbladnir::ui::explorer::{self, ViewId};
 
 use super::{App, Message, directory_task};
@@ -33,9 +38,11 @@ pub(super) struct Changed {
     /// Items that may appear, go or change name. The folder each is in is
     /// affected, and so is a shown folder that is the item or lies inside it.
     items: Vec<Location>,
-    /// `(name now, name afterwards)` of items an undo gives a name back, so
-    /// that the selection can go with them.
+    /// `(where it was, where it is now)` of items known to have been
+    /// renamed, filled in when the work ends.
     renamed: Vec<(Location, Location)>,
+    /// Names that the work may have given to another item.
+    replaced: Vec<Location>,
     /// A view whose rows for this folder show the change already.
     applied: Option<(ViewId, Location)>,
 }
@@ -55,60 +62,50 @@ impl Changed {
         }
     }
 
-    /// An operation of the ops engine.
-    pub(super) fn by_op(request: &ops::OpRequest) -> Changed {
+    /// An operation of the ops engine. `had_conflict`: it may have replaced
+    /// an item at the destination.
+    pub(super) fn by_op(request: &ops::OpRequest, had_conflict: bool) -> Changed {
         let sources = request.sources.iter();
         let arrivals = sources
             .clone()
             .filter_map(|source| Some(request.dest_dir.join(source.path.file_name()?)));
-        match request.kind {
-            ops::OpKind::Copy => Changed {
-                folders: vec![request.dest_dir.clone()],
-                items: arrivals.collect(),
-                ..Changed::default()
-            },
-            ops::OpKind::Move => Changed {
-                folders: vec![request.dest_dir.clone()],
-                items: arrivals.chain(sources.cloned()).collect(),
-                ..Changed::default()
-            },
-            ops::OpKind::Trash | ops::OpKind::Delete => Changed::items(sources.cloned()),
+        let mut changed = match request.kind {
+            ops::OpKind::Copy => Changed::items(arrivals.clone()),
+            ops::OpKind::Move => Changed::items(arrivals.clone().chain(sources.cloned())),
+            ops::OpKind::Trash | ops::OpKind::Delete => return Changed::items(sources.cloned()),
+        };
+        changed.folders.push(request.dest_dir.clone());
+        if had_conflict {
+            changed.replaced = arrivals.collect();
         }
+        changed
     }
 
     /// The undo of `entry`.
     pub(super) fn by_undo(entry: &undo::UndoEntry) -> Changed {
-        let renamed: Vec<(Location, Location)> = match entry {
-            undo::UndoEntry::Move { pairs } => pairs
-                .iter()
-                .map(|(from, to)| (to.clone(), from.clone()))
-                .collect(),
-            undo::UndoEntry::Rename { from, to } => vec![(to.clone(), from.clone())],
-            undo::UndoEntry::BulkRename { dir, moves } => moves
-                .iter()
-                .map(|(current, original)| (dir.join(current), dir.join(original)))
-                .collect(),
-            undo::UndoEntry::Trash { original, .. } => {
-                return Changed::items([original.clone()]);
+        match entry {
+            undo::UndoEntry::Move { pairs } => Changed::items(
+                pairs
+                    .iter()
+                    .flat_map(|(from, to)| [from.clone(), to.clone()]),
+            ),
+            undo::UndoEntry::Rename { from, to } => Changed::items([from.clone(), to.clone()]),
+            undo::UndoEntry::BulkRename { dir, moves } => {
+                let names = moves
+                    .iter()
+                    .flat_map(|(current, original)| [current, original]);
+                Changed::items(names.map(|name| dir.join(name)))
             }
+            undo::UndoEntry::Trash { original, .. } => Changed::items([original.clone()]),
             undo::UndoEntry::New { created } | undo::UndoEntry::NewFile { created } => {
-                return Changed::items([created.clone()]);
+                Changed::items([created.clone()])
             }
-        };
-        let items = renamed
-            .iter()
-            .flat_map(|(now, back)| [now.clone(), back.clone()])
-            .collect();
-        Changed {
-            items,
-            renamed,
-            ..Changed::default()
         }
     }
 
-    /// The undo failed, so nothing says which items got their name back.
-    pub(super) fn forget_renames(&mut self) {
-        self.renamed.clear();
+    /// What the work turned out to have renamed.
+    pub(super) fn renamed_to(&mut self, pairs: impl IntoIterator<Item = (Location, Location)>) {
+        self.renamed = pairs.into_iter().collect();
     }
 
     /// View `id` has changed its rows of `folder` itself.
@@ -118,26 +115,50 @@ impl Changed {
 
     fn affects(&self, shown: &Location) -> bool {
         self.folders.contains(shown)
-            || self.items.iter().any(|item| {
-                item.parent().as_ref() == Some(shown)
-                    || (item.scheme == shown.scheme
-                        && item.authority == shown.authority
-                        && shown.path.starts_with(&item.path))
-            })
+            || self
+                .items
+                .iter()
+                .any(|item| item.parent().as_ref() == Some(shown) || is_within(shown, item))
     }
 
     /// The renames that happen within `shown`, as names.
     fn renamed_in(&self, shown: &Location) -> Vec<(OsString, OsString)> {
-        let name = |location: &Location| {
-            (location.parent().as_ref() == Some(shown))
-                .then(|| location.path.file_name().map(OsString::from))
-                .flatten()
-        };
+        let name = |location: &Location| name_in(location, shown);
         self.renamed
             .iter()
-            .filter_map(|(now, back)| Some((name(now)?, name(back)?)))
+            .filter_map(|(from, to)| Some((name(from)?, name(to)?)))
             .collect()
     }
+
+    /// The names in `shown` that may be another item's now.
+    fn replaced_in(&self, shown: &Location) -> Replaced {
+        // Inside a folder that was merged into, any name can be.
+        let inside = self.replaced.iter().any(|item| is_within(shown, item));
+        if inside {
+            Replaced::All
+        } else {
+            Replaced::Names(
+                self.replaced
+                    .iter()
+                    .filter_map(|item| name_in(item, shown))
+                    .collect(),
+            )
+        }
+    }
+}
+
+/// The name of `item` when it is directly in `folder`.
+fn name_in(item: &Location, folder: &Location) -> Option<OsString> {
+    (item.parent().as_ref() == Some(folder))
+        .then(|| item.path.file_name().map(OsString::from))
+        .flatten()
+}
+
+/// Whether `folder` is `item` or lies inside it.
+fn is_within(folder: &Location, item: &Location) -> bool {
+    folder.scheme == item.scheme
+        && folder.authority == item.authority
+        && folder.path.starts_with(&item.path)
 }
 
 impl App {
@@ -158,25 +179,36 @@ impl App {
         changed: &Changed,
         before: &[(ViewId, u64)],
     ) -> Task<Message> {
-        let affected: Vec<ViewId> = self
-            .views
-            .iter()
-            .filter(|(id, view)| {
-                changed.affects(view.location())
-                    && !view.caps().contains(Caps::WATCH)
-                    && changed
-                        .applied
-                        .as_ref()
-                        .is_none_or(|(by, dir)| by != id || dir != view.location())
-                    && explorer::find(before, *id).is_none_or(|n| *n == view.readings())
-            })
-            .map(|(id, _)| *id)
-            .collect();
         let mut tasks = Vec::new();
-        for id in affected {
-            if let Some(view) = explorer::find_mut(&mut self.views, id) {
-                let renamed = changed.renamed_in(view.location());
-                tasks.push(directory_task(id, view.read_again(renamed)));
+        for (id, view) in &mut self.views {
+            if view.caps().contains(Caps::WATCH) {
+                continue;
+            }
+            // A "show in folder" listing under way for a folder that the
+            // view is not in yet.
+            if view
+                .awaited_folder()
+                .is_some_and(|dir| changed.affects(dir))
+            {
+                view.outdate_target();
+            }
+            let shown = view.location().clone();
+            let applied = changed
+                .applied
+                .as_ref()
+                .is_some_and(|(by, dir)| by == id && *dir == shown);
+            if !changed.affects(&shown) {
+                continue;
+            }
+            let handled = explorer::find(before, *id).copied();
+            let started = handled.is_some_and(|n| n != view.readings());
+            if applied && !started {
+                continue;
+            }
+            view.outdate(handled.unwrap_or_else(|| view.readings()));
+            view.follow_work(&changed.renamed_in(&shown), &changed.replaced_in(&shown));
+            if !started {
+                tasks.push(directory_task(*id, view.read_again()));
             }
         }
         Task::batch(tasks)
@@ -201,6 +233,7 @@ mod tests {
     use skidbladnir::core::vfs::{
         Backend, Caps, DirEvent, Location, ReadStream, VfsError, WriteSink,
     };
+    use skidbladnir::integration;
     use skidbladnir::keymap::Action;
     use skidbladnir::ui::dirview::{self, Event};
     use skidbladnir::{cli, config, core};
@@ -413,6 +446,19 @@ mod tests {
             run(&mut self.app, task).await;
         }
 
+        /// Applies a bulk rename of `moves`, the way the dialog's Apply does.
+        fn bulk_rename(
+            &mut self,
+            moves: Vec<(std::ffi::OsString, std::ffi::OsString)>,
+        ) -> Task<Message> {
+            let request = dirview::BulkRenameRequest {
+                dir: self.dir.clone(),
+                selected: moves.iter().map(|(old, _)| old.clone()).collect(),
+                others: Vec::new(),
+            };
+            self.app.apply_bulk_rename(request.dir, moves)
+        }
+
         fn listings(&self) -> usize {
             self.server.listings.load(Ordering::Relaxed)
         }
@@ -460,6 +506,333 @@ mod tests {
     fn renamed(bench: &Bench, from: &str, to: &str) {
         let is_dir = bench.server.take(Path::new(from)).expect("the item");
         bench.server.put(to, is_dir);
+    }
+
+    /// Ends the work `task` stands for and hands back what was asked for
+    /// next, not yet carried out: the reading on a slow server.
+    async fn end_work(bench: &mut Bench, task: Task<Message>) -> Task<Message> {
+        let result = first(task).await;
+        bench.app.update(result)
+    }
+
+    /// [`Bench::undo`] without the reading that follows it.
+    async fn undo_unread(bench: &mut Bench, entry: undo::UndoEntry) -> Task<Message> {
+        bench.app.push_undo(entry);
+        let task = bench.event(Event::UndoRequested);
+        end_work(bench, task).await
+    }
+
+    fn rename_entry(bench: &Bench, from: &str, to: &str) -> undo::UndoEntry {
+        undo::UndoEntry::Rename {
+            from: bench.at(&format!("/srv/{from}")),
+            to: bench.at(&format!("/srv/{to}")),
+        }
+    }
+
+    /// `/srv` after `c` was renamed to `x`, then `b` to `c`, with the item
+    /// now called `c` selected.
+    async fn chained() -> (Bench, [undo::UndoEntry; 2]) {
+        let mut bench = Bench::new().await;
+        renamed(&bench, "/srv/c", "/srv/x");
+        renamed(&bench, "/srv/b", "/srv/c");
+        bench.act(Action::Refresh).await;
+        bench.select(2).await;
+        assert_eq!(bench.selected(), ["c"]);
+        let newest = rename_entry(&bench, "b", "c");
+        let oldest = rename_entry(&bench, "c", "x");
+        (bench, [newest, oldest])
+    }
+
+    #[tokio::test]
+    async fn two_undos_before_a_reading_lands_keep_the_same_item_selected() {
+        let (mut bench, [newest, oldest]) = chained().await;
+        let one = undo_unread(&mut bench, newest).await;
+        let two = undo_unread(&mut bench, oldest).await;
+        assert_eq!(bench.selected(), ["b"], "before anything lands");
+        run(&mut bench.app, one).await;
+        run(&mut bench.app, two).await;
+        assert_eq!(bench.selected(), ["b"]);
+        assert_eq!(bench.shown(), ["a", "b", "c", "sub"]);
+    }
+
+    #[tokio::test]
+    async fn one_item_renamed_twice_stays_selected_through_two_undos() {
+        let mut bench = Bench::new().await;
+        renamed(&bench, "/srv/a", "/srv/z");
+        bench.act(Action::Refresh).await;
+        bench.select(3).await;
+        let newest = rename_entry(&bench, "y", "z");
+        let oldest = rename_entry(&bench, "a", "y");
+        let one = undo_unread(&mut bench, newest).await;
+        let two = undo_unread(&mut bench, oldest).await;
+        run(&mut bench.app, one).await;
+        run(&mut bench.app, two).await;
+        assert_eq!(bench.selected(), ["a"]);
+    }
+
+    #[tokio::test]
+    async fn work_that_follows_an_undo_keeps_the_selection_on_the_item() {
+        for next in ["copy", "rename", "bulk rename"] {
+            let (mut bench, [newest, _]) = chained().await;
+            let one = undo_unread(&mut bench, newest).await;
+            assert_eq!(bench.selected(), ["b"], "{next}");
+            let (two, expected) = match next {
+                "copy" => {
+                    let sources = vec![bench.at("/srv/a")];
+                    let into = bench.at("/srv/sub");
+                    let task = bench.app.submit_paste_op(ops::OpKind::Copy, sources, into);
+                    drop(task);
+                    let end = ops::OpEvent::Finished {
+                        errors: Vec::new(),
+                        omitted: 0,
+                    };
+                    (bench.app.update(Message::OpEvent(end)), "b")
+                }
+                "rename" => {
+                    let _ = bench.view(dirview::Message::Action(Action::Rename));
+                    let _ = bench.view(dirview::Message::RenameChanged("k".to_owned()));
+                    let task = bench.view(dirview::Message::RenameSubmitted);
+                    (end_work(&mut bench, task).await, "k")
+                }
+                _ => {
+                    let moves = vec![("b".into(), "m".into())];
+                    let task = bench.bulk_rename(moves);
+                    (end_work(&mut bench, task).await, "m")
+                }
+            };
+            run(&mut bench.app, two).await;
+            run(&mut bench.app, one).await;
+            assert_eq!(bench.selected(), [expected], "{next}");
+        }
+    }
+
+    #[tokio::test]
+    async fn owed_renames_do_not_follow_to_another_folder() {
+        let (mut bench, [newest, oldest]) = chained().await;
+        let one = undo_unread(&mut bench, newest).await;
+        bench.go(bench.at("/srv/sub")).await;
+        bench.go(bench.dir.clone()).await;
+        bench.select(2).await;
+        assert_eq!(bench.selected(), ["b"]);
+        bench.act(Action::MoveCursorDown).await;
+        assert_eq!(bench.selected(), ["x"]);
+        let two = undo_unread(&mut bench, oldest).await;
+        run(&mut bench.app, one).await;
+        run(&mut bench.app, two).await;
+        assert_eq!(bench.selected(), ["c"]);
+    }
+
+    /// `a`, `b` and `c` were renamed to `b`, `c` and `d`, and `d` has been
+    /// deleted since, so the undo can only do part of its work.
+    async fn partly_undoable() -> (Bench, undo::UndoEntry) {
+        let mut bench = Bench::new().await;
+        renamed(&bench, "/srv/c", "/srv/d");
+        renamed(&bench, "/srv/b", "/srv/c");
+        renamed(&bench, "/srv/a", "/srv/b");
+        bench.act(Action::Refresh).await;
+        bench.server.take(Path::new("/srv/d")).expect("d");
+        let entry = undo::UndoEntry::BulkRename {
+            dir: bench.dir.clone(),
+            moves: vec![
+                ("b".into(), "a".into()),
+                ("c".into(), "b".into()),
+                ("d".into(), "c".into()),
+            ],
+        };
+        (bench, entry)
+    }
+
+    #[tokio::test]
+    async fn a_partly_done_undo_takes_the_selection_with_the_files_it_renamed() {
+        // Rows: sub, b, c, d.
+        for (row, expected) in [(1, vec!["a"]), (2, vec!["b"]), (3, vec![])] {
+            let (mut bench, entry) = partly_undoable().await;
+            bench.select(row).await;
+            bench.undo(entry).await;
+            assert!(bench.app.error_notice.is_showing());
+            assert_eq!(bench.selected(), expected, "row {row}");
+            // The cursor and the anchor went the same way: a range from
+            // them reaches no other file.
+            bench.act(Action::ExtendSelectionDown).await;
+            assert!(
+                expected
+                    .iter()
+                    .all(|name| bench.selected().contains(&(*name).to_owned())),
+                "row {row}: {:?}",
+                bench.selected()
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn an_open_rename_field_follows_its_file_or_closes() {
+        for (row, expected) in [(1, Some("a")), (3, None)] {
+            let (mut bench, entry) = partly_undoable().await;
+            bench.select(row).await;
+            bench.app.push_undo(entry);
+            let _ = bench.view(dirview::Message::Action(Action::Rename));
+            let task = bench.event(Event::UndoRequested);
+            run(&mut bench.app, task).await;
+            let view = bench.app.focused_view().expect("a view");
+            let field = view.rename_state().map(|state| state.original.clone());
+            assert_eq!(field, expected.map(Into::into), "row {row}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reading_that_lands_during_the_work_drops_the_names_it_touched() {
+        let (mut bench, [newest, _]) = chained().await;
+        bench.app.push_undo(newest);
+        let task = bench.event(Event::UndoRequested);
+        let result = first(task).await;
+        // The server has renamed; F5 shows it before the undo is done.
+        bench.act(Action::Refresh).await;
+        let task = bench.app.update(result);
+        run(&mut bench.app, task).await;
+        assert!(bench.selected().is_empty(), "{:?}", bench.selected());
+    }
+
+    #[tokio::test]
+    async fn a_name_that_was_deleted_is_not_selected_when_it_comes_back() {
+        let mut bench = Bench::new().await;
+        bench.select(1).await;
+        let sources = vec![bench.at("/srv/a")];
+        bench.app.submit_removal(ops::OpKind::Delete, sources);
+        bench.server.take(Path::new("/srv/a")).expect("a");
+        let end = ops::OpEvent::Cancelled;
+        let task = bench.app.update(Message::OpEvent(end));
+        run(&mut bench.app, task).await;
+        bench.server.put("/srv/a", false);
+        bench.act(Action::Refresh).await;
+        assert!(bench.selected().is_empty(), "{:?}", bench.selected());
+        bench.act(Action::ExtendSelectionDown).await;
+        assert!(!bench.selected().contains(&"a".to_owned()));
+    }
+
+    #[tokio::test]
+    async fn a_done_bulk_rename_reads_the_folder_and_the_selection_follows() {
+        let mut bench = Bench::new().await;
+        bench.select(1).await;
+        let moves = vec![("a".into(), "b".into()), ("b".into(), "a".into())];
+        let before = bench.listings();
+        let task = bench.bulk_rename(moves);
+        let task = end_work(&mut bench, task).await;
+        assert_eq!(bench.selected(), ["b"]);
+        run(&mut bench.app, task).await;
+        // The second listing is the one after the work.
+        assert!(bench.listings() > before + 1);
+        assert_eq!(bench.selected(), ["b"]);
+    }
+
+    #[tokio::test]
+    async fn an_older_reading_answered_last_is_ignored() {
+        let mut bench = Bench::new().await;
+        renamed(&bench, "/srv/a", "/srv/x");
+        bench.act(Action::Refresh).await;
+        let refresh = bench.view(dirview::Message::Action(Action::Refresh));
+        let old = first(refresh).await;
+        let entry = rename_entry(&bench, "a", "x");
+        let owed = undo_unread(&mut bench, entry).await;
+        // F5 again, answered before either of the others.
+        bench.act(Action::Refresh).await;
+        run(&mut bench.app, owed).await;
+        let task = bench.app.update(old);
+        run(&mut bench.app, task).await;
+        assert_eq!(bench.shown(), ["a", "b", "c", "sub"]);
+    }
+
+    #[tokio::test]
+    async fn an_overtaken_show_request_still_selects_its_item() {
+        for listing_first in [false, true] {
+            let mut bench = Bench::new().await;
+            renamed(&bench, "/srv/a", "/srv/x");
+            bench.act(Action::Refresh).await;
+            let reveal = bench
+                .app
+                .update(Message::Dbus(integration::dbus::Event::Reveal(
+                    bench.at("/srv/c"),
+                )));
+            let listing = reveal_listing(reveal).await;
+            let entry = rename_entry(&bench, "a", "x");
+            let owed = undo_unread(&mut bench, entry).await;
+            if listing_first {
+                let task = bench.app.update(listing);
+                run(&mut bench.app, task).await;
+                run(&mut bench.app, owed).await;
+            } else {
+                run(&mut bench.app, owed).await;
+                let task = bench.app.update(listing);
+                run(&mut bench.app, task).await;
+            }
+            assert_eq!(bench.selected(), ["c"], "{listing_first}");
+            assert_eq!(bench.shown(), ["a", "b", "c", "sub"], "{listing_first}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_show_request_for_a_folder_the_work_changed_is_listed_again() {
+        let mut bench = Bench::new().await;
+        let reveal = bench
+            .app
+            .update(Message::Dbus(integration::dbus::Event::Reveal(
+                bench.at("/srv/sub/a"),
+            )));
+        // Listed before `a` got there.
+        let listing = reveal_listing(reveal).await;
+        let sources = vec![bench.at("/srv/a")];
+        let into = bench.at("/srv/sub");
+        drop(bench.app.submit_paste_op(ops::OpKind::Move, sources, into));
+        renamed(&bench, "/srv/a", "/srv/sub/a");
+        let end = ops::OpEvent::Finished {
+            errors: Vec::new(),
+            omitted: 0,
+        };
+        let task = bench.app.update(Message::OpEvent(end));
+        run(&mut bench.app, task).await;
+
+        let task = bench.app.update(listing);
+        run(&mut bench.app, task).await;
+
+        assert_eq!(bench.selected(), ["a"]);
+        let notice = bench
+            .app
+            .error_notice
+            .notice()
+            .map(|n| n.summary().headline.clone());
+        assert_eq!(notice, None);
+    }
+
+    /// The folder listing among what a show request asks for.
+    async fn reveal_listing(task: Task<Message>) -> Message {
+        let mut actions = task::into_stream(task).expect("a task");
+        while let Some(action) = actions.next().await {
+            if let Work::Output(message) = action
+                && matches!(message, Message::Explorer(_))
+            {
+                return message;
+            }
+        }
+        panic!("no listing");
+    }
+
+    #[tokio::test]
+    async fn an_overwritten_name_is_no_longer_selected() {
+        let mut bench = Bench::new().await;
+        bench.server.put("/srv/sub/a", false);
+        bench.go(bench.at("/srv/sub")).await;
+        bench.select(0).await;
+        let sources = vec![bench.at("/srv/a")];
+        let into = bench.at("/srv/sub");
+        let task = bench.app.submit_paste_op(ops::OpKind::Copy, sources, into);
+        drop(task);
+        bench.app.active_op_had_conflict = true;
+        let end = ops::OpEvent::Finished {
+            errors: Vec::new(),
+            omitted: 0,
+        };
+        let task = bench.app.update(Message::OpEvent(end));
+        run(&mut bench.app, task).await;
+        assert!(bench.selected().is_empty(), "{:?}", bench.selected());
     }
 
     #[tokio::test]

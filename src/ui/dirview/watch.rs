@@ -9,8 +9,9 @@
 //! Backends without `Caps::WATCH` (`watch()` returns `None`, or nothing
 //! resolves for the location's scheme at all) produce an empty stream here
 //! — those backends' whole live-update story stays refresh-on-navigate +
-//! F5 (CLAUDE.md), and a reading after file work (`src/app/reread.rs`), which `ui::header`'s conditional refresh button and the
-//! existing `Action::Refresh` already cover; nothing else to wire up.
+//! F5 (CLAUDE.md), which `ui::header`'s conditional refresh button and the
+//! existing `Action::Refresh` already cover. The app also reads them again
+//! after file work (`src/app/reread.rs`); there is nothing else to wire up.
 //!
 //! The `impl DirectoryView` block at the bottom holds the receiving end:
 //! `apply_watch_events` and the `Message::WatchRefreshed` arm.

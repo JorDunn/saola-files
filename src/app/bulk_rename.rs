@@ -123,16 +123,26 @@ impl App {
                     return Task::none();
                 }
                 self.pending_bulk_rename = None;
-                // One incident for the whole batch, minted as it starts.
-                let incident = self.new_incident();
-                let names = moves.iter().flat_map(|(old, new)| [old, new]);
-                let changed = Changed::items(names.map(|name| dir.join(name)));
-                let batch = Task::perform(run(dir.clone(), moves), move |report| {
-                    Message::BulkRenameDone(incident, dir.clone(), report)
-                });
-                self.hold_changing(changed, batch)
+                self.apply_bulk_rename(dir, moves)
             }
         }
+    }
+
+    /// Carries out the dialog's `moves` in `dir`; the caller has checked
+    /// that nothing else is changing files.
+    pub(super) fn apply_bulk_rename(
+        &mut self,
+        dir: Location,
+        moves: Vec<(OsString, OsString)>,
+    ) -> Task<Message> {
+        // One incident for the whole batch, minted as it starts.
+        let incident = self.new_incident();
+        let names = moves.iter().flat_map(|(old, new)| [old, new]);
+        let changed = Changed::items(names.map(|name| dir.join(name)));
+        let batch = Task::perform(run(dir.clone(), moves), move |report| {
+            Message::BulkRenameDone(incident, dir.clone(), report)
+        });
+        self.hold_changing(changed, batch)
     }
 
     /// `Message::BulkRenameDone`: the batch finished (or stopped).

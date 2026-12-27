@@ -78,6 +78,8 @@ mod thumbs;
 mod typeahead;
 mod watch;
 
+pub use reread::Replaced;
+
 use std::ffi::OsString;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -200,6 +202,9 @@ pub enum Message {
     /// Right-click placement and selection for the context menu — see
     /// `context.rs`.
     Context(context::Message),
+    /// The answer to the reading with this number: a [`Message::Listed`]
+    /// that is ignored when it is out of date (`reread.rs`).
+    Read(u64, Location, Result<Vec<FileEntry>, VfsError>),
     /// The listing's scrolling area changed size. Needed besides
     /// `Scrolled`, which says nothing when everything fits.
     ListingResized(Size),
@@ -460,14 +465,25 @@ pub struct DirectoryView {
     /// Whether `entries` is a listing of `location`: false from leaving a
     /// folder until the next one has listed, and after a failed listing.
     rows_ready: bool,
-    /// A reading is owed to file work that ended while one was under way;
-    /// see `reread.rs`.
-    read_again: bool,
-    /// See [`Self::readings`].
+    /// The number of the last reading started; see [`Self::readings`].
     readings: u64,
-    /// `(name before, name after)` of items that the next reading may find
-    /// under the second name.
-    renamed_back: Vec<(OsString, OsString)>,
+    /// Answers of readings numbered below these are out of date: asked for
+    /// before file work ended, or before one that has landed. See
+    /// `reread.rs`.
+    oldest_wanted: u64,
+    newest_landed: u64,
+    /// How many listings have landed, and how many had when the last file
+    /// work started.
+    landed: u64,
+    landed_before_work: u64,
+    /// The next listing follows file work, so it drops what is gone.
+    prune_next: bool,
+    /// The number of the listing awaited as `Message::TargetResolved`,
+    /// whether its folder has changed since it was asked for, and whether
+    /// the request now waits for a newer listing.
+    target_reading: u64,
+    target_outdated: bool,
+    target_deferred: bool,
     /// The list is being scrolled to the open rename field, which gets the
     /// focus when that is reported; see `sent_rename.rs`.
     refocus_on_scroll: bool,
@@ -521,9 +537,15 @@ impl DirectoryView {
             awaited_target: old_rows::AwaitedTarget::default(),
             old_rows: None,
             rows_ready: false,
-            read_again: false,
             readings: 0,
-            renamed_back: Vec::new(),
+            oldest_wanted: 0,
+            newest_landed: 0,
+            landed: 0,
+            landed_before_work: 0,
+            prune_next: false,
+            target_reading: 0,
+            target_outdated: false,
+            target_deferred: false,
             reveal: None,
             show_report: None,
             refocus_on_scroll: false,
@@ -683,6 +705,7 @@ impl DirectoryView {
     fn dispatch(&mut self, message: Message) -> (Task<Message>, Option<Event>) {
         match message {
             Message::Listed(location, result) => self.on_listed(location, result),
+            Message::Read(number, location, result) => self.on_read(number, location, result),
             Message::TargetResolved(location, select, result) => {
                 self.on_target_resolved(location, select, result)
             }

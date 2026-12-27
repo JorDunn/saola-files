@@ -91,6 +91,14 @@ impl App {
         self.active_op.is_some() || self.file_work.is_running()
     }
 
+    /// Something that changes files is starting.
+    pub(super) fn note_work_start(&mut self) {
+        self.file_work.note_start();
+        for (_, view) in &mut self.views {
+            view.note_work_start();
+        }
+    }
+
     /// Counts `task` as file work until its result has been handled. For
     /// tasks with one result, which is what `Task::perform` makes.
     pub(super) fn hold(&mut self, task: Task<Message>) -> Task<Message> {
@@ -102,7 +110,7 @@ impl App {
         if task.units() == 0 {
             return task;
         }
-        self.file_work.note_start();
+        self.note_work_start();
         // The closure owns the `Held` and iced keeps the closure inside the
         // task. `take` moves it into the first (only) result.
         let mut held = Some(Held {
@@ -118,14 +126,19 @@ impl App {
     /// `Message::FileWorkEnded`: deals with the result, then lets go.
     pub(super) fn handle_file_work_ended(&mut self, held: Held, result: Message) -> Task<Message> {
         let mut changed = Changed::clone(&held.changed);
-        if matches!(result, Message::UndoFinished(_, Err(_), _)) {
-            changed.forget_renames();
-        }
-        if let Message::Explorer(explorer::Message::Directory(id, inner)) = &result
-            && let dirview::Message::RenameResult(sent, Ok(())) = inner
-            && let Some(folder) = sent.locations()[0].parent()
-        {
-            changed.applied_by(*id, folder);
+        match &result {
+            Message::UndoFinished(_, _, _, renamed) => changed.renamed_to(renamed.clone()),
+            Message::BulkRenameDone(_, dir, report) => changed.renamed_to(
+                report
+                    .moved
+                    .iter()
+                    .map(|(now, before)| (dir.join(before), dir.join(now))),
+            ),
+            Message::Explorer(explorer::Message::Directory(
+                id,
+                dirview::Message::RenameResult(sent, Ok(())),
+            )) => changed.applied_by(*id, sent.folder().clone()),
+            _ => {}
         }
         let before = self.readings();
         let task = self.dispatch(result);

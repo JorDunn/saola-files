@@ -44,6 +44,11 @@ impl DirectoryView {
         });
     }
 
+    /// The folder of the request being waited for.
+    pub fn awaited_folder(&self) -> Option<&Location> {
+        self.reveal.as_ref().map(|reveal| &reveal.folder)
+    }
+
     /// Drops the request being waited for without a word: a newer one takes
     /// its place.
     pub fn forget_reveal(&mut self) {

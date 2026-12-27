@@ -239,7 +239,7 @@ impl App {
             self.report_refusal(operation, failures);
             return Task::none();
         }
-        self.file_work.note_start();
+        self.note_work_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
         self.active_op_had_conflict = false;
@@ -297,8 +297,9 @@ impl App {
         self.undo_toast = None;
         let incident = self.new_incident();
         let changed = Changed::by_undo(&entry);
-        let task = Task::perform(undo::apply_with_retry(entry), move |(result, retry)| {
-            Message::UndoFinished(incident, result, retry)
+        let task = Task::perform(undo::apply_with_retry(entry), move |applied| {
+            let renamed = applied.renamed;
+            Message::UndoFinished(incident, applied.result, applied.retry, renamed)
         });
         (changed, task)
     }
@@ -399,7 +400,7 @@ impl App {
     /// Hands a trash or delete to the ops engine. The caller has already
     /// checked [`Self::file_work_busy`] and, for a delete, has its answer.
     pub(super) fn submit_removal(&mut self, kind: ops::OpKind, locations: Vec<Location>) {
-        self.file_work.note_start();
+        self.note_work_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
         self.active_op_had_conflict = false;

@@ -189,6 +189,8 @@ pub(crate) enum Message {
         core::failure::Incident,
         Result<undo::Undone, String>,
         Option<undo::UndoEntry>,
+        // What it is known to have renamed, `(from, to)`.
+        Vec<(Location, Location)>,
     ),
 }
 
@@ -687,11 +689,10 @@ impl App {
                 // A finished or cancelled operation changed what is free.
                 let ended = statusbar::op_event_ends_op(&event);
                 // Noted now: the handling lets go of the request.
-                let changed = self
-                    .active_op
-                    .as_ref()
-                    .filter(|_| ended)
-                    .map(reread::Changed::by_op);
+                let changed =
+                    self.active_op.as_ref().filter(|_| ended).map(|request| {
+                        reread::Changed::by_op(request, self.active_op_had_conflict)
+                    });
                 let task = self.handle_op_event(event);
                 if ended {
                     let changed = changed.unwrap_or_default();
@@ -771,7 +772,7 @@ impl App {
             Message::ThumbnailHoldOver(location, serial, entry) => {
                 self.handle_thumbnail_hold_over(location, serial, entry)
             }
-            Message::UndoFinished(incident, result, retry) => {
+            Message::UndoFinished(incident, result, retry, _) => {
                 self.handle_undo_finished(incident, result, retry)
             }
         }

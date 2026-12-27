@@ -34,21 +34,24 @@ impl DirectoryView {
             Ok(entries) => {
                 self.listed = true;
                 self.error = None;
+                self.landed = self.landed.wrapping_add(1);
                 let mut marks = self.marks();
+                let marked = marks.present();
                 self.entries = entries;
-                self.follow_renamed_back(&mut marks);
                 self.doubt_sent_renames(&marks);
+                self.prune_after_work(&mut marks);
                 self.recompute_visible();
                 self.follow(&marks);
+                self.drop_lost_marks(marked, &marks);
                 let task = self.apply_pending_select();
-                let next = self.start_owed_reading();
-                (Task::batch([task, next]), self.thumbnail_event())
+                let event = self.finish_deferred_target();
+                (task, event.or_else(|| self.thumbnail_event()))
             }
             Err(err) => {
                 self.entries.clear();
                 self.visible.clear();
                 self.error = Some(err);
-                (self.start_owed_reading(), None)
+                (Task::none(), self.finish_deferred_target())
             }
         }
     }
@@ -68,6 +71,13 @@ impl DirectoryView {
         if self.reveal.is_some() && self.is_typing() {
             self.end_reveal(tr!("show-reason-typing"));
             return (self.list_if_stopped(), None);
+        }
+        // A newer reading has landed, or files changed after this one was
+        // asked for: its rows are not applied, but the request stands.
+        if self.target_outdated
+            || (location == self.location && self.target_reading < self.newest_landed)
+        {
+            return self.on_target_outdated(location, select);
         }
         let reveal = self.reveal.take();
         if location != self.location {
@@ -245,7 +255,7 @@ impl DirectoryView {
     /// and reload, without touching either history stack (the caller
     /// already did that) — unlike `navigate`, which is the "went somewhere
     /// new" path and always clears `forward`.
-    fn enter(&mut self, target: Location) -> Task<Message> {
+    pub(super) fn enter(&mut self, target: Location) -> Task<Message> {
         let expire = self.set_rows_aside();
         self.location = target;
         self.selection.clear();
@@ -269,9 +279,8 @@ impl DirectoryView {
     pub(super) fn load(&mut self) -> Task<Message> {
         self.loading = true;
         self.listed = false;
-        // This one is newer than any that was owed.
-        self.read_again = false;
         self.readings = self.readings.wrapping_add(1);
+        let number = self.readings;
         let location_for_task = self.location.clone();
         let location_for_message = self.location.clone();
         Task::perform(
@@ -287,7 +296,7 @@ impl DirectoryView {
                     }),
                 }
             },
-            move |result| Message::Listed(location_for_message.clone(), result),
+            move |result| Message::Read(number, location_for_message.clone(), result),
         )
     }
 
@@ -297,7 +306,7 @@ impl DirectoryView {
     /// worth an error). When `pending_rename` is also set (Stage 8's New
     /// Folder/New File flow), additionally starts inline-renaming that
     /// same entry — see `pending_rename`'s doc comment.
-    fn apply_pending_select(&mut self) -> Task<Message> {
+    pub(super) fn apply_pending_select(&mut self) -> Task<Message> {
         let Some(name) = self.pending_select.take() else {
             self.pending_rename = false;
             return Task::none();

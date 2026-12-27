@@ -69,7 +69,7 @@ impl DirectoryView {
         self.rows_ready = false;
         self.sent_renames.reports_lost();
         self.summary.forget_listing();
-        self.renamed_back.clear();
+        self.target_deferred = false;
         let entries = std::mem::take(&mut self.entries);
         let visible = std::mem::take(&mut self.visible);
         if entries.is_empty() {
@@ -133,6 +133,11 @@ impl DirectoryView {
     /// that going elsewhere first cancels it.
     pub fn expect_target(&mut self) {
         self.awaited_target = AwaitedTarget::Awaited;
+        // Its listing is a reading too, and can be overtaken like one.
+        self.readings = self.readings.wrapping_add(1);
+        self.target_reading = self.readings;
+        self.target_outdated = false;
+        self.target_deferred = false;
     }
 }
 

@@ -1014,6 +1014,9 @@ pub struct UndoOutcome {
     /// Only filled when the undo itself failed; items skipped up front
     /// (deleted or renamed since) are not retried.
     pub remaining: Vec<(OsString, OsString)>,
+    /// `(name before the undo, name now)` for every item it did rename,
+    /// whether or not it could finish.
+    pub renamed: Vec<(OsString, OsString)>,
 }
 
 /// Undoes a bulk rename: re-plans against the folder as it is now
@@ -1032,6 +1035,7 @@ pub async fn undo(
             return UndoOutcome {
                 error: Some(naming_only_the_file(error)),
                 remaining: moves.to_vec(),
+                renamed: Vec::new(),
             };
         }
     };
@@ -1089,7 +1093,17 @@ pub async fn undo(
             )
         })
     };
-    UndoOutcome { error, remaining }
+    // `apply` reports `(current name, the name it started from)`.
+    let renamed = report
+        .moved
+        .into_iter()
+        .map(|(now, before)| (before, now))
+        .collect();
+    UndoOutcome {
+        error,
+        remaining,
+        renamed,
+    }
 }
 
 #[cfg(test)]

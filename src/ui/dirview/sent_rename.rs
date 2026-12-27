@@ -41,6 +41,11 @@ pub struct SentRename {
 }
 
 impl SentRename {
+    /// The folder the item is in.
+    pub fn folder(&self) -> &Location {
+        &self.dir
+    }
+
     /// Where the item was, and where it is to be.
     pub fn locations(&self) -> [Location; 2] {
         [self.dir.join(&self.old_name), self.dir.join(&self.new_name)]
@@ -175,6 +180,11 @@ impl SentRenames {
         })
     }
 
+    /// Whether any rename is running, as far as the view has heard.
+    pub(super) fn any_running(&self) -> bool {
+        self.0.iter().any(|known| known.heard == Heard::Nothing)
+    }
+
     /// Whether a rename of `name` in `dir` is running, as far as the view
     /// has heard.
     pub(super) fn is_running(&self, dir: &Location, name: &OsStr) -> bool {
@@ -194,13 +204,31 @@ pub(super) struct Marks {
 
 impl Marks {
     /// [`Self::rename`] for several items at once, so that two which swap
-    /// names are followed.
+    /// names are followed. A mark on a name that another item has taken is
+    /// dropped.
     pub(super) fn rename_all(&mut self, pairs: &[(OsString, OsString)]) {
-        for mark in [&mut self.cursor, &mut self.anchor].into_iter().flatten() {
-            if let Some((_, new)) = pairs.iter().find(|(old, _)| old == mark) {
-                mark.clone_from(new);
+        for mark in [&mut self.cursor, &mut self.anchor] {
+            let Some(name) = mark else {
+                continue;
+            };
+            if let Some((_, new)) = pairs.iter().find(|(old, _)| old == name) {
+                name.clone_from(new);
+            } else if pairs.iter().any(|(_, new)| new == name) {
+                *mark = None;
             }
         }
+    }
+
+    /// Drops the marks on names that `keep` turns down.
+    pub(super) fn retain(&mut self, keep: impl Fn(&OsStr) -> bool) {
+        for mark in [&mut self.cursor, &mut self.anchor] {
+            mark.take_if(|name| !keep(name));
+        }
+    }
+
+    /// Which of the two are on something.
+    pub(super) fn present(&self) -> (bool, bool) {
+        (self.cursor.is_some(), self.anchor.is_some())
     }
 
     fn rename(&mut self, old: &OsStr, new: &OsStr) {

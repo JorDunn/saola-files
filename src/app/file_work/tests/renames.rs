@@ -241,7 +241,7 @@ async fn a_folder_that_is_loading_when_a_rename_ends_is_listed_again() {
     let Message::Explorer(skidbladnir::ui::explorer::Message::Directory(_, listed)) = listed else {
         panic!("not for the view: {listed:?}");
     };
-    assert!(matches!(listed, dirview::Message::Listed(dir, _) if dir == bench.dir));
+    assert!(matches!(listed, dirview::Message::Read(_, dir, _) if dir == bench.dir));
 }
 
 /// The field moves with its row. Its focus has to come along, or what is

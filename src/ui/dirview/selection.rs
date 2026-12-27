@@ -195,17 +195,31 @@ impl Selection {
     }
 
     /// Renames that happened together: what was selected under an old name
-    /// is selected under the new one, also when two items swap names.
+    /// is selected under the new one, also when two items swap names. A new
+    /// name that was already selected was about another item.
     pub fn rename_all(&mut self, pairs: &[(OsString, OsString)]) {
-        // Every old name goes before any new one is added.
+        // Every name is taken out before any is added.
         let moved: Vec<OsString> = pairs
             .iter()
-            .filter(|(from, _)| self.selected.remove(from))
+            .filter(|(from, _)| self.selected.contains(from))
             .map(|(_, to)| to.clone())
             .collect();
+        for (from, to) in pairs {
+            self.forget(from);
+            self.forget(to);
+        }
         if !moved.is_empty() {
             self.touch();
             self.selected.extend(moved);
+        }
+    }
+
+    /// Drops the selected names that `keep` turns down.
+    pub fn retain(&mut self, keep: impl Fn(&OsStr) -> bool) {
+        let before = self.selected.len();
+        self.selected.retain(|name| keep(name));
+        if self.selected.len() != before {
+            self.touch();
         }
     }
 
