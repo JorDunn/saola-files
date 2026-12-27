@@ -38,9 +38,10 @@ use iced::{Center, Element, Fill, Length, Task};
 use saola_theme::icon::{self, Icon};
 use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style};
 
-use crate::core::failure::Incident;
+use crate::core::failure::{Incident, Operation};
 use crate::core::fs::entry::EntryKind;
-use crate::core::fs::trash::{self, TrashedItem};
+use crate::core::fs::format::format_record_date;
+use crate::core::fs::trash::{self, TrashedItem, Undeleted};
 use crate::core::vfs::VfsError;
 use crate::{tr, tr_static};
 
@@ -56,11 +57,10 @@ use crate::{tr, tr_static};
 /// would be font-measurement-dependent and no honest budget could be
 /// computed for the labels beside them.
 ///
-/// `DATE_COLUMN` carries `TrashedItem::deletion_date` — the `.trashinfo`'s
-/// raw `YYYY-MM-DDThh:mm:ss`, always exactly 19 characters, in the mono
-/// face at `typography.size.secondary`. 168 px is what `list.rs`'s own date
-/// column already spends on the same face at the same size for a 16-
-/// character stamp, so it clears this longer one with room to spare.
+/// `DATE_COLUMN` carries `TrashedItem::deletion_date`, shown as the list
+/// shows dates: 16 characters in the mono face at
+/// `typography.size.secondary`, in the same 168 px `list.rs` gives its own
+/// date column.
 const DATE_COLUMN: f32 = 168.0;
 /// `RESTORE_COLUMN` carries the row's Restore button, whose natural width
 /// is `2 × paddings.strip[1]` (20) + `sizes.icon_row` (16) +
@@ -137,8 +137,9 @@ pub enum Message {
     EmptyConfirmClicked,
     /// The inline confirm strip's "Cancel" button.
     EmptyCancelClicked,
-    /// The empty's outcome, with the incident minted when it was requested.
-    EmptyResult(Incident, Result<(), VfsError>),
+    /// The empty's outcome, with the incident minted when it was requested:
+    /// the items that couldn't be deleted, or why the trash couldn't be read.
+    EmptyResult(Incident, Result<Vec<Undeleted>, VfsError>),
 }
 
 pub struct TrashView {
@@ -154,6 +155,9 @@ pub struct TrashView {
     /// `confirm_empty_trash` is set; otherwise `EmptyRequested` empties
     /// immediately and this never becomes `true`.
     confirming_empty: bool,
+    /// An empty is running. A second one (a double click on the button)
+    /// would trip over the items the first is deleting and report them.
+    emptying: bool,
 }
 
 impl TrashView {
@@ -164,6 +168,7 @@ impl TrashView {
             error: None,
             confirm_empty_trash,
             confirming_empty: false,
+            emptying: false,
         }
     }
 
@@ -193,6 +198,25 @@ impl TrashView {
             .file_name()
             .or_else(|| item.id.files_path().file_name())
             .map(|n| n.to_owned())
+    }
+
+    /// What `message` would do to files, and to which item (no name for the
+    /// whole trash); `None` when it changes nothing. The owner asks before
+    /// passing the message on, so it can refuse while other file work runs.
+    pub fn file_work(&self, message: &Message) -> Option<(Operation, OsString)> {
+        match message {
+            Message::RestoreRequested(index) => {
+                self.items.get(*index)?;
+                let name = self.original_name(*index).unwrap_or_default();
+                Some((Operation::Restore, name))
+            }
+            // A second press while the trash is being emptied is ignored by
+            // `start_empty`; it needs no notice.
+            Message::EmptyRequested | Message::EmptyConfirmClicked if !self.emptying => {
+                Some((Operation::EmptyTrash, OsString::new()))
+            }
+            _ => None,
+        }
     }
 
     /// Fetches the trash's current contents — the owner calls this once
@@ -260,6 +284,7 @@ impl TrashView {
                 Task::none()
             }
             Message::EmptyResult(_incident, result) => {
+                self.emptying = false;
                 if let Err(err) = &result {
                     eprintln!("skidbladnir: couldn't empty the trash: {err}");
                 }
@@ -269,6 +294,10 @@ impl TrashView {
     }
 
     fn start_empty(&mut self) -> Task<Message> {
+        if self.emptying {
+            return Task::none();
+        }
+        self.emptying = true;
         let incident = Incident::mint();
         Task::perform(run_blocking(trash::empty), move |result| {
             Message::EmptyResult(incident, result)
@@ -336,6 +365,12 @@ impl TrashView {
             })
             .into()
         };
+
+        // While "Empty the trash?" is asked, the list it is about takes no
+        // pointer. The stack is there either way, so that asking doesn't
+        // change the tree's shape and lose how far the list is scrolled.
+        let shield = self.confirming_empty.then(crate::ui::shield::clear);
+        let body = iced::widget::Stack::with_children(std::iter::once(body).chain(shield));
 
         // `sizes.island_gap` between the toolbar island and the listing
         // below it — the identical seam `ui::explorer::view` puts between
@@ -530,7 +565,7 @@ fn item_row<'a>(
     .wrapping(iced::widget::text::Wrapping::None);
     let labels = column![name_text, original].spacing(2.0).width(Fill);
 
-    let date = text(item.deletion_date.clone())
+    let date = text(format_record_date(&item.deletion_date))
         .size(t.typography.size.secondary)
         .font(convert::mono_font(t))
         .color(t.on(s).secondary.into_iced());
@@ -721,6 +756,16 @@ mod tests {
         let _ = view.update(Message::EmptyRequested);
         let _ = view.update(Message::EmptyConfirmClicked);
         assert!(!view.confirming_empty);
+    }
+
+    #[test]
+    fn only_one_empty_runs_at_a_time() {
+        // `Task::units` counts the work a task holds; nothing runs here.
+        let mut view = TrashView::new(false);
+        assert_eq!(view.update(Message::EmptyRequested).units(), 1);
+        assert_eq!(view.update(Message::EmptyRequested).units(), 0);
+        let _ = view.update(Message::EmptyResult(Incident::mint(), Ok(Vec::new())));
+        assert_eq!(view.update(Message::EmptyRequested).units(), 1);
     }
 
     #[test]

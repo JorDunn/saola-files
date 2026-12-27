@@ -216,13 +216,13 @@ impl DirectoryView {
     /// [`Message::NewFolderRequested`]'s handler.
     pub(super) fn on_menu_new_folder_requested(&mut self) -> (Task<ViewMessage>, Option<Event>) {
         self.menu_open = false;
-        (self.create_new(NewKind::Folder), None)
+        (Task::none(), Some(Event::CreateRequested(NewKind::Folder)))
     }
 
     /// [`Message::NewFileRequested`]'s handler.
     pub(super) fn on_menu_new_file_requested(&mut self) -> (Task<ViewMessage>, Option<Event>) {
         self.menu_open = false;
-        (self.create_new(NewKind::File), None)
+        (Task::none(), Some(Event::CreateRequested(NewKind::File)))
     }
 
     /// [`Message::DeleteRequested`]'s handler.
@@ -287,13 +287,14 @@ impl DirectoryView {
         Some(Event::Activated(locations))
     }
 
-    /// The current selection's locations, in whatever order `Selection`
-    /// happens to iterate them — the targets for a context-menu action
-    /// (`RunCustomAction`, `OpenWith`). Empty when nothing is selected.
+    /// The selected rows' locations, the targets of every action on the
+    /// selection. Built from the rows, so a selected name without a row (a
+    /// failed listing) is never a target. Empty when nothing is selected.
     pub(super) fn selection_targets(&self) -> Vec<Location> {
-        self.selection
-            .selected_names()
-            .map(|name| self.location.join(name))
+        self.entries
+            .iter()
+            .filter(|entry| self.selection.is_selected(&entry.name))
+            .map(|entry| self.location.join(&entry.name))
             .collect()
     }
 

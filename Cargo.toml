@@ -90,6 +90,15 @@ iced = { version = "0.14", features = ["tokio", "svg", "image"] }
 # raster format (jpeg/png/gif/webp/bmp/ico/tiff/…) a thumbnailer needs.
 image = "0.25"
 
+# `core::thumbs` — reading a WebP's EXIF orientation under a size limit.
+# `image`'s WebP decoder allocates whatever size the EXIF chunk claims and
+# does not pass its limits down. Surveyed 2026-12-26: `image-webp` (chosen)
+# is the decoder `image` already uses, pure Rust, so no new code enters the
+# build, and its `set_memory_limit` covers the read. Checking the chunk size
+# by hand would mean a second RIFF parser; leaving WebP unrotated would lose
+# the feature for that format.
+image-webp = "0.2"
+
 # `LocalBackend::watch()` (Stage 5, src/modules/local.rs) — the inotify
 # backend CLAUDE.md's "signal, never poll" rule calls for on Linux local
 # watching. Surveyed 2026-08-09: `notify` (cross-platform, wraps inotify/
@@ -107,6 +116,22 @@ image = "0.25"
 # turns on tokio's `rt`/`rt-multi-thread`/`time`; `stream` only adds `net`
 # for `AsyncFd` — no second runtime, per CLAUDE.md's "one async runtime").
 inotify = "0.11"
+
+# Local-time file dates (`core::fs::format`, `core::fs::trash`). Surveyed
+# 2026-12-26, all pure Rust: `jiff` (chosen) reads `TZ`, `/etc/localtime`
+# and the system's zone database, handles the repeated and skipped hour, and
+# takes a zone as a value, so tests need no environment variables. `chrono`
+# reads the system zone too but needs `iana-time-zone` beside it and hands
+# zones out as a type, not a value, unless `chrono-tz` bundles a database.
+# `tz-rs` is small, but naming a zone and formatting are left to the caller.
+# `time` cannot read zone rules: its `local-offset` calls libc and refuses in
+# multi-threaded programs. Default features off so that no database is
+# compiled in: the system's is the one that is kept up to date.
+jiff = { version = "1.1", default-features = false, features = [
+    "std",
+    "tz-system",
+    "tzdb-zoneinfo",
+] }
 
 # `core::thumbs` (Stage 11) — writing the freedesktop thumbnail spec's
 # required `tEXt` metadata chunks (`Thumb::URI`/`Thumb::MTime`) and reading
@@ -228,13 +253,20 @@ russh = { version = "0.52", optional = true, default-features = false, features 
 # `impl Into<String>`, not raw bytes — unlike `modules::local` (which
 # preserves non-UTF8 filenames losslessly via `OsStrExt`/`symlink_metadata`,
 # see that module's own tests), a remote filename that isn't valid UTF-8
-# cannot round-trip through this crate's API at all. CLAUDE.md's OsString
-# discipline is honored everywhere *this app's own code* touches a path
-# (`core::vfs::Location::path` stays `PathBuf` end-to-end, converted to the
-# wire string at exactly one point — `modules::sftp::wire_path`, sibling to
-# `Location::Display`'s own single `to_string_lossy` call site); the gap is
-# strictly inside the third-party crate's wire encoding, disclosed here and
-# in that module's doc comment rather than silently accepted.
+# cannot round-trip through this crate's API at all. So the app lists such
+# items and refuses to act on them (`modules::sftp::wire_text`).
+# What the crate would need (read in 2.4.0, 2026-12-27):
+# - received: `src/buf.rs:25` decodes every string with `from_utf8_lossy`,
+#   so the bytes are gone; it would have to keep them;
+# - the packets hold `String`: `protocol/file.rs:8` (`File::filename`, used
+#   by listings, readlink and realpath), `open.rs`, `opendir.rs`, `lstat.rs`,
+#   `stat.rs`, `setstat.rs`, `mkdir.rs`, `rmdir.rs`, `remove.rs`,
+#   `rename.rs`, `readlink.rs`, `realpath.rs` and `symlink.rs`, and the paths
+#   in `extensions.rs`; they would have to hold bytes;
+# - the calls: `client/rawsession.rs` and `client/session.rs` take
+#   `Into<String>`, `canonicalize` and `read_link` return `String`, and so
+#   does `DirEntry::file_name` (`client/fs/dir.rs:16`).
+# Sending needs nothing more: `ser.rs` can already write a byte string.
 russh-sftp = { version = "2.4", optional = true, default-features = true }
 
 # `Backend::statfs` on the local backend (`modules::local`) needs one
@@ -332,7 +364,9 @@ saola-theme = { git = "https://github.com/JorDunn/saola-theme", tag = "saola-the
 # transitively (iced's own `tokio` feature only pulls in `iced_futures`'
 # executor integration, not `tokio::sync`), so this is requested explicitly
 # rather than relied on.
-tokio = { version = "1", features = ["sync"] }
+# `time` added 2026-12-26: `app::service` gives up waiting for a D-Bus
+# request after a fixed time (`tokio::time::sleep`, one timer, no new crate).
+tokio = { version = "1", features = ["sync", "time"] }
 
 # Config parsing. Surveyed 2026-08-08: the family standard is hand-walked
 # parsing over a real parser's loose document type. capture (the newest
@@ -348,6 +382,15 @@ toml = "0.9"
 # is already in the graph through fluent-bundle, this names it directly.
 # No `macros` feature: the proc-macro `langid!` is not needed for one parse.
 unic-langid = "0.9"
+
+# Graphemes (what a reader sees as one character), so shortening a file name
+# never splits an accent from its letter or a joined emoji
+# (`ui/display_name.rs`). Surveyed 2026-12-27: `unicode-segmentation` is the
+# Unicode rules (UAX #29) in pure Rust and is already in the build through
+# iced's text stack (`cosmic-text`). Hand-written rules would be large and go
+# stale; `icu_segmenter` does the same with much more data and is not already
+# built; `saola_theme::overflow` cuts between `char`s by design.
+unicode-segmentation = "1.12"
 
 # `core::clipboard_interop` (Stage 10) — writing `text/uri-list` +
 # `x-special/gnome-copied-files` on copy/cut, and a best-effort read on
@@ -431,8 +474,10 @@ iced_test = "0.14"
 # runtime itself, `macros` for the `#[tokio::test]` attribute, `time` for
 # the async poll-sleep the write-streaming test uses to wait on a detached
 # blocking writer thread — the smallest feature set that makes the
-# local-backend tests runnable.
-tokio = { version = "1", features = ["rt", "macros", "time"] }
+# local-backend tests runnable. `test-util` (2026-12-27) gives the paused
+# clock, so the thumbnail hold-back delays are tested without sleeping; a
+# hand-made clock trait in the app would be the alternative, for one caller.
+tokio = { version = "1", features = ["rt", "macros", "test-util", "time"] }
 
 [profile.dev.package."*"]
 # Dependencies at full optimization even in dev builds (capture precedent):

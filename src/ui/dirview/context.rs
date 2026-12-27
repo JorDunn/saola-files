@@ -153,7 +153,7 @@ impl DirectoryView {
                 self.selection.cursor(),
                 self.scroll
                     .map_or(0.0, |viewport| viewport.absolute_offset().y.max(0.0)),
-                super::grid::columns_for_scroll(self.scroll),
+                super::grid::columns_for_width(self.listing_width()),
                 sizes,
             )),
         }
@@ -193,8 +193,7 @@ pub(super) fn cursor_row_anchor(
             let (row, column) = (index / columns, index % columns);
             let tile_height = sizes.grid_tile + sizes.grid_tile_label;
             let x = sizes.grid_tile_gap + column as f32 * (sizes.grid_tile + sizes.grid_tile_gap);
-            let top =
-                sizes.grid_tile_gap + row as f32 * (tile_height + sizes.grid_tile_gap) - scroll_y;
+            let top = super::grid::tile_row_top(row, sizes) - scroll_y;
             let height = if cursor.is_some() { tile_height } else { 0.0 };
             (x, top, height)
         }

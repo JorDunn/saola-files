@@ -18,11 +18,17 @@ mod bulk_rename;
 mod confirm_delete;
 mod connect;
 mod dbus;
+mod escape;
 mod failures;
 mod file_ops;
+mod file_work;
+mod folders;
 mod navigation;
+#[cfg(test)]
+mod pointer_tests;
 mod properties;
 mod remote_open;
+mod service;
 mod session;
 mod sniff;
 mod statusbar;
@@ -32,10 +38,9 @@ mod test_support;
 mod thumbs;
 mod view;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::SystemTime;
 
 use iced::{Task, keyboard};
 use saola_theme::{Surface, Theme};
@@ -51,8 +56,11 @@ use core::remote;
 
 use bulk_rename::PendingBulkRename;
 use connect::PendingConnect;
+use escape::{Dialog, is_repeat};
 use file_ops::PendingConflict;
+use folders::Folders;
 use properties::PendingProperties;
+pub(crate) use service::Service;
 use thumbs::{THUMB_LRU_CAPACITY, THUMB_MAX_CONCURRENT};
 
 #[derive(Debug, Clone)]
@@ -93,10 +101,9 @@ pub(crate) enum Message {
     /// request this answers (mirrors `Message::RenameResult`'s staleness-
     /// guard shape, though here the guard is "is this still in
     /// `thumb_inflight`", not a location comparison — see
-    /// `Self::request_thumbnails`'s doc comment). `None` means "no
-    /// thumbnail" — unsupported mimetype, decode failure, or the file
-    /// simply isn't local; the row keeps its glyph icon.
-    ThumbnailReady(Location, SystemTime, Option<core::thumbs::ThumbHandle>),
+    /// `Self::request_thumbnails`'s doc comment), with the version of the
+    /// file it was asked for. See `core::thumbs::Thumbnail` for the answers.
+    ThumbnailReady(Location, core::thumbs::FileStamp, core::thumbs::Thumbnail),
     /// The properties dialog's "Close" button, or a click on its own modal
     /// scrim (Stage 13) — unlike the conflict dialog's scrim, this closes
     /// it; see `ui::dialogs::properties::Message::CloseRequested`'s doc
@@ -107,7 +114,7 @@ pub(crate) enum Message {
     /// `AtomicBool`-cancel shape `Message::OpEvent` already bridges for
     /// `core::fs::ops`, a different engine for a different, non-mutating
     /// job (see `core::fs::size`'s module doc comment for why it isn't
-    /// just `ops::count_totals` reused).
+    /// just `ops::count_tree` reused).
     SizeEvent(size::SizeEvent),
     /// The connect dialog's own messages (Stage 14) — URI field, saved-
     /// server picks, the host-key/auth prompt buttons and fields.
@@ -130,15 +137,8 @@ pub(crate) enum Message {
     /// location. A location that failed to resolve is
     /// simply missing from this list (see `resolve_dbus_properties`'s own
     /// doc comment) rather than failing the whole call.
-    DbusPropertiesResolved(Vec<(Location, FileEntry)>),
-    /// Swallows a click on the conflict dialog's modal scrim — the dialog
-    /// must be answered via one of its three buttons, never dismissed by
-    /// clicking outside it (there is no sane default resolution to assume).
-    /// The iced 0.14 gotcha CLAUDE.md documents: a `mouse_area` needs a
-    /// real `.on_press` to actually capture the click, the same "no
-    /// `.on_press` = doesn't capture its press" behavior a bare `button`
-    /// has (`ui::menus`'s popover scrim is the same trick, there closing
-    /// the menu instead of doing nothing).
+    DbusPropertiesResolved(Vec<(Location, FileEntry)>, Vec<core::failure::Failure>),
+    /// Nothing to do: what a task that has nothing to report resolves to.
     Noop,
     // --- features (alphabetical) ---
     /// The bulk-rename dialog's controls, Apply and Cancel.
@@ -155,6 +155,9 @@ pub(crate) enum Message {
     /// The error notice's buttons, and the way anything reports a failure
     /// into it (`error_notice::Message::Report`; see `failures::failed`).
     ErrorNotice(ui::dialogs::error_notice::Message),
+    /// File work tracked by `app::file_work` ended: its result, and the
+    /// proof that kept it counted as running until now.
+    FileWorkEnded(file_work::Held, Box<Message>),
     /// A `statfs` for a view's free space came back (`app::statusbar`).
     FreeSpace(
         ViewId,
@@ -163,24 +166,33 @@ pub(crate) enum Message {
     ),
     /// A step of opening a file that has no local path (`remote_open.rs`).
     RemoteOpen(remote_open::OpenMessage),
+    /// The bus names have been given up (`App::leave`): close the window,
+    /// or keep it open (`false`) because a request came in.
+    Retired(Option<iced::window::Id>, bool),
+    /// `app::service`: D-Bus started this process, but the request it was
+    /// started for has not come. Means nothing once a window is open.
+    ServiceRequestOverdue,
     /// Session-state events (`session.rs`): window resizes.
     Session(session::Message),
     /// A batch of background content-sniff head reads finished
     /// (`app::sniff`).
     SniffReady(Vec<sniff::SniffOutcome>),
+    /// A file held back after a discarded thumbnail may be tried again
+    /// (`app/thumbs.rs`): its location, the timer's serial, and its row as
+    /// it is now.
+    ThumbnailHoldOver(Location, u64, Option<core::fs::entry::FileEntry>),
     /// An undo finished (`start_undo`): the incident minted when it
-    /// started, its result, and, for a bulk-rename undo that could not
-    /// finish, an entry to push back so a later Ctrl+Z can retry.
-    UndoFinished(
-        core::failure::Incident,
-        Result<undo::Undone, String>,
-        Option<undo::UndoEntry>,
-    ),
+    /// started, and what came of it.
+    UndoFinished(core::failure::Incident, undo::Applied),
+    /// Which items a pushed undo entry is about (`push_undo`).
+    UndoIdentified(undo::StepId, undo::Identities),
 }
 
 /// Where a raw key event should go; see [`App::keyboard_target`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyboardTarget {
+    /// A dialog that Esc cancels. It takes no other key.
+    Dialog(Dialog),
     /// The focused `DirectoryView` (which still guards its own popovers).
     FocusedView,
     /// The permanent-delete question is up: it takes its few keys and
@@ -198,6 +210,8 @@ pub(crate) enum KeyboardTarget {
 /// What [`App::key_route`] decided for one key event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyRoute {
+    /// Cancel the dialog on top.
+    CloseDialog(Dialog),
     /// Hand it to the focused `DirectoryView`.
     View,
     /// Answer, or move the focus in, the permanent-delete question.
@@ -335,20 +349,22 @@ pub(crate) struct App {
     /// `core::thumbs::generate_blocking`'s handling of a `None` cache
     /// root).
     thumb_cache_root: Option<PathBuf>,
-    /// Locations with a generation request currently in flight (Stage 11)
-    /// — prevents `Self::request_thumbnails` from dispatching a second
-    /// generation for the same file while the first hasn't come back yet
-    /// (e.g. two `Scrolled` batches in a row both covering the same rows).
+    /// Locations with a generation request currently in flight (Stage 11),
+    /// with the version being made — prevents `Self::request_thumbnails`
+    /// from dispatching a second generation for the same file while the
+    /// first hasn't come back yet (e.g. two `Scrolled` batches in a row
+    /// both covering the same rows).
     /// Cleared the moment `Message::ThumbnailReady` lands, success or not.
-    thumb_inflight: HashSet<Location>,
+    thumb_inflight: HashMap<Location, core::thumbs::FileStamp>,
     /// Locations known to have failed thumbnailing this session, keyed to
-    /// the exact `mtime` that failed (Stage 11) — a file that changes
-    /// (fresh `mtime`) gets a fresh attempt, but a file that fails
-    /// repeatedly at the *same* version isn't retried on every scroll.
+    /// the exact version that failed (Stage 11) — a file that changes gets
+    /// a fresh attempt, but a file that fails repeatedly at the *same*
+    /// version isn't retried on every scroll. Also holds a version that was
+    /// gone by the time it was read.
     /// **Not** the spec's persistent `fail/` cache directory (see
     /// `core::thumbs`'s module doc comment's "Known gaps") — this resets
     /// every app restart.
-    thumb_failed: HashMap<Location, SystemTime>,
+    thumb_failed: HashMap<Location, core::thumbs::FileStamp>,
     /// Candidates whose *name* gave no thumbnailable type but whose content
     /// sniff is still pending; re-requested once `Message::SniffReady`
     /// lands (see `app/thumbs.rs`), so an extensionless image gets its
@@ -398,9 +414,6 @@ pub(crate) struct App {
     /// gets to do anything else with it.
     activation: cli::Cli,
     // --- features (alphabetical) ---
-    /// A bulk-rename batch is running (set on Apply, cleared when it
-    /// finishes). Counts as busy for a second batch and for paste.
-    bulk_rename_running: bool,
     /// The bulk-rename dialog currently showing, if any. A modal: listed
     /// in [`App::keyboard_target`].
     pending_bulk_rename: Option<PendingBulkRename>,
@@ -409,9 +422,19 @@ pub(crate) struct App {
     /// The permanent-delete question currently showing, if any, holding the
     /// items it asks about. A modal: listed in [`App::keyboard_target`].
     pending_delete: Option<ui::dialogs::confirm_delete::ConfirmDelete>,
+    /// Keeps a D-Bus request from being accepted while the app ends
+    /// (`integration::dbus`).
+    dbus_gate: integration::dbus::Gate,
+    /// Stops the listing the last D-Bus request (or the start itself) is
+    /// waiting for, so it can't land after a newer request and move the
+    /// view back (`app::dbus`).
+    dbus_listing: iced::task::Handle,
     /// The failure notices in the footer band. Each persists until
     /// dismissed; see `ui::dialogs::error_notice` and `failures`.
     error_notice: ui::dialogs::error_notice::Slot,
+    /// Undo, restore, renames and creates that are running
+    /// (`file_work.rs`).
+    file_work: file_work::FileWork,
     /// Each view's free-space reading for the status bar (`statusbar.rs`).
     free_space: statusbar::FreeSpace,
     /// Incident bookkeeping for failure notices (see `failures`).
@@ -425,6 +448,25 @@ pub(crate) struct App {
     /// Files with a content-sniff head read in flight (`app::sniff`), so a
     /// second scroll batch does not queue a duplicate read.
     sniff_inflight: HashSet<Location>,
+    /// The clipboard shared with other programs; `clipboard` is this app's
+    /// own.
+    system_clipboard: core::clipboard_interop::SystemClipboard,
+    /// Files that are changing too fast to thumbnail, each waiting a while
+    /// (`app/thumbs.rs`).
+    thumb_held: HashMap<Location, thumbs::Hold>,
+    /// Numbers the starts and the hold timers.
+    thumb_serial: u64,
+    /// When each file of the folder last had a generation started, so that
+    /// those waiting longest go first.
+    thumb_turns: HashMap<Location, u64>,
+    /// Thumbnails wanted and not yet started, each with its mimetype. Only
+    /// `THUMB_MAX_CONCURRENT` are started at a time, and each new batch from
+    /// the view replaces the rest, so files scrolled away don't hold up the
+    /// ones on screen (`app/thumbs.rs`).
+    thumb_queue: VecDeque<(ui::dirview::ThumbCandidate, String)>,
+    /// The folder `thumb_queue` and `thumb_awaiting_sniff` were filled for;
+    /// both are emptied when the view moves elsewhere.
+    thumb_folder: Option<Location>,
 }
 
 impl App {
@@ -433,6 +475,10 @@ impl App {
         args: cli::Cli,
         state: core::state::Store,
     ) -> (Self, Task<Message>) {
+        Self::new_in(config, args, state, Self::real_folders())
+    }
+
+    fn real_folders() -> Folders {
         // `$HOME` unset (e.g. a minimal CI sandbox) falls back to `/`
         // rather than failing to start — the config loader takes the same
         // posture for its own directory chain.
@@ -440,14 +486,28 @@ impl App {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
+        Folders::under(home)
+    }
+
+    /// [`Self::new`], with the person's folders given.
+    fn new_in(
+        config: config::Config,
+        args: cli::Cli,
+        state: core::state::Store,
+        folders: Folders,
+    ) -> (Self, Task<Message>) {
+        let Folders {
+            home,
+            user_dirs,
+            bookmarks,
+            apps,
+            open_copies,
+            thumbnails,
+        } = folders;
 
         // The sidebar's place list (Stage 7): built once, the same
         // "walk it at startup, never again" posture `mime_db`/`apps_db`
-        // already take below — `core::places::UserDirs::load`/
-        // `load_bookmarks` degrade to empty on a missing/unreadable file,
-        // never fail `App::new` itself.
-        let user_dirs = core::places::UserDirs::load(&home);
-        let bookmarks = core::places::load_bookmarks(&home);
+        // already take below.
         let places = core::places::build(&home, &user_dirs, &bookmarks, &config.servers);
 
         let fallback = Location::local(home);
@@ -499,7 +559,8 @@ impl App {
         // Apply this folder's saved view settings to the first view.
         session.view_updated(view_id, &mut view);
 
-        let app = App {
+        let (task, dbus_listing) = task.abortable();
+        let mut app = App {
             theme: Theme::saola(),
             surface,
             views: vec![(view_id, view)],
@@ -507,7 +568,7 @@ impl App {
             view_ids,
             sidebar: ui::sidebar::Sidebar::new(places),
             mime_db: core::mime::MimeDb::new(),
-            apps_db: core::apps::AppsDb::load(),
+            apps_db: apps,
             terminal: config.terminal.clone(),
             clipboard: ops::Clipboard::new(),
             op_ids: ops::OpIdSource::default(),
@@ -522,8 +583,8 @@ impl App {
             thumb_cache: core::thumbs::ThumbCache::new(THUMB_LRU_CAPACITY),
             thumb_registry: Arc::new(core::thumbs::Registry::with_defaults()),
             thumb_semaphore: Arc::new(tokio::sync::Semaphore::new(THUMB_MAX_CONCURRENT)),
-            thumb_cache_root: core::thumbs::resolve_cache_root(),
-            thumb_inflight: HashSet::new(),
+            thumb_cache_root: thumbnails,
+            thumb_inflight: HashMap::new(),
             thumb_failed: HashMap::new(),
             thumb_awaiting_sniff: HashMap::new(),
             thumbnails_enabled: config.thumbnails,
@@ -535,16 +596,24 @@ impl App {
             pending_connect: None,
             activation,
             // --- features (alphabetical) ---
-            bulk_rename_running: false,
             pending_bulk_rename: None,
             confirm_permanent_delete: config.confirm_permanent_delete,
             pending_delete: None,
+            dbus_gate: integration::dbus::Gate::default(),
+            dbus_listing,
             error_notice: ui::dialogs::error_notice::Slot::default(),
+            file_work: file_work::FileWork::default(),
             free_space: statusbar::FreeSpace::default(),
             incidents: failures::Incidents::default(),
             pending_open: None,
             session,
             sniff_inflight: HashSet::new(),
+            system_clipboard: file_ops::system_clipboard(),
+            thumb_held: HashMap::new(),
+            thumb_serial: 0,
+            thumb_turns: HashMap::new(),
+            thumb_queue: VecDeque::new(),
+            thumb_folder: None,
         };
         // Stage 14: publish this `App`'s `RemoteManager` pool for
         // `modules::resolve` to reach — see that function's own doc
@@ -553,16 +622,32 @@ impl App {
         app.remote.install_global();
         (
             app,
-            Task::batch([directory_task(view_id, task), remote_open::startup_sweep()]),
+            Task::batch([
+                directory_task(view_id, task),
+                remote_open::startup_sweep(open_copies),
+            ]),
         )
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
+        let task = self.dispatch(message);
+        // The one place every change of folder passes, however it was asked
+        // for and whether or not the new folder has anything to thumbnail.
+        self.forget_left_folder();
+        match self.report_unshown() {
+            Some(scroll) => Task::batch([task, scroll]),
+            None => task,
+        }
+    }
+
+    /// The message match `update` wraps.
+    fn dispatch(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Window(event) => {
                 // The header's close button: flush session state first.
                 if matches!(event, ui::window::Event::Close) {
                     self.session_flush();
+                    return self.leave(None);
                 }
                 ui::window::update(event)
             }
@@ -591,6 +676,7 @@ impl App {
                     self.error_notice.dismiss_newest();
                     Task::none()
                 }
+                KeyRoute::CloseDialog(dialog) => self.close_dialog(dialog),
                 KeyRoute::Drop => Task::none(),
             },
             Message::OpEvent(event) => {
@@ -620,10 +706,7 @@ impl App {
                 Task::none()
             }
             Message::Noop => Task::none(),
-            Message::Trash(inner) => {
-                self.report_trash_failure(&inner);
-                trash_task(self.trash_view.update(inner))
-            }
+            Message::Trash(inner) => self.handle_trash_message(inner),
             Message::UndoToast(ui::dialogs::undo_toast::Message::UndoClicked) => self.start_undo(),
             Message::UndoToast(ui::dialogs::undo_toast::Message::Tick) => {
                 if let Some(toast) = &self.undo_toast
@@ -640,8 +723,8 @@ impl App {
                 };
                 self.submit_paste_op(kind, locations, dest_dir)
             }
-            Message::ThumbnailReady(location, modified, handle) => {
-                self.handle_thumbnail_ready(location, modified, handle)
+            Message::ThumbnailReady(location, stamp, made) => {
+                self.handle_thumbnail_ready(location, stamp, made)
             }
             Message::Properties(ui::dialogs::properties::Message::CloseRequested) => {
                 self.close_properties();
@@ -650,8 +733,14 @@ impl App {
             Message::SizeEvent(event) => self.handle_size_event(event),
             Message::Connect(inner) => self.handle_connect_message(inner),
             Message::ConnectEvent(event) => self.handle_connect_event(event),
-            Message::Dbus(event) => self.handle_dbus_event(event),
-            Message::DbusPropertiesResolved(items) => self.open_properties(items),
+            Message::Dbus(event) => {
+                self.dbus_gate.delivered();
+                self.handle_dbus_event(event)
+            }
+            Message::DbusPropertiesResolved(items, failures) => {
+                self.report_new(core::failure::Operation::Show, failures);
+                self.open_properties(items)
+            }
             // --- features (alphabetical) ---
             Message::BulkRename(inner) => self.handle_bulk_rename_message(inner),
             Message::BulkRenameDone(incident, dir, report) => {
@@ -659,23 +748,39 @@ impl App {
             }
             Message::ConfirmDelete(inner) => self.handle_confirm_delete(inner),
             Message::ErrorNotice(inner) => self.handle_error_notice(inner),
+            Message::FileWorkEnded(held, result) => self.handle_file_work_ended(held, *result),
             Message::FreeSpace(id, location, result) => self.on_free_space(id, location, result),
             Message::RemoteOpen(inner) => self.handle_remote_open(inner),
+            Message::Retired(window, true) => dbus::close_window(window),
+            Message::Retired(_, false) => Task::none(),
+            Message::ServiceRequestOverdue => Task::none(),
             Message::Session(inner) => self.handle_session_message(inner),
             Message::SniffReady(outcomes) => self.handle_sniff_ready(outcomes),
-            Message::UndoFinished(incident, result, retry) => {
-                self.handle_undo_finished(incident, result, retry)
+            Message::ThumbnailHoldOver(location, serial, entry) => {
+                self.handle_thumbnail_hold_over(location, serial, entry)
+            }
+            Message::UndoFinished(incident, applied) => {
+                self.handle_undo_finished(incident, applied)
+            }
+            Message::UndoIdentified(id, identities) => {
+                self.undo_stack.record(id, identities);
+                Task::none()
             }
         }
     }
 
     /// Delivers `message` to the view with id `id` and acts on whatever
     /// `Event` it bubbles. A view that has since closed is simply not
-    /// found, and the message is dropped — late async results (a listing,
-    /// a rename result) for a closed view are expected, not an error.
+    /// found, and the message is dropped — late async results (a listing)
+    /// for a closed view are expected, not an error. The result of something
+    /// that changed files still has to be recorded or reported.
     fn update_view(&mut self, id: ViewId, message: ui::dirview::Message) -> Task<Message> {
+        let covered = self.keyboard_target() != KeyboardTarget::FocusedView;
         let Some(view) = ui::explorer::find_mut(&mut self.views, id) else {
-            return Task::none();
+            return match ui::dirview::event_without_view(message) {
+                Some(event) => self.handle_directory_event(id, event),
+                None => Task::none(),
+            };
         };
         // A New Folder reply can land while the permanent-delete question is
         // up. The new entry is listed, but its rename box must not take the
@@ -683,6 +788,7 @@ impl App {
         if self.pending_delete.is_some() {
             view.drop_pending_rename();
         }
+        view.set_covered(covered);
         let epoch_before = view.refresh_epoch();
         let (task, event) = view.update(message);
         // A listing or watch batch landed: the free space may have changed.
@@ -706,20 +812,25 @@ impl App {
     /// they live inside the focused `DirectoryView`, whose `handle_keyboard`
     /// swallows every key but Esc (which closes them) while one is open.
     /// The empty-trash confirm is inline in the Trash view, covered by
-    /// `trash_active`. Modal dialogs have no keyboard handling of their own
-    /// (Esc does nothing today), so `Nobody` keeps that exactly as is. The
-    /// one that has is the permanent-delete question (`ConfirmDelete`).
+    /// `trash_active`. A modal dialog that can be cancelled takes only Esc
+    /// (`Dialog`); the permanent-delete question has keys of its own
+    /// (`ConfirmDelete`).
     pub(crate) fn keyboard_target(&self) -> KeyboardTarget {
         // First, because it is drawn above everything else.
         if self.pending_delete.is_some() {
             return KeyboardTarget::ConfirmDelete;
         }
-        let modal_open = self.pending_conflict.is_some()
-            || self.pending_properties.is_some()
-            || self.pending_connect.is_some()
-            || self.pending_bulk_rename.is_some();
-        if modal_open {
+        // Then the other dialogs, the one drawn highest first
+        // (`App::view`).
+        if self.pending_bulk_rename.is_some() {
+            KeyboardTarget::Dialog(Dialog::BulkRename)
+        } else if self.pending_conflict.is_some() {
+            // It has to be answered, so Esc doesn't close it.
             KeyboardTarget::Nobody
+        } else if self.pending_connect.is_some() {
+            KeyboardTarget::Dialog(Dialog::Connect)
+        } else if self.pending_properties.is_some() {
+            KeyboardTarget::Dialog(Dialog::Properties)
         } else if self.trash_active {
             if self.error_notice.is_showing() {
                 KeyboardTarget::NoticeOnly
@@ -738,8 +849,9 @@ impl App {
     /// - The permanent-delete question is open: its own keys go to it
     ///   (`ui::dialogs::confirm_delete::key_message`), the view hears only
     ///   that a modifier changed, and the rest is dropped.
-    /// - Another modal (conflict, properties, connect, bulk rename) is open:
-    ///   nothing, Esc included. Nothing reaches behind a modal.
+    /// - A dialog that can be cancelled (properties, connect, bulk rename) is
+    ///   on top: only a bare Esc, which cancels it. The copy conflict has to
+    ///   be answered, so it gets nothing. Nothing reaches behind a modal.
     /// - The Trash view is up: only a bare Esc, and only to dismiss the
     ///   notice (`KeyboardTarget::NoticeOnly`). Every other key is dropped.
     /// - Otherwise the focused view gets the key, except a bare Esc while a
@@ -747,7 +859,7 @@ impl App {
     ///   close (menu, Open with, rename, path editor): that one dismisses
     ///   the newest notice. So with a popover open, the first Esc closes the
     ///   popover and the second dismisses the notice. Holding Esc down does
-    ///   not count as more presses (`failures::escape_route`).
+    ///   not count as more presses, here or on a dialog.
     pub(crate) fn key_route(&self, event: &keyboard::Event) -> KeyRoute {
         let escape = failures::is_bare_escape(event);
         match self.keyboard_target() {
@@ -760,6 +872,11 @@ impl App {
                     .map_or(KeyRoute::Drop, KeyRoute::ConfirmDelete),
             },
             KeyboardTarget::Nobody => KeyRoute::Drop,
+            // Holding Esc down is one press: it must not go on to close
+            // what was under the thing it just closed.
+            _ if escape && is_repeat(event) => KeyRoute::Drop,
+            KeyboardTarget::Dialog(dialog) if escape => KeyRoute::CloseDialog(dialog),
+            KeyboardTarget::Dialog(_) => KeyRoute::Drop,
             KeyboardTarget::NoticeOnly if escape => failures::escape_route(event),
             KeyboardTarget::NoticeOnly => KeyRoute::Drop,
             KeyboardTarget::FocusedView => {
@@ -999,7 +1116,12 @@ mod tests {
             "Couldn't restore “a.txt” from the trash: something with that name already exists."
         );
         let incident = core::failure::Incident::mint();
-        let _ = app.handle_undo_finished(incident, Err(taken.to_string()), None);
+        let applied = undo::Applied {
+            result: Err(taken.to_string()),
+            retry: None,
+            unsettled: Vec::new(),
+        };
+        let _ = app.handle_undo_finished(incident, applied);
         assert_eq!(
             app.error_notice
                 .notice()
@@ -1021,6 +1143,128 @@ mod tests {
         let notice = app.error_notice.notice().expect("a notice");
         assert_eq!(notice.operation(), core::failure::Operation::EmptyTrash);
         assert_eq!(showing(&app), [(empty, 1), (restore, 1)]);
+    }
+
+    #[test]
+    fn items_that_emptying_could_not_delete_are_named_in_one_notice() {
+        use super::core::fs::trash::Undeleted;
+        use ui::trashview::Message as Trash;
+        let undeleted = |name: &str| Undeleted {
+            name: name.into(),
+            error: denied(),
+        };
+        let mut app = app();
+        let incident = core::failure::Incident::mint();
+        let _ = app.update(Message::Trash(Trash::EmptyResult(incident, Ok(Vec::new()))));
+        assert!(!app.error_notice.is_showing(), "everything was deleted");
+
+        let _ = app.update(Message::Trash(Trash::EmptyResult(
+            incident,
+            Ok(vec![undeleted("a"), undeleted("b")]),
+        )));
+        let summary = app.error_notice.notice().expect("a notice").summary();
+        assert_eq!(showing(&app), [(incident, 2)]);
+        assert_eq!(summary.headline, "2 items couldn't be deleted");
+        assert_eq!(
+            summary.details[0],
+            "Couldn't delete “a”: permission denied."
+        );
+    }
+
+    #[test]
+    fn a_cancel_beside_errors_is_said_and_offers_no_undo() {
+        let (a, b) = (
+            Location::local("/nonexistent/a"),
+            Location::local("/nonexistent/b"),
+        );
+        for (kind, said) in [
+            (ops::OpKind::Copy, "You cancelled the copy."),
+            (ops::OpKind::Move, "You cancelled the move."),
+            (ops::OpKind::Delete, "You cancelled the delete."),
+            (ops::OpKind::Trash, "You cancelled moving to the trash."),
+        ] {
+            let mut app = app();
+            let sources = vec![a.clone(), b.clone()];
+            if matches!(kind, ops::OpKind::Copy | ops::OpKind::Move) {
+                let _ = app.submit_paste_op(kind, sources, Location::local("/nonexistent/to"));
+            } else {
+                app.submit_removal(kind, sources);
+            }
+            app.active_op.as_ref().expect("an op").request_cancel();
+            let err = core::vfs::VfsError::PermissionDenied {
+                location: a.to_string(),
+            };
+            let _ = app.handle_op_event(ops::OpEvent::CancelledWithErrors);
+            let _ = app.handle_op_event(ops::OpEvent::Finished {
+                errors: vec![(a.clone(), err)],
+                omitted: 0,
+            });
+            let lines: Vec<&str> = app
+                .error_notice
+                .notices()
+                .map(|notice| notice.summary().headline.as_str())
+                .collect();
+            // The failure on top, the cancel under it.
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[0].contains("“a”"), "{lines:?}");
+            assert!(lines[1].starts_with(said), "{lines:?}");
+            if matches!(kind, ops::OpKind::Copy | ops::OpKind::Move) {
+                assert!(lines[1].contains("“to”"), "{lines:?}");
+            }
+            // Nothing says whether `b` was reached before the cancel.
+            assert!(app.undo_stack.is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_strip_enters_and_leaves_the_removal_of_the_originals() {
+        let mut app = app();
+        let _ = app.submit_paste_op(
+            ops::OpKind::Move,
+            vec![Location::local("/nonexistent/a")],
+            Location::local("/nonexistent/to"),
+        );
+        let _ = app.handle_op_event(ops::OpEvent::Started {
+            files_total: 1,
+            bytes_total: 1,
+        });
+        let removing = |app: &App| app.active_op_progress.as_ref().expect("a strip").removing;
+        for end in [
+            ops::OpEvent::Progress {
+                files_done: 1,
+                bytes_done: 1,
+            },
+            ops::OpEvent::FileStarted { name: "b".into() },
+        ] {
+            let _ = app.handle_op_event(ops::OpEvent::Removing {
+                done: 1,
+                total: 3,
+                more: true,
+            });
+            assert_eq!(removing(&app), Some((1, 3, true)));
+            let _ = app.handle_op_event(end);
+            assert_eq!(removing(&app), None);
+        }
+    }
+
+    #[test]
+    fn an_item_too_deep_to_empty_is_said_to_be_restorable() {
+        use super::core::fs::trash::Undeleted;
+        use ui::trashview::Message as Trash;
+        let mut app = app();
+        let incident = core::failure::Incident::mint();
+        let deep = Undeleted {
+            name: "deep".into(),
+            error: super::core::vfs::VfsError::TooDeep,
+        };
+        let emptied = Trash::EmptyResult(incident, Ok(vec![deep]));
+        let _ = app.update(Message::Trash(emptied));
+        let summary = app.error_notice.notice().expect("a notice").summary();
+        assert_eq!(
+            summary.headline,
+            "Couldn't delete “deep”: its folders are nested too deeply, so it can be \
+             restored but not emptied from this app."
+        );
     }
 
     #[test]
@@ -1094,14 +1338,20 @@ mod tests {
             ),
             size_request: None,
         });
-        assert_eq!(app.keyboard_target(), KeyboardTarget::Nobody);
+        assert_eq!(
+            app.keyboard_target(),
+            KeyboardTarget::Dialog(Dialog::Properties)
+        );
     }
 
     #[test]
     fn connect_dialog_takes_keys_away_from_the_view() {
         let mut app = app();
         let _ = app.open_connect_dialog(None, false);
-        assert_eq!(app.keyboard_target(), KeyboardTarget::Nobody);
+        assert_eq!(
+            app.keyboard_target(),
+            KeyboardTarget::Dialog(Dialog::Connect)
+        );
     }
 
     fn bulk_request() -> ui::dirview::BulkRenameRequest {
@@ -1117,7 +1367,10 @@ mod tests {
         let mut app = app();
         assert_eq!(app.keyboard_target(), KeyboardTarget::FocusedView);
         let _ = app.open_bulk_rename(bulk_request());
-        assert_eq!(app.keyboard_target(), KeyboardTarget::Nobody);
+        assert_eq!(
+            app.keyboard_target(),
+            KeyboardTarget::Dialog(Dialog::BulkRename)
+        );
         // Cancel closes it and the view gets its keys back.
         let _ = app.handle_bulk_rename_message(ui::dialogs::bulk_rename::Message::CancelRequested);
         assert_eq!(app.keyboard_target(), KeyboardTarget::FocusedView);
@@ -1126,7 +1379,7 @@ mod tests {
     #[test]
     fn a_second_bulk_rename_is_refused_while_one_is_running() {
         let mut app = app();
-        app.bulk_rename_running = true;
+        let running = test_support::other_work(&mut app);
         let _ = app.open_bulk_rename(bulk_request());
         assert!(app.pending_bulk_rename.is_none());
         assert!(app.error_notice.is_showing());
@@ -1137,13 +1390,9 @@ mod tests {
             Location::local("/tmp"),
         );
         assert!(app.active_op.is_none());
-        // Finishing the batch clears the flag.
-        let _ = app.handle_bulk_rename_done(
-            core::failure::Incident::mint(),
-            Location::local("/tmp"),
-            core::fs::bulk_rename::ApplyReport::default(),
-        );
-        assert!(!app.bulk_rename_running);
+        // Once the batch is gone nothing is in the way.
+        drop(running);
+        assert!(!app.file_work_busy());
     }
 
     #[test]
@@ -1153,14 +1402,14 @@ mod tests {
             ui::dirview::DeleteMode::Permanent,
         ] {
             let mut app = app();
-            app.bulk_rename_running = true;
+            let running = test_support::other_work(&mut app);
             // Nothing runs the op here: only the request would be recorded.
             let _ = app.start_delete(vec![Location::local("/nonexistent/a")], mode);
             assert!(app.active_op.is_none(), "no delete starts mid-batch");
             assert!(app.error_notice.is_showing(), "and it says why");
 
             // Once the batch is done the same request is accepted.
-            app.bulk_rename_running = false;
+            drop(running);
             let _ = app.start_delete(vec![Location::local("/nonexistent/a")], mode);
             confirm_if_asked(&mut app);
             assert!(app.active_op.is_some_and(|request| request.is_removal()));
@@ -1245,7 +1494,7 @@ mod tests {
         ];
         for (name, ask) in asks {
             let mut app = app();
-            app.push_undo(entry.clone());
+            let _ = app.push_undo(entry.clone());
             running_delete(&mut app);
             ask(&mut app);
             let notice = app.error_notice.notice().expect("a busy notice");
@@ -1394,13 +1643,115 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Runs `task` to its end and hands every message it causes to the app.
+    /// (`Screen::run` drops whatever has to wait, such as disk work.)
+    async fn settle(app: &mut App, task: Task<Message>) {
+        use iced::futures::StreamExt;
+        use iced_test::runtime::{Action, task};
+
+        let mut waiting = vec![task];
+        while let Some(task) = waiting.pop() {
+            let Some(mut actions) = task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = actions.next().await {
+                if let Action::Output(message) = action {
+                    waiting.push(app.update(message));
+                }
+            }
+        }
+    }
+
+    /// New Folder, renamed; then another folder takes the first name. The
+    /// undo of the rename is refused, and the next undo must not remove the
+    /// other folder. `known` is false where the location can't tell one
+    /// item from another (SFTP).
+    #[tokio::test]
+    async fn after_a_refused_undo_the_next_one_leaves_another_item_of_that_name_alone() {
+        for known in [true, false] {
+            let root = std::env::temp_dir().join(format!(
+                "skidbladnir-undo-refused-{known}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let (first, renamed) = (root.join("New Folder"), root.join("photos"));
+            let mut app = app();
+            let view = app.focused;
+
+            std::fs::create_dir(&first).unwrap();
+            let created = ui::dirview::Event::Created(
+                Location::local(&first),
+                core::fs::create::NewKind::Folder,
+            );
+            let task = app.handle_directory_event(view, created);
+            if known {
+                settle(&mut app, task).await;
+            }
+            std::fs::rename(&first, &renamed).unwrap();
+            let event =
+                ui::dirview::Event::Renamed(Location::local(&first), Location::local(&renamed));
+            let task = app.handle_directory_event(view, event);
+            if known {
+                settle(&mut app, task).await;
+            }
+            std::fs::create_dir(&first).unwrap(); // somebody else's
+
+            for undos in 1..=2 {
+                let task = app.start_undo();
+                settle(&mut app, task).await;
+                assert!(first.is_dir(), "known: {known}, undo {undos}");
+                assert!(renamed.is_dir(), "known: {known}, undo {undos}");
+                assert_eq!(app.error_notice.notices().count(), undos);
+            }
+            let told = &app
+                .error_notice
+                .notice()
+                .expect("a notice")
+                .summary()
+                .headline;
+            let why = if known {
+                "“New Folder” has been replaced since then"
+            } else {
+                "“New Folder” may be a different item by now"
+            };
+            assert!(told.contains(why), "{told}");
+            assert!(app.undo_stack.is_empty());
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn a_move_that_failed_in_part_still_offers_to_undo_the_rest() {
+        let (a, b) = (
+            Location::local("/nonexistent/a"),
+            Location::local("/nonexistent/b"),
+        );
+        let to = Location::local("/nonexistent/to");
+        let mut app = app();
+        let _ = app.submit_paste_op(ops::OpKind::Move, vec![a.clone(), b.clone()], to.clone());
+        let err = core::vfs::VfsError::PermissionDenied {
+            location: a.to_string(),
+        };
+        let _ = app.handle_op_event(ops::OpEvent::Finished {
+            errors: vec![(a, err)],
+            omitted: 0,
+        });
+        assert!(app.error_notice.is_showing());
+        let pairs = vec![(b, to.join("b"))];
+        assert_eq!(app.undo_stack.pop(), Some(undo::UndoEntry::Move { pairs }));
+    }
+
     #[test]
     fn undo_waits_for_a_running_bulk_rename_and_keeps_its_entry() {
         let mut app = app();
         app.undo_stack.push(undo::UndoEntry::New {
             created: Location::local("/tmp/x"),
         });
-        app.bulk_rename_running = true;
+        let _running = test_support::other_work(&mut app);
         let _ = app.start_undo();
         assert!(
             !app.undo_stack.is_empty(),
@@ -1413,11 +1764,16 @@ mod tests {
     fn an_undo_that_kept_a_file_in_the_trash_says_so_and_a_plain_one_is_silent() {
         let mut app = app();
         let incident = core::failure::Incident::mint;
-        let _ = app.handle_undo_finished(incident(), Ok(undo::Undone::Reverted), None);
+        let applied = |undone| undo::Applied {
+            result: Ok(undone),
+            retry: None,
+            unsettled: Vec::new(),
+        };
+        let _ = app.handle_undo_finished(incident(), applied(undo::Undone::Reverted));
         assert!(!app.error_notice.is_showing());
 
         let kept = undo::Undone::KeptInTrash("notes.txt".into());
-        let _ = app.handle_undo_finished(incident(), Ok(kept), None);
+        let _ = app.handle_undo_finished(incident(), applied(kept));
         assert_eq!(
             app.error_notice
                 .notice()
@@ -1437,8 +1793,11 @@ mod tests {
         };
         let _ = app.handle_undo_finished(
             core::failure::Incident::mint(),
-            Err("stuck".to_owned()),
-            Some(retry.clone()),
+            undo::Applied {
+                result: Err("stuck".to_owned()),
+                retry: Some(retry.clone().into()),
+                unsettled: Vec::new(),
+            },
         );
         assert!(app.error_notice.is_showing());
         assert_eq!(app.undo_stack.pop(), Some(retry));

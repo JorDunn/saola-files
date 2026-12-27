@@ -4,7 +4,7 @@
 //! `.trashinfo` sidecar; [`restore`] is its exact inverse — see
 //! [`TrashId`]'s doc comment, which is also precisely what a future undo
 //! stack's "undo a trash-delete" must call. [`list`]/[`empty`] serve
-//! `ui::trashview`; [`delete_permanently`] is the local-only recursive
+//! `ui::trashview`; [`delete_permanently`] is the local-only
 //! "skip the trash entirely" path Shift+Delete and TRASH-incapable
 //! backends fall back to.
 //!
@@ -30,9 +30,9 @@
 //! as of this stage); this module itself doesn't branch on capabilities at
 //! all, because it only ever runs for the one backend that claims it.
 //!
-//! **Known, stated gap:** `DeletionDate=` is written in UTC, not true
-//! local wall-clock time — see [`format_deletion_date_now`]'s doc comment
-//! for why, and why it's cosmetic rather than a correctness bug.
+//! `DeletionDate=` is local time, as the spec requires. Records written by
+//! versions up to 0.2.0 hold UTC and look the same, so they are shown as
+//! written.
 //!
 //! **Known, stated gap:** [`list`]/[`empty`] only ever look at the *home*
 //! trash (`$XDG_DATA_HOME/Trash`) — see [`list`]'s doc comment. [`trash`]
@@ -42,17 +42,25 @@
 //! `ui::trashview` has no registry of "every topdir something has ever
 //! been trashed from" to enumerate there too.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime};
 
+use jiff::Timestamp;
+use jiff::tz::TimeZone;
+
+use crate::core::fs::MAX_WALK_DEPTH;
 use crate::core::fs::entry::EntryKind;
+use crate::core::fs::format::local_zone;
 use crate::core::places::{decode_percent, encode_percent};
 use crate::core::vfs::{Location, VfsError};
 use crate::modules::local::rename_noreplace_blocking;
+use crate::tr;
 
 /// Trash-dir subdirectory names, per spec.
 const FILES: &str = "files";
@@ -95,15 +103,23 @@ pub struct TrashedItem {
     pub id: TrashId,
     /// Where it came from — restoring puts it back exactly here.
     pub original_path: PathBuf,
-    /// The `.trashinfo`'s raw `DeletionDate=` value — already
-    /// `YYYY-MM-DDThh:mm:ss`-shaped, so `ui::trashview` renders it as-is
-    /// rather than re-parsing it (see the module doc comment's UTC-not-
-    /// local-time gap: it's display-only either way, nothing here parses
-    /// it back).
+    /// The `.trashinfo`'s raw `DeletionDate=` value: local time,
+    /// `YYYY-MM-DDThh:mm:ss`. Display it with
+    /// [`format_record_date`](crate::core::fs::format::format_record_date).
     pub deletion_date: String,
     pub kind: EntryKind,
     pub size: u64,
     pub is_symlink: bool,
+}
+
+/// One item [`empty`] couldn't delete. It is still in the trash, with its
+/// record, so it stays listed and can be restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undeleted {
+    /// The name it had before it was trashed, or its name inside the trash
+    /// when no record says.
+    pub name: OsString,
+    pub error: VfsError,
 }
 
 // ── Public API ───────────────────────────────────────────────────────────
@@ -118,7 +134,7 @@ pub struct TrashedItem {
 /// failure.
 pub fn trash(path: &Path) -> Result<TrashId, VfsError> {
     let home_trash = home_trash_dir().ok_or_else(|| VfsError::Other {
-        message: "no $HOME to resolve a trash directory from".to_owned(),
+        message: tr!("trash-no-home"),
     })?;
     trash_into(path, &home_trash)
 }
@@ -141,7 +157,10 @@ pub fn trash(path: &Path) -> Result<TrashId, VfsError> {
 pub fn restore(id: &TrashId) -> Result<PathBuf, VfsError> {
     let contents = fs::read_to_string(&id.info_path).map_err(|err| path_err(&id.info_path, err))?;
     let info = TrashInfo::parse(&contents).ok_or_else(|| VfsError::Other {
-        message: format!("{} isn't a valid .trashinfo file", id.info_path.display()),
+        message: tr!(
+            "trash-bad-record",
+            path = id.info_path.display().to_string()
+        ),
     })?;
 
     let original = match &id.topdir {
@@ -188,23 +207,25 @@ pub fn list() -> Result<Vec<TrashedItem>, VfsError> {
     }
 }
 
-/// Empties the home trash: removes every entry under `files/`/`info/`,
-/// best-effort per entry (one stubborn file — permission-denied, or still
-/// open elsewhere — doesn't abort the rest). Never follows a symlinked
-/// trash entry — see [`remove_path_never_following_symlinks`].
-pub fn empty() -> Result<(), VfsError> {
+/// Empties the home trash of what it held when the call started, and returns
+/// the items that couldn't be deleted. One stubborn item doesn't stop the
+/// rest, and it keeps its record; an item trashed meanwhile is left alone.
+/// `Err` means the trash couldn't be read, and nothing was deleted. Never
+/// follows a symlinked trash entry (see
+/// [`remove_path_never_following_symlinks`]).
+pub fn empty() -> Result<Vec<Undeleted>, VfsError> {
     match home_trash_dir() {
         Some(home_trash) => empty_from(&home_trash),
-        None => Ok(()),
+        None => Ok(Vec::new()),
     }
 }
 
-/// Recursively removes `path` without ever following a symlink — the
+/// Removes `path` and everything in it without ever following a symlink — the
 /// local-only "skip the trash" path for Shift+Delete and for any backend
 /// `Caps::TRASH` doesn't cover (today, only the local backend claims it —
 /// see the module doc comment).
 pub fn delete_permanently(path: &Path) -> Result<(), VfsError> {
-    remove_path_never_following_symlinks(path).map_err(|err| path_err(path, err))
+    remove_path_never_following_symlinks(path)
 }
 
 // ── Testable cores (env-free — see each public wrapper above) ─────────────
@@ -215,14 +236,14 @@ pub fn delete_permanently(path: &Path) -> Result<(), VfsError> {
 /// via the public [`trash`] wrapper, which CLAUDE.md's "never
 /// `std::env::set_var` in a test" rule rules out redirecting.
 pub(crate) fn trash_into(path: &Path, home_trash: &Path) -> Result<TrashId, VfsError> {
-    trash_to(path, resolve_trash_target(path, home_trash)?)
+    trash_to(path, resolve_trash_target(path, home_trash)?, local_zone())
 }
 
 /// [`trash_into`] once the trash directory is known, so a test can play
 /// another disk's trash.
-fn trash_to(path: &Path, target: TrashTarget) -> Result<TrashId, VfsError> {
+fn trash_to(path: &Path, target: TrashTarget, zone: &TimeZone) -> Result<TrashId, VfsError> {
     let name = path.file_name().ok_or_else(|| VfsError::Other {
-        message: format!("{} has no file name to trash", path.display()),
+        message: tr!("trash-no-file-name", path = path.display().to_string()),
     })?;
     let (files_path, info_path) = pick_unique_slot(&target.files_dir, &target.info_dir, name)?;
 
@@ -233,7 +254,7 @@ fn trash_to(path: &Path, target: TrashTarget) -> Result<TrashId, VfsError> {
     let encoded_path = encode_percent(path_field_source.as_os_str().as_bytes());
     let contents = format!(
         "[Trash Info]\nPath={encoded_path}\nDeletionDate={}\n",
-        format_deletion_date_now()
+        deletion_date_in(SystemTime::now(), zone)
     );
     move_into_slot(path, &files_path, &info_path, &contents)?;
 
@@ -325,23 +346,147 @@ fn list_from(home_trash: &Path) -> Result<Vec<TrashedItem>, VfsError> {
     Ok(items)
 }
 
-fn empty_from(home_trash: &Path) -> Result<(), VfsError> {
-    for sub in [FILES, INFO] {
-        let dir = home_trash.join(sub);
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue; // nothing trashed yet — an absent dir is not an error
+fn empty_from(home_trash: &Path) -> Result<Vec<Undeleted>, VfsError> {
+    empty_listed(home_trash, TrashListing::take(home_trash)?)
+}
+
+/// How old a record without an item must be before [`empty_listed`] removes
+/// it. A trashing program writes the record first and may then need a long
+/// time to copy the item in from another disk, so a younger one may belong
+/// to an item that is still on its way.
+const STALE_RECORD_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What the trash held at one moment: the only things emptying may touch.
+struct TrashListing {
+    /// Each name in `files/`, with which file it was ([`file_identity`];
+    /// `None` if that couldn't be read).
+    items: Vec<(OsString, Option<(u64, u64)>)>,
+    /// Every name in `info/`.
+    records: HashSet<OsString>,
+}
+
+impl TrashListing {
+    /// Reads `files/` before `info/`. A record is written before its item
+    /// arrives, so every item listed here has its record listed too.
+    fn take(home_trash: &Path) -> Result<Self, VfsError> {
+        let files_dir = home_trash.join(FILES);
+        let items = names_in(&files_dir)?
+            .into_iter()
+            .map(|name| {
+                let identity = file_identity(&files_dir.join(&name)).ok();
+                (name, identity)
+            })
+            .collect();
+        let records = names_in(&home_trash.join(INFO))?.into_iter().collect();
+        Ok(TrashListing { items, records })
+    }
+}
+
+/// The names in `dir`; none when it doesn't exist (nothing trashed yet).
+fn names_in(dir: &Path) -> Result<Vec<OsString>, VfsError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(path_err(dir, err)),
+    };
+    entries
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<_>>()
+        .map_err(|err| path_err(dir, err))
+}
+
+/// Device and inode: tells a listed item from another one that has taken
+/// its name since.
+fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+    fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// [`empty_from`] once the listing is taken, so a test can change the trash
+/// in between.
+///
+/// Each item goes before its record: until the record is gone no other
+/// program can take the name, and a failure leaves the item listed.
+fn empty_listed(home_trash: &Path, listing: TrashListing) -> Result<Vec<Undeleted>, VfsError> {
+    let files_dir = home_trash.join(FILES);
+    let info_dir = home_trash.join(INFO);
+    let TrashListing { items, mut records } = listing;
+    let mut undeleted = Vec::new();
+
+    for (name, listed) in items {
+        let files_path = files_dir.join(&name);
+        let mut record = name.clone();
+        record.push(".");
+        record.push(TRASHINFO_SUFFIX);
+        // Taken out whatever happens next, so the loop over leftover
+        // records below never sees a record that has an item.
+        let has_record = records.remove(&record);
+        let info_path = info_dir.join(record);
+
+        let removed = match file_identity(&files_path) {
+            // Restored or replaced since the listing: not ours to delete.
+            Ok(now) if listed != Some(now) => continue,
+            Ok(_) => remove_path_never_following_symlinks(&files_path),
+            Err(err) => Err(path_err(&files_path, err)),
         };
-        for entry in entries {
-            let Ok(entry) = entry else { continue };
-            if let Err(err) = remove_path_never_following_symlinks(&entry.path()) {
-                eprintln!(
-                    "skidbladnir: couldn't remove {} while emptying the trash: {err}",
-                    entry.path().display()
-                );
+        if let Err(err) = removed {
+            if is_absent(&files_path) {
+                continue; // someone else took it out, and its record is theirs
             }
+            eprintln!(
+                "skidbladnir: couldn't remove {} while emptying the trash: {err}",
+                files_path.display()
+            );
+            undeleted.push(Undeleted {
+                name: original_name(&info_path).unwrap_or(name),
+                error: err,
+            });
+            continue;
+        }
+        if has_record {
+            remove_record(&info_path);
         }
     }
-    Ok(())
+
+    for record in records {
+        let info_path = info_dir.join(&record);
+        let item = files_dir.join(Path::new(&record).file_stem().unwrap_or(&record));
+        if is_stale(&info_path) && is_absent(&item) {
+            remove_record(&info_path);
+        }
+    }
+    Ok(undeleted)
+}
+
+/// Removes something from `info/`. Its item is already gone, so a failure
+/// is only clutter and is logged, not reported.
+fn remove_record(info_path: &Path) {
+    if let Err(err) = remove_path_never_following_symlinks(info_path) {
+        eprintln!(
+            "skidbladnir: couldn't remove the trash record {}: {err}",
+            info_path.display()
+        );
+    }
+}
+
+/// Whether there is certainly nothing at `path`, not even a dangling link.
+fn is_absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(err) if err.kind() == io::ErrorKind::NotFound)
+}
+
+/// Whether `info_path` is older than [`STALE_RECORD_AGE`]. When in doubt
+/// (unreadable, or dated in the future) it is not.
+fn is_stale(info_path: &Path) -> bool {
+    fs::symlink_metadata(info_path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > STALE_RECORD_AGE)
+}
+
+/// The name an item had before it was trashed, from its record.
+fn original_name(info_path: &Path) -> Option<OsString> {
+    let info = TrashInfo::parse(&fs::read_to_string(info_path).ok()?)?;
+    info.path.file_name().map(OsStr::to_owned)
 }
 
 // ── Trash-directory resolution (home vs. cross-device topdir) ─────────────
@@ -413,9 +558,10 @@ fn resolve_topdir_trash(topdir: &Path, uid: u32) -> Result<TrashTarget, VfsError
 
     let fallback = topdir.join(format!(".Trash-{uid}"));
     ensure_uid_owned_dir(&fallback).map_err(|err| VfsError::Other {
-        message: format!(
-            "couldn't create a trash directory on {} ({err}) — delete permanently instead",
-            topdir.display()
+        message: tr!(
+            "trash-no-directory",
+            path = topdir.display().to_string(),
+            reason = err.to_string()
         ),
     })?;
     let files_dir = fallback.join(FILES);
@@ -449,7 +595,7 @@ fn ensure_uid_owned_dir(dir: &Path) -> io::Result<()> {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("{} exists and isn't a directory", dir.display()),
+            tr!("trash-not-a-directory", path = dir.display().to_string()),
         )),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             fs::DirBuilder::new().mode(0o700).create(dir)
@@ -498,10 +644,7 @@ fn pick_unique_slot(
         }
     }
     Err(VfsError::Other {
-        message: format!(
-            "couldn't find a free trash slot for {}",
-            base.to_string_lossy()
-        ),
+        message: tr!("trash-no-free-slot", name = base.to_string_lossy()),
     })
 }
 
@@ -514,22 +657,63 @@ fn write_new_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     file.write_all(contents)
 }
 
-/// Removes `path`: recursively, if it's a real directory (never a symlink
-/// — `symlink_metadata`'s `is_dir()` is `false` for a symlink even when it
-/// points at a directory, matching `modules::local::entry_from_metadata`'s
-/// own "never resolved" posture); as a single `remove_file` (which
-/// unlinks, not follows) otherwise — covering plain files and symlinks
-/// alike in one branch.
-fn remove_path_never_following_symlinks(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.is_dir() {
-        for entry in fs::read_dir(path)? {
-            remove_path_never_following_symlinks(&entry?.path())?;
+/// Removes `path`: with everything in it, if it's a real directory (never a
+/// symlink — `symlink_metadata`'s `is_dir()` is `false` for a symlink even
+/// when it points at a directory, matching `modules::local::
+/// entry_from_metadata`'s own "never resolved" posture); as a single
+/// `remove_file` (which unlinks, not follows) otherwise — covering plain
+/// files and symlinks alike in one branch.
+///
+/// A tree beyond the limits ([`check_limits`]) is refused while it is still
+/// whole.
+fn remove_path_never_following_symlinks(path: &Path) -> Result<(), VfsError> {
+    let failed = |err| path_err(path, err);
+    check_limits(path)?;
+    // Still to be done, last first: a folder is put back, as `emptied`, below
+    // what it holds. A list instead of a function that calls itself, so depth
+    // costs memory and not stack.
+    let mut pending = vec![(path.to_path_buf(), 0, false)];
+    while let Some((path, depth, emptied)) = pending.pop() {
+        if emptied {
+            fs::remove_dir(&path).map_err(failed)?;
+        } else if !fs::symlink_metadata(&path).map_err(failed)?.is_dir() {
+            fs::remove_file(&path).map_err(failed)?;
+        } else if depth >= MAX_WALK_DEPTH {
+            return Err(VfsError::TooDeep); // it grew since the check
+        } else {
+            let entries = fs::read_dir(&path).map_err(failed)?;
+            pending.push((path, depth, true));
+            for entry in entries {
+                pending.push((entry.map_err(failed)?.path(), depth + 1, false));
+            }
         }
-        fs::remove_dir(path)
-    } else {
-        fs::remove_file(path)
     }
+    Ok(())
+}
+
+/// Whether everything under `path` can be reached: no folder deeper than
+/// [`MAX_WALK_DEPTH`], no path too long for the system. Anything else that is
+/// wrong is left for the removal to report.
+fn check_limits(path: &Path) -> Result<(), VfsError> {
+    let mut pending = vec![(path.to_path_buf(), 0)];
+    while let Some((path, depth)) = pending.pop() {
+        let entries = match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => continue,
+            Ok(_) if depth >= MAX_WALK_DEPTH => return Err(VfsError::TooDeep),
+            Ok(_) => fs::read_dir(&path),
+            Err(err) => Err(err),
+        };
+        match entries {
+            Ok(entries) => {
+                pending.extend(entries.flatten().map(|entry| (entry.path(), depth + 1)));
+            }
+            Err(err) if err.kind() == io::ErrorKind::InvalidFilename => {
+                return Err(VfsError::PathTooLong);
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn kind_from_metadata(meta: &fs::Metadata) -> EntryKind {
@@ -587,7 +771,7 @@ fn find_topdir(path: &Path) -> PathBuf {
 /// something this cheap to read directly.
 fn current_uid() -> Result<u32, VfsError> {
     let status = fs::read_to_string("/proc/self/status").map_err(|err| VfsError::Other {
-        message: format!("couldn't read /proc/self/status: {err}"),
+        message: tr!("trash-status-unreadable", detail = err.to_string()),
     })?;
     status
         .lines()
@@ -595,7 +779,7 @@ fn current_uid() -> Result<u32, VfsError> {
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| VfsError::Other {
-            message: "couldn't parse the current user id from /proc/self/status".to_owned(),
+            message: tr!("trash-no-user-id"),
         })
 }
 
@@ -657,50 +841,20 @@ impl TrashInfo {
     }
 }
 
-/// Formats "now" as `YYYY-MM-DDThh:mm:ss`, the trash spec's `DeletionDate=`
-/// shape. **Written in UTC, not true local wall-clock time** — `std` has
-/// no timezone-database access without either an `unsafe`
-/// `libc::localtime_r` FFI call or a `chrono`-class dependency, and
-/// neither is justified for one informational timestamp field nothing in
-/// this module ever parses back (`list`/`ui::trashview` just display the
-/// raw string). A future stage could add proper local-time support if
-/// precise wall-clock display becomes an actual requirement; until then
-/// this is a stated, cosmetic gap, not a silent one.
-fn format_deletion_date_now() -> String {
-    let secs = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    let days = (secs / 86_400) as i64;
-    let time_of_day = secs % 86_400;
-    let (hour, minute, second) = (
-        time_of_day / 3600,
-        (time_of_day % 3600) / 60,
-        time_of_day % 60,
-    );
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}")
-}
-
-/// Howard Hinnant's `civil_from_days` — the exact algorithm
-/// `ui::dirview::list::civil_from_days` already uses for the same reason
-/// (a dependency-free days-since-epoch → calendar-date conversion),
-/// re-implemented here (not shared) because `core/` must not import `ui/`
-/// (CLAUDE.md's layering rule) and this is 8 lines of well-known integer
-/// arithmetic, not business logic worth threading a shared module through
-/// the layer boundary for. <http://howardhinnant.github.io/date_algorithms.html>
-fn civil_from_days(z: i64) -> (i64, u32, u32) {
-    let z = z + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64; // [0, 146096]
-    let yoe = (doe - doe / 1460 + doe / 36_524 - doe / 146_096) / 365; // [0, 399]
-    let y = yoe as i64 + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100); // [0, 365]
-    let mp = (5 * doy + 2) / 153; // [0, 11]
-    let d = (doy - (153 * mp + 2) / 5 + 1) as u32; // [1, 31]
-    let m = if mp < 10 { mp + 3 } else { mp - 9 } as u32; // [1, 12]
-    let y = if m <= 2 { y + 1 } else { y };
-    (y, m, d)
+/// `time` as `YYYY-MM-DDThh:mm:ss` in `zone`, the trash spec's
+/// `DeletionDate=` shape.
+fn deletion_date_in(time: SystemTime, zone: &TimeZone) -> String {
+    let timestamp = Timestamp::try_from(time).unwrap_or(Timestamp::UNIX_EPOCH);
+    let local = zone.to_datetime(timestamp);
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+        local.year(),
+        local.month(),
+        local.day(),
+        local.hour(),
+        local.minute(),
+        local.second()
+    )
 }
 
 /// Turns a `std::io::Error` into a human-worded [`VfsError`] keyed by
@@ -716,6 +870,7 @@ fn path_err(path: &Path, err: io::Error) -> VfsError {
         io::ErrorKind::AlreadyExists => VfsError::AlreadyExists { location },
         io::ErrorKind::NotADirectory => VfsError::NotADirectory { location },
         io::ErrorKind::IsADirectory => VfsError::IsADirectory { location },
+        io::ErrorKind::InvalidFilename => VfsError::PathTooLong,
         _ => VfsError::Other {
             message: format!("{location}: {err}"),
         },
@@ -784,24 +939,61 @@ mod tests {
         assert_eq!(data_home_from(None, None), None);
     }
 
-    // ── civil_from_days / format_deletion_date_now ──────────────────────
+    // ── DeletionDate ────────────────────────────────────────────────────
 
-    #[test]
-    fn civil_from_days_matches_known_dates() {
-        assert_eq!(civil_from_days(0), (1970, 1, 1));
-        assert_eq!(civil_from_days(10_957), (2000, 1, 1));
-        assert_eq!(civil_from_days(-1), (1969, 12, 31));
+    /// US Eastern, spelled as a rule so the test needs no zone database.
+    fn eastern() -> TimeZone {
+        TimeZone::posix("EST5EDT,M3.2.0,M11.1.0").unwrap()
+    }
+
+    fn deletion_date_at(utc: &str) -> String {
+        let time: SystemTime = utc.parse::<jiff::Timestamp>().unwrap().try_into().unwrap();
+        deletion_date_in(time, &eastern())
     }
 
     #[test]
-    fn format_deletion_date_now_matches_the_spec_shape() {
-        let formatted = format_deletion_date_now();
-        assert_eq!(formatted.len(), 19, "got {formatted:?}");
-        assert_eq!(formatted.as_bytes()[4], b'-');
-        assert_eq!(formatted.as_bytes()[7], b'-');
-        assert_eq!(formatted.as_bytes()[10], b'T');
-        assert_eq!(formatted.as_bytes()[13], b':');
-        assert_eq!(formatted.as_bytes()[16], b':');
+    fn a_deletion_date_is_local_time_on_both_sides_of_a_clock_change() {
+        assert_eq!(
+            deletion_date_at("2026-12-26T22:30:45Z"),
+            "2026-12-26T17:30:45"
+        );
+        // The hour from 02:00 on 8 March does not exist.
+        assert_eq!(
+            deletion_date_at("2026-03-08T06:59:59Z"),
+            "2026-03-08T01:59:59"
+        );
+        assert_eq!(
+            deletion_date_at("2026-03-08T07:00:00Z"),
+            "2026-03-08T03:00:00"
+        );
+        // The hour from 01:00 on 1 November happens twice.
+        assert_eq!(
+            deletion_date_at("2026-11-01T05:30:00Z"),
+            "2026-11-01T01:30:00"
+        );
+        assert_eq!(
+            deletion_date_at("2026-11-01T06:30:00Z"),
+            "2026-11-01T01:30:00"
+        );
+    }
+
+    #[test]
+    fn trashing_writes_the_deletion_date_in_the_zone_given() {
+        let root = tempdir();
+        let path = root.join("name");
+        std::fs::write(&path, b"x").unwrap();
+        let target = resolve_trash_target(&path, &root.join("Trash")).unwrap();
+        // 14 hours from UTC, so a date written in UTC cannot pass.
+        let zone = TimeZone::fixed(jiff::tz::offset(14));
+
+        let before = deletion_date_in(SystemTime::now(), &zone);
+        let id = trash_to(&path, target, &zone).unwrap();
+        let after = deletion_date_in(SystemTime::now(), &zone);
+
+        let record = std::fs::read_to_string(&id.info_path).unwrap();
+        let written = TrashInfo::parse(&record).unwrap().deletion_date;
+        assert!(before <= written && written <= after, "{written}");
+        cleanup(root);
     }
 
     // ── TrashInfo parsing ────────────────────────────────────────────────
@@ -1164,7 +1356,7 @@ mod tests {
         let path = topdir.join("name");
         std::fs::write(&path, b"old").unwrap();
         let target = resolve_topdir_trash(&topdir, 1000).unwrap();
-        let id = trash_to(&path, target).unwrap();
+        let id = trash_to(&path, target, &TimeZone::UTC).unwrap();
         let record = std::fs::read_to_string(&id.info_path).unwrap();
         assert!(record.contains("Path=name\n"), "{record}");
         std::fs::write(&path, b"new").unwrap();
@@ -1370,6 +1562,193 @@ mod tests {
 
         cleanup(source_dir);
         cleanup(home_trash.parent().unwrap().to_path_buf());
+    }
+
+    #[test]
+    fn emptying_keeps_a_tree_beyond_the_limits_whole_and_deletes_the_rest() {
+        use crate::core::fs::ops::depth_tests::{DeepDir, STACK};
+        let dir = DeepDir::new();
+        let trash = dir.at("Trash");
+        dir.chain("fits", "d", MAX_WALK_DEPTH);
+        dir.chain("deep", "d", MAX_WALK_DEPTH + 1);
+        std::fs::write(dir.at("deep/first"), b"x").unwrap();
+        // Each half can be named, the two together can't.
+        let long = "n".repeat(200);
+        let inner = dir.chain("long", &long, 15);
+        dir.chain("spare", &long, 10);
+        std::fs::rename(dir.at("spare"), inner.join(&long)).unwrap();
+        for name in ["fits", "deep", "long"] {
+            trash_into(&dir.at(name), &trash).unwrap();
+        }
+
+        let root = trash.clone();
+        let mut undeleted = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || empty_from(&root).unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        undeleted.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let kept = |name: &str, error| Undeleted {
+            name: name.into(),
+            error,
+        };
+        assert_eq!(
+            undeleted,
+            [
+                kept("deep", VfsError::TooDeep),
+                kept("long", VfsError::PathTooLong)
+            ]
+        );
+        assert!(!trash.join("files/fits").exists());
+        assert!(trash.join("files/deep/first").exists());
+        assert!(inner_end(&trash.join("files/long"), &long));
+        assert_eq!(list_from(&trash).unwrap().len(), 2);
+    }
+
+    /// Whether the 15 folders that can be named from `top` are still there.
+    fn inner_end(top: &Path, name: &str) -> bool {
+        let mut path = top.to_path_buf();
+        path.extend(std::iter::repeat_n(name, 14));
+        path.join("end").exists()
+    }
+
+    /// A trashed read-only folder that holds a file, which can't be deleted.
+    /// `None` when running as root, which ignores mode bits.
+    fn trash_undeletable(source: &Path, home_trash: &Path) -> Option<TrashId> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(source).unwrap();
+        std::fs::write(source.join("kept.txt"), b"kept").unwrap();
+        let id = trash_into(source, home_trash).unwrap();
+        std::fs::set_permissions(id.files_path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = id.files_path().join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn make_deletable(id: &TrashId) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(id.files_path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn an_item_that_cannot_be_deleted_stays_listed_and_is_reported() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        // An earlier item of the same name, so the name inside the trash
+        // differs from the one the person knows.
+        let stuck_path = root.join("stuck");
+        std::fs::write(&stuck_path, b"x").unwrap();
+        trash_into(&stuck_path, &home_trash).unwrap();
+        let Some(stuck) = trash_undeletable(&stuck_path, &home_trash) else {
+            cleanup(root);
+            return;
+        };
+
+        let undeleted = empty_from(&home_trash).unwrap();
+        let left = list_from(&home_trash).unwrap();
+        make_deletable(&stuck);
+        assert_eq!(undeleted.len(), 1);
+        assert_eq!(undeleted[0].name, OsString::from("stuck"));
+        assert!(matches!(
+            undeleted[0].error,
+            VfsError::PermissionDenied { .. }
+        ));
+        // Only the stuck item is left, and it can still be restored.
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, stuck);
+        assert_eq!(restore(&stuck).as_ref(), Ok(&stuck_path));
+        assert_eq!(std::fs::read(stuck_path.join("kept.txt")).unwrap(), b"kept");
+        cleanup(root);
+    }
+
+    #[test]
+    fn an_item_trashed_while_emptying_is_left_alone() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let (old, new) = (root.join("old"), root.join("new"));
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        trash_into(&old, &home_trash).unwrap();
+
+        let listing = TrashListing::take(&home_trash).unwrap();
+        let id = trash_into(&new, &home_trash).unwrap();
+        assert_eq!(empty_listed(&home_trash, listing), Ok(Vec::new()));
+
+        let left = list_from(&home_trash).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, id);
+        assert_eq!(restore(&id), Ok(new));
+        cleanup(root);
+    }
+
+    #[test]
+    fn an_item_that_took_a_listed_name_while_emptying_is_left_alone() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let (path, moved) = (root.join("name"), root.join("moved"));
+        std::fs::write(&path, b"first").unwrap();
+        let first = trash_into(&path, &home_trash).unwrap();
+
+        let listing = TrashListing::take(&home_trash).unwrap();
+        restore(&first).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"second").unwrap();
+        let second = trash_into(&path, &home_trash).unwrap();
+        assert_eq!(first, second, "the same place in the trash");
+        assert_eq!(empty_listed(&home_trash, listing), Ok(Vec::new()));
+
+        assert_eq!(restore(&second).as_ref(), Ok(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        cleanup(root);
+    }
+
+    #[test]
+    fn a_record_without_an_item_goes_only_once_it_is_old() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let info_dir = home_trash.join(INFO);
+        std::fs::create_dir_all(home_trash.join(FILES)).unwrap();
+        std::fs::create_dir_all(&info_dir).unwrap();
+        // The new one: another program wrote it and is about to move its
+        // item in. The old one: left behind by something long over.
+        let (new, old) = (
+            info_dir.join("new.trashinfo"),
+            info_dir.join("old.trashinfo"),
+        );
+        std::fs::write(&new, "[Trash Info]\nPath=/new\n").unwrap();
+        std::fs::write(&old, "[Trash Info]\nPath=/old\n").unwrap();
+        let long_ago = std::time::SystemTime::now() - 2 * STALE_RECORD_AGE;
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+
+        assert_eq!(empty_from(&home_trash), Ok(Vec::new()));
+        assert!(new.exists());
+        assert!(!old.exists());
+        cleanup(root);
+    }
+
+    #[test]
+    fn a_trash_that_cannot_be_read_is_an_error_and_nothing_is_deleted() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let path = root.join("name");
+        std::fs::write(&path, b"x").unwrap();
+        let id = trash_into(&path, &home_trash).unwrap();
+        // A plain file where the records belong can't be listed.
+        std::fs::remove_dir_all(home_trash.join(INFO)).unwrap();
+        std::fs::write(home_trash.join(INFO), b"").unwrap();
+
+        assert!(empty_from(&home_trash).is_err());
+        assert!(id.files_path().exists());
+        cleanup(root);
     }
 
     // ── delete_permanently ───────────────────────────────────────────────

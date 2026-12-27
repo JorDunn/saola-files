@@ -14,7 +14,7 @@
 //!    `core::open_copy::open_plan`. Local ones go back to the caller. Unsafe
 //!    names and busy states are reported at once. The rest start step 2.
 //! 2. `prepare` (async): per source, check it is a file (a folder is never
-//!    downloaded: the engine would walk it recursively), then create the
+//!    downloaded: the engine would walk everything in it), then create the
 //!    private per-open slot directory (`core::open_copy::create_slot`).
 //!    Nothing is downloaded when anything here fails.
 //! 3. [`App::remote_open_prepared`] submits an ordinary `OpKind::Copy`
@@ -158,7 +158,7 @@ impl App {
             sources.push(location);
         }
 
-        let busy = self.active_op.is_some() || self.pending_open.is_some();
+        let busy = self.file_work_busy();
         self.report_failures(incident, operation, failures);
         if sources.is_empty() {
             return (split.direct, Task::none());
@@ -210,8 +210,8 @@ impl App {
                 return Task::none();
             }
         };
-        // Another op may have started while `prepare` ran.
-        if self.active_op.is_some() || self.pending_open.is_some() {
+        // Other file work may have started while `prepare` ran.
+        if self.file_work_busy() {
             let failures = request
                 .sources
                 .iter()
@@ -278,7 +278,13 @@ impl App {
                 }
                 Some(Task::none())
             }
+            // The errors follow, and say it for a download.
+            ops::OpEvent::CancelledWithErrors => Some(Task::none()),
             ops::OpEvent::Finished { errors, .. } => {
+                let cancelled = self
+                    .active_op
+                    .as_ref()
+                    .is_some_and(ops::OpRequest::cancel_requested);
                 let pending = self.pending_open.take()?;
                 self.clear_active_op();
                 if pending.conflicted {
@@ -290,14 +296,34 @@ impl App {
                         .collect();
                     return Some(self.abandon(pending, failures));
                 }
+                // The download may have ended before the Cancel was
+                // noticed. Opening is still to come, so it doesn't happen.
+                if cancelled && errors.is_empty() {
+                    let failures = pending
+                        .request
+                        .sources
+                        .iter()
+                        .map(|location| Failure::at(location, Cause::from(tr!("open-cancelled"))))
+                        .collect();
+                    return Some(self.abandon(pending, failures));
+                }
                 if !errors.is_empty() {
                     for (location, err) in errors {
                         eprintln!("skidbladnir: downloading {location}: {err}");
                     }
-                    let failures = errors
+                    let mut failures: Vec<Failure> = errors
                         .iter()
                         .map(|(location, err)| Failure::at(location, err.clone()))
                         .collect();
+                    if cancelled {
+                        // The others didn't fail, but they don't open either.
+                        let others = pending.request.sources.iter().filter(|source| {
+                            !errors.iter().any(|(location, _)| location == *source)
+                        });
+                        failures.extend(others.map(|location| {
+                            Failure::at(location, Cause::from(tr!("open-cancelled")))
+                        }));
+                    }
                     return Some(self.abandon(pending, failures));
                 }
                 let names: Vec<OsString> = pending
@@ -400,7 +426,8 @@ impl App {
 
         let terminal = core::apps::resolve_terminal_from_env(self.terminal.as_deref());
         let mut failures = Vec::new();
-        let mut launched = 0usize;
+        // The files an application was started for.
+        let mut opened: Vec<&Location> = Vec::new();
         match &request.launch {
             Launch::Default => {
                 for (source, copy) in request.sources.iter().zip(&copies) {
@@ -411,7 +438,7 @@ impl App {
                         continue;
                     };
                     match core::apps::open(entry, std::slice::from_ref(&copy.path), &terminal) {
-                        Ok(()) => launched += 1,
+                        Ok(()) => opened.push(source),
                         Err(err) => {
                             eprintln!("skidbladnir: could not open {source}: {err}");
                             failures.push(Failure::at(source, Cause::launch(&err)));
@@ -426,7 +453,7 @@ impl App {
                         Failure::at(source, Cause::AppUninstalled).to(desktop_id.as_str())
                     })),
                     Some(entry) => match core::apps::open(&entry, &paths, &terminal) {
-                        Ok(()) => launched = paths.len(),
+                        Ok(()) => opened.extend(&request.sources),
                         Err(err) => failures.extend(request.sources.iter().map(|source| {
                             Failure::at(source, Cause::launch(&err)).to(entry_name(&entry))
                         })),
@@ -435,12 +462,16 @@ impl App {
             }
             Launch::Custom(exec) => {
                 let paths: Vec<PathBuf> = copies.iter().map(|copy| copy.path.clone()).collect();
-                for argv in core::apps::build_argv(exec, &paths) {
+                let argvs = core::apps::build_argv(exec, &paths);
+                // One program per file, or one for all of them.
+                let one_each = argvs.len() == request.sources.len();
+                for (index, argv) in argvs.into_iter().enumerate() {
                     let Some((program, args)) = argv.split_first() else {
                         continue;
                     };
                     match core::apps::spawn_argv(program, args) {
-                        Ok(()) => launched += 1,
+                        Ok(()) if one_each => opened.extend(request.sources.get(index)),
+                        Ok(()) => opened.extend(&request.sources),
                         Err(err) => {
                             eprintln!("skidbladnir: custom action \"{exec}\" failed: {err}");
                             failures.push(Failure::new(program.clone(), Cause::launch(&err)));
@@ -450,20 +481,16 @@ impl App {
             }
         }
 
-        let nothing_launched = launched == 0;
-        if failures.is_empty() {
-            // The caveat: one entry per copy, so several read "Opened
-            // read-only copies of 3 items". It stays until it is dismissed
-            // or another open replaces it.
-            let caveats = request
-                .sources
-                .iter()
-                .map(|source| Failure::at(source, Cause::from(String::new())))
-                .collect();
-            self.report_failures(request.incident, Operation::OpenedCopy, caveats);
-        } else {
-            self.report_failures(request.incident, operation, failures);
-        }
+        // The caveat: one entry per copy, so several read "Opened read-only
+        // copies of 3 items". It stays until it is dismissed or another open
+        // replaces it. Failures are reported after it, so they are on top.
+        let nothing_launched = opened.is_empty();
+        let caveats = opened
+            .into_iter()
+            .map(|source| Failure::at(source, Cause::from(String::new())))
+            .collect();
+        self.report_failures(request.incident, Operation::OpenedCopy, caveats);
+        self.report_failures(request.incident, operation, failures);
         // No application holds the copy when nothing launched: nothing to
         // protect, so it goes.
         nothing_launched.then_some(slot)
@@ -487,12 +514,12 @@ fn entry_name(entry: &DesktopEntry) -> &str {
 }
 
 /// The startup task: remove slots left by earlier runs that are older than
-/// `open_copy::STALE_AFTER`.
-pub(super) fn startup_sweep() -> Task<Message> {
+/// `open_copy::STALE_AFTER`. `root` is where the copies are kept.
+pub(super) fn startup_sweep(root: Option<PathBuf>) -> Task<Message> {
     Task::perform(
-        blocking(|| {
+        blocking(move || {
             // No cache directory: nothing was ever stored, nothing to sweep.
-            let Some(root) = open_copy::open_root_from_env() else {
+            let Some(root) = root else {
                 return Ok(0);
             };
             Ok(open_copy::sweep_stale(
@@ -605,8 +632,8 @@ where
             continue;
         };
         match backend.metadata(source).await {
-            // A folder is never downloaded: the copy engine would walk it
-            // recursively. (A symlink is classified as a symlink, never
+            // A folder is never downloaded: the copy engine would walk
+            // everything in it. (A symlink is classified as a symlink, never
             // followed into a folder, so it cannot trigger a walk either.)
             Ok(entry) if entry.kind == EntryKind::Directory => {
                 let err = VfsError::IsADirectory {
@@ -1050,6 +1077,61 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_as_the_download_ends_still_opens_nothing() {
+        let mut app = app();
+        let slot = std::env::temp_dir().join(format!(
+            "skidbladnir-remote-open-late-cancel-{}",
+            std::process::id()
+        ));
+        start_download(&mut app, &slot);
+        if let Some(request) = &app.active_op {
+            request.request_cancel();
+        }
+        // The copy was complete before it noticed.
+        let handled = app.remote_open_event(&ops::OpEvent::Finished {
+            errors: Vec::new(),
+            omitted: 0,
+        });
+        assert!(handled.is_some() && app.pending_open.is_none());
+        let notice = app.error_notice.notice().expect("a notice");
+        assert!(notice.summary().headline.contains("cancelled"));
+    }
+
+    #[test]
+    fn a_cancelled_download_with_errors_says_nothing_of_a_copy_of_its_own() {
+        let mut app = app();
+        let slot = std::env::temp_dir();
+        start_download(&mut app, &slot);
+        let handled = app.remote_open_event(&ops::OpEvent::CancelledWithErrors);
+        assert!(handled.is_some() && !app.error_notice.is_showing());
+        assert!(app.pending_open.is_some(), "the errors are still to come");
+    }
+
+    #[test]
+    fn a_cancelled_download_with_errors_also_names_the_files_that_will_not_open() {
+        let mut app = app();
+        let slot = std::env::temp_dir().join(format!(
+            "skidbladnir-remote-open-cancel-errors-{}",
+            std::process::id()
+        ));
+        start_download(&mut app, &slot);
+        if let Some(pending) = app.pending_open.as_mut() {
+            pending.request.sources.push(remote("/srv/other.txt"));
+        }
+        if let Some(request) = &app.active_op {
+            request.request_cancel();
+        }
+        let _ = app.remote_open_event(&ops::OpEvent::Finished {
+            errors: vec![(remote("/srv/note.txt"), VfsError::PathTooLong)],
+            omitted: 0,
+        });
+        let notice = app.error_notice.notice().expect("a notice");
+        assert_eq!(notice.total(), 2);
+        let other = &notice.summary().details[1];
+        assert!(other.contains("other.txt") && other.contains("cancelled"));
+    }
+
+    #[test]
     fn a_conflict_during_an_open_is_skipped_and_fails_the_open_never_prompts() {
         let mut app = app();
         let slot = std::env::temp_dir();
@@ -1128,6 +1210,52 @@ mod tests {
         );
     }
 
+    /// Work that started while the file was being looked at: the download is
+    /// refused, and the private folder made for it goes too.
+    #[tokio::test]
+    async fn a_download_that_is_ready_during_other_work_is_refused_and_leaves_nothing() {
+        use iced::futures::StreamExt;
+
+        let base = scratch_root("ready-while-busy");
+        let slot = open_copy::create_slot(&base).expect("slot");
+        std::fs::write(slot.join("note.txt"), b"abc").expect("file");
+        let mut app = app();
+        let work = crate::app::test_support::other_work(&mut app);
+        assert!(app.active_op.is_none(), "it is not an engine operation");
+
+        let request = OpenRequest {
+            incident: Incident::mint(),
+            launch: Launch::Default,
+            sources: vec![remote("/srv/note.txt")],
+        };
+        let ready = |slot: &Path| {
+            let prepared = Prepared {
+                slot: slot.to_path_buf(),
+                sizes: vec![Some(3)],
+            };
+            Message::RemoteOpen(OpenMessage::Prepared(request.clone(), Ok(prepared)))
+        };
+        let task = app.update(ready(&slot));
+
+        assert!(app.active_op.is_none(), "no download starts");
+        assert!(app.pending_open.is_none());
+        let notice = app.error_notice.notice().expect("a notice");
+        assert_eq!(notice.operation(), Operation::Open);
+        assert_eq!(
+            notice.summary().headline,
+            "Couldn't open “note.txt”: another file operation is still running."
+        );
+        let mut cleanup = iced_test::runtime::task::into_stream(task).expect("a clean-up");
+        while cleanup.next().await.is_some() {}
+        assert!(!slot.exists(), "nothing is left behind");
+
+        // Once that work is over the same message starts the download.
+        drop(work);
+        let _ = app.update(ready(&slot));
+        assert!(app.active_op.is_some() && app.pending_open.is_some());
+        let _ = std::fs::remove_dir_all(scratch_top(&base));
+    }
+
     /// One open of two files: one can't be opened at all, the other only has
     /// to wait. Neither answer may stand in for the other.
     #[test]
@@ -1164,6 +1292,56 @@ mod tests {
         assert_eq!(unused.as_deref(), Some(slot.as_path()));
         open_copy::remove_slot(&slot);
         assert!(!slot.exists(), "nothing holds the copy, so it is deleted");
+        let _ = std::fs::remove_dir_all(scratch_top(&base));
+    }
+
+    #[test]
+    fn a_file_no_app_opens_does_not_hide_the_read_only_warning_of_another() {
+        let base = scratch_root("one-of-two");
+        let slot = open_copy::create_slot(&base).expect("slot");
+        let names = [OsString::from("a.txt"), OsString::from("b.html")];
+        for name in &names {
+            std::fs::write(slot.join(name), b"abc").expect("file");
+        }
+        let sealed = open_copy::seal(&slot, &names, &[Some(3); 2]).expect("seal");
+
+        // An app database that opens the first file's type and nothing else.
+        let mut app = app();
+        let opens = app.mime_db.guess(&names[0], None);
+        assert_ne!(opens, app.mime_db.guess(&names[1], None));
+        let data = scratch_top(&base).join("data");
+        std::fs::create_dir_all(data.join("applications")).expect("dir");
+        std::fs::write(
+            data.join("applications/viewer.desktop"),
+            format!("[Desktop Entry]\nName=Viewer\nExec=true %f\nMimeType={opens};\n"),
+        )
+        .expect("desktop entry");
+        std::fs::write(
+            data.join("mimeapps.list"),
+            format!("[Default Applications]\n{opens}=viewer.desktop\n"),
+        )
+        .expect("mimeapps");
+        let dirs = [data];
+        app.apps_db = core::apps::AppsDb::build(&dirs, &dirs);
+
+        let request = OpenRequest {
+            incident: Incident::mint(),
+            launch: Launch::Default,
+            sources: vec![remote("/srv/a.txt"), remote("/srv/b.html")],
+        };
+        let unused = app.launch_and_report(request, slot.clone(), Ok(sealed));
+        assert_eq!(unused, None, "an app holds one of the copies");
+        let shown: Vec<_> = app
+            .error_notice
+            .notices()
+            .map(|notice| (notice.operation(), notice.summary().headline.as_str()))
+            .collect();
+        let [(Operation::Open, failure), (Operation::OpenedCopy, caveat)] = shown[..] else {
+            panic!("the failure, then the warning: {shown:?}");
+        };
+        assert!(failure.contains("“b.html”"), "{failure}");
+        assert!(caveat.contains("“a.txt”"), "{caveat}");
+        open_copy::remove_slot(&slot);
         let _ = std::fs::remove_dir_all(scratch_top(&base));
     }
 

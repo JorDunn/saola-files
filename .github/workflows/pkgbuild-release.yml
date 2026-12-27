@@ -55,10 +55,21 @@ jobs:
           TAG: ${{ steps.tag.outputs.tag }}
           PKGVER: ${{ steps.tag.outputs.pkgver }}
         run: |
+          # A failed download must stop the step. Without pipefail, a failed
+          # curl in a pipe would leave us with the checksum of nothing.
+          set -euo pipefail
           # Checksum the same tarball the PKGBUILD's source= line points at,
           # so what ships is exactly what makepkg will verify.
           url="https://github.com/${GITHUB_REPOSITORY}/archive/refs/tags/${TAG}.tar.gz"
-          sha=$(curl -sSfL "$url" | sha256sum | cut -d' ' -f1)
+          tarball=$(mktemp)
+          trap 'rm -f "$tarball"' EXIT
+          # --retry covers passing errors (timeouts, 5xx), not a 404.
+          curl -sSfL --retry 3 -o "$tarball" "$url"
+          if [ ! -s "$tarball" ]; then
+            echo "The downloaded tarball is empty: $url" >&2
+            exit 1
+          fi
+          sha=$(sha256sum "$tarball" | cut -d' ' -f1)
           sed -e "s/@PKGVER@/$PKGVER/" \
               -e "s/^sha256sums=.*/sha256sums=('$sha')/" \
               contrib/aur/PKGBUILD > PKGBUILD

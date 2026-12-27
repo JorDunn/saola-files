@@ -41,7 +41,11 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::path::Path;
 
+use unicode_segmentation::UnicodeSegmentation;
+
+use crate::core::fs::ops::OpKind;
 use crate::core::vfs::{Location, VfsError};
 use crate::tr;
 
@@ -110,9 +114,17 @@ pub enum Operation {
     /// cause is unused.
     OpenedCopy,
     /// Not a failure either: undoing New File found contents in the file,
-    /// so it went to the trash instead of just disappearing. The target is
+    /// so it went to the trash instead of just disappearing. Its notices
+    /// stack like failures, so no file goes unmentioned. The target is
     /// the file's name; the cause is unused.
     UndoKeptInTrash,
+    /// Another program asked for an item to be shown and it can't be. The
+    /// target is the item's name, or the address as it came.
+    Show,
+    /// Not a failure either: the person cancelled an operation that also had
+    /// errors, and this says so under them. The target is the destination
+    /// folder's name, which the removals don't use; the cause is unused.
+    Cancelled(OpKind),
 }
 
 /// What went wrong.
@@ -168,6 +180,9 @@ pub struct Failure {
     /// the new name (rename) or the app's name (open with). `None` picks
     /// the sentence that doesn't mention one.
     pub destination: Option<OsString>,
+    /// The folder it is in, when the person isn't looking at it. Only the
+    /// sentence for a rename to a known name mentions it.
+    pub folder: Option<OsString>,
     pub cause: Cause,
 }
 
@@ -176,6 +191,7 @@ impl Failure {
         Failure {
             target: target.into(),
             destination: None,
+            folder: None,
             cause: cause.into(),
         }
     }
@@ -195,6 +211,12 @@ impl Failure {
     /// Like [`Failure::to`], naming a destination folder by `location`.
     pub fn into_folder(self, location: &Location) -> Self {
         self.to(display_name(location))
+    }
+
+    /// Adds the folder the item is in ([`Failure::folder`]).
+    pub fn in_folder(mut self, location: &Location) -> Self {
+        self.folder = Some(display_name(location));
+        self
     }
 }
 
@@ -253,6 +275,7 @@ pub fn reason(cause: &Cause) -> Reason {
             VfsError::Unavailable { .. } => Reason::Disconnected,
             VfsError::Unsupported { operation } => Reason::Unsupported(operation.clone()),
             VfsError::CrossDevice { .. } => Reason::CrossDevice,
+            VfsError::TooDeep | VfsError::PathTooLong => Reason::Other(err.to_string()),
             VfsError::Other { message } => classify_other(message),
         },
     }
@@ -289,7 +312,7 @@ fn other_reason(message: &str) -> Reason {
 
 /// The reason as a lower-case phrase that completes a sentence
 /// ("... : permission denied.").
-fn reason_text(reason: &Reason) -> String {
+fn reason_text(reason: &Reason, cut: &dyn Fn(&str) -> String) -> String {
     match reason {
         Reason::PermissionDenied => tr!("failure-reason-permission-denied"),
         Reason::NotFound => tr!("failure-reason-not-found"),
@@ -305,6 +328,7 @@ fn reason_text(reason: &Reason) -> String {
         Reason::ProgramMissing => tr!("failure-reason-program-missing"),
         // The sentence supplies its own full stop.
         Reason::Other(message) => {
+            let message = without_folders(message, cut);
             let words = message.trim().trim_end_matches('.').trim_end();
             if words.is_empty() {
                 tr!("failure-reason-unknown")
@@ -319,15 +343,137 @@ fn reason_text(reason: &Reason) -> String {
     }
 }
 
+/// Why `err` happened, as a phrase to build a longer reason from.
+pub fn reason_phrase(err: &VfsError) -> String {
+    reason_text(&reason(&Cause::Vfs(err.clone())), &name_in_a_reason)
+}
+
+/// How many graphemes at the end of a name [`shorten_name`] looks in for the
+/// dot that starts its extension, `.tar.gz` included.
+const EXTENSION_REACH: usize = 12;
+
+/// `name` with at most `keep` graphemes (what a reader sees as one character)
+/// left of it, cut from the middle. The end keeps half, and never less than
+/// the extension.
+pub fn shorten_name(name: &str, keep: usize) -> String {
+    let graphemes: Vec<&str> = name.graphemes(true).collect();
+    let count = graphemes.len();
+    if count <= keep {
+        return name.to_owned();
+    }
+    // A dot that begins the name does not start an extension.
+    let reach = count.saturating_sub(EXTENSION_REACH).max(1);
+    let extension = graphemes
+        .iter()
+        .skip(reach)
+        .position(|g| *g == ".")
+        .map_or(0, |at| count - reach - at);
+    let tail = (keep / 2).max(extension.min(keep));
+    let mut out: String = graphemes.iter().take(keep - tail).copied().collect();
+    out.push('\u{2026}');
+    out.extend(graphemes.iter().skip(count - tail).copied());
+    out
+}
+
+/// The most of a name that a reason worded here keeps. Such a reason is
+/// passed on as plain text, so its name can't be shortened to fit later.
+const NAME_IN_A_REASON: usize = 32;
+
+/// The name of the file at `location` (a path or a `scheme://` address).
+fn file_name(location: &str) -> Option<String> {
+    Some(
+        Path::new(location)
+            .file_name()?
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+fn quoted(name: &str) -> String {
+    tr!("failure-quoted-name", name = name)
+}
+
+/// An operating system error reads "<path>: <what is wrong> (os error N)".
+/// Only the file is named: the folders say nothing about what went wrong.
+/// Any other message is kept as it is.
+fn without_folders(message: &str, cut: &dyn Fn(&str) -> String) -> String {
+    let is_path = message.starts_with('/') || message.contains("://");
+    if is_path
+        && message.trim_end().ends_with(')')
+        && message.contains("(os error ")
+        && let Some((location, words)) = message.rsplit_once(": ")
+        && let Some(name) = file_name(location)
+    {
+        return format!("{}: {words}", quoted(&cut(&name)));
+    }
+    message.to_owned()
+}
+
+/// A file name as a reason shows it: short, in quotes, and with nothing in
+/// it that would break the sentence.
+pub fn name_in_a_reason(name: &str) -> String {
+    let name: String = name
+        .chars()
+        .map(|c| if c.is_control() { '\u{FFFD}' } else { c })
+        .collect();
+    shorten_name(&name, NAME_IN_A_REASON)
+}
+
+/// `err` in words that name only the file, not the folders above it. For the
+/// undo engine, which reports plain text: a full path in front of "already
+/// exists" left no room for those words. The full error goes to the log.
+pub fn naming_only_the_file(err: VfsError) -> String {
+    eprintln!("skidbladnir: couldn't undo: {err}");
+    let cut = |name: &str| name_in_a_reason(name);
+    let short = |location: String| match file_name(&location) {
+        Some(name) => quoted(&cut(&name)),
+        None => location,
+    };
+    match err {
+        VfsError::NotFound { location } => VfsError::NotFound {
+            location: short(location),
+        },
+        VfsError::PermissionDenied { location } => VfsError::PermissionDenied {
+            location: short(location),
+        },
+        VfsError::AlreadyExists { location } => VfsError::AlreadyExists {
+            location: short(location),
+        },
+        VfsError::NotADirectory { location } => VfsError::NotADirectory {
+            location: short(location),
+        },
+        VfsError::IsADirectory { location } => VfsError::IsADirectory {
+            location: short(location),
+        },
+        VfsError::Other { message } => VfsError::Other {
+            message: without_folders(&message, &cut),
+        },
+        other => other,
+    }
+    .to_string()
+}
+
 /// One failure as one sentence ending in a full stop.
 pub fn describe(operation: Operation, failure: &Failure) -> String {
-    let name = failure.target.to_string_lossy();
-    let name = name.as_ref();
+    describe_with(operation, failure, &str::to_owned)
+}
+
+/// [`describe`] with every name it puts into the sentence passed through
+/// `cut` first. For a window that has to make room: the names are shortened
+/// before the sentence is built, so nothing ever searches the finished
+/// sentence for them (a name may hold any character, and any wording).
+pub fn describe_with(
+    operation: Operation,
+    failure: &Failure,
+    cut: &dyn Fn(&str) -> String,
+) -> String {
+    let name = cut(&failure.target.to_string_lossy());
+    let name = name.as_str();
     let destination = failure
         .destination
         .as_ref()
-        .map(|d| d.to_string_lossy().into_owned());
-    let reason = reason_text(&reason(&failure.cause));
+        .map(|d| cut(&d.to_string_lossy()));
+    let reason = reason_text(&reason(&failure.cause), cut);
     let reason = reason.as_str();
 
     match (operation, destination.as_deref()) {
@@ -349,6 +495,16 @@ pub fn describe(operation: Operation, failure: &Failure) -> String {
             )
         }
         (Operation::Move, None) => tr!("failure-move", name = name, reason = reason),
+        (Operation::Rename, Some(new_name)) if failure.folder.is_some() => {
+            let folder = failure.folder.as_deref().unwrap_or_default();
+            tr!(
+                "failure-rename-in",
+                name = name,
+                destination = new_name,
+                folder = cut(&folder.to_string_lossy()),
+                reason = reason
+            )
+        }
         (Operation::Rename, Some(new_name)) => {
             tr!(
                 "failure-rename-to",
@@ -390,6 +546,12 @@ pub fn describe(operation: Operation, failure: &Failure) -> String {
         (Operation::Clipboard, _) => tr!("failure-clipboard", reason = reason),
         (Operation::OpenedCopy, _) => tr!("notice-opened-copy", name = name),
         (Operation::UndoKeptInTrash, _) => tr!("notice-undo-kept-in-trash", name = name),
+        (Operation::Show, _) if name.is_empty() => tr!("failure-show-unnamed", reason = reason),
+        (Operation::Show, _) => tr!("failure-show", name = name, reason = reason),
+        (Operation::Cancelled(OpKind::Copy), _) => tr!("notice-cancelled-copy", name = name),
+        (Operation::Cancelled(OpKind::Move), _) => tr!("notice-cancelled-move", name = name),
+        (Operation::Cancelled(OpKind::Delete), _) => tr!("notice-cancelled-delete"),
+        (Operation::Cancelled(OpKind::Trash), _) => tr!("notice-cancelled-trash"),
     }
 }
 
@@ -438,11 +600,14 @@ fn group_headline(operation: Operation, count: usize) -> String {
         Operation::Create => tr!("failure-summary-create", count = count),
         Operation::Open | Operation::OpenWith => tr!("failure-summary-open", count = count),
         Operation::Restore => tr!("failure-summary-restore", count = count),
+        Operation::Show => tr!("failure-summary-show", count = count),
         Operation::OpenTerminal
         | Operation::RunAction
         | Operation::Undo
         | Operation::EmptyTrash
-        | Operation::Clipboard => tr!("failure-summary-other", count = count),
+        | Operation::Clipboard
+        // Seen only if many such lines are joined into one notice.
+        | Operation::Cancelled(_) => tr!("failure-summary-other", count = count),
         Operation::OpenedCopy => tr!("notice-opened-copy-many", count = count),
         Operation::UndoKeptInTrash => tr!("notice-undo-kept-in-trash-many", count = count),
     }
@@ -462,6 +627,60 @@ mod tests {
         VfsError::Other {
             message: message.to_owned(),
         }
+    }
+
+    // --- names ---
+
+    #[test]
+    fn a_shortened_name_keeps_both_ends_and_its_extension() {
+        assert_eq!(shorten_name("short.txt", 9), "short.txt");
+        assert_eq!(shorten_name("abcdefghij.tar.gz", 10), "abc….tar.gz");
+        assert_eq!(shorten_name(".hidden-file-name", 8), ".hid…name");
+        // An accent stays on its letter, a flag stays whole.
+        for piece in ["e\u{301}", "🇸🇪"] {
+            let cut = shorten_name(&piece.repeat(30), 7);
+            assert_eq!(cut, format!("{}…{}", piece.repeat(4), piece.repeat(3)));
+        }
+    }
+
+    #[test]
+    fn an_undo_reason_names_only_the_file() {
+        let folder = "/home/someone/a folder";
+        let taken = VfsError::AlreadyExists {
+            location: format!("{folder}/a.txt"),
+        };
+        assert_eq!(naming_only_the_file(taken), "“a.txt” already exists");
+        let system = other(&format!(
+            "{folder}/a.txt: Directory not empty (os error 39)"
+        ));
+        assert_eq!(
+            naming_only_the_file(system),
+            "“a.txt”: Directory not empty (os error 39)"
+        );
+        let long = VfsError::AlreadyExists {
+            location: format!("{folder}/{}.txt", "n".repeat(200)),
+        };
+        let words = naming_only_the_file(long);
+        assert!(
+            words.chars().count() < 80 && words.contains(".txt”"),
+            "{words}"
+        );
+    }
+
+    #[test]
+    fn a_rename_in_another_folder_names_that_folder() {
+        let failure = Failure::new("a", permission_denied())
+            .to("b")
+            .in_folder(&Location::local("/home/someone/Docs"));
+        assert_eq!(
+            describe(Operation::Rename, &failure),
+            "Couldn't rename “a” to “b” in “Docs”: permission denied."
+        );
+        let cut = |name: &str| shorten_name(name, 3);
+        assert_eq!(
+            describe_with(Operation::Rename, &failure, &cut),
+            "Couldn't rename “a” to “b” in “Do…s”: permission denied."
+        );
     }
 
     // --- reason: every VfsError variant, plus the errno text cases ---
@@ -501,6 +720,14 @@ mod tests {
                     message: "x".to_owned(),
                 },
                 Reason::CrossDevice,
+            ),
+            (
+                VfsError::TooDeep,
+                Reason::Other("its folders are nested too deeply".to_owned()),
+            ),
+            (
+                VfsError::PathTooLong,
+                Reason::Other("a name in it, or a path, is too long".to_owned()),
             ),
             (other("odd"), Reason::Other("odd".to_owned())),
         ];

@@ -20,7 +20,14 @@
 //! canonical URI, so a hash collision or a stale entry from a deleted-and-
 //! recreated file is still caught) and `Thumb::MTime` (decimal seconds
 //! since the epoch — the freshness check). [`generate_blocking`] validates
-//! *both* before ever trusting a cached PNG.
+//! *both* before ever trusting a cached PNG, and also `Thumb::Size` and this
+//! app's own nanosecond chunk when an entry has them.
+//!
+//! **A file that changes while it is being read.** The file's
+//! [`FileStamp`] is compared before the cache is looked at and again after
+//! decoding. A difference means
+//! the pixels may be old or half written: nothing is stored, neither a
+//! thumbnail nor a fail marker, and the answer is [`Thumbnail::Changed`].
 //!
 //! **Read-existing-then-generate.** [`thumbnail_for`] (the public async
 //! entry point `main.rs` calls) always tries the disk cache first; only a
@@ -54,21 +61,27 @@
 //! [`ThumbHandle`]s that lives on `App` (CLAUDE.md: "Shared caches … live
 //! on the App, never per-view"). It's a second, smaller, in-memory cache
 //! *on top of* the disk cache above — a hit here skips even the disk read.
-//! Keyed by `(Location, mtime)`, so a file that changes on disk is a clean
-//! miss rather than serving a stale decoded image.
+//! Keyed by [`Location`], and each entry remembers the [`FileStamp`] it was
+//! made from. A changed file is a miss when deciding what to request
+//! ([`ThumbCache::get_for`]), but the views keep drawing the old picture
+//! ([`ThumbCache::latest`]) until the new one arrives, so a file that
+//! changes often does not flicker between picture and icon.
 //!
 //! **Sizes.** All four spec directories exist ([`ThumbSize`]: `normal` 128,
 //! `large` 256, `x-large` 512, `xx-large` 1024). The caller picks one via
 //! [`ThumbSize::for_pixels`] and puts it in [`ThumbRequest::size`].
 //!
 //! **Fail cache.** When a thumbnailer returns `Err`, a 1x1 PNG with the same
-//! `Thumb::URI`/`Thumb::MTime` chunks is written to
-//! `thumbnails/fail/midgard-files/<md5>.png`. While URI and mtime match, the
-//! file is not decoded again (across restarts); a changed mtime retries once.
+//! chunks is written to `thumbnails/fail/midgard-files/<md5>.png`. While
+//! they match, the file is not decoded again (across restarts); a changed
+//! file retries once.
 //! A type no thumbnailer claims leaves no marker.
 //!
 //! **Known gaps, stated plainly:**
-//! - No `Thumb::Size` metadata key (optional in the spec).
+//! - A change that keeps both the byte size and the modification time cannot
+//!   be seen (two writes inside one tick of the file system's clock, or a
+//!   tool that restores the time). Against an entry another app wrote, which
+//!   has whole seconds only, a same-size change within one second is missed.
 //! - Dispatch is a plain mimetype check ([`Thumbnailer::handles`]), not the
 //!   spec's `MimeInfo` per-thumbnailer metadata.
 
@@ -83,6 +96,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// `ImageDecoder` is a trait: it must be in scope to call the decoder's methods.
+use image::ImageDecoder;
+use image::metadata::Orientation;
 use tokio::sync::Semaphore;
 
 use crate::core::vfs::Location;
@@ -99,7 +115,7 @@ use crate::core::vfs::Location;
 /// nothing an adversary gains by forging — and this codebase already has a
 /// precedent for hand-rolling a comparably fiddly, precisely-specified
 /// algorithm instead of taking on a dependency for it
-/// (`ui::dirview::list::civil_from_days`, Howard Hinnant's date algorithm).
+/// (`core::fs::trash`, the freedesktop Trash spec).
 /// Same posture here: verified against RFC 1321 §A.5's own test vectors in
 /// this module's tests, not just derived from memory.
 mod md5 {
@@ -421,12 +437,34 @@ pub fn exceeds_max_size(size_bytes: u64, max_mb: u64) -> bool {
 
 const KEY_URI: &str = "Thumb::URI";
 const KEY_MTIME: &str = "Thumb::MTime";
+const KEY_SIZE: &str = "Thumb::Size";
+/// The sub-second part of the modification time, which the spec's
+/// `Thumb::MTime` has no room for. Only this app reads it.
+const KEY_NANOS: &str = "X-Skidbladnir::MTimeNanos";
+
+/// Which version of a file a thumbnail belongs to: what a listing and a
+/// `stat` can both tell without reading the file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileStamp {
+    pub modified: SystemTime,
+    pub bytes: u64,
+}
+
+impl FileStamp {
+    /// The stamp `path` has now, or `None` if it cannot be asked (gone, or
+    /// no permission) or the file system keeps no modification time.
+    fn of(path: &Path) -> Option<FileStamp> {
+        let metadata = std::fs::metadata(path).ok()?;
+        Some(FileStamp {
+            modified: metadata.modified().ok()?,
+            bytes: metadata.len(),
+        })
+    }
+}
 
 /// Decimal seconds since the epoch — the spec's `Thumb::MTime` form. A
 /// `modified` time before 1970 (possible on some filesystems/tarballs)
-/// degrades to `"0"` rather than erroring — same "not worth a whole
-/// calendar dependency, a sentinel is honest enough" posture
-/// `list.rs::format_system_time` already takes for the analogous case.
+/// degrades to `"0"` rather than erroring: a sentinel is honest enough.
 fn mtime_to_string(modified: SystemTime) -> String {
     modified
         .duration_since(UNIX_EPOCH)
@@ -435,14 +473,22 @@ fn mtime_to_string(modified: SystemTime) -> String {
         .to_string()
 }
 
-/// Writes `image` as a PNG to `path`, with `Thumb::URI`/`Thumb::MTime`
-/// `tEXt` chunks — the `png` crate directly, not `image`'s own PNG encoder,
+fn mtime_nanos(modified: SystemTime) -> String {
+    modified
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.subsec_nanos())
+        .unwrap_or(0)
+        .to_string()
+}
+
+/// Writes `image` as a PNG to `path`, with the `tEXt` chunks naming the file
+/// and the version of it — the `png` crate directly, not `image`'s own PNG encoder,
 /// which has no API for writing arbitrary `tEXt` chunks (see this crate's
 /// `Cargo.toml` survey comment on why `png` is a direct dependency here).
 fn write_png_with_metadata(
     path: &Path,
     uri: &str,
-    mtime: &str,
+    stamp: FileStamp,
     image: &image::RgbaImage,
 ) -> Result<(), String> {
     let file = std::fs::File::create(path).map_err(|err| err.to_string())?;
@@ -453,9 +499,15 @@ fn write_png_with_metadata(
     encoder
         .add_text_chunk(KEY_URI.to_owned(), uri.to_owned())
         .map_err(|err| err.to_string())?;
-    encoder
-        .add_text_chunk(KEY_MTIME.to_owned(), mtime.to_owned())
-        .map_err(|err| err.to_string())?;
+    for (key, value) in [
+        (KEY_MTIME, mtime_to_string(stamp.modified)),
+        (KEY_SIZE, stamp.bytes.to_string()),
+        (KEY_NANOS, mtime_nanos(stamp.modified)),
+    ] {
+        encoder
+            .add_text_chunk(key.to_owned(), value)
+            .map_err(|err| err.to_string())?;
+    }
     let mut writer = encoder.write_header().map_err(|err| err.to_string())?;
     writer
         .write_image_data(image.as_raw())
@@ -463,11 +515,38 @@ fn write_png_with_metadata(
     writer.finish().map_err(|err| err.to_string())
 }
 
-/// Reads back `path`'s `Thumb::URI`/`Thumb::MTime` `tEXt` chunks, if both
-/// are present — anything else (unreadable file, not a PNG, missing either
-/// key) is `None`, treated by [`generate_blocking`] as an ordinary cache
-/// miss, never an error worth surfacing.
-fn read_cache_metadata(path: &Path) -> Option<(String, String)> {
+/// What a cached PNG says about the file it was made from.
+struct CacheMetadata {
+    uri: String,
+    mtime: String,
+    /// Optional in the spec.
+    size: Option<String>,
+    /// Only in entries this app wrote.
+    nanos: Option<String>,
+}
+
+impl CacheMetadata {
+    /// Whether the entry was made from this version of `uri`. A chunk the
+    /// entry does not have cannot contradict it.
+    fn matches(&self, uri: &str, stamp: FileStamp) -> bool {
+        self.uri == uri
+            && self.mtime == mtime_to_string(stamp.modified)
+            && self
+                .size
+                .as_ref()
+                .is_none_or(|size| *size == stamp.bytes.to_string())
+            && self
+                .nanos
+                .as_ref()
+                .is_none_or(|nanos| *nanos == mtime_nanos(stamp.modified))
+    }
+}
+
+/// Reads back `path`'s `tEXt` chunks, if the two the spec requires are
+/// present — anything else (unreadable file, not a PNG, missing either key)
+/// is `None`, treated by [`generate_blocking`] as an ordinary cache miss,
+/// never an error worth surfacing.
+fn read_cache_metadata(path: &Path) -> Option<CacheMetadata> {
     let file = std::fs::File::open(path).ok()?;
     let decoder = png::Decoder::new(BufReader::new(file));
     let reader = decoder.read_info().ok()?;
@@ -475,14 +554,23 @@ fn read_cache_metadata(path: &Path) -> Option<(String, String)> {
 
     let mut uri = None;
     let mut mtime = None;
+    let mut size = None;
+    let mut nanos = None;
     for chunk in &info.uncompressed_latin1_text {
         match chunk.keyword.as_str() {
             KEY_URI => uri = Some(chunk.text.clone()),
             KEY_MTIME => mtime = Some(chunk.text.clone()),
+            KEY_SIZE => size = Some(chunk.text.clone()),
+            KEY_NANOS => nanos = Some(chunk.text.clone()),
             _ => {}
         }
     }
-    Some((uri?, mtime?))
+    Some(CacheMetadata {
+        uri: uri?,
+        mtime: mtime?,
+        size,
+        nanos,
+    })
 }
 
 /// Writes `image` under `cache_root` atomically: a temp file in the *same*
@@ -498,28 +586,28 @@ fn read_cache_metadata(path: &Path) -> Option<(String, String)> {
 fn write_cache_atomic(
     cache_root: &Path,
     uri: &str,
-    mtime: &str,
+    stamp: FileStamp,
     size: ThumbSize,
     image: &image::RgbaImage,
 ) -> Result<(), String> {
-    write_png_atomic(&cache_path(cache_root, uri, size), uri, mtime, image)
+    write_png_atomic(&cache_path(cache_root, uri, size), uri, stamp, image)
 }
 
-/// Records "could not thumbnail `uri` as of `mtime`" in the fail cache: a
-/// 1x1 transparent PNG carrying the same `Thumb::URI`/`Thumb::MTime` chunks
+/// Records "could not thumbnail this version of `uri`" in the fail cache: a
+/// 1x1 transparent PNG carrying the same chunks
 /// as a real thumbnail (the spec's own fail-marker shape), so
 /// [`fail_marker_is_current`] validates it exactly like a cache hit.
-fn write_fail_marker(cache_root: &Path, uri: &str, mtime: &str) -> Result<(), String> {
+fn write_fail_marker(cache_root: &Path, uri: &str, stamp: FileStamp) -> Result<(), String> {
     let marker = image::RgbaImage::from_pixel(1, 1, image::Rgba([0, 0, 0, 0]));
-    write_png_atomic(&fail_path(cache_root, uri), uri, mtime, &marker)
+    write_png_atomic(&fail_path(cache_root, uri), uri, stamp, &marker)
 }
 
-/// Whether the fail cache holds a marker for exactly this URI *and* mtime.
-/// A changed mtime (file edited or replaced) makes the marker stale, so the
-/// file gets one fresh attempt.
-fn fail_marker_is_current(cache_root: &Path, uri: &str, mtime: &str) -> bool {
+/// Whether the fail cache holds a marker for exactly this version of `uri`.
+/// A file edited or replaced makes the marker stale, so it gets one fresh
+/// attempt.
+fn fail_marker_is_current(cache_root: &Path, uri: &str, stamp: FileStamp) -> bool {
     read_cache_metadata(&fail_path(cache_root, uri))
-        .is_some_and(|(cached_uri, cached_mtime)| cached_uri == uri && cached_mtime == mtime)
+        .is_some_and(|cached| cached.matches(uri, stamp))
 }
 
 /// Atomic temp-file-then-rename PNG write to `final_path` (see
@@ -527,7 +615,7 @@ fn fail_marker_is_current(cache_root: &Path, uri: &str, mtime: &str) -> bool {
 fn write_png_atomic(
     final_path: &Path,
     uri: &str,
-    mtime: &str,
+    stamp: FileStamp,
     image: &image::RgbaImage,
 ) -> Result<(), String> {
     let dir = final_path.parent().ok_or("cache path has no parent")?;
@@ -548,7 +636,7 @@ fn write_png_atomic(
         .unwrap_or(0);
     let tmp_path = dir.join(format!(".{file_name}.tmp-{}-{nanos}", std::process::id()));
 
-    if let Err(err) = write_png_with_metadata(&tmp_path, uri, mtime, image) {
+    if let Err(err) = write_png_with_metadata(&tmp_path, uri, stamp, image) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
@@ -612,10 +700,39 @@ const DECODE_MAX_DIMENSION: u32 = 16_384;
 /// a guard, not a guarantee.
 pub const DECODE_MAX_ALLOC_BYTES: u64 = 192 * 1024 * 1024;
 
+/// Largest EXIF chunk read from a WebP. Real ones are far smaller: a JPEG
+/// cannot hold more than 64 KiB of EXIF at all.
+const WEBP_EXIF_MAX_BYTES: usize = 64 * 1024;
+
+/// A WebP's EXIF orientation, without trusting the size its EXIF chunk claims.
+///
+/// `image`'s own WebP decoder allocates whatever the chunk header says (up to
+/// 4 GiB) and ignores our allocation cap, and a refused allocation aborts the
+/// process. `image-webp`, the crate underneath it, can be given a limit, so
+/// the chunk is read through that instead.
+fn webp_orientation(path: &Path) -> image::ImageResult<Orientation> {
+    let file = std::fs::File::open(path).map_err(image::ImageError::IoError)?;
+    let failed = |err: image_webp::DecodingError| {
+        image::ImageError::Decoding(image::error::DecodingError::new(
+            image::ImageFormat::WebP.into(),
+            err,
+        ))
+    };
+    let mut decoder = image_webp::WebPDecoder::new(BufReader::new(file)).map_err(failed)?;
+    decoder.set_memory_limit(WEBP_EXIF_MAX_BYTES);
+    let exif = decoder.exif_metadata().map_err(failed)?;
+    Ok(exif
+        .and_then(|chunk| Orientation::from_exif_chunk(&chunk))
+        .unwrap_or(Orientation::NoTransforms))
+}
+
 /// The `image` crate thumbnailer — every format that crate's
 /// `default-formats` feature decodes (jpeg/png/gif/webp/bmp/ico/tiff/…, see
 /// the dated survey comment on this crate's `image` dependency in
 /// `Cargo.toml`), dispatched on the `"image/"` mimetype prefix.
+///
+/// The EXIF orientation tag (JPEG, PNG, WebP, TIFF) is applied, so a photo
+/// stored on its side gets an upright thumbnail.
 pub struct ImageThumbnailer;
 
 impl Thumbnailer for ImageThumbnailer {
@@ -634,23 +751,50 @@ impl Thumbnailer for ImageThumbnailer {
         limits.max_image_width = Some(DECODE_MAX_DIMENSION);
         limits.max_image_height = Some(DECODE_MAX_DIMENSION);
         limits.max_alloc = Some(DECODE_MAX_ALLOC_BYTES);
-        reader.limits(limits);
-        let decoded = reader.decode().map_err(|err| match err {
+        reader.limits(limits.clone());
+        let format = reader.format();
+
+        let failed = |err| match err {
             // An I/O error mid-decode is a read problem, not a bad image.
             image::ImageError::IoError(io) => ThumbError::Unreadable(io.to_string()),
             other => ThumbError::Undecodable(other.to_string()),
-        })?;
+        };
+        // The decoder, not `reader.decode()`, because only the decoder can
+        // tell us the EXIF orientation. `reserve` is the step `decode()`
+        // does itself: it counts the output buffer against `max_alloc`.
+        let mut decoder = reader.into_decoder().map_err(failed)?;
+        limits.reserve(decoder.total_bytes()).map_err(failed)?;
+        decoder.set_limits(limits).map_err(failed)?;
+        // Only the formats whose orientation reading is known to stay within
+        // bounds are asked. JPEG: at most 64 KiB, out of a file already in
+        // memory. PNG: parsed with the header, under the decoder's limits.
+        // TIFF: the tag read is under the limits set above.
+        let orientation = match format {
+            Some(image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::Tiff) => {
+                decoder.orientation()
+            }
+            Some(image::ImageFormat::WebP) => webp_orientation(path),
+            _ => Ok(Orientation::NoTransforms),
+        };
+        // A missing or broken EXIF block is not a reason to have no
+        // thumbnail: show the pixels as they are stored.
+        let orientation = orientation.unwrap_or(Orientation::NoTransforms);
+        let decoded = image::DynamicImage::from_decoder(decoder).map_err(failed)?;
         // Never upscale: a 32 px icon stays 32 px (the view scales it), so
         // the big cache directories do not fill with blurry enlargements.
-        if decoded.width() <= max_pixels && decoded.height() <= max_pixels {
-            return Ok(decoded.to_rgba8());
-        }
-        let resized = decoded.resize(
-            max_pixels,
-            max_pixels,
-            image::imageops::FilterType::Triangle,
-        );
-        Ok(resized.to_rgba8())
+        let mut scaled = if decoded.width() <= max_pixels && decoded.height() <= max_pixels {
+            decoded
+        } else {
+            decoded.resize(
+                max_pixels,
+                max_pixels,
+                image::imageops::FilterType::Triangle,
+            )
+        };
+        // Rotate after scaling: the bounding box is square, so the result is
+        // the same, and only the small copy is rotated.
+        scaled.apply_orientation(orientation);
+        Ok(scaled.to_rgba8())
     }
 }
 
@@ -737,15 +881,14 @@ fn to_handle(image: &image::RgbaImage) -> ThumbHandle {
 // ── the ~512-entry LRU of decoded handles ───────────────────────────────
 
 struct ThumbCacheInner {
-    entries: HashMap<Location, (SystemTime, ThumbHandle)>,
+    entries: HashMap<Location, (FileStamp, ThumbHandle)>,
     order: VecDeque<Location>,
 }
 
 /// A bounded LRU of decoded [`ThumbHandle`]s — the shared, App-owned cache
 /// CLAUDE.md calls for ("Shared caches … live on the App, never
-/// per-view"). Keyed by [`Location`] *and* the `mtime` a handle was
-/// generated for: a stale mtime is a clean miss (see [`Self::get_for`]),
-/// not a served-forever stale image.
+/// per-view"). Keyed by [`Location`], with the [`FileStamp`] a handle was
+/// generated for: see [`Self::get_for`] and [`Self::latest`].
 ///
 /// Interior mutability (`RefCell`): [`Self::get_for`] is called from
 /// `view()`, which only ever holds `&DirectoryView`/`&App`, but still needs
@@ -775,31 +918,42 @@ impl ThumbCache {
     }
 
     /// The cached handle for `location`, but only if it was generated for
-    /// exactly `modified` — see the type's own doc comment on why a
-    /// mismatch is a miss, not stale data. Touches LRU order on a hit.
-    pub fn get_for(&self, location: &Location, modified: SystemTime) -> Option<ThumbHandle> {
-        let mut inner = self.inner.borrow_mut();
-        let is_current = matches!(
-            inner.entries.get(location),
-            Some((mtime, _)) if *mtime == modified
+    /// exactly `stamp`: what decides whether a new one must be requested.
+    pub fn get_for(&self, location: &Location, stamp: FileStamp) -> Option<ThumbHandle> {
+        let current = matches!(
+            self.inner.borrow().entries.get(location),
+            Some((cached, _)) if *cached == stamp
         );
-        if !is_current {
+        if !current {
             return None;
         }
-        Self::touch(&mut inner.order, location);
-        inner
-            .entries
-            .get(location)
-            .map(|(_, handle)| handle.clone())
+        self.latest(location)
     }
 
-    /// Inserts (or replaces) `location`'s handle for `modified`, evicting
+    /// The last handle made for `location`, even if the file has changed
+    /// since: what the views draw. Touches LRU order on a hit.
+    pub fn latest(&self, location: &Location) -> Option<ThumbHandle> {
+        let mut inner = self.inner.borrow_mut();
+        let handle = inner.entries.get(location)?.1.clone();
+        Self::touch(&mut inner.order, location);
+        Some(handle)
+    }
+
+    /// Forgets `location`'s picture, when the file is no longer one.
+    pub fn remove(&self, location: &Location) {
+        let mut inner = self.inner.borrow_mut();
+        if inner.entries.remove(location).is_some() {
+            inner.order.retain(|entry| entry != location);
+        }
+    }
+
+    /// Inserts (or replaces) `location`'s handle for `stamp`, evicting
     /// the least-recently-touched entry first if this would exceed
     /// `capacity`.
-    pub fn insert(&self, location: Location, modified: SystemTime, handle: ThumbHandle) {
+    pub fn insert(&self, location: Location, stamp: FileStamp, handle: ThumbHandle) {
         let mut inner = self.inner.borrow_mut();
         if inner.entries.contains_key(&location) {
-            inner.entries.insert(location.clone(), (modified, handle));
+            inner.entries.insert(location.clone(), (stamp, handle));
             Self::touch(&mut inner.order, &location);
             return;
         }
@@ -809,7 +963,7 @@ impl ThumbCache {
             inner.entries.remove(&oldest);
         }
         inner.order.push_back(location.clone());
-        inner.entries.insert(location, (modified, handle));
+        inner.entries.insert(location, (stamp, handle));
     }
 
     pub fn len(&self) -> usize {
@@ -839,64 +993,82 @@ impl ThumbCache {
 pub struct ThumbRequest {
     pub location: Location,
     pub mimetype: String,
-    pub modified: SystemTime,
+    /// The version of the file the thumbnail is wanted for.
+    pub stamp: FileStamp,
     /// Which spec size directory to read or fill; see [`ThumbSize::for_pixels`].
     pub size: ThumbSize,
 }
 
+/// Why [`generate_blocking`] has no picture.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum NoThumb {
+    /// Unsupported mimetype, decode failure, a non-local location, …
+    Failed,
+    /// The file is not the version asked for, or stopped being it while it
+    /// was read.
+    Changed,
+}
+
 /// The blocking read-existing-then-generate pipeline — everything from here
 /// down runs inside [`thumbnail_for`]'s single `spawn_blocking` call.
-/// `None` means "no thumbnail" (unsupported mimetype, decode failure, a
-/// non-local location, …) — the caller falls back to the glyph icon.
 fn generate_blocking(
     registry: &Registry,
     cache_root: Option<&Path>,
     request: &ThumbRequest,
-) -> Option<image::RgbaImage> {
+) -> Result<image::RgbaImage, NoThumb> {
     if !request.location.is_local() {
-        return None;
+        return Err(NoThumb::Failed);
     }
     let uri = canonical_uri(&request.location.path);
-    let mtime = mtime_to_string(request.modified);
+    let stamp = request.stamp;
+    // Asked before anything else: the listing that named this version may be
+    // out of date, and then neither a cache hit nor a decode is of use.
+    let unchanged = || FileStamp::of(&request.location.path) == Some(stamp);
+    if !unchanged() {
+        return Err(NoThumb::Changed);
+    }
 
     if let Some(root) = cache_root {
         let path = cache_path(root, &uri, request.size);
-        if let Some((cached_uri, cached_mtime)) = read_cache_metadata(&path)
-            && cached_uri == uri
-            && cached_mtime == mtime
+        if read_cache_metadata(&path).is_some_and(|cached| cached.matches(&uri, stamp))
             && let Ok(cached) = image::open(&path)
         {
-            return Some(cached.to_rgba8());
+            return Ok(cached.to_rgba8());
         }
-        // A known-bad file at this exact mtime: do not decode it again.
-        if fail_marker_is_current(root, &uri, &mtime) {
-            return None;
+        // A known-bad version of this file: do not decode it again.
+        if fail_marker_is_current(root, &uri, stamp) {
+            return Err(NoThumb::Failed);
         }
     }
 
     // No thumbnailer for this type is not a failure of the *file* (a later
     // thumbnailer might claim it), so it leaves no fail marker. The app
     // already filters with `Registry::handles`, so this is defence in depth.
-    let thumbnailer = registry.find(&request.mimetype)?;
-    let rgba = match thumbnailer.generate(&request.location.path, request.size.max_pixels()) {
+    let thumbnailer = registry.find(&request.mimetype).ok_or(NoThumb::Failed)?;
+    let made = thumbnailer.generate(&request.location.path, request.size.max_pixels());
+    // Asked again: the file may have been rewritten while it was read.
+    if !unchanged() {
+        return Err(NoThumb::Changed);
+    }
+    let rgba = match made {
         Ok(rgba) => rgba,
         // Unreadable: transient, retry next time, leave no marker.
-        Err(ThumbError::Unreadable(_)) => return None,
+        Err(ThumbError::Unreadable(_)) => return Err(NoThumb::Failed),
         Err(ThumbError::Undecodable(_)) => {
             if let Some(root) = cache_root
-                && let Err(err) = write_fail_marker(root, &uri, &mtime)
+                && let Err(err) = write_fail_marker(root, &uri, stamp)
             {
                 eprintln!(
                     "skidbladnir: could not record a thumbnail failure for {}: {err}",
                     request.location
                 );
             }
-            return None;
+            return Err(NoThumb::Failed);
         }
     };
 
     if let Some(root) = cache_root
-        && let Err(err) = write_cache_atomic(root, &uri, &mtime, request.size, &rgba)
+        && let Err(err) = write_cache_atomic(root, &uri, stamp, request.size, &rgba)
     {
         eprintln!(
             "skidbladnir: could not cache a thumbnail for {}: {err}",
@@ -904,7 +1076,18 @@ fn generate_blocking(
         );
     }
 
-    Some(rgba)
+    Ok(rgba)
+}
+
+/// What [`thumbnail_for`] came back with.
+#[derive(Debug, Clone)]
+pub enum Thumbnail {
+    Ready(ThumbHandle),
+    /// This version of the file has no thumbnail: draw the glyph.
+    Failed,
+    /// The file is no longer the version asked for. Nothing was stored, and
+    /// the caller should read its row again before asking again.
+    Changed,
 }
 
 /// Generates or fetches (from the freedesktop disk cache) a thumbnail for
@@ -913,29 +1096,30 @@ fn generate_blocking(
 /// is blocking I/O/CPU work, so it all runs inside one `spawn_blocking`
 /// call, matching every other blocking-work wrapper in this crate
 /// (`modules::local::run_blocking`, `core::clipboard_interop::
-/// run_blocking`). `None` means "no thumbnail" — the caller (`main.rs`)
-/// falls back to the glyph icon and remembers not to retry this exact
-/// `(location, modified)` pair for the rest of the session.
+/// run_blocking`).
 pub async fn thumbnail_for(
     registry: Arc<Registry>,
     semaphore: Arc<Semaphore>,
     cache_root: Option<PathBuf>,
     request: ThumbRequest,
-) -> Option<ThumbHandle> {
+) -> Thumbnail {
     // A semaphore that's been explicitly closed would make `acquire_owned`
     // return `Err` — never happens today (nothing ever calls `close()` on
     // it), but treated the same as "no permit available this round" per
     // the no-panic rule, not an `.unwrap()`.
     let Ok(_permit) = semaphore.acquire_owned().await else {
-        return None;
+        return Thumbnail::Failed;
     };
-    let image = tokio::task::spawn_blocking(move || {
+    let made = tokio::task::spawn_blocking(move || {
         generate_blocking(&registry, cache_root.as_deref(), &request)
     })
     .await
-    .ok()
-    .flatten();
-    image.as_ref().map(to_handle)
+    .unwrap_or(Err(NoThumb::Failed));
+    match made {
+        Ok(image) => Thumbnail::Ready(to_handle(&image)),
+        Err(NoThumb::Failed) => Thumbnail::Failed,
+        Err(NoThumb::Changed) => Thumbnail::Changed,
+    }
 }
 
 #[cfg(test)]
@@ -948,18 +1132,55 @@ mod tests {
     }
 
     fn tempdir() -> PathBuf {
-        let mut dir = std::env::temp_dir();
-        let unique = format!(
-            "skidbladnir-thumbs-test-{}-{}",
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "skidbladnir-thumbs-test-{}-{}-{}",
             std::process::id(),
             SystemTime::now()
                 .duration_since(UNIX_EPOCH)
                 .unwrap_or_default()
-                .as_nanos()
-        );
-        dir.push(unique);
-        std::fs::create_dir_all(&dir).unwrap();
+                .as_nanos(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ));
+        // Not `create_dir_all`: two tests must never share a folder.
+        std::fs::create_dir(&dir).unwrap();
         dir
+    }
+
+    fn at(secs: u64) -> FileStamp {
+        FileStamp {
+            modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+            bytes: 7,
+        }
+    }
+
+    fn date(path: &Path, modified: SystemTime) {
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .and_then(|file| file.set_modified(modified))
+            .unwrap();
+    }
+
+    fn stamp_of(path: &Path) -> FileStamp {
+        FileStamp::of(path).unwrap()
+    }
+
+    /// Makes `path` undecodable while its size and date stay as they are.
+    fn spoil(path: &Path) {
+        let stamp = stamp_of(path);
+        std::fs::write(path, vec![0; usize::try_from(stamp.bytes).unwrap()]).unwrap();
+        date(path, stamp.modified);
+    }
+
+    /// Dates `path` to `secs`, if it is there, and returns its stamp.
+    fn dated(path: &Path, secs: u64) -> FileStamp {
+        if !path.exists() {
+            return at(secs);
+        }
+        date(path, at(secs).modified);
+        stamp_of(path)
     }
 
     fn cleanup(dir: PathBuf) {
@@ -1044,11 +1265,12 @@ mod tests {
         let path = dir.join("thumb.png");
         let image = solid_image(4, 4);
 
-        write_png_with_metadata(&path, "file:///a/b.jpg", "1699999999", &image).unwrap();
+        write_png_with_metadata(&path, "file:///a/b.jpg", at(1699999999), &image).unwrap();
 
-        let (uri, mtime) = read_cache_metadata(&path).unwrap();
-        assert_eq!(uri, "file:///a/b.jpg");
-        assert_eq!(mtime, "1699999999");
+        let cached = read_cache_metadata(&path).unwrap();
+        assert_eq!(cached.uri, "file:///a/b.jpg");
+        assert_eq!(cached.mtime, "1699999999");
+        assert_eq!(cached.size.as_deref(), Some("7"));
 
         // The pixels themselves also round-trip, not just the metadata.
         let decoded = image::open(&path).unwrap().to_rgba8();
@@ -1081,15 +1303,14 @@ mod tests {
         let image = solid_image(8, 8);
         let uri = canonical_uri(&dir.join("source.png"));
 
-        write_cache_atomic(&dir, &uri, "42", ThumbSize::Normal, &image).unwrap();
+        write_cache_atomic(&dir, &uri, at(42), ThumbSize::Normal, &image).unwrap();
 
         let path = cache_path(&dir, &uri, ThumbSize::Normal);
         let meta = std::fs::metadata(&path).unwrap();
         assert_eq!(meta.permissions().mode() & 0o777, 0o600);
 
-        let (cached_uri, cached_mtime) = read_cache_metadata(&path).unwrap();
-        assert_eq!(cached_uri, uri);
-        assert_eq!(cached_mtime, "42");
+        let cached = read_cache_metadata(&path).unwrap();
+        assert!(cached.matches(&uri, at(42)));
 
         // No leftover temp file after a successful write.
         let leftovers: Vec<_> = std::fs::read_dir(dir.join("normal"))
@@ -1114,20 +1335,21 @@ mod tests {
         let request = ThumbRequest {
             location: Location::local(&source_path),
             mimetype: "image/png".to_owned(),
-            modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1000),
+            stamp: stamp_of(&source_path),
             size: ThumbSize::Normal,
         };
         let registry = Registry::with_defaults();
 
         let first = generate_blocking(&registry, Some(&cache_root), &request);
-        assert!(first.is_some());
+        assert!(first.is_ok());
         assert!(cache_path(&cache_root, &canonical_uri(&source_path), ThumbSize::Normal).exists());
 
-        // Delete the source — a second call must come back from the disk
-        // cache alone (proves the cache, not a fresh decode, served this).
-        std::fs::remove_file(&source_path).unwrap();
+        // Spoil the source without changing its stamp — a second call must
+        // come back from the disk cache alone (proves the cache, not a fresh
+        // decode, served this).
+        spoil(&source_path);
         let second = generate_blocking(&registry, Some(&cache_root), &request);
-        assert!(second.is_some());
+        assert!(second.is_ok());
 
         cleanup(dir);
     }
@@ -1141,23 +1363,23 @@ mod tests {
 
         let uri = canonical_uri(&source_path);
         let stale_image = solid_image(6, 6);
-        write_cache_atomic(&cache_root, &uri, "1", ThumbSize::Normal, &stale_image).unwrap();
+        write_cache_atomic(&cache_root, &uri, at(1), ThumbSize::Normal, &stale_image).unwrap();
 
         let request = ThumbRequest {
             location: Location::local(&source_path),
             mimetype: "image/png".to_owned(),
-            modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2),
+            stamp: stamp_of(&source_path),
             size: ThumbSize::Normal,
         };
         let registry = Registry::with_defaults();
         let result = generate_blocking(&registry, Some(&cache_root), &request);
-        assert!(result.is_some());
+        assert!(result.is_ok());
 
         // The cache entry on disk was overwritten with the fresh MTime,
         // not left stale.
-        let (_, cached_mtime) =
+        let cached =
             read_cache_metadata(&cache_path(&cache_root, &uri, ThumbSize::Normal)).unwrap();
-        assert_eq!(cached_mtime, "2");
+        assert!(cached.matches(&uri, stamp_of(&source_path)));
 
         cleanup(dir);
     }
@@ -1171,11 +1393,11 @@ mod tests {
         let request = ThumbRequest {
             location: Location::local(&source_path),
             mimetype: "application/x-tar".to_owned(),
-            modified: SystemTime::now(),
+            stamp: at(1),
             size: ThumbSize::Normal,
         };
         let registry = Registry::with_defaults();
-        assert!(generate_blocking(&registry, Some(&dir), &request).is_none());
+        assert!(generate_blocking(&registry, Some(&dir), &request).is_err());
 
         cleanup(dir);
     }
@@ -1189,11 +1411,11 @@ mod tests {
                 path: PathBuf::from("/photo.jpg"),
             },
             mimetype: "image/jpeg".to_owned(),
-            modified: SystemTime::now(),
+            stamp: at(1),
             size: ThumbSize::Normal,
         };
         let registry = Registry::with_defaults();
-        assert!(generate_blocking(&registry, None, &request).is_none());
+        assert!(generate_blocking(&registry, None, &request).is_err());
     }
 
     #[test]
@@ -1205,11 +1427,11 @@ mod tests {
         let request = ThumbRequest {
             location: Location::local(&source_path),
             mimetype: "image/png".to_owned(),
-            modified: SystemTime::now(),
+            stamp: stamp_of(&source_path),
             size: ThumbSize::Normal,
         };
         let registry = Registry::with_defaults();
-        assert!(generate_blocking(&registry, None, &request).is_some());
+        assert!(generate_blocking(&registry, None, &request).is_ok());
 
         cleanup(dir);
     }
@@ -1323,7 +1545,7 @@ mod tests {
         ThumbRequest {
             location: Location::local(path),
             mimetype: mimetype.to_owned(),
-            modified: SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(secs),
+            stamp: dated(path, secs),
             size,
         }
     }
@@ -1348,8 +1570,225 @@ mod tests {
             "only the requested size directory is written"
         );
 
-        std::fs::remove_file(&source).unwrap();
-        assert!(generate_blocking(&registry, Some(&cache_root), &request).is_some());
+        spoil(&source);
+        assert!(generate_blocking(&registry, Some(&cache_root), &request).is_ok());
+        cleanup(dir);
+    }
+
+    // ── EXIF orientation ────────────────────────────────────────────────
+
+    /// Upright test picture: four flat quadrants, so every rotation and
+    /// mirroring of it looks different and JPEG keeps the colours.
+    const QUADRANTS: [[u8; 3]; 4] = [[220, 30, 30], [30, 200, 30], [30, 30, 220], [230, 230, 40]];
+
+    /// The pixels a camera stores for `orientation`, written out from the
+    /// EXIF definition of the tag (where the stored first row and column
+    /// lie in the upright picture), not from the `image` crate's rotations.
+    fn stored_pixels(orientation: u16, width: u32, height: u32) -> image::RgbImage {
+        let upright = |x: u32, y: u32| {
+            let quadrant = usize::from(x >= width / 2) + 2 * usize::from(y >= height / 2);
+            image::Rgb(QUADRANTS[quadrant])
+        };
+        // Orientations 5 to 8 store the picture on its side.
+        let (stored_w, stored_h) = if orientation >= 5 {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        image::RgbImage::from_fn(stored_w, stored_h, |x, y| {
+            let (right, bottom) = (width - 1, height - 1);
+            match orientation {
+                2 => upright(right - x, y),
+                3 => upright(right - x, bottom - y),
+                4 => upright(x, bottom - y),
+                5 => upright(y, x),
+                6 => upright(right - y, x),
+                7 => upright(right - y, bottom - x),
+                8 => upright(y, bottom - x),
+                _ => upright(x, y),
+            }
+        })
+    }
+
+    /// A little-endian TIFF block whose one entry is the orientation tag.
+    fn exif_block(orientation: u16) -> Vec<u8> {
+        let mut block = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        block.extend_from_slice(&orientation.to_le_bytes());
+        block.extend_from_slice(&[0; 6]);
+        block
+    }
+
+    /// Writes `pixels` as a JPEG with `exif` in an APP1 segment placed right
+    /// after the start-of-image marker, as cameras do.
+    fn write_jpeg_with_exif(path: &Path, pixels: &image::RgbImage, exif: &[u8]) {
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = jpeg.into_inner();
+        let length = u16::try_from(2 + 6 + exif.len()).unwrap();
+        let mut bytes = jpeg[..2].to_vec();
+        bytes.extend_from_slice(&[0xff, 0xe1]);
+        bytes.extend_from_slice(&length.to_be_bytes());
+        bytes.extend_from_slice(b"Exif\0\0");
+        bytes.extend_from_slice(exif);
+        bytes.extend_from_slice(&jpeg[2..]);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn assert_upright(thumb: &image::RgbaImage, size: (u32, u32), label: &str) {
+        assert_eq!(thumb.dimensions(), size, "{label}: size");
+        let (w, h) = size;
+        let centres = [(1, 1), (3, 1), (1, 3), (3, 3)];
+        for ((qx, qy), expected) in centres.into_iter().zip(QUADRANTS) {
+            let actual = thumb.get_pixel(w * qx / 4, h * qy / 4).0;
+            let close = actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) < 40);
+            assert!(
+                close,
+                "{label}: quadrant ({qx},{qy}) is {actual:?}, want {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_jpeg_thumbnails_upright_for_all_eight_orientations() {
+        let dir = tempdir();
+        // (source, expected thumbnail): one scaled down, one left at size.
+        for (source, expected) in [((320, 160), (128, 64)), ((64, 32), (64, 32))] {
+            for orientation in 1..=8 {
+                let path = dir.join(format!("{orientation}-{}.jpg", source.0));
+                let pixels = stored_pixels(orientation, source.0, source.1);
+                write_jpeg_with_exif(&path, &pixels, &exif_block(orientation));
+                let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
+                assert_upright(&thumb, expected, &format!("orientation {orientation}"));
+            }
+        }
+        cleanup(dir);
+    }
+
+    fn write_webp_with_exif(path: &Path, pixels: &image::RgbImage, exif: Vec<u8>) {
+        use image::ImageEncoder;
+
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(file);
+        encoder.set_exif_metadata(exif).unwrap();
+        let (width, height) = pixels.dimensions();
+        encoder
+            .write_image(pixels, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+    }
+
+    /// Rewrites the size that the EXIF chunk's header claims, leaving the
+    /// chunk's real content alone.
+    fn claim_webp_exif_size(path: &Path, size: u32) {
+        let mut bytes = std::fs::read(path).unwrap();
+        let chunk = bytes.windows(4).rposition(|four| four == b"EXIF").unwrap();
+        bytes[chunk + 4..chunk + 8].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_webp_exif_chunk_over_the_cap_is_not_read() {
+        let dir = tempdir();
+        let path = dir.join("large-exif.webp");
+        // A real orientation tag in a chunk one byte over 64 KiB.
+        let mut exif = exif_block(6);
+        exif.resize(64 * 1024 + 1, 0);
+        write_webp_with_exif(&path, &stored_pixels(1, 64, 32), exif);
+        let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
+        assert_upright(&thumb, (64, 32), "oversized EXIF");
+        cleanup(dir);
+    }
+
+    #[test]
+    fn a_webp_claiming_a_huge_exif_chunk_is_refused_before_allocating() {
+        let dir = tempdir();
+        let path = dir.join("claims-much.webp");
+        write_webp_with_exif(&path, &stored_pixels(1, 64, 32), exif_block(6));
+        // Over the decode cap, though small enough to be harmless if the
+        // limit were ever lost.
+        claim_webp_exif_size(&path, 256 * 1024 * 1024);
+        let why = webp_orientation(&path).unwrap_err().to_string();
+        assert!(why.contains("limit"), "refused for its size: {why}");
+        let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
+        assert_upright(&thumb, (64, 32), "huge claim");
+        cleanup(dir);
+    }
+
+    #[test]
+    fn png_and_webp_exif_orientation_is_applied_too() {
+        use image::ImageEncoder;
+
+        let dir = tempdir();
+        let pixels = stored_pixels(6, 64, 32);
+        let (width, height) = pixels.dimensions();
+        let colour = image::ExtendedColorType::Rgb8;
+        let (png, webp) = (dir.join("six.png"), dir.join("six.webp"));
+
+        let file = std::fs::File::create(&png).unwrap();
+        let mut encoder = image::codecs::png::PngEncoder::new(file);
+        encoder.set_exif_metadata(exif_block(6)).unwrap();
+        encoder.write_image(&pixels, width, height, colour).unwrap();
+        write_webp_with_exif(&webp, &pixels, exif_block(6));
+
+        for path in [png, webp] {
+            let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
+            assert_upright(&thumb, (64, 32), &path.display().to_string());
+        }
+        cleanup(dir);
+    }
+
+    #[test]
+    fn a_broken_or_unknown_exif_block_still_gives_an_unrotated_thumbnail() {
+        let dir = tempdir();
+        let pixels = stored_pixels(1, 64, 32);
+        let mut past_the_end = exif_block(6);
+        past_the_end[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let cases: [(&str, Vec<u8>); 6] = [
+            ("empty", Vec::new()),
+            ("garbage", b"not a TIFF header".to_vec()),
+            ("truncated", exif_block(6)[..12].to_vec()),
+            ("directory past the end", past_the_end),
+            ("orientation 0", exif_block(0)),
+            ("orientation 9", exif_block(9)),
+        ];
+        for (label, exif) in cases {
+            let path = dir.join(format!("{label}.jpg"));
+            write_jpeg_with_exif(&path, &pixels, &exif);
+            let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
+            assert_upright(&thumb, (64, 32), label);
+        }
+        // The JPEG decoder shrugs all of those off. A WebP whose EXIF chunk
+        // runs past the end of the file makes reading the orientation fail.
+        let path = dir.join("cut-short.webp");
+        write_webp_with_exif(&path, &pixels, exif_block(6));
+        claim_webp_exif_size(&path, 4096);
+        assert!(webp_orientation(&path).is_err());
+        let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
+        assert_upright(&thumb, (64, 32), "WebP cut short");
+        cleanup(dir);
+    }
+
+    #[test]
+    fn an_image_over_a_decode_limit_is_still_refused() {
+        let dir = tempdir();
+        // Header only: one side over the dimension cap, then both sides
+        // within it but the pixel buffer over the allocation cap.
+        for (width, height) in [(DECODE_MAX_DIMENSION + 1, 1), (16_000, 16_000)] {
+            let path = dir.join(format!("{width}.png"));
+            let mut encoder =
+                png::Encoder::new(std::fs::File::create(&path).unwrap(), width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_chunk(png::chunk::IDAT, &[]).unwrap();
+            drop(writer);
+            let result = ImageThumbnailer.generate(&path, 128);
+            assert!(
+                matches!(&result, Err(ThumbError::Undecodable(why)) if why.contains("limit")),
+                "{width}x{height}: {:?}",
+                result.map(|thumb| thumb.dimensions())
+            );
+        }
         cleanup(dir);
     }
 
@@ -1373,7 +1812,7 @@ mod tests {
         let request = request_for(&source, 1000, ThumbSize::Normal, "image/png");
         let uri = canonical_uri(&source);
 
-        assert!(generate_blocking(&registry, Some(&cache_root), &request).is_none());
+        assert!(generate_blocking(&registry, Some(&cache_root), &request).is_err());
         let marker = fail_path(&cache_root, &uri);
         assert!(marker.exists());
         let fail_files = std::fs::read_dir(marker.parent().unwrap()).unwrap().count();
@@ -1382,11 +1821,11 @@ mod tests {
         // Replace the file with a valid image *without* changing the
         // recorded mtime: the marker must short-circuit, proving no retry.
         solid_image(8, 8).save(&source).unwrap();
-        assert!(generate_blocking(&registry, Some(&cache_root), &request).is_none());
+        assert!(generate_blocking(&registry, Some(&cache_root), &request).is_err());
 
         // A changed mtime invalidates the marker and the file is retried.
         let newer = request_for(&source, 2000, ThumbSize::Normal, "image/png");
-        assert!(generate_blocking(&registry, Some(&cache_root), &newer).is_some());
+        assert!(generate_blocking(&registry, Some(&cache_root), &newer).is_ok());
         cleanup(dir);
     }
 
@@ -1398,7 +1837,7 @@ mod tests {
         std::fs::write(&source, b"%PDF").unwrap();
         let request = request_for(&source, 1, ThumbSize::Normal, "application/pdf");
         assert!(
-            generate_blocking(&Registry::with_defaults(), Some(&cache_root), &request).is_none()
+            generate_blocking(&Registry::with_defaults(), Some(&cache_root), &request).is_err()
         );
         assert!(!cache_root.join("fail").exists());
         cleanup(dir);
@@ -1415,9 +1854,9 @@ mod tests {
             .unwrap();
         let registry = Registry::with_defaults();
         let as_image = request_for(&source, 1, ThumbSize::Normal, "image/png");
-        assert!(generate_blocking(&registry, None, &as_image).is_some());
+        assert!(generate_blocking(&registry, None, &as_image).is_ok());
         let as_text = request_for(&source, 1, ThumbSize::Normal, "text/plain");
-        assert!(generate_blocking(&registry, None, &as_text).is_none());
+        assert!(generate_blocking(&registry, None, &as_text).is_err());
         assert!(registry.handles("image/webp") && !registry.handles("text/plain"));
         cleanup(dir);
     }
@@ -1462,11 +1901,11 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        write_fail_marker(&root, "file:///a", "1").unwrap();
+        write_fail_marker(&root, "file:///a", at(1)).unwrap();
         write_cache_atomic(
             &root,
             "file:///a",
-            "1",
+            at(1),
             ThumbSize::Large,
             &solid_image(2, 2),
         )
@@ -1524,7 +1963,7 @@ mod tests {
         }
         let request = request_for(&source, 1, ThumbSize::Normal, "image/png");
         assert!(
-            generate_blocking(&Registry::with_defaults(), Some(&cache_root), &request).is_none()
+            generate_blocking(&Registry::with_defaults(), Some(&cache_root), &request).is_err()
         );
         assert!(fail_path(&cache_root, &canonical_uri(&source)).exists());
         cleanup(dir);
@@ -1541,10 +1980,172 @@ mod tests {
         ));
         let request = request_for(&source, 1, ThumbSize::Normal, "image/png");
         assert!(
-            generate_blocking(&Registry::with_defaults(), Some(&cache_root), &request).is_none()
+            generate_blocking(&Registry::with_defaults(), Some(&cache_root), &request).is_err()
         );
         assert!(!cache_root.join("fail").exists());
         cleanup(dir);
+    }
+
+    // ── a file that changes while it is read ────────────────────────────
+
+    /// Stands in for a writer that is at work while the file is decoded.
+    struct Rewrites {
+        to: Vec<u8>,
+        fails: bool,
+    }
+
+    impl Thumbnailer for Rewrites {
+        fn handles(&self, _mimetype: &str) -> bool {
+            true
+        }
+        fn generate(&self, path: &Path, _: u32) -> Result<image::RgbaImage, ThumbError> {
+            std::fs::write(path, &self.to).unwrap();
+            if self.fails {
+                Err(ThumbError::Undecodable("half written".to_owned()))
+            } else {
+                Ok(solid_image(2, 2))
+            }
+        }
+    }
+
+    #[test]
+    fn a_file_rewritten_while_it_is_read_leaves_nothing_in_the_disk_cache() {
+        for fails in [false, true] {
+            let dir = tempdir();
+            let cache_root = dir.join("cache");
+            let source = dir.join("a.png");
+            std::fs::write(&source, b"old").unwrap();
+            let request = request_for(&source, 1000, ThumbSize::Normal, "image/png");
+            let mut registry = Registry::empty();
+            registry.register(Box::new(Rewrites {
+                to: b"newer".to_vec(),
+                fails,
+            }));
+
+            let made = generate_blocking(&registry, Some(&cache_root), &request);
+
+            assert_eq!(made.err(), Some(NoThumb::Changed), "fails: {fails}");
+            assert!(!cache_root.exists(), "no thumbnail, no fail marker");
+            cleanup(dir);
+        }
+    }
+
+    /// Counts the decodes.
+    struct Counts(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Thumbnailer for Counts {
+        fn handles(&self, _mimetype: &str) -> bool {
+            true
+        }
+        fn generate(&self, _path: &Path, _: u32) -> Result<image::RgbaImage, ThumbError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(solid_image(2, 2))
+        }
+    }
+
+    #[test]
+    fn a_request_for_a_version_that_is_gone_decodes_nothing() {
+        let dir = tempdir();
+        let source = dir.join("a.png");
+        std::fs::write(&source, b"old").unwrap();
+        let old = request_for(&source, 1000, ThumbSize::Normal, "image/png");
+        date(&source, at(2000).modified);
+        let decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = Registry::empty();
+        registry.register(Box::new(Counts(decodes.clone())));
+
+        let cache_root = dir.join("cache");
+        let made = generate_blocking(&registry, Some(&cache_root), &old);
+
+        assert_eq!(made.err(), Some(NoThumb::Changed));
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 0);
+        assert!(!cache_root.exists());
+        cleanup(dir);
+    }
+
+    /// The listing that names a version may be older than the file: a cached
+    /// thumbnail of that version is then not the answer either.
+    #[test]
+    fn a_cached_version_that_is_gone_is_not_served() {
+        let dir = tempdir();
+        let cache_root = dir.join("cache");
+        let source = dir.join("a.png");
+        solid_image(4, 4).save(&source).unwrap();
+        let old = request_for(&source, 1000, ThumbSize::Normal, "image/png");
+        let registry = Registry::with_defaults();
+        generate_blocking(&registry, Some(&cache_root), &old).unwrap();
+        date(&source, at(2000).modified);
+
+        let made = generate_blocking(&registry, Some(&cache_root), &old);
+
+        assert_eq!(made.err(), Some(NoThumb::Changed));
+        cleanup(dir);
+    }
+
+    /// A change within one second of the last one: `Thumb::MTime` is the
+    /// same, so the size or the nanoseconds have to tell them apart. The new
+    /// picture has another colour, so a stale cache hit shows.
+    #[test]
+    fn a_change_within_the_same_second_is_not_served_from_the_disk_cache() {
+        const NEW: [u8; 4] = [10, 20, 30, 255];
+        // (other size, other nanoseconds)
+        for (side, nanos) in [(8, 500), (4, 500), (8, 0)] {
+            let dir = tempdir();
+            let cache_root = dir.join("cache");
+            let source = dir.join("a.bmp");
+            let registry = Registry::with_defaults();
+            let second = at(1000).modified;
+            let write = |image: image::RgbaImage, nanos| {
+                image.save(&source).unwrap();
+                date(&source, second + std::time::Duration::from_nanos(nanos));
+                ThumbRequest {
+                    location: Location::local(&source),
+                    mimetype: "image/bmp".to_owned(),
+                    stamp: stamp_of(&source),
+                    size: ThumbSize::Normal,
+                }
+            };
+            let old = write(solid_image(4, 4), 0);
+            generate_blocking(&registry, Some(&cache_root), &old).unwrap();
+
+            let new = image::RgbaImage::from_pixel(side, side, image::Rgba(NEW));
+            let new = write(new, nanos);
+            assert_eq!(new.stamp.bytes != old.stamp.bytes, side != 4);
+            let made = generate_blocking(&registry, Some(&cache_root), &new).unwrap();
+
+            assert_eq!(made.get_pixel(0, 0).0, NEW, "side {side}, nanos {nanos}");
+            cleanup(dir);
+        }
+    }
+
+    /// Other apps write whole seconds and may leave the size out.
+    #[test]
+    fn an_entry_with_only_the_required_chunks_is_still_a_hit() {
+        let entry = CacheMetadata {
+            uri: "file:///a".to_owned(),
+            mtime: "1000".to_owned(),
+            size: None,
+            nanos: None,
+        };
+        assert!(entry.matches("file:///a", at(1000)));
+        assert!(!entry.matches("file:///a", at(1001)));
+        let sized = CacheMetadata {
+            size: Some("8".to_owned()),
+            ..entry
+        };
+        assert!(!sized.matches("file:///a", at(1000)), "at(..) is 7 bytes");
+    }
+
+    #[test]
+    fn the_cache_keeps_the_old_picture_of_a_changed_file_until_removed() {
+        let cache = ThumbCache::new(4);
+        let location = Location::local("/a.jpg");
+        cache.insert(location.clone(), at(1), handle());
+        assert!(cache.get_for(&location, at(2)).is_none());
+        assert!(cache.latest(&location).is_some());
+        cache.remove(&location);
+        assert!(cache.latest(&location).is_none());
+        assert!(cache.is_empty());
     }
 
     // ── LRU eviction behavior ────────────────────────────────────────────
@@ -1561,7 +2162,7 @@ mod tests {
     fn lru_returns_what_was_inserted() {
         let cache = ThumbCache::new(4);
         let location = Location::local("/a.jpg");
-        let mtime = SystemTime::now();
+        let mtime = at(1);
         cache.insert(location.clone(), mtime, handle());
         assert!(cache.get_for(&location, mtime).is_some());
         assert_eq!(cache.len(), 1);
@@ -1571,8 +2172,8 @@ mod tests {
     fn lru_misses_on_a_different_mtime_than_what_was_cached() {
         let cache = ThumbCache::new(4);
         let location = Location::local("/a.jpg");
-        let original = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
-        let changed = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2);
+        let original = at(1);
+        let changed = at(2);
         cache.insert(location.clone(), original, handle());
         assert!(cache.get_for(&location, changed).is_none());
     }
@@ -1580,7 +2181,7 @@ mod tests {
     #[test]
     fn lru_evicts_the_least_recently_touched_entry_once_full() {
         let cache = ThumbCache::new(2);
-        let mtime = SystemTime::now();
+        let mtime = at(1);
         let a = Location::local("/a.jpg");
         let b = Location::local("/b.jpg");
         let c = Location::local("/c.jpg");
@@ -1604,8 +2205,8 @@ mod tests {
     fn lru_reinserting_an_existing_key_updates_it_without_growing() {
         let cache = ThumbCache::new(4);
         let location = Location::local("/a.jpg");
-        let first_mtime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1);
-        let second_mtime = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(2);
+        let first_mtime = at(1);
+        let second_mtime = at(2);
 
         cache.insert(location.clone(), first_mtime, handle());
         cache.insert(location.clone(), second_mtime, handle());
@@ -1618,7 +2219,7 @@ mod tests {
     #[test]
     fn lru_capacity_is_never_exceeded_across_many_inserts() {
         let cache = ThumbCache::new(8);
-        let mtime = SystemTime::now();
+        let mtime = at(1);
         for i in 0..100 {
             cache.insert(Location::local(format!("/{i}.jpg")), mtime, handle());
         }
