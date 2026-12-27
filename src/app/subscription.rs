@@ -43,7 +43,8 @@ impl App {
             // `ConfirmDelete` listens for the question's own few keys.
             KeyboardTarget::FocusedView
             | KeyboardTarget::ConfirmDelete
-            | KeyboardTarget::NoticeOnly => iced::keyboard::listen().map(Message::Keyboard),
+            | KeyboardTarget::Dialog(_)
+            | KeyboardTarget::NoticeOnly => super::escape::keyboard_subscription(),
             KeyboardTarget::Nobody => Subscription::none(),
         };
 

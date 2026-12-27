@@ -4720,6 +4720,7 @@ dependencies = [
  "tokio",
  "toml",
  "unic-langid",
+ "unicode-segmentation",
  "wl-clipboard-rs",
  "xdg-mime",
  "zbus",
