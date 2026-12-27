@@ -280,7 +280,7 @@ impl DirectoryView {
     /// (no re-list round trip needed; a later watch event reconciling the
     /// same change, if the backend emits one, is a harmless no-op layered
     /// on top).
-    fn rename_entry_by_name(&mut self, old_name: &OsStr, new_name: OsString) {
+    pub(super) fn rename_entry_by_name(&mut self, old_name: &OsStr, new_name: OsString) {
         if let Some(entry) = self
             .entries
             .iter_mut()

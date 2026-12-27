@@ -37,7 +37,7 @@ impl DirectoryView {
             }
             Err(err) => {
                 self.entries.clear();
-                self.visible.clear();
+                self.recompute_visible();
                 self.error = Some(err);
                 (Task::none(), None)
             }
@@ -175,6 +175,7 @@ impl DirectoryView {
         self.forward.clear();
         self.location = location;
         self.selection.clear();
+        self.shown.clear();
         self.pending_select = None;
         self.error = None;
         self.path_edit = None;
@@ -216,6 +217,7 @@ impl DirectoryView {
     fn enter(&mut self, target: Location) -> Task<Message> {
         self.location = target;
         self.selection.clear();
+        self.shown.clear();
         self.pending_select = None;
         self.error = None;
         self.path_edit = None;

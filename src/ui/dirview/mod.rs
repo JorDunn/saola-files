@@ -334,6 +334,9 @@ pub struct DirectoryView {
     /// of row order. Rebuilt by `recompute_visible` whenever `entries`,
     /// `sort`/`sort_descending`, or `show_hidden` changes.
     visible: Vec<usize>,
+    /// The names on those rows when `visible` was last built, so the
+    /// cursor and anchor can follow their files into the next build.
+    shown: Vec<OsString>,
     selection: selection::Selection,
     sort: SortKey,
     sort_descending: bool,
@@ -433,6 +436,7 @@ impl DirectoryView {
             location,
             entries: Vec::new(),
             visible: Vec::new(),
+            shown: Vec::new(),
             selection: selection::Selection::new(),
             sort: config.sort,
             sort_descending: config.sort_descending,

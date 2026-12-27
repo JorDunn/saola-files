@@ -182,7 +182,13 @@ impl DirectoryView {
                 }
                 DirEvent::Renamed { from, to } => {
                     self.selection.rename(&from, to.clone());
-                    self.remove_entry_by_name(&from);
+                    // Keep the row under its new name until the fetch
+                    // below lands, or the resort would deselect it. No
+                    // `from` row means the rename is already applied.
+                    if self.entries.iter().any(|entry| entry.name == from) {
+                        self.remove_entry_by_name(&to);
+                        self.rename_entry_by_name(&from, to.clone());
+                    }
                     to_fetch.insert(to);
                 }
                 // Already handled by the early return above, which scans
@@ -425,5 +431,43 @@ mod tests {
         fn apply_watch_events_for_test(&mut self, events: Vec<DirEvent>) -> Task<Message> {
             self.apply_watch_events(events)
         }
+    }
+
+    #[test]
+    fn a_watched_removal_moves_the_cursor_to_the_next_row() {
+        let mut view = listed_view(vec![file("a"), file("b"), file("c"), file("d")]);
+        view.selection.click(2, OsString::from("c"));
+
+        let _ = view.apply_watch_events(vec![DirEvent::Removed(OsString::from("c"))]);
+
+        assert_eq!(view.selection.cursor(), Some(2));
+        assert_eq!(view.entry_at(2).map(|e| e.name.clone()), Some("d".into()));
+        assert!(view.selection.is_empty());
+    }
+
+    #[test]
+    fn a_watched_rename_to_a_hidden_name_deselects_the_file() {
+        let mut view = listed_view(vec![file("a"), file("b")]);
+        view.selection.click(0, OsString::from("a"));
+
+        let _ = view.apply_watch_events(vec![DirEvent::Renamed {
+            from: OsString::from("a"),
+            to: OsString::from(".a"),
+        }]);
+
+        assert!(view.selection.is_empty());
+    }
+
+    #[test]
+    fn a_watched_rename_reported_after_our_own_keeps_the_selection() {
+        let mut view = listed_view(vec![file("new"), file("z")]);
+        view.selection.click(0, OsString::from("new"));
+
+        let _ = view.apply_watch_events(vec![DirEvent::Renamed {
+            from: OsString::from("old"),
+            to: OsString::from("new"),
+        }]);
+
+        assert!(view.selection.is_selected(OsStr::new("new")));
     }
 }
