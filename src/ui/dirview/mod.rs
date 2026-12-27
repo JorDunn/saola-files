@@ -65,6 +65,7 @@ mod pointer;
 mod prefs;
 mod rename;
 mod reveal;
+mod rows;
 mod selection;
 pub mod summary;
 #[cfg(test)]
@@ -78,7 +79,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use iced::widget::{Id, scrollable};
-use iced::{Element, Subscription, Task, keyboard};
+use iced::{Element, Size, Subscription, Task, keyboard};
 use saola_theme::{Surface, Theme};
 
 use crate::config::{Config, CustomAction, SortKey, View};
@@ -194,6 +195,12 @@ pub enum Message {
     /// Right-click placement and selection for the context menu — see
     /// `context.rs`.
     Context(context::Message),
+    /// The listing's scrolling area changed size. Needed besides
+    /// `Scrolled`, which says nothing when everything fits.
+    ListingResized(Size),
+    /// The listing's scrolling area was built, so it starts unscrolled:
+    /// first draw, a view-mode switch, or a return from another screen.
+    ListingShown(Size),
 }
 
 /// What the owner (the app, via `ui::explorer`) decides to act on. The
@@ -355,6 +362,8 @@ pub struct DirectoryView {
     /// Type-to-select state — see `typeahead`'s module docs.
     type_ahead: typeahead::TypeAhead,
     scroll: Option<scrollable::Viewport>,
+    /// The size of the listing's scrolling area as last drawn.
+    listing_size: Option<Size>,
     loading: bool,
     /// Set when the last `list()`/`open_*` call failed; `view()` renders
     /// this as a worded empty state instead of the row list — the
@@ -443,6 +452,7 @@ impl DirectoryView {
             path_edit: None,
             type_ahead: typeahead::TypeAhead::new(),
             scroll: None,
+            listing_size: None,
             loading: false,
             error: None,
             pending_select: None,
@@ -624,7 +634,11 @@ impl DirectoryView {
             Message::BreadcrumbClicked(location) => self.on_breadcrumb_clicked(location),
             Message::PathInputChanged(value) => self.on_path_input_changed(value),
             Message::PathSubmitted => self.on_path_submitted(),
-            Message::Watch(events) => (self.apply_watch_events(events), None),
+            Message::Watch(events) => {
+                let task = self.apply_watch_events(events);
+                // Removed files pull others into view.
+                (task, self.thumbnail_event())
+            }
             Message::WatchRefreshed(location, results) => {
                 self.on_watch_refreshed(location, results)
             }
@@ -642,6 +656,8 @@ impl DirectoryView {
             }
             // --- features (alphabetical) ---
             Message::Context(inner) => self.on_context(inner),
+            Message::ListingResized(size) => self.on_listing_resized(size),
+            Message::ListingShown(size) => self.on_listing_shown(size),
         }
     }
 
