@@ -986,7 +986,14 @@ mod tests {
         (
             "src/core/thumbs.rs",
             "environment variable names and PNG chunk keys",
-            &["XDG_CACHE_HOME", "HOME", "Thumb::URI", "Thumb::MTime"],
+            &[
+                "XDG_CACHE_HOME",
+                "HOME",
+                "Thumb::URI",
+                "Thumb::MTime",
+                "Thumb::Size",
+                "X-Skidbladnir::MTimeNanos",
+            ],
         ),
         (
             "src/core/thumbs.rs",
