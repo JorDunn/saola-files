@@ -20,6 +20,7 @@ use iced::Task;
 
 use crate::core::fs::entry::FileEntry;
 use crate::core::vfs::Location;
+use crate::tr;
 
 use super::{DirectoryView, Message, menu};
 
@@ -64,6 +65,7 @@ impl DirectoryView {
         if self.awaited_target == AwaitedTarget::Awaited {
             self.awaited_target = AwaitedTarget::Overtaken;
         }
+        self.end_reveal(tr!("show-reason-left"));
         self.rows_ready = false;
         self.sent_renames.reports_lost();
         self.summary.forget_listing();

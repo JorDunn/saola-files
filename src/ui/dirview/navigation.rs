@@ -63,14 +63,26 @@ impl DirectoryView {
         if std::mem::take(&mut self.awaited_target) == AwaitedTarget::Overtaken {
             return (Task::none(), None);
         }
+        // Something may have been opened for typing while the folder was
+        // being listed. Leaving now would throw it away.
+        if self.reveal.is_some() && self.is_typing() {
+            self.end_reveal(tr!("show-reason-typing"));
+            return (self.list_if_stopped(), None);
+        }
+        let reveal = self.reveal.take();
         if location != self.location {
             // Leaves the old folder behind like any other change of folder
             // (selection, rename, menus). The task would fetch the listing
             // that is already here, so it is dropped, which never starts it.
             let _ = self.enter(location.clone());
         }
-        self.pending_select = select;
-        self.update(Message::Listed(location, result))
+        let Some(reveal) = reveal else {
+            self.pending_select = select;
+            return self.update(Message::Listed(location, result));
+        };
+        let (task, event) = self.update(Message::Listed(location, result));
+        let event = self.select_revealed(reveal).or(event);
+        (task, event)
     }
 
     /// `update`'s `Message::BreadcrumbClicked` arm, moved here verbatim.
@@ -246,6 +258,11 @@ impl DirectoryView {
         self.rename = None;
         self.pending_rename = false;
         Task::batch([expire, self.load()])
+    }
+
+    /// Lists the current folder, for a view whose first listing was stopped.
+    pub fn list_again(&mut self) -> Task<Message> {
+        self.load()
     }
 
     /// Fetch `self.location`'s listing.

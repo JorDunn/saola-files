@@ -116,6 +116,9 @@ pub enum Operation {
     /// so it went to the trash instead of just disappearing. The target is
     /// the file's name; the cause is unused.
     UndoKeptInTrash,
+    /// Another program asked for an item to be shown and it can't be. The
+    /// target is the item's name, or the address as it came.
+    Show,
 }
 
 /// What went wrong.
@@ -537,6 +540,8 @@ pub fn describe_with(
         (Operation::Clipboard, _) => tr!("failure-clipboard", reason = reason),
         (Operation::OpenedCopy, _) => tr!("notice-opened-copy", name = name),
         (Operation::UndoKeptInTrash, _) => tr!("notice-undo-kept-in-trash", name = name),
+        (Operation::Show, _) if name.is_empty() => tr!("failure-show-unnamed", reason = reason),
+        (Operation::Show, _) => tr!("failure-show", name = name, reason = reason),
     }
 }
 
@@ -585,6 +590,7 @@ fn group_headline(operation: Operation, count: usize) -> String {
         Operation::Create => tr!("failure-summary-create", count = count),
         Operation::Open | Operation::OpenWith => tr!("failure-summary-open", count = count),
         Operation::Restore => tr!("failure-summary-restore", count = count),
+        Operation::Show => tr!("failure-summary-show", count = count),
         Operation::OpenTerminal
         | Operation::RunAction
         | Operation::Undo

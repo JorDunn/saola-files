@@ -113,7 +113,10 @@ fn show_trash(screen: &mut Screen, scratch: &Scratch) {
 
 fn open(screen: &mut Screen, modal: Modal) {
     match modal {
-        Modal::Properties => screen.update(Message::DbusPropertiesResolved(vec![file("a".into())])),
+        Modal::Properties => screen.update(Message::DbusPropertiesResolved(
+            vec![file("a".into())],
+            Vec::new(),
+        )),
         Modal::Connect => {
             let task = screen.app.open_connect_dialog(None, false);
             screen.run(task);
