@@ -34,8 +34,11 @@ impl DirectoryView {
             Ok(entries) => {
                 self.listed = true;
                 self.error = None;
+                let marks = self.marks();
                 self.entries = entries;
+                self.doubt_sent_renames(&marks);
                 self.recompute_visible();
+                self.follow(&marks);
                 let task = self.apply_pending_select();
                 (task, self.thumbnail_event())
             }

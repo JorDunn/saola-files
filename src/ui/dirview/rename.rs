@@ -68,6 +68,10 @@ pub struct RenameState {
     /// The rename this field sent that is still running. What is typed
     /// meanwhile is not part of it.
     pub sent: Option<SentRename>,
+    /// A running rename of this field's item, set when the rows no longer
+    /// show which file has the old name. A field without it, opened on that
+    /// name later, is about another file.
+    pub(super) follows: Option<Incident>,
 }
 
 impl RenameState {
@@ -78,6 +82,7 @@ impl RenameState {
             buffer,
             error: None,
             sent: None,
+            follows: None,
         }
     }
 
@@ -143,6 +148,8 @@ impl DirectoryView {
             state.buffer = value;
             state.error = None;
         }
+        // It has the focus.
+        self.refocus_on_scroll = false;
         (Task::none(), None)
     }
 

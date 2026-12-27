@@ -454,6 +454,9 @@ pub struct DirectoryView {
     /// Whether `entries` is a listing of `location`: false from leaving a
     /// folder until the next one has listed, and after a failed listing.
     rows_ready: bool,
+    /// The list is being scrolled to the open rename field, which gets the
+    /// focus when that is reported; see `sent_rename.rs`.
+    refocus_on_scroll: bool,
     /// The status bar's cached facts (selection totals, refresh stamp);
     /// see `summary.rs`.
     summary: summary::Cache,
@@ -504,6 +507,7 @@ impl DirectoryView {
             awaited_target: old_rows::AwaitedTarget::default(),
             old_rows: None,
             rows_ready: false,
+            refocus_on_scroll: false,
             summary: summary::Cache::default(),
             scroll_id: Id::unique(),
             sent_renames: sent_rename::SentRenames::default(),

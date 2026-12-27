@@ -265,6 +265,36 @@ async fn typing_goes_on_when_the_renamed_row_moves() {
     }
 }
 
+/// The renamed row can end far outside the part of the list on screen, and
+/// the cursor can be on another row by then.
+#[tokio::test]
+async fn typing_goes_on_when_the_renamed_row_moves_out_of_view() {
+    for (layout, elsewhere) in [("list", false), ("list", true), ("grid", false)] {
+        let when = format!("{layout}, cursor elsewhere: {elsewhere}");
+        let contents = format!("view = \"{layout}\"");
+        let mut bench = Bench::with_config(Ending::Success, &contents);
+        let mut many = vec![file("a")];
+        many.extend((0..400).map(|n| file(&format!("b{n:03}"))));
+        let _ = bench.view(dirview::Message::Listed(bench.dir.clone(), Ok(many)));
+        let work = RENAME(&mut bench);
+        type_name(&mut bench, "later");
+        if elsewhere {
+            let _ = bench.view(dirview::Message::RowClicked(3));
+        }
+        let mut screen = screen(&mut bench, (1100.0, 720.0));
+        screen.run(iced::widget::operation::focus(dirview::RENAME_INPUT_ID));
+        assert!(screen.focused_field().is_some(), "{when}: before");
+
+        bench.gate.add_permits(1);
+        screen.update(result(work).await.expect("a result"));
+        // The next event draws the list where it is now.
+        screen.move_to(iced::Point::new(1.0, 1.0));
+        let field = iced::widget::Id::new(dirview::RENAME_INPUT_ID);
+        assert_eq!(screen.focused_field(), Some(field), "{when}: after");
+        assert!(screen.find("b399").is_some(), "{when}: the end of the list");
+    }
+}
+
 /// The keyboard belongs to what is in front of the list.
 #[tokio::test]
 async fn a_renamed_row_that_moves_takes_no_focus_from_a_question() {

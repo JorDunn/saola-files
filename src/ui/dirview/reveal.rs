@@ -94,13 +94,18 @@ impl DirectoryView {
     /// (an empty folder).
     pub(super) fn reveal_cursor(&self) -> Task<super::Message> {
         match self.selection.cursor() {
-            Some(index) => iced::advanced::widget::operate(Reveal {
-                target: self.scroll_id.clone(),
-                mode: self.view_mode,
-                index,
-            }),
+            Some(index) => self.reveal_row(index),
             None => Task::none(),
         }
+    }
+
+    /// The task that brings the item on row `index` into view.
+    pub(super) fn reveal_row(&self, index: usize) -> Task<super::Message> {
+        iced::advanced::widget::operate(Reveal {
+            target: self.scroll_id.clone(),
+            mode: self.view_mode,
+            index,
+        })
     }
 }
 
