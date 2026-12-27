@@ -495,7 +495,6 @@ mod tests {
         let (reply, _rx) = futures::channel::mpsc::channel(1);
         let _ = app.handle_op_event(ops::OpEvent::Conflict {
             conflict: ops::Conflict {
-                folder_over_link: false,
                 source: Location::local("/nonexistent/s"),
                 dest: Location::local("/nonexistent/d"),
             },

@@ -267,6 +267,14 @@ impl App {
             // would write a different name than the one we seal and launch).
             // Answer "skip" so the engine moves on, and fail the open when
             // it finishes.
+            // No folder is ever downloaded for an open, so this can't come.
+            ops::OpEvent::LinkConflict { reply, .. } => {
+                let _ = reply.clone().try_send(ops::LinkDecision {
+                    choice: ops::LinkChoice::Cancel,
+                    apply_to_all: true,
+                });
+                Some(Task::none())
+            }
             ops::OpEvent::Conflict { reply, .. } => {
                 let mut reply = reply.clone();
                 let _ = reply.try_send(ops::ConflictDecision {
@@ -369,6 +377,7 @@ impl App {
         self.active_op = None;
         self.active_op_progress = None;
         self.pending_conflict = None;
+        self.pending_link_conflict = None;
     }
 
     /// Reports `failures` of a download and deletes its slot (and with it
@@ -1140,7 +1149,6 @@ mod tests {
         let source = remote("/srv/note.txt");
         let handled = app.remote_open_event(&ops::OpEvent::Conflict {
             conflict: ops::Conflict {
-                folder_over_link: false,
                 source: source.clone(),
                 dest: Location::local("/x"),
             },

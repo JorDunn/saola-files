@@ -336,6 +336,18 @@ impl Backend for SftpBackend {
         is_inside_remote(&self.sftp, location, folder).await
     }
 
+    async fn real_path(&self, location: &Location) -> Result<Location, VfsError> {
+        match canonical_path(&self.sftp, location).await? {
+            Some(path) => Ok(Location {
+                path: PathBuf::from(path),
+                ..location.clone()
+            }),
+            None => Err(VfsError::NotFound {
+                location: location.to_string(),
+            }),
+        }
+    }
+
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError> {
         match self.sftp.create_dir(wire_path(location)?).await {
             Ok(()) => Ok(()),
@@ -2194,6 +2206,16 @@ mod tests {
         // "Couldn't look" is not "outside".
         let answer = is_inside_remote(&sftp, &at("/denied"), &at("/a/foo")).await;
         assert!(matches!(answer, Err(VfsError::PermissionDenied { .. })));
+
+        let backend = SftpBackend {
+            _session: Arc::new(()),
+            sftp: Arc::new(sftp),
+            statfs: false,
+        };
+        let real = backend.real_path(&at("/in/deep")).await;
+        assert_eq!(real, Ok(at("/a/foo/sub/deep")));
+        let missing = backend.real_path(&at("/missing")).await;
+        assert!(matches!(missing, Err(VfsError::NotFound { .. })));
     }
 
     // ── links, against an in-process SFTP server ────────────────────────

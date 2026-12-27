@@ -825,6 +825,15 @@ impl Backend for LocalBackend {
         run_blocking(location, move || is_inside_blocking(&inner, &outer)).await
     }
 
+    async fn real_path(&self, location: &Location) -> Result<Location, VfsError> {
+        let loc = location.clone();
+        run_blocking(location, move || {
+            let real = fs::canonicalize(&loc.path).map_err(|err| io_error(&loc, err))?;
+            Ok(Location::local(real))
+        })
+        .await
+    }
+
     async fn identity(&self, location: &Location) -> Result<Option<FileId>, VfsError> {
         let loc = location.clone();
         run_blocking(location, move || identity_blocking(&loc).map(Some)).await
@@ -1997,6 +2006,12 @@ mod tests {
             }
         }
         assert_eq!(b.is_inside(&at("foo"), &at("missing")).await, Ok(false));
+        let real = b.real_path(&at("alias/sub/deep")).await.unwrap();
+        let expected = std::fs::canonicalize(&dir).unwrap().join("foo/sub/deep");
+        assert_eq!(real, Location::local(expected));
+        for nowhere in ["missing", "loop"] {
+            assert!(b.real_path(&at(nowhere)).await.is_err(), "{nowhere}");
+        }
         assert!(b.is_inside(&at("loop"), &at("foo")).await.is_err());
         assert!(b.is_inside(&at("foo"), &at("loop")).await.is_err());
         cleanup(dir);

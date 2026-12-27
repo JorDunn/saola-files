@@ -18,6 +18,7 @@ pub mod confirm_delete;
 pub mod conflict;
 pub mod connect;
 pub mod error_notice;
+pub mod link_conflict;
 pub mod progress;
 pub mod properties;
 pub mod undo_toast;

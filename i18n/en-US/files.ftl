@@ -79,12 +79,22 @@ menu-no-known-app = No known app for this file type
 
 conflict-title = "{ $name }" already exists
 conflict-body = { $dest } is already there. What should happen to { $source }?
-# The same for a folder, when what is there is a link.
-conflict-body-link = { $dest } is already there. It is a link, and a folder never replaces a link: Overwrite would leave both as they are. To put { $source } there, delete or rename the link first, or choose Keep both.
 conflict-keep-both = Keep both
 conflict-overwrite = Overwrite
 conflict-skip = Skip
 conflict-apply-to-all = Apply to all conflicts in this operation
+
+# A folder is pasted where a link has its name (src/ui/dialogs/link_conflict.rs).
+link-conflict-title = “{ $name }” is a link
+# `$target` is where the link leads.
+link-conflict-body = You are pasting a folder with the same name into { $folder }. The link leads to { $target }.
+link-conflict-body-unknown = You are pasting a folder with the same name into { $folder }. It can't be read where the link leads.
+link-conflict-about-merge = Merge puts the files into the folder the link leads to and keeps the link.
+# Instead of the line above, when the link leads to a folder that won't do.
+link-conflict-no-merge = Merge isn't possible: that folder can't be read, or it is, holds or is inside the one you are pasting.
+link-conflict-about-overwrite = Overwrite replaces the link with your folder. What it leads to stays unchanged.
+link-conflict-merge = Merge
+link-conflict-apply-to-all = Do this for every folder that meets a link
 
 ## Connect dialog
 
@@ -163,8 +173,22 @@ copy-link-missing = the link was reported as made, but it isn't there
 # The same, when it is there for all we know but can't be looked at; `$name` is
 # the link that was made.
 copy-link-unchecked = the link “{ $name }” was made, but it couldn't be checked afterwards ({ $reason })
-# Overwrite was the answer when a folder met a link of the same name.
-folder-over-link = there is a link named “{ $name }” there, and a folder never replaces a link; delete or rename the link first, or choose Keep both or Skip
+# A folder meets a link of the same name (src/core/fs/ops/links.rs). The link
+# appeared just now, so nobody was asked:
+link-in-the-way = a link named “{ $name }” has appeared there; paste again to choose what to do with it
+# It changed after the person was asked:
+link-changed = the link “{ $name }” was changed in the meantime, so nothing was done with it; paste again to choose
+# Merge was the answer.
+link-merge-into-itself = the link leads to this folder, into it or to a folder around it, so they can't be merged
+# Overwrite was the answer. First what stops it before anything is changed:
+link-overwrite-unsupported = a link can't be replaced safely there, because items there can't be renamed
+link-overwrite-path-unknown = the link was not replaced, because the server doesn't say where its folders really are
+# Not all of the folder could be copied, for the reasons beside this one.
+link-overwrite-incomplete = not everything in it could be copied, so the link “{ $name }” was kept and the copy removed
+# `$new` and `$old` are the names the folder and the link have now.
+link-overwrite-stranded = the folder couldn't take the place of the link “{ $name }”, and it isn't certain that the link is back; look for the folder under “{ $new }” and for the link under “{ $old }”
+# The folder is in place, but the link it replaced couldn't be removed.
+link-kept = it is in place, but the old link couldn't be removed and is still there as “{ $old }”
 # Keep both, but every "(copy)" name up to 999 is in use.
 copy-names-taken = no free name for a second “{ $name }” was found
 # A rename that only changes upper and lower case on a case-insensitive folder
@@ -536,6 +560,7 @@ vfs-unsupported = This location doesn't support { $operation }
 # The `{ $operation }` of the two "doesn't support" sentences.
 vfs-operation-links = creating links
 vfs-operation-read-links = reading links
+vfs-operation-real-path = finding the real path
 vfs-operation-permissions = changing permissions
 vfs-operation-free-space = reporting free space
 vfs-operation-other = that operation

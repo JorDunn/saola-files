@@ -44,10 +44,14 @@ pub fn view<'a>(t: &'a Theme, conflict: &'a Conflict, apply_to_all: bool) -> Ele
         .font(convert::display_font(t))
         .color(t.on_paper.primary.into_iced());
 
-    let body = text(question(conflict))
-        .size(t.typography.size.secondary)
-        .font(convert::ui_font_regular(t))
-        .color(t.on_paper.secondary.into_iced());
+    let body = text(tr!(
+        "conflict-body",
+        dest = conflict.dest.to_string(),
+        source = conflict.source.to_string()
+    ))
+    .size(t.typography.size.secondary)
+    .font(convert::ui_font_regular(t))
+    .color(t.on_paper.secondary.into_iced());
 
     let buttons = column![
         choice_button(
@@ -92,17 +96,6 @@ pub fn view<'a>(t: &'a Theme, conflict: &'a Conflict, apply_to_all: bool) -> Ele
         .into()
 }
 
-/// What the dialog asks. A folder that meets a link is told before the
-/// answer that Overwrite won't be done.
-fn question(conflict: &Conflict) -> String {
-    let (dest, source) = (conflict.dest.to_string(), conflict.source.to_string());
-    if conflict.folder_over_link {
-        tr!("conflict-body-link", dest = dest, source = source)
-    } else {
-        tr!("conflict-body", dest = dest, source = source)
-    }
-}
-
 fn choice_button<'a>(
     t: &'a Theme,
     label: &'a str,
@@ -130,24 +123,4 @@ fn choice_button<'a>(
         .width(Fill)
         .on_press(Message::ChoiceSelected(choice))
         .into()
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::vfs::Location;
-
-    #[test]
-    fn the_question_says_so_when_a_folder_meets_a_link() {
-        let mut conflict = Conflict {
-            folder_over_link: false,
-            source: Location::local("/s/x"),
-            dest: Location::local("/d/x"),
-        };
-        assert!(!question(&conflict).contains("link"));
-        conflict.folder_over_link = true;
-        let asked = question(&conflict);
-        assert!(asked.contains("a folder never replaces a link"), "{asked}");
-        assert!(asked.contains("/s/x") && asked.contains("/d/x"), "{asked}");
-    }
 }

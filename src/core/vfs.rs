@@ -462,6 +462,15 @@ pub trait Backend: Send + Sync {
             && location.path.starts_with(&folder.path))
     }
 
+    /// The path of the existing item at `location` with every symlink on the
+    /// way followed, one at the end too. SFTP gives the server's canonical
+    /// path. The default says [`VfsError::Unsupported`].
+    async fn real_path(&self, _location: &Location) -> Result<Location, VfsError> {
+        Err(VfsError::Unsupported {
+            operation: tr!("vfs-operation-real-path"),
+        })
+    }
+
     /// What tells the item at `location` from any other that may take its
     /// name later. A symlink is not followed. `Ok(None)`, the default, when
     /// this backend can't say: SFTP reports no inode numbers.
@@ -619,6 +628,10 @@ impl Backend for std::sync::Arc<dyn Backend> {
 
     async fn is_inside(&self, location: &Location, folder: &Location) -> Result<bool, VfsError> {
         self.as_ref().is_inside(location, folder).await
+    }
+
+    async fn real_path(&self, location: &Location) -> Result<Location, VfsError> {
+        self.as_ref().real_path(location).await
     }
 
     async fn identity(&self, location: &Location) -> Result<Option<FileId>, VfsError> {
@@ -1208,6 +1221,7 @@ mod tests {
         let here = Location::local("/x");
         assert!(is_unsupported(backend.symlink(Path::new("t"), &here).await));
         assert!(is_unsupported(backend.read_link(&here).await));
+        assert!(is_unsupported(backend.real_path(&here).await));
         assert!(is_unsupported(backend.set_permissions(&here, 0o644).await));
         assert!(is_unsupported(backend.statfs(&here).await));
     }

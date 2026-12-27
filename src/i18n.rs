@@ -319,12 +319,6 @@ mod tests {
             "/d/x is already there. What should happen to /s/x?"
         );
         assert_eq!(
-            tr!("conflict-body-link", dest = "/d/x", source = "/s/x"),
-            "/d/x is already there. It is a link, and a folder never replaces a link: \
-             Overwrite would leave both as they are. To put /s/x there, delete or rename \
-             the link first, or choose Keep both."
-        );
-        assert_eq!(
             tr!("error-no-backend", scheme = "ftp"),
             "no backend for scheme \"ftp\""
         );
