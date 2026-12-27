@@ -22,6 +22,7 @@ mod escape;
 mod failures;
 mod file_ops;
 mod file_work;
+mod folders;
 mod navigation;
 #[cfg(test)]
 mod pointer_tests;
@@ -57,6 +58,7 @@ use bulk_rename::PendingBulkRename;
 use connect::PendingConnect;
 use escape::{Dialog, is_repeat};
 use file_ops::PendingConflict;
+use folders::Folders;
 use properties::PendingProperties;
 pub(crate) use service::Service;
 use thumbs::{THUMB_LRU_CAPACITY, THUMB_MAX_CONCURRENT};
@@ -135,7 +137,7 @@ pub(crate) enum Message {
     /// location. A location that failed to resolve is
     /// simply missing from this list (see `resolve_dbus_properties`'s own
     /// doc comment) rather than failing the whole call.
-    DbusPropertiesResolved(Vec<(Location, FileEntry)>),
+    DbusPropertiesResolved(Vec<(Location, FileEntry)>, Vec<core::failure::Failure>),
     /// Nothing to do: what a task that has nothing to report resolves to.
     Noop,
     // --- features (alphabetical) ---
@@ -164,6 +166,9 @@ pub(crate) enum Message {
     ),
     /// A step of opening a file that has no local path (`remote_open.rs`).
     RemoteOpen(remote_open::OpenMessage),
+    /// The bus names have been given up (`App::leave`): close the window,
+    /// or keep it open (`false`) because a request came in.
+    Retired(Option<iced::window::Id>, bool),
     /// `app::service`: D-Bus started this process, but the request it was
     /// started for has not come. Means nothing once a window is open.
     ServiceRequestOverdue,
@@ -420,6 +425,9 @@ pub(crate) struct App {
     /// The permanent-delete question currently showing, if any, holding the
     /// items it asks about. A modal: listed in [`App::keyboard_target`].
     pending_delete: Option<ui::dialogs::confirm_delete::ConfirmDelete>,
+    /// Keeps a D-Bus request from being accepted while the app ends
+    /// (`integration::dbus`).
+    dbus_gate: integration::dbus::Gate,
     /// Stops the listing the last D-Bus request (or the start itself) is
     /// waiting for, so it can't land after a newer request and move the
     /// view back (`app::dbus`).
@@ -470,6 +478,10 @@ impl App {
         args: cli::Cli,
         state: core::state::Store,
     ) -> (Self, Task<Message>) {
+        Self::new_in(config, args, state, Self::real_folders())
+    }
+
+    fn real_folders() -> Folders {
         // `$HOME` unset (e.g. a minimal CI sandbox) falls back to `/`
         // rather than failing to start — the config loader takes the same
         // posture for its own directory chain.
@@ -477,14 +489,28 @@ impl App {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
+        Folders::under(home)
+    }
+
+    /// [`Self::new`], with the person's folders given.
+    fn new_in(
+        config: config::Config,
+        args: cli::Cli,
+        state: core::state::Store,
+        folders: Folders,
+    ) -> (Self, Task<Message>) {
+        let Folders {
+            home,
+            user_dirs,
+            bookmarks,
+            apps,
+            open_copies,
+            thumbnails,
+        } = folders;
 
         // The sidebar's place list (Stage 7): built once, the same
         // "walk it at startup, never again" posture `mime_db`/`apps_db`
-        // already take below — `core::places::UserDirs::load`/
-        // `load_bookmarks` degrade to empty on a missing/unreadable file,
-        // never fail `App::new` itself.
-        let user_dirs = core::places::UserDirs::load(&home);
-        let bookmarks = core::places::load_bookmarks(&home);
+        // already take below.
         let places = core::places::build(&home, &user_dirs, &bookmarks, &config.servers);
 
         let fallback = Location::local(home);
@@ -545,7 +571,7 @@ impl App {
             view_ids,
             sidebar: ui::sidebar::Sidebar::new(places),
             mime_db: core::mime::MimeDb::new(),
-            apps_db: core::apps::AppsDb::load(),
+            apps_db: apps,
             terminal: config.terminal.clone(),
             clipboard: ops::Clipboard::new(),
             op_ids: ops::OpIdSource::default(),
@@ -560,7 +586,7 @@ impl App {
             thumb_cache: core::thumbs::ThumbCache::new(THUMB_LRU_CAPACITY),
             thumb_registry: Arc::new(core::thumbs::Registry::with_defaults()),
             thumb_semaphore: Arc::new(tokio::sync::Semaphore::new(THUMB_MAX_CONCURRENT)),
-            thumb_cache_root: core::thumbs::resolve_cache_root(),
+            thumb_cache_root: thumbnails,
             thumb_inflight: HashMap::new(),
             thumb_failed: HashMap::new(),
             thumb_awaiting_sniff: HashMap::new(),
@@ -576,6 +602,7 @@ impl App {
             pending_bulk_rename: None,
             confirm_permanent_delete: config.confirm_permanent_delete,
             pending_delete: None,
+            dbus_gate: integration::dbus::Gate::default(),
             dbus_listing,
             error_notice: ui::dialogs::error_notice::Slot::default(),
             file_work: file_work::FileWork::default(),
@@ -598,7 +625,10 @@ impl App {
         app.remote.install_global();
         (
             app,
-            Task::batch([directory_task(view_id, task), remote_open::startup_sweep()]),
+            Task::batch([
+                directory_task(view_id, task),
+                remote_open::startup_sweep(open_copies),
+            ]),
         )
     }
 
@@ -607,7 +637,10 @@ impl App {
         // The one place every change of folder passes, however it was asked
         // for and whether or not the new folder has anything to thumbnail.
         self.forget_left_folder();
-        task
+        match self.report_unshown() {
+            Some(scroll) => Task::batch([task, scroll]),
+            None => task,
+        }
     }
 
     /// The message match `update` wraps.
@@ -617,6 +650,7 @@ impl App {
                 // The header's close button: flush session state first.
                 if matches!(event, ui::window::Event::Close) {
                     self.session_flush();
+                    return self.leave(None);
                 }
                 ui::window::update(event)
             }
@@ -702,8 +736,14 @@ impl App {
             Message::SizeEvent(event) => self.handle_size_event(event),
             Message::Connect(inner) => self.handle_connect_message(inner),
             Message::ConnectEvent(event) => self.handle_connect_event(event),
-            Message::Dbus(event) => self.handle_dbus_event(event),
-            Message::DbusPropertiesResolved(items) => self.open_properties(items),
+            Message::Dbus(event) => {
+                self.dbus_gate.delivered();
+                self.handle_dbus_event(event)
+            }
+            Message::DbusPropertiesResolved(items, failures) => {
+                self.report_new(core::failure::Operation::Show, failures);
+                self.open_properties(items)
+            }
             // --- features (alphabetical) ---
             Message::BulkRename(inner) => self.handle_bulk_rename_message(inner),
             Message::BulkRenameDone(incident, dir, report) => {
@@ -714,6 +754,8 @@ impl App {
             Message::FileWorkEnded(held, result) => self.handle_file_work_ended(held, *result),
             Message::FreeSpace(id, location, result) => self.on_free_space(id, location, result),
             Message::RemoteOpen(inner) => self.handle_remote_open(inner),
+            Message::Retired(window, true) => dbus::close_window(window),
+            Message::Retired(_, false) => Task::none(),
             Message::ServiceRequestOverdue => Task::none(),
             Message::Session(inner) => self.handle_session_message(inner),
             Message::SniffReady(outcomes) => self.handle_sniff_ready(outcomes),

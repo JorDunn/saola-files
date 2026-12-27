@@ -69,6 +69,7 @@ mod reveal;
 mod rows;
 mod selection;
 mod sent_rename;
+mod show;
 pub mod summary;
 #[cfg(test)]
 mod test_support;
@@ -449,6 +450,10 @@ pub struct DirectoryView {
     last_press: Option<iced::Point>,
     /// Whether a folder this view was asked to show is still being listed.
     awaited_target: old_rows::AwaitedTarget,
+    /// A "show in folder" request waiting for its listing (`show.rs`).
+    reveal: Option<show::Reveal>,
+    /// How the last such request ended, until the app takes it.
+    show_report: Option<show::Report>,
     /// The rows of the folder just left, for drawing only.
     old_rows: Option<old_rows::OldRows>,
     /// Whether `entries` is a listing of `location`: false from leaving a
@@ -507,6 +512,8 @@ impl DirectoryView {
             awaited_target: old_rows::AwaitedTarget::default(),
             old_rows: None,
             rows_ready: false,
+            reveal: None,
+            show_report: None,
             refocus_on_scroll: false,
             summary: summary::Cache::default(),
             scroll_id: Id::unique(),
