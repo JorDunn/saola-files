@@ -14,7 +14,7 @@
 //!    `core::open_copy::open_plan`. Local ones go back to the caller. Unsafe
 //!    names and busy states are reported at once. The rest start step 2.
 //! 2. `prepare` (async): per source, check it is a file (a folder is never
-//!    downloaded: the engine would walk it recursively), then create the
+//!    downloaded: the engine would walk everything in it), then create the
 //!    private per-open slot directory (`core::open_copy::create_slot`).
 //!    Nothing is downloaded when anything here fails.
 //! 3. [`App::remote_open_prepared`] submits an ordinary `OpKind::Copy`
@@ -275,6 +275,10 @@ impl App {
                 Some(Task::none())
             }
             ops::OpEvent::Finished { errors, .. } => {
+                let cancelled = self
+                    .active_op
+                    .as_ref()
+                    .is_some_and(ops::OpRequest::cancel_requested);
                 let pending = self.pending_open.take()?;
                 self.clear_active_op();
                 if pending.conflicted {
@@ -293,6 +297,17 @@ impl App {
                     let failures = errors
                         .iter()
                         .map(|(location, err)| Failure::at(location, err.clone()))
+                        .collect();
+                    return Some(self.abandon(pending, failures));
+                }
+                // The download may have ended before the Cancel was
+                // noticed. Opening is still to come, so it doesn't happen.
+                if cancelled {
+                    let failures = pending
+                        .request
+                        .sources
+                        .iter()
+                        .map(|location| Failure::at(location, Cause::from(tr!("open-cancelled"))))
                         .collect();
                     return Some(self.abandon(pending, failures));
                 }
@@ -601,8 +616,8 @@ where
             continue;
         };
         match backend.metadata(source).await {
-            // A folder is never downloaded: the copy engine would walk it
-            // recursively. (A symlink is classified as a symlink, never
+            // A folder is never downloaded: the copy engine would walk
+            // everything in it. (A symlink is classified as a symlink, never
             // followed into a folder, so it cannot trigger a walk either.)
             Ok(entry) if entry.kind == EntryKind::Directory => {
                 let err = VfsError::IsADirectory {
@@ -1007,6 +1022,27 @@ mod tests {
             .is_none()
         );
         assert!(app.pending_open.is_some(), "the open is still waiting");
+    }
+
+    #[test]
+    fn a_cancel_as_the_download_ends_still_opens_nothing() {
+        let mut app = app();
+        let slot = std::env::temp_dir().join(format!(
+            "skidbladnir-remote-open-late-cancel-{}",
+            std::process::id()
+        ));
+        start_download(&mut app, &slot);
+        if let Some(request) = &app.active_op {
+            request.request_cancel();
+        }
+        // The copy was complete before it noticed.
+        let handled = app.remote_open_event(&ops::OpEvent::Finished {
+            errors: Vec::new(),
+            omitted: 0,
+        });
+        assert!(handled.is_some() && app.pending_open.is_none());
+        let notice = app.error_notice.notice().expect("a notice");
+        assert!(notice.summary().headline.contains("cancelled"));
     }
 
     #[test]

@@ -127,6 +127,8 @@ progress-trashing = Moving to Trash… { $done } of { $total }
 progress-trashing-named = Moving { $name } to Trash… { $done } of { $total }
 progress-deleting = Deleting… { $done } of { $total }
 progress-deleting-named = Deleting { $name }… { $done } of { $total }
+# A move to another disk, after the copy: the folder's originals are removed.
+progress-removing-originals = Removing the copied originals… { $done } of { $total }
 progress-downloading = Downloading… { $done } of { $total }
 progress-downloading-named = Downloading { $name }… { $done } of { $total }
 
@@ -295,6 +297,8 @@ trash-empty-button = Empty Trash
 trash-confirm-empty = Permanently delete everything in the trash?
 trash-files-changed = files changed in the meantime; check the list and try again
 trash-restore = Restore
+# Finishes "Couldn't delete “x”: ..." after Empty Trash.
+trash-item-too-deep = its folders are nested too deeply, so it can be restored but not emptied from this app
 
 ## Failures
 ##

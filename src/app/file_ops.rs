@@ -56,6 +56,7 @@ impl App {
             }
             ops::OpEvent::FileStarted { name } => {
                 if let Some(progress) = self.active_op_progress.as_mut() {
+                    progress.removing = None;
                     progress.current_name = Some(name);
                 }
             }
@@ -64,8 +65,14 @@ impl App {
                 bytes_done,
             } => {
                 if let Some(progress) = self.active_op_progress.as_mut() {
+                    progress.removing = None;
                     progress.files_done = files_done;
                     progress.bytes_done = bytes_done;
+                }
+            }
+            ops::OpEvent::Removing { done, total } => {
+                if let Some(progress) = self.active_op_progress.as_mut() {
+                    progress.removing = Some((done, total));
                 }
             }
             ops::OpEvent::Trashed { original, id } => {

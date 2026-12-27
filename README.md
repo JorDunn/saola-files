@@ -266,6 +266,17 @@ list view (there is no "next column over").
 | `properties` | `alt+enter` | Properties |
 | `open_context_menu` | `menu`, `shift+menu`, `shift+f10` | Open context menu |
 
+A permanent delete on this computer refuses a folder that holds a path too long
+for the system, or folders nested more than 512 deep: it deletes nothing from
+it and says why. A server's own limit on paths isn't known in advance: there, an item the
+server refuses is reported and the rest is deleted. An item in the trash that
+is nested too deeply can be restored but not emptied from the app.
+
+Cancel stops an operation before its next file. One that arrives while the last
+file is being finished changes nothing: the operation is reported as finished.
+When a folder is moved to another disk and everything has been copied, the
+originals are removed even if you cancel; the progress bar says so.
+
 Not in the table, so not rebindable: text editing inside inputs (the focused
 field consumes those keys), **Escape** closing the popover, rename box or
 path editor in front, and type-ahead (a bare letter or digit jumps to the

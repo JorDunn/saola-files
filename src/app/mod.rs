@@ -1166,6 +1166,26 @@ mod tests {
     }
 
     #[test]
+    fn an_item_too_deep_to_empty_is_said_to_be_restorable() {
+        use super::core::fs::trash::Undeleted;
+        use ui::trashview::Message as Trash;
+        let mut app = app();
+        let incident = core::failure::Incident::mint();
+        let deep = Undeleted {
+            name: "deep".into(),
+            error: super::core::vfs::VfsError::TooDeep,
+        };
+        let emptied = Trash::EmptyResult(incident, Ok(vec![deep]));
+        let _ = app.update(Message::Trash(emptied));
+        let summary = app.error_notice.notice().expect("a notice").summary();
+        assert_eq!(
+            summary.headline,
+            "Couldn't delete “deep”: its folders are nested too deeply, so it can be \
+             restored but not emptied from this app."
+        );
+    }
+
+    #[test]
     fn each_press_of_esc_dismisses_one_notice_and_holding_it_no_more() {
         for trash_active in [false, true] {
             let mut app = app();

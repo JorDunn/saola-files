@@ -22,6 +22,17 @@
 //! the `Arc<AtomicBool>` has no meaningful hash and the `id` alone is
 //! already a stronger identity than the rest of the fields combined.
 //!
+//! **What a cancelled op reports** is worked out from what was done, never
+//! from the flag alone: [`OpEvent::Cancelled`] only when something was left
+//! undone. A Cancel that arrives when the last item is already being finished
+//! changes nothing, and the op ends in [`OpEvent::Finished`]. So the flag is
+//! looked at only where there is work still to do.
+//!
+//! One phase finishes whatever the flag says. A folder moved by copying (to
+//! another disk, say) loses its originals once all of it is copied
+//! (`ExecContext::remove_moved`); stopping half-way would leave two partial
+//! trees. Other sources after it are still cancelled.
+//!
 //! **Conflict prompts** use the capacity-1 reply-channel pattern CLAUDE.md
 //! names (capture's `DaemonEvent::BeginRegion`/`RegionOutcome` — see that
 //! file's doc comment): `execute` builds a fresh one-shot-shaped
@@ -67,7 +78,9 @@
 //! **Trees that are too deep.** The scan before a copy, move or delete refuses
 //! a source nested deeper than [`MAX_WALK_DEPTH`], or with paths too long for
 //! the system, before anything changes. Meeting the depth limit later (the
-//! tree grew, or a server lies) ends that source with the same error. A Move
+//! tree grew, or a server lies) ends that source with the same error. (A
+//! server's own limit on paths is not known here, so a delete there can meet
+//! it part way: that item is reported and the rest is deleted.) A Move
 //! that copies a folder removes nothing from it until all of it is copied,
 //! so its source is still whole then. (On one disk, items it could rename
 //! have already moved, each in one piece.) No walk here calls itself: depth
@@ -90,7 +103,7 @@
 //!   deletes the link and leaves the directory alone.
 //! - A failing item is recorded and the walk carries on; a directory whose
 //!   contents did not all go is left alone (its error is already recorded).
-//!   Cancel stops before the next item and reports nothing as failed.
+//!   Cancel stops before the next removal and reports nothing as failed.
 //!
 //! **What this stage does not build.** No queue of multiple concurrent
 //! ops — `ui::dialogs::progress`'s "ops strip" shows at most one running
@@ -219,6 +232,12 @@ impl OpRequest {
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+
+    /// Whether [`Self::request_cancel`] was called. The op may still have
+    /// reached its end before it noticed.
+    pub fn cancel_requested(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
 }
 
 /// Manual `Hash`, by `id` alone. `Subscription::run_with` requires `Data:
@@ -265,7 +284,7 @@ pub struct ConflictDecision {
 #[derive(Debug, Clone)]
 pub enum OpEvent {
     /// The totals a progress bar needs — from a best-effort pre-scan (see
-    /// `count_totals`'s doc comment on why it's allowed to undercount).
+    /// `count_tree`'s doc comment on why it's allowed to undercount).
     Started {
         files_total: usize,
         bytes_total: u64,
@@ -275,6 +294,9 @@ pub enum OpEvent {
     /// Cumulative totals so far — the UI replaces its whole progress
     /// readout with this, never accumulates deltas itself.
     Progress { files_done: usize, bytes_done: u64 },
+    /// A Move has copied a folder and is removing the originals, `done` of
+    /// `total` so far. The next [`OpEvent::Progress`] ends this phase.
+    Removing { done: usize, total: usize },
     /// A trash op moved `original` into the trash; `id` is what restores it.
     /// The app turns this into an undo entry.
     Trashed { original: Location, id: TrashId },
@@ -678,8 +700,8 @@ impl RemovalState {
 
 /// Runs a trash or delete request. `resolve` finds the backend for a
 /// location: production passes `modules::resolve`; tests pass a closure
-/// that hands back an in-memory backend (the seam that lets the recursion
-/// be tested without a real remote).
+/// that hands back an in-memory backend (the seam that lets the walk be
+/// tested without a real remote).
 ///
 /// Teaching note: `R: Fn(..) + Sync` lets us borrow the closure across
 /// `.await` points inside a task tokio may move between threads; sharing a
@@ -869,8 +891,13 @@ async fn remove_tree(state: &mut RemovalState, backend: &dyn Backend, source: Lo
     // function that calls itself, so depth costs memory and not stack.
     let mut open: Vec<OpenRemoval> = Vec::new();
     let mut next = Some((source.clone(), None));
-    while !state.is_cancelled() {
+    // Cancel is looked at only where something is about to be done, so one
+    // that arrives after the last removal changes nothing.
+    loop {
         if let Some((location, listed_as_dir)) = next.take() {
+            if state.is_cancelled() {
+                return;
+            }
             // A parent that listed this as a non-directory needs no lookup:
             // it is removed as one item, and a backend's `remove` itself
             // refuses a non-empty directory rather than recursing.
@@ -922,6 +949,7 @@ async fn remove_tree(state: &mut RemovalState, backend: &dyn Backend, source: Lo
             // If something inside could not go, removing the directory
             // would only fail again with a misleading "not empty".
             && state.failure_count() == done.failures_before
+            && !state.is_cancelled()
         {
             remove_item(state, backend, done.location).await;
         }
@@ -950,6 +978,8 @@ async fn remove_item(state: &mut RemovalState, backend: &dyn Backend, location: 
 /// says real directory, skips unsafe names (the walk reports them), stops
 /// at cancel, and ignores errors like [`count_tree`]. The two it does not
 /// ignore are the limits ([`is_limit`]), found here before anything is gone.
+/// A local path that is too long is seen from its length, so a file with one
+/// is found without looking at the file.
 async fn count_removal_items(
     backend: &dyn Backend,
     source: Location,
@@ -962,6 +992,9 @@ async fn count_removal_items(
     while let Some((location, listed_as_dir, depth)) = pending.pop() {
         if cancel.load(Ordering::Relaxed) {
             break;
+        }
+        if location.is_local() && location.path.as_os_str().len() >= PATH_MAX {
+            return Err(VfsError::PathTooLong);
         }
         let descend = if listed_as_dir == Some(false) {
             false
@@ -1002,7 +1035,7 @@ fn is_limit(err: &VfsError) -> bool {
     matches!(err, VfsError::TooDeep | VfsError::PathTooLong)
 }
 
-/// Mutable state threaded through one op's recursive walk —
+/// Mutable state threaded through one op's walk —
 /// `ExecContext::copy_item` bundles what would otherwise be seven-plus
 /// parameters into one `&mut self`.
 struct ExecContext {
@@ -1030,9 +1063,9 @@ struct ExecContext {
     /// The file being copied, as it was before it was read.
     before: Option<FileEntry>,
     errors: Vec<(Location, VfsError)>,
-    /// Set the moment `cancel` is observed (or a must-deliver event finds
-    /// nobody listening) — every remaining recursive call becomes a no-op
-    /// check-and-return rather than a second cancellation source.
+    /// Set when something is left undone because `cancel` was seen (or a
+    /// must-deliver event found nobody listening). Nothing more is done after
+    /// that, and the op ends in [`OpEvent::Cancelled`].
     cancelled: bool,
 }
 
@@ -1071,7 +1104,9 @@ impl ExecContext {
     async fn copy_item(&mut self, source: Location, dest: Location) {
         let errors_before = self.errors.len();
         self.copy_one(source, dest).await;
-        while !self.is_cancelled()
+        // `copy_one` looks at `cancel`, so it is seen only if something is
+        // still to be copied.
+        while !self.cancelled
             && let Some(folder) = self.open.last_mut()
         {
             if let Some(child) = folder.children.next() {
@@ -1093,26 +1128,27 @@ impl ExecContext {
 
     /// Ends the Move of a folder: removes what was copied from the source,
     /// each folder after what was in it. Only now, because a walk that hit
-    /// the depth limit half-way must leave the source whole. A cancelled one
-    /// leaves it whole too.
+    /// the depth limit half-way must leave the source whole. One cancelled
+    /// while copying leaves it whole too. A Cancel from here on is not looked
+    /// at: the copy is complete, and stopping would leave half of each.
     ///
-    /// A file that is no longer what was copied stays, and is reported.
-    /// `Backend::remove` on a folder that isn't empty (something in it was
-    /// skipped, failed or is new) fails, which is reported and harms nothing.
+    /// Only what was copied is removed. What is no longer that stays, and is
+    /// reported. `Backend::remove` on a folder that isn't empty (something in
+    /// it was skipped, failed or is new) fails, which is reported and harms
+    /// nothing.
     async fn remove_moved(&mut self, errors_before: usize) {
         let moved = std::mem::take(&mut self.moved);
-        if self
+        let too_deep = self
             .errors
             .iter()
             .skip(errors_before)
-            .any(|(_, err)| *err == VfsError::TooDeep)
-        {
+            .any(|(_, err)| *err == VfsError::TooDeep);
+        if self.cancelled || too_deep || moved.is_empty() {
             return;
         }
-        for Moved { source, before } in moved {
-            if self.is_cancelled() {
-                return;
-            }
+        let total = moved.len();
+        for (done, Moved { source, before }) in moved.into_iter().enumerate() {
+            try_send_event(&mut self.tx, OpEvent::Removing { done, total });
             let removed = match (self.resolve)(&source) {
                 Some(backend) => remove_unchanged(backend.as_ref(), &source, before).await,
                 None => Err(no_backend(&source)),
@@ -1121,6 +1157,7 @@ impl ExecContext {
                 self.errors.push((source, err));
             }
         }
+        self.emit_progress();
     }
 
     /// Copies one file, or prepares one folder and enters it.
@@ -1580,20 +1617,26 @@ impl ExecContext {
     }
 }
 
-/// Removes `source` after it was copied, unless it is a file that changed
-/// since `before` was read: the copy would lack the change.
+/// Removes `source` after it was copied, unless it is no longer what was
+/// copied: a file that changed since `before` was read, or (with no `before`)
+/// a folder that something else has taken the place of.
 async fn remove_unchanged(
     backend: &dyn Backend,
     source: &Location,
     before: Option<FileEntry>,
 ) -> Result<(), VfsError> {
-    if let Some(before) = before {
-        let now = backend.metadata(source).await?;
-        if (now.kind, now.size, now.modified) != (before.kind, before.size, before.modified) {
-            return Err(VfsError::Other {
-                message: crate::tr!("move-source-changed"),
-            });
+    let now = backend.metadata(source).await?;
+    let unchanged = match before {
+        Some(before) => {
+            (now.kind, now.size, now.modified) == (before.kind, before.size, before.modified)
         }
+        // `remove` takes a file or link as readily as an empty folder.
+        None => is_real_directory(&now),
+    };
+    if !unchanged {
+        return Err(VfsError::Other {
+            message: crate::tr!("move-source-changed"),
+        });
     }
     backend.remove(source).await
 }
@@ -2184,6 +2227,8 @@ fn try_send_event(tx: &mut mpsc::Sender<OpEvent>, event: OpEvent) {
     let _ = tx.try_send(event);
 }
 
+#[cfg(test)]
+mod cancel_tests;
 #[cfg(test)]
 pub(in crate::core::fs) mod depth_tests;
 

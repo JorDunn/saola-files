@@ -37,6 +37,9 @@ pub struct Progress {
     /// The copy is the first half of opening a file that has no local path:
     /// the strip says "Downloading", not "Copying".
     pub downloading: bool,
+    /// `(done, total)` while a Move removes the originals of a folder it has
+    /// copied. The strip then says so and counts those.
+    pub removing: Option<(usize, usize)>,
 }
 
 impl Progress {
@@ -49,6 +52,7 @@ impl Progress {
             bytes_done: 0,
             bytes_total,
             downloading: false,
+            removing: None,
         }
     }
 
@@ -58,6 +62,9 @@ impl Progress {
     /// near the end of such an op — this must still read as "done", never
     /// overshoot the bar past its own end.
     pub fn percent(&self) -> f32 {
+        if let Some((done, total)) = self.removing {
+            return ((done as f64 / total.max(1) as f64) * 100.0).clamp(0.0, 100.0) as f32;
+        }
         // Removing is counted in items: bytes are not what takes the time.
         if matches!(self.kind, OpKind::Trash | OpKind::Delete) {
             // A removal announces itself with a total of 0 while it still
@@ -90,12 +97,11 @@ pub fn subscription(request: &OpRequest) -> Subscription<OpEvent> {
     Subscription::run_with(request.clone(), crate::core::fs::ops::run)
 }
 
-/// Renders the strip: an icon, "Copying/Moving <name>… N of M", a progress
-/// bar, and a Cancel button. `App::view` only calls this while
-/// `active_op`/`active_op_progress` are both `Some` — there is no "empty"
-/// rendering here to keep honest, the caller decides whether to show it at
-/// all.
-pub fn view<'a>(t: &'a Theme, progress: &'a Progress) -> Element<'a, Message> {
+/// What the strip says.
+fn label(progress: &Progress) -> String {
+    if let Some((done, total)) = progress.removing {
+        return tr!("progress-removing-originals", done = done, total = total);
+    }
     let name = progress
         .current_name
         .as_deref()
@@ -104,7 +110,7 @@ pub fn view<'a>(t: &'a Theme, progress: &'a Progress) -> Element<'a, Message> {
     let (done, total) = (progress.files_done, progress.files_total);
     // One whole message per verb and per with/without-name case, not a verb
     // spliced into a sentence: other languages inflect the verb.
-    let label = match (progress.kind, name.is_empty()) {
+    match (progress.kind, name.is_empty()) {
         (_, true) if progress.downloading => {
             tr!("progress-downloading", done = done, total = total)
         }
@@ -152,7 +158,16 @@ pub fn view<'a>(t: &'a Theme, progress: &'a Progress) -> Element<'a, Message> {
                 total = total
             )
         }
-    };
+    }
+}
+
+/// Renders the strip: an icon, "Copying/Moving <name>… N of M", a progress
+/// bar, and a Cancel button. `App::view` only calls this while
+/// `active_op`/`active_op_progress` are both `Some` — there is no "empty"
+/// rendering here to keep honest, the caller decides whether to show it at
+/// all.
+pub fn view<'a>(t: &'a Theme, progress: &'a Progress) -> Element<'a, Message> {
+    let label = label(progress);
 
     let icon = icon::icon(
         Icon::ClipboardPaste,
@@ -225,6 +240,18 @@ mod tests {
         let mut trashing = Progress::started(OpKind::Trash, 2, 0);
         trashing.files_done = 2;
         assert_eq!(trashing.percent(), 100.0);
+    }
+
+    #[test]
+    fn removing_the_originals_is_said_and_counted() {
+        let mut progress = Progress::started(OpKind::Move, 2, 100);
+        progress.bytes_done = 100;
+        progress.removing = Some((1, 4));
+        assert_eq!(progress.percent(), 25.0);
+        assert_eq!(
+            label(&progress),
+            "Removing the copied originals\u{2026} 1 of 4"
+        );
     }
 
     #[test]
