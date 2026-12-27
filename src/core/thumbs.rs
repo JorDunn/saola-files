@@ -99,7 +99,7 @@ use crate::core::vfs::Location;
 /// nothing an adversary gains by forging — and this codebase already has a
 /// precedent for hand-rolling a comparably fiddly, precisely-specified
 /// algorithm instead of taking on a dependency for it
-/// (`ui::dirview::list::civil_from_days`, Howard Hinnant's date algorithm).
+/// (`core::fs::trash`, the freedesktop Trash spec).
 /// Same posture here: verified against RFC 1321 §A.5's own test vectors in
 /// this module's tests, not just derived from memory.
 mod md5 {
@@ -424,9 +424,7 @@ const KEY_MTIME: &str = "Thumb::MTime";
 
 /// Decimal seconds since the epoch — the spec's `Thumb::MTime` form. A
 /// `modified` time before 1970 (possible on some filesystems/tarballs)
-/// degrades to `"0"` rather than erroring — same "not worth a whole
-/// calendar dependency, a sentinel is honest enough" posture
-/// `list.rs::format_system_time` already takes for the analogous case.
+/// degrades to `"0"` rather than erroring: a sentinel is honest enough.
 fn mtime_to_string(modified: SystemTime) -> String {
     modified
         .duration_since(UNIX_EPOCH)
