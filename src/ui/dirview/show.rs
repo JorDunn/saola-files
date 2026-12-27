@@ -12,6 +12,7 @@ use crate::tr;
 
 use super::listing::is_hidden;
 use super::old_rows::AwaitedTarget;
+use super::rename::RenameState;
 use super::{DirectoryView, Event, Message};
 
 /// A request whose folder has not listed yet.
@@ -102,6 +103,20 @@ impl DirectoryView {
         true
     }
 
+    /// Whether something is open that holds text nothing else does: the path
+    /// editor, or a rename field whose text has not been sent. A field still
+    /// showing the name it sent has nothing to lose; that rename finishes,
+    /// or reports its failure, without it.
+    pub fn is_typing(&self) -> bool {
+        let unsent = |state: &RenameState| {
+            state
+                .sent
+                .as_ref()
+                .is_none_or(|sent| state.typed() != sent.new_name)
+        };
+        self.path_edit.is_some() || self.rename.as_ref().is_some_and(unsent)
+    }
+
     /// Once after a request has ended: how.
     pub fn take_show_report(&mut self) -> Option<Report> {
         self.show_report.take()
@@ -164,4 +179,110 @@ impl DirectoryView {
 
 fn unshown(name: &OsStr, message: String) -> Failure {
     Failure::new(name, VfsError::Other { message })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::SentRename;
+    use super::super::test_support::*;
+    use super::*;
+    use crate::core::fs::entry::FileEntry;
+    use crate::keymap::Action;
+
+    fn home() -> Location {
+        Location::local("/home")
+    }
+
+    fn rows(names: &[&str]) -> Vec<FileEntry> {
+        names.iter().map(|name| file(name)).collect()
+    }
+
+    /// `a` and `c`, with a rename of `a` to `b` sent and still running.
+    fn renaming() -> (DirectoryView, SentRename) {
+        let mut view = listed_view(rows(&["a", "c"]));
+        let _ = view.apply_action_for_test(Action::MoveCursorDown);
+        let _ = view.apply_action_for_test(Action::Rename);
+        let sent = send_rename(&mut view, "b");
+        (view, sent)
+    }
+
+    /// A request for `name` arrives, and its folder lists as `listing`.
+    fn request(view: &mut DirectoryView, name: &str, listing: &[&str]) {
+        view.expect_reveal(home(), name.into());
+        let listed = Message::TargetResolved(home(), Some(name.into()), Ok(rows(listing)));
+        let _ = view.update(listed);
+    }
+
+    fn end(view: &mut DirectoryView, sent: SentRename) {
+        let _ = view.update(Message::RenameResult(sent, Ok(())));
+    }
+
+    fn selected(view: &DirectoryView) -> Vec<OsString> {
+        view.selected_entries()
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect()
+    }
+
+    fn cursor(view: &DirectoryView) -> Option<OsString> {
+        let row = view.selection.cursor()?;
+        Some(view.entry_at(row)?.name.clone())
+    }
+
+    /// The listing can show the rename before its result comes, so the
+    /// renamed item is held out of the selection; that can happen before the
+    /// request or with its own listing.
+    #[test]
+    fn the_item_asked_for_stays_selected_while_a_renamed_one_is_held() {
+        for listed_first in [false, true] {
+            // Another item, and the renamed one under its new name.
+            for name in ["c", "b"] {
+                let (mut view, sent) = renaming();
+                let _ = view.update(Message::RenameCancelled);
+                if listed_first {
+                    let _ = view.update(Message::Listed(home(), Ok(rows(&["b", "c"]))));
+                    assert!(selected(&view).is_empty(), "held");
+                }
+                request(&mut view, name, &["b", "c"]);
+                assert_eq!(selected(&view), [name]);
+                end(&mut view, sent);
+                assert_eq!(selected(&view), [name], "listed first: {listed_first}");
+                assert_eq!(cursor(&view), Some(name.into()));
+            }
+        }
+    }
+
+    #[test]
+    fn an_item_asked_for_by_its_old_name_is_followed_to_the_new_one() {
+        let (mut view, sent) = renaming();
+        let _ = view.update(Message::RenameCancelled);
+        request(&mut view, "a", &["a", "c"]);
+        assert_eq!(selected(&view), ["a"]);
+        end(&mut view, sent);
+        assert_eq!(selected(&view), ["b"]);
+    }
+
+    #[test]
+    fn a_field_that_only_shows_the_name_it_sent_does_not_turn_a_request_down() {
+        let (mut view, sent) = renaming();
+        assert!(!view.is_typing());
+        request(&mut view, "c", &["b", "c"]);
+        assert_eq!(selected(&view), ["c"]);
+        end(&mut view, sent);
+        assert_eq!(selected(&view), ["c"]);
+        assert!(view.rename_state().is_none());
+    }
+
+    #[test]
+    fn text_typed_after_a_rename_was_sent_turns_a_request_down() {
+        let (mut view, _sent) = renaming();
+        let _ = view.update(Message::RenameChanged("b2".to_owned()));
+        assert!(view.is_typing());
+        request(&mut view, "c", &["a", "c"]);
+        let field = view.rename_state().map(|state| state.buffer.as_str());
+        assert_eq!(field, Some("b2"));
+        let report = view.take_show_report().expect("ended");
+        assert_eq!(report.failures.len(), 1);
+        assert_eq!(selected(&view), ["a"]);
+    }
 }

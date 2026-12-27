@@ -34,8 +34,11 @@ impl DirectoryView {
             Ok(entries) => {
                 self.listed = true;
                 self.error = None;
+                let marks = self.marks();
                 self.entries = entries;
+                self.doubt_sent_renames(&marks);
                 self.recompute_visible();
+                self.follow(&marks);
                 let task = self.apply_pending_select();
                 (task, self.thumbnail_event())
             }
@@ -60,7 +63,7 @@ impl DirectoryView {
         }
         // Something may have been opened for typing while the folder was
         // being listed. Leaving now would throw it away.
-        if self.reveal.is_some() && (self.rename.is_some() || self.path_edit.is_some()) {
+        if self.reveal.is_some() && self.is_typing() {
             self.end_reveal(tr!("show-reason-typing"));
             return (self.list_if_stopped(), None);
         }

@@ -50,8 +50,7 @@ dirview-name-with-counter = { $base } ({ $n })
 ## Errors that surface in the UI
 
 error-no-backend = no backend for scheme "{ $scheme }"
-error-create-failed = creating { $location } failed
-error-create-left = creating { $location } failed, and a file may be left under that name
+error-create-left = { $reason }, and a file may be left under that name
 error-trash-internal = internal error talking to the trash: { $detail }
 error-op-busy = another file operation is still running
 error-unsafe-entry-name = a folder entry has a name that cannot be used safely, so it was skipped
@@ -308,6 +307,7 @@ failure-copy = Couldn't copy “{ $name }”: { $reason }.
 failure-move-to = Couldn't move “{ $name }” to “{ $destination }”: { $reason }.
 failure-move = Couldn't move “{ $name }”: { $reason }.
 failure-rename-to = Couldn't rename “{ $name }” to “{ $destination }”: { $reason }.
+failure-rename-in = Couldn't rename “{ $name }” to “{ $destination }” in “{ $folder }”: { $reason }.
 failure-rename = Couldn't rename “{ $name }”: { $reason }.
 failure-trash = Couldn't move “{ $name }” to the trash: { $reason }.
 failure-delete = Couldn't delete “{ $name }”: { $reason }.

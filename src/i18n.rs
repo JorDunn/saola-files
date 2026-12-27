@@ -323,8 +323,8 @@ mod tests {
             "no backend for scheme \"ftp\""
         );
         assert_eq!(
-            tr!("error-create-failed", location = "/tmp/x"),
-            "creating /tmp/x failed"
+            tr!("error-create-left", reason = "permission denied"),
+            "permission denied, and a file may be left under that name"
         );
         assert_eq!(
             tr!("error-trash-internal", detail = "boom"),

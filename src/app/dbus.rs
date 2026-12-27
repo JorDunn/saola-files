@@ -89,10 +89,9 @@ impl App {
         true
     }
 
-    /// A rename field or the path editor is open in the view.
+    /// Something typed in the view would be lost by going elsewhere.
     fn is_typing(&self) -> bool {
-        self.focused_view()
-            .is_some_and(|view| view.rename_state().is_some() || view.path_edit().is_some())
+        self.focused_view().is_some_and(|view| view.is_typing())
     }
 
     /// The further items of one request. Those in the folder being shown are
