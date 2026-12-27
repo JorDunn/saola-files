@@ -61,6 +61,7 @@ mod keys;
 mod list;
 mod listing;
 pub mod menu;
+mod menu_items;
 mod navigation;
 mod note;
 mod old_rows;
@@ -459,6 +460,8 @@ pub struct DirectoryView {
     /// What the open popover hangs from; `None` = the header's overflow
     /// button. See `context.rs`.
     menu_anchor: Option<context::MenuAnchor>,
+    /// What the last popover was opened for; see `menu_items.rs`.
+    menu_items: Option<menu_items::MenuItems>,
     /// Where the latest right button press landed, held between the
     /// position message and the row/empty message that follows it.
     last_press: Option<iced::Point>,
@@ -532,6 +535,7 @@ impl DirectoryView {
             keymap: Arc::clone(&config.keys),
             listed: false,
             menu_anchor: None,
+            menu_items: None,
             last_press: None,
             awaited_target: old_rows::AwaitedTarget::default(),
             old_rows: None,
@@ -686,13 +690,16 @@ impl DirectoryView {
     pub fn update(&mut self, message: Message) -> (Task<Message>, Option<Event>) {
         let entries_may_change = summary::may_change_entries(&message);
         let refresh_signal = summary::is_refresh_signal(&message);
-        let result = self.dispatch(message);
+        self.note_replaced_menu_items(&message);
+        let (task, event) = self.dispatch(message);
+        // The one place that closes a popover whose items have changed.
+        let refocus = self.close_outdated_menu();
         // The one place that notices a popover has closed, however it was
         // closed (about twenty sites clear the flags) — see `context.rs`.
         self.drop_stale_menu_anchor();
         // The one place the status bar's totals are brought up to date.
         self.sync_summary(entries_may_change, refresh_signal);
-        result
+        (Task::batch([task, refocus]), event)
     }
 
     /// The message match `update` wraps.

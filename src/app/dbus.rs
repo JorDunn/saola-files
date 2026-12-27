@@ -267,6 +267,7 @@ mod tests {
     use iced_test::runtime::{Action, task};
     use integration::dbus::Event;
     use skidbladnir::keymap::Action as Action_;
+    use skidbladnir::ui::dirview::menu;
 
     use super::*;
     use crate::app::Folders;
@@ -482,6 +483,114 @@ mod tests {
         assert_eq!(selected(&app), ["a", "b"]);
         assert!(told(&app, &["gone", "no item with that name"]));
         assert!(told(&app, &["“c”", "only one folder"]));
+    }
+
+    /// Opens the header's menu for the selection and, with `row`, clicks
+    /// that row of it.
+    fn menu(app: &mut App, row: Option<menu::Message>) {
+        for message in std::iter::once(menu::Message::Open).chain(row) {
+            let message = ui::dirview::Message::Menu(message);
+            let _ = app.update(crate::app::directory_message((app.focused, message)));
+        }
+    }
+
+    /// The names of `locations`, in order.
+    fn names<'a>(locations: impl IntoIterator<Item = &'a Location>) -> Vec<OsString> {
+        let mut names: Vec<_> = locations
+            .into_iter()
+            .filter_map(|location| Some(location.path.file_name()?.to_owned()))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test]
+    async fn an_open_menu_closes_when_another_item_is_shown() {
+        let folder = Folder::new("menu", &["a", "b"]);
+        let mut app = app();
+        request(&mut app, Event::Reveal(folder.item("a"))).await;
+        menu(&mut app, None);
+        assert!(app.focused_view().expect("a view").menu_open());
+
+        request(&mut app, Event::Reveal(folder.item("b"))).await;
+        assert_eq!(selected(&app), ["b"]);
+        assert!(!app.focused_view().expect("a view").menu_open());
+        // A click that was on its way to the menu.
+        let late = ui::dirview::Message::Menu(menu::Message::DeleteRequested);
+        let _ = app.update(crate::app::directory_message((app.focused, late)));
+        assert!(app.active_op.is_none(), "nothing goes to the trash");
+    }
+
+    /// What the menu started is about the items it was opened for, also when
+    /// others are selected behind it.
+    #[tokio::test]
+    async fn what_a_menu_opened_keeps_its_items() {
+        let folder = Folder::new("menu-dialogs", &["a", "b", "c"]);
+        for row in [
+            menu::Message::DeleteRequested,
+            menu::Message::PropertiesRequested,
+            menu::Message::BulkRenameRequested,
+        ] {
+            let mut app = app();
+            let first = app.update(Message::Dbus(Event::Reveal(folder.item("a"))));
+            request(&mut app, Event::AlsoAsked(vec![folder.item("b")])).await;
+            settle(&mut app, first).await;
+            menu(&mut app, Some(row.clone()));
+
+            request(&mut app, Event::Reveal(folder.item("c"))).await;
+            assert_eq!(selected(&app), ["c"], "{row:?}");
+            let kept = match row {
+                menu::Message::DeleteRequested => {
+                    names(&app.active_op.as_ref().expect("a trash operation").sources)
+                }
+                menu::Message::PropertiesRequested => {
+                    let pending = app.pending_properties.as_ref().expect("the dialog");
+                    names(
+                        pending
+                            .properties
+                            .items
+                            .iter()
+                            .map(|(location, _)| location),
+                    )
+                }
+                _ => {
+                    let pending = app.pending_bulk_rename.as_ref().expect("the dialog");
+                    let rows = &pending.dialog.plan().rows;
+                    rows.iter().map(|row| row.old.clone()).collect()
+                }
+            };
+            assert_eq!(kept, ["a", "b"], "{row:?}");
+        }
+    }
+
+    /// The same for the question before a delete for good, which a server
+    /// folder's menu asks.
+    #[test]
+    fn the_delete_question_of_a_menu_keeps_its_item() {
+        let dir = Location::parse("sftp://nobody@nowhere.invalid/srv");
+        let show = |app: &mut App, name: &str| {
+            let id = app.focused;
+            let view = ui::explorer::find_mut(&mut app.views, id).expect("the view");
+            view.expect_reveal(dir.clone(), name.into());
+            let entries = ["a", "b"].map(|name| core::fs::entry::FileEntry {
+                name: name.into(),
+                kind: core::fs::entry::EntryKind::File,
+                size: 1,
+                modified: None,
+                is_symlink: false,
+                mode: None,
+            });
+            let listed =
+                ui::dirview::Message::TargetResolved(dir.clone(), None, Ok(entries.to_vec()));
+            let _ = app.update(crate::app::directory_message((id, listed)));
+        };
+        let mut app = app();
+        show(&mut app, "a");
+        menu(&mut app, Some(menu::Message::DeleteRequested));
+        show(&mut app, "b");
+        assert_eq!(selected(&app), ["b"]);
+        let asked = app.pending_delete.as_ref().expect("the question");
+        assert_eq!(asked.locations(), [dir.join("a")]);
     }
 
     #[tokio::test]
