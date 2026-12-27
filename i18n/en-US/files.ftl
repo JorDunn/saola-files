@@ -201,7 +201,7 @@ undo-bulk-rename-skipped =
        *[other] { $count } items have changed since they were renamed, so they were left as they are (starting with “{ $name }”)
     }
 
-undo-item-replaced = “{ $name }” has been replaced by another item since then, so it was left alone
+undo-item-replaced = “{ $name }” has been replaced since then, so it was left alone
 undo-item-unsure = “{ $name }” may be a different item by now, so it was left alone
 undo-new-file-changed = “{ $name }” is no longer empty and there is no trash here, so it was left alone
 undo-new-file-not-trashed = “{ $name }” couldn't be moved to the trash, so it was left where it is ({ $reason })

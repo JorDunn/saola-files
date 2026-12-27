@@ -1015,6 +1015,8 @@ pub struct UndoOutcome {
     /// Only filled when the undo itself failed; items skipped up front
     /// (deleted or renamed since) are not retried.
     pub remaining: Vec<(OsString, OsString)>,
+    /// `(current name, original name)` for the items skipped up front.
+    pub skipped: Vec<(OsString, OsString)>,
 }
 
 /// Undoes a bulk rename: re-plans against the folder as it is now
@@ -1037,6 +1039,7 @@ pub async fn undo(
             return UndoOutcome {
                 error: Some(error.to_string()),
                 remaining: moves.to_vec(),
+                skipped: Vec::new(),
             };
         }
     };
@@ -1103,7 +1106,17 @@ pub async fn undo(
             )
         })
     };
-    UndoOutcome { error, remaining }
+    let left: HashSet<&OsString> = plan.skipped.iter().map(|(name, _)| name).collect();
+    let skipped = moves
+        .iter()
+        .filter(|(current, _)| left.contains(current))
+        .cloned()
+        .collect();
+    UndoOutcome {
+        error,
+        remaining,
+        skipped,
+    }
 }
 
 #[cfg(test)]

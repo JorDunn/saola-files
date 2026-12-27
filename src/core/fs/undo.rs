@@ -47,24 +47,27 @@
 //! a conflict is the simple, honest choice over trying to partially
 //! reconstruct which items are safe.
 //!
-//! **An undo acts on an item, not on a name.** An entry records names, and
-//! by the time it is undone something else can have one of them. That is
-//! most likely right after a refused undo: "New File" was renamed, another
-//! "New File" appeared, the rename can't be undone, and the entry below it
-//! (the creation) would now take the other file. So:
+//! **After a refused undo, older entries are checked harder.** An entry
+//! records names, and by the time it is undone something else can have one of
+//! them. That is most likely right after a refused undo: "New File" was
+//! renamed, another "New File" appeared, the rename can't be undone, and the
+//! entry below it (the creation) would now take the other file. So:
 //!
 //! - Once an entry is pushed, [`identify`] looks up what tells its items
-//!   from any other ([`Backend::identity`]), and an undo first checks that
-//!   they are still the ones under those names. The look comes after the
-//!   push, so an undo asked for within that moment goes unchecked.
-//! - Where the backend can't tell (SFTP), or the look failed, a refused undo
-//!   marks every name it involves ([`UndoStack::distrust`]), and older
-//!   entries that would act on one of them are refused too.
+//!   from any other ([`Backend::identity`]). The look comes after the push,
+//!   so an undo asked for within that moment goes by names alone.
+//! - A refused undo puts every name it could not settle in doubt, for the
+//!   entries below it ([`UndoStack::distrust`]). An entry leaves an item
+//!   under a doubted name alone unless it is known to be its own; where the
+//!   backend can't tell (SFTP), or the look failed, that is always.
+//! - Without a doubt, a different item alone refuses nothing for a rename, a
+//!   move or New File: most editors save by writing a new file over the old
+//!   one. It is safe to go ahead, because these never replace or delete
+//!   anything with contents. New Folder and the trash are always checked
+//!   ([`Check`]): no editor replaces those.
 //!
-//! Either way the person is told. The check and the rename or remove after
-//! it are two steps, so a swap exactly between them is not seen. A program
-//! that saves by writing a new file over the old one also makes it a
-//! different item: the undo is then refused rather than guessed at.
+//! Whoever is refused is told. The check and the rename or remove after it
+//! are two steps, so a swap exactly between them is not seen.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -235,13 +238,22 @@ pub fn can_undo_rename(from: &Location, to: &Location) -> bool {
 }
 
 /// What is known about the item an entry left under a name.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Known {
+    /// Which item it is, where that could be told.
+    id: Option<FileId>,
+    /// An undo that involved the name was refused, so another item may be
+    /// there now.
+    doubted: bool,
+}
+
+/// When an item that is known to be a different one is left alone.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Known {
-    /// It is this one.
-    Is(FileId),
-    /// It may be another one: an undo that involved the name was refused,
-    /// and nothing tells the items apart.
-    Unsure,
+enum Check {
+    Always,
+    /// Only under a doubted name; anywhere else it may be the same file,
+    /// saved as a new one (module docs).
+    IfDoubted,
 }
 
 /// What [`identify`] found out about an entry's items, by where they are.
@@ -315,20 +327,23 @@ impl UndoStack {
     pub fn record(&mut self, id: StepId, identities: Identities) {
         if let Some((_, step)) = self.steps.iter_mut().find(|(other, _)| *other == id) {
             for (location, found) in identities {
-                step.known.entry(location).or_insert(Known::Is(found));
+                step.known.entry(location).or_insert(Known {
+                    id: Some(found),
+                    doubted: false,
+                });
             }
         }
     }
 
     /// An undo involving `names` was refused, so something unexpected may be
     /// under them. Every entry that would act on one of them, and can't
-    /// tell its own item from another, is refused when its turn comes.
+    /// tell that its own item is there, is refused when its turn comes.
     pub fn distrust(&mut self, names: &[Location]) {
         let names: HashSet<&Location> = names.iter().collect();
         for (_, step) in &mut self.steps {
             for location in step.entry.held_at() {
                 if names.contains(&location) {
-                    step.known.entry(location).or_insert(Known::Unsure);
+                    step.known.entry(location).or_default().doubted = true;
                 }
             }
         }
@@ -379,55 +394,7 @@ pub async fn apply_in(
     step: impl Into<UndoStep>,
     trash_root: Option<&Path>,
 ) -> Result<Undone, String> {
-    let UndoStep { entry, known } = step.into();
-    match entry {
-        UndoEntry::NewFile { created } => {
-            let backend = resolve(&created)?;
-            check_same(backend.as_ref(), &created, &created, &known).await?;
-            return take_back_new_file(backend.as_ref(), &created, trash_root).await;
-        }
-        UndoEntry::Move { pairs } => {
-            // Best-effort per pair: one failed rename-back (a permission
-            // change, or something else claimed the original name in the
-            // meantime) doesn't stop the rest from being restored. The
-            // first error is what's reported; every pair is still
-            // attempted regardless.
-            let mut first_err = None;
-            for (from, to) in pairs {
-                if let Err(err) = rename_back(&to, &from, &known).await {
-                    first_err.get_or_insert(err);
-                }
-            }
-            match first_err {
-                Some(err) => Err(err),
-                None => Ok(()),
-            }
-        }
-        UndoEntry::New { created } => {
-            let backend = resolve(&created)?;
-            check_same(backend.as_ref(), &created, &created, &known).await?;
-            remove_new_folder(backend.as_ref(), &created).await
-        }
-        UndoEntry::Rename { from, to } => rename_back(&to, &from, &known).await,
-        UndoEntry::BulkRename { dir, moves } => undo_bulk_rename(&dir, &moves, &known).await.0,
-        UndoEntry::Trash { id, original } => {
-            // Another item can have the same name in the trash by now.
-            let in_trash = Location::local(id.files_path());
-            let backend = resolve(&in_trash)?;
-            check_same(backend.as_ref(), &in_trash, &original, &known).await?;
-            // `restore` is blocking `std::fs` I/O (see `core::fs::trash`'s
-            // own module doc comment on why it's allowed to be) — run on a
-            // blocking-pool thread rather than the async task calling this,
-            // the same `spawn_blocking` + `JoinError`-mapping shape
-            // `ui::trashview`'s own `run_blocking` helper uses.
-            match tokio::task::spawn_blocking(move || crate::core::fs::trash::restore(&id)).await {
-                Ok(Ok(_path)) => Ok(()),
-                Ok(Err(err)) => Err(err.to_string()),
-                Err(join_err) => Err(format!("internal error undoing a delete: {join_err}")),
-            }
-        }
-    }
-    .map(|()| Undone::Reverted)
+    apply_step_in(step.into(), trash_root).await.result
 }
 
 /// What [`apply_step`] did.
@@ -439,33 +406,98 @@ pub struct Applied {
     /// original names, so a later Ctrl+Z can retry. `None` for every other
     /// kind of entry.
     pub retry: Option<UndoStep>,
-    /// After a refused undo, the names it involved and `retry` doesn't
-    /// cover; for [`UndoStack::distrust`].
+    /// The names of what was not put back and is not in `retry` either; for
+    /// [`UndoStack::distrust`].
     pub unsettled: Vec<Location>,
 }
 
 /// [`apply`], but also says what the stack has to be told afterwards.
 pub async fn apply_step(step: UndoStep) -> Applied {
+    apply_step_in(step, None).await
+}
+
+async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
     let names = step.entry.names();
-    let (result, retry) = match step.entry {
+    let known = &step.known;
+    // The `async` blocks give `?` something to return from: one arm, not
+    // the whole function.
+    let result = match step.entry {
+        UndoEntry::Move { pairs } => return undo_move(pairs, known).await,
         UndoEntry::BulkRename { dir, moves } => {
-            let (result, retry) = undo_bulk_rename(&dir, &moves, &step.known).await;
-            (result.map(|()| Undone::Reverted), retry)
+            return undo_bulk_rename(&dir, &moves, known).await;
         }
-        _ => (apply(step).await, None),
+        UndoEntry::Rename { from, to } => rename_back(&to, &from, known)
+            .await
+            .map(|()| Undone::Reverted),
+        UndoEntry::New { created } => {
+            async {
+                let backend = resolve(&created)?;
+                let backend = backend.as_ref();
+                check_same(backend, &created, &created, known, Check::Always).await?;
+                remove_new_folder(backend, &created).await?;
+                Ok(Undone::Reverted)
+            }
+            .await
+        }
+        UndoEntry::NewFile { created } => {
+            async {
+                let backend = resolve(&created)?;
+                let backend = backend.as_ref();
+                check_same(backend, &created, &created, known, Check::IfDoubted).await?;
+                take_back_new_file(backend, &created, trash_root).await
+            }
+            .await
+        }
+        UndoEntry::Trash { id, original } => {
+            async {
+                // Another item can have the same name in the trash by now.
+                let in_trash = Location::local(id.files_path());
+                let backend = resolve(&in_trash)?;
+                check_same(backend.as_ref(), &in_trash, &original, known, Check::Always).await?;
+                restore(id).await?;
+                Ok(Undone::Reverted)
+            }
+            .await
+        }
     };
-    let covered: HashSet<Location> = retry.iter().flat_map(|retry| retry.entry.names()).collect();
-    let unsettled = match &result {
-        Ok(_) => Vec::new(),
-        Err(_) => names
-            .into_iter()
-            .filter(|name| !covered.contains(name))
-            .collect(),
-    };
+    let unsettled = if result.is_err() { names } else { Vec::new() };
     Applied {
         result,
-        retry,
+        retry: None,
         unsettled,
+    }
+}
+
+/// Puts back every pair of a [`UndoEntry::Move`], best effort: one that
+/// fails (a permission change, or something else has the original name) does
+/// not stop the others. The first error is what's reported.
+async fn undo_move(pairs: Vec<(Location, Location)>, known: &HashMap<Location, Known>) -> Applied {
+    let mut result = Ok(Undone::Reverted);
+    let mut unsettled = Vec::new();
+    for (from, to) in pairs {
+        if let Err(err) = rename_back(&to, &from, known).await {
+            if result.is_ok() {
+                result = Err(err);
+            }
+            unsettled.extend([from, to]);
+        }
+    }
+    Applied {
+        result,
+        retry: None,
+        unsettled,
+    }
+}
+
+/// `core::fs::trash::restore` is blocking `std::fs` I/O (see that module's
+/// doc comment on why it's allowed to be), so it runs on a blocking-pool
+/// thread rather than the async task calling this, the same `spawn_blocking`
+/// + `JoinError`-mapping shape `ui::trashview`'s `run_blocking` helper uses.
+async fn restore(id: TrashId) -> Result<(), String> {
+    match tokio::task::spawn_blocking(move || trash::restore(&id)).await {
+        Ok(Ok(_path)) => Ok(()),
+        Ok(Err(err)) => Err(err.to_string()),
+        Err(join_err) => Err(format!("internal error undoing a delete: {join_err}")),
     }
 }
 
@@ -476,12 +508,19 @@ async fn undo_bulk_rename(
     dir: &Location,
     moves: &[(OsString, OsString)],
     known: &HashMap<Location, Known>,
-) -> (Result<(), String>, Option<UndoStep>) {
+) -> Applied {
+    let names_of = |pairs: &[(OsString, OsString)]| {
+        pairs
+            .iter()
+            .flat_map(|(current, original)| [dir.join(current), dir.join(original)])
+            .collect()
+    };
     let Some(backend) = crate::modules::resolve(dir) else {
-        return (
-            Err(format!("no backend for scheme \"{}\"", dir.scheme)),
-            None,
-        );
+        return Applied {
+            result: Err(format!("no backend for scheme \"{}\"", dir.scheme)),
+            retry: None,
+            unsettled: names_of(moves),
+        };
     };
     // The step for `left`, `(name now, original name)`, keeping what is
     // known about each item. Looking again instead could take whatever has
@@ -509,21 +548,35 @@ async fn undo_bulk_rename(
 
     let mut replaced = HashSet::new();
     for (current, _) in moves {
-        match look(backend.as_ref(), &dir.join(current), known).await {
+        match look(
+            backend.as_ref(),
+            &dir.join(current),
+            known,
+            Check::IfDoubted,
+        )
+        .await
+        {
             // One that is gone is the planner's to report.
             Ok(Found::Same) | Err(VfsError::NotFound { .. }) => {}
             Ok(Found::Another | Found::Unsure) => {
                 replaced.insert(current.clone());
             }
-            Err(err) => return (Err(err.to_string()), Some(retry_of(moves.to_vec()))),
+            Err(err) => {
+                return Applied {
+                    result: Err(err.to_string()),
+                    retry: Some(retry_of(moves.to_vec())),
+                    unsettled: Vec::new(),
+                };
+            }
         }
     }
 
     let outcome = bulk_rename::undo(backend.as_ref(), dir, moves, &replaced).await;
     let retry = (!outcome.remaining.is_empty()).then(|| retry_of(outcome.remaining));
-    match outcome.error {
-        Some(error) => (Err(error), retry),
-        None => (Ok(()), retry),
+    Applied {
+        result: outcome.error.map_or(Ok(Undone::Reverted), Err),
+        retry,
+        unsettled: names_of(&outcome.skipped),
     }
 }
 
@@ -536,17 +589,22 @@ enum Found {
 }
 
 /// Compares what is at `location` now with what is `known` about the item
-/// the entry left there. Asks the backend nothing when nothing is known.
+/// the entry left there. Asks the backend only when the answer matters.
 async fn look(
     backend: &dyn Backend,
     location: &Location,
     known: &HashMap<Location, Known>,
+    check: Check,
 ) -> Result<Found, VfsError> {
-    match known.get(location) {
+    let Known { id, doubted } = known.get(location).copied().unwrap_or_default();
+    if !doubted && check == Check::IfDoubted {
+        return Ok(Found::Same);
+    }
+    match id {
+        None if doubted => Ok(Found::Unsure),
         None => Ok(Found::Same),
-        Some(Known::Unsure) => Ok(Found::Unsure),
-        Some(Known::Is(id)) if backend.identity(location).await? == Some(*id) => Ok(Found::Same),
-        Some(Known::Is(_)) => Ok(Found::Another),
+        Some(_) if backend.identity(location).await? == id => Ok(Found::Same),
+        Some(_) => Ok(Found::Another),
     }
 }
 
@@ -557,8 +615,9 @@ async fn check_same(
     location: &Location,
     called: &Location,
     known: &HashMap<Location, Known>,
+    check: Check,
 ) -> Result<(), String> {
-    match look(backend, location, known).await {
+    match look(backend, location, known, check).await {
         Ok(Found::Same) => Ok(()),
         Ok(Found::Another) => Err(tr!("undo-item-replaced", name = display_name(called))),
         Ok(Found::Unsure) => Err(tr!("undo-item-unsure", name = display_name(called))),
@@ -574,7 +633,8 @@ async fn check_same(
 /// Never replaces: if something has taken the old name since, the undo
 /// fails with "already exists" and both files stay where they are. Equal
 /// locations (a Move pasted back into its own folder) are already done.
-/// Something else under `from` stays where it is too ([`check_same`]).
+/// Something else under `from` stays where it is too, if that name is in
+/// doubt ([`check_same`]).
 async fn rename_back(
     from: &Location,
     to: &Location,
@@ -586,7 +646,7 @@ async fn rename_back(
     let Some(backend) = crate::modules::resolve(from) else {
         return Err(format!("no backend for scheme \"{}\"", from.scheme));
     };
-    check_same(backend.as_ref(), from, from, known).await?;
+    check_same(backend.as_ref(), from, from, known, Check::IfDoubted).await?;
     backend
         .rename_noreplace(from, to)
         .await
@@ -613,10 +673,10 @@ fn resolve(location: &Location) -> Result<Box<dyn Backend>, String> {
 /// remove (two round trips on SFTP, which has no "remove if empty") is lost.
 ///
 /// If the name now holds something other than a regular file (a symlink
-/// isn't followed), or can't be looked at, nothing is touched. The caller
-/// has turned away another regular file where it can be told apart
-/// ([`check_same`]); one that can't is treated the same careful way as the
-/// one New File made.
+/// isn't followed), or can't be looked at, nothing is touched. Another
+/// regular file is treated the same careful way as the one New File made: it
+/// may be that file, saved as a new one. After a refused undo the caller has
+/// turned it away already ([`check_same`]).
 async fn take_back_new_file(
     backend: &dyn Backend,
     created: &Location,
@@ -1303,15 +1363,27 @@ mod tests {
         stack.pop_step().unwrap()
     }
 
+    /// `step` after a refused undo that involved the same names.
+    fn doubted(step: UndoStep) -> UndoStep {
+        let names = step.entry.names();
+        let mut stack = UndoStack::new();
+        stack.push(step);
+        stack.distrust(&names);
+        stack.pop_step().unwrap()
+    }
+
     fn inode(path: &Path) -> Option<u64> {
         use std::os::unix::fs::MetadataExt;
         std::fs::symlink_metadata(path).map(|meta| meta.ino()).ok()
     }
 
     #[tokio::test]
-    async fn another_item_under_the_name_is_left_alone_by_every_kind_of_undo() {
-        for replaced in [false, true] {
+    async fn after_a_refused_undo_another_item_is_left_alone_by_every_kind_of_undo() {
+        for (replaced, refused_before) in [(false, true), (true, true), (true, false)] {
             for kind in ["file", "folder", "rename", "move", "bulk", "trash"] {
+                // Without a refused undo only these two look at all; the
+                // others may have been saved as a new file.
+                let checked = refused_before || matches!(kind, "folder" | "trash");
                 let dir = tempdir();
                 let trash = dir.join("Trash");
                 let (old, new) = (dir.join("old"), dir.join("new"));
@@ -1342,7 +1414,10 @@ mod tests {
                         UndoEntry::Trash { id, original }
                     }
                 };
-                let step = identified(entry).await;
+                let mut step = identified(entry).await;
+                if refused_before {
+                    step = doubted(step);
+                }
                 if replaced {
                     // Kept elsewhere, so its inode number isn't used again.
                     std::fs::rename(&held, dir.join("aside")).unwrap();
@@ -1354,7 +1429,7 @@ mod tests {
                 let before = inode(&held);
 
                 let undone = apply_in(step, Some(&trash)).await;
-                if replaced {
+                if replaced && checked {
                     assert_eq!(inode(&held), before, "{kind}: it was touched");
                     let error = undone.expect_err(kind);
                     assert!(error.contains("“new” has"), "{kind}: {error}");
@@ -1365,6 +1440,79 @@ mod tests {
                 cleanup(dir);
             }
         }
+    }
+
+    /// Saves `contents` the way many editors do: a new file, renamed over
+    /// the old one.
+    fn save_over(path: &Path, contents: &[u8]) {
+        let before = inode(path);
+        let temp = path.with_extension("saving");
+        std::fs::write(&temp, contents).unwrap();
+        std::fs::rename(&temp, path).unwrap();
+        assert_ne!(inode(path), before, "saved as another file");
+    }
+
+    #[tokio::test]
+    async fn a_rename_or_move_is_undone_after_the_file_was_saved_as_a_new_one() {
+        for kind in ["rename", "move", "bulk rename"] {
+            let dir = tempdir();
+            let at = |name: &str| Location::local(dir.join(name));
+            // In a bulk rename only the first of the two is saved.
+            std::fs::write(dir.join("a2"), b"first draft").unwrap();
+            std::fs::write(dir.join("b2"), b"untouched").unwrap();
+            let step = identified(match kind {
+                "rename" => UndoEntry::Rename {
+                    from: at("a"),
+                    to: at("a2"),
+                },
+                "move" => UndoEntry::Move {
+                    pairs: vec![(at("a"), at("a2")), (at("b"), at("b2"))],
+                },
+                _ => UndoEntry::BulkRename {
+                    dir: Location::local(&dir),
+                    moves: vec![("a2".into(), "a".into()), ("b2".into(), "b".into())],
+                },
+            })
+            .await;
+            save_over(&dir.join("a2"), b"saved");
+
+            let applied = apply_step(step).await;
+            assert_eq!(applied.result, Ok(Undone::Reverted), "{kind}");
+            assert_eq!(applied.retry, None, "{kind}");
+            assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"saved", "{kind}");
+            assert!(!dir.join("a2").exists(), "{kind}");
+            let other = if kind == "rename" { "b2" } else { "b" };
+            assert_eq!(std::fs::read(dir.join(other)).unwrap(), b"untouched");
+            cleanup(dir);
+        }
+    }
+
+    /// New File, the inline rename, a save: both undos still work.
+    #[tokio::test]
+    async fn a_new_file_that_was_saved_as_a_new_one_goes_to_the_trash_with_a_notice() {
+        let dir = tempdir();
+        let trash = dir.join("Trash");
+        let (first, renamed) = (dir.join("New File"), dir.join("notes.txt"));
+        std::fs::write(&first, b"").unwrap();
+        let create = identified(UndoEntry::created(NewKind::File, Location::local(&first))).await;
+        std::fs::rename(&first, &renamed).unwrap();
+        let rename = identified(UndoEntry::Rename {
+            from: Location::local(&first),
+            to: Location::local(&renamed),
+        })
+        .await;
+        save_over(&renamed, b"precious");
+
+        assert_eq!(apply_in(rename, Some(&trash)).await, Ok(Undone::Reverted));
+        assert_eq!(
+            apply_in(create, Some(&trash)).await,
+            Ok(Undone::KeptInTrash("New File".into()))
+        );
+        assert_eq!(
+            std::fs::read(trashed(&dir).join("New File")).unwrap(),
+            b"precious"
+        );
+        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1378,6 +1526,7 @@ mod tests {
             moves: vec![("a2".into(), "a".into()), ("b2".into(), "b".into())],
         })
         .await;
+        let step = doubted(step);
         std::fs::rename(dir.join("a2"), dir.join("aside")).unwrap();
         std::fs::write(dir.join("a2"), b"other").unwrap();
 
@@ -1398,7 +1547,28 @@ mod tests {
         assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"b2");
         assert!(applied.result.unwrap_err().contains("“a2”"));
         assert_eq!(applied.retry, None);
-        assert!(applied.unsettled.contains(&Location::local(dir.join("a2"))));
+        let left = ["a2", "a"].map(|name| Location::local(dir.join(name)));
+        assert_eq!(applied.unsettled, left, "b was put back");
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn a_partly_refused_move_doubts_only_what_was_not_put_back() {
+        let dir = tempdir();
+        let at = |name: &str| Location::local(dir.join(name));
+        for name in ["a", "a2", "b2"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let applied = apply_step(
+            UndoEntry::Move {
+                pairs: vec![(at("a"), at("a2")), (at("b"), at("b2"))],
+            }
+            .into(),
+        )
+        .await;
+        assert!(applied.result.unwrap_err().contains("already exists"));
+        assert_eq!(applied.unsettled, [at("a"), at("a2")]);
+        assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"b2");
         cleanup(dir);
     }
 

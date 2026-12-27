@@ -1437,7 +1437,7 @@ mod tests {
                 .summary()
                 .headline;
             let why = if known {
-                "“New Folder” has been replaced by another item"
+                "“New Folder” has been replaced since then"
             } else {
                 "“New Folder” may be a different item by now"
             };
