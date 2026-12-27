@@ -193,9 +193,11 @@ where
     }
 }
 
-fn list_blocking(location: &Location) -> Result<Vec<FileEntry>, VfsError> {
+/// The entries, and whether one of them had to be left out.
+fn list_blocking(location: &Location) -> Result<(Vec<FileEntry>, bool), VfsError> {
     let read_dir = fs::read_dir(&location.path).map_err(|err| io_error(location, err))?;
     let mut entries = Vec::new();
+    let mut left_out = false;
     for item in read_dir {
         let item = match item {
             Ok(item) => item,
@@ -203,6 +205,7 @@ fn list_blocking(location: &Location) -> Result<Vec<FileEntry>, VfsError> {
                 // One unreadable entry (e.g. a race with a concurrent
                 // delete) doesn't sink the whole listing.
                 eprintln!("skidbladnir: skipping an entry in {location}: {err}");
+                left_out = true;
                 continue;
             }
         };
@@ -216,12 +219,13 @@ fn list_blocking(location: &Location) -> Result<Vec<FileEntry>, VfsError> {
                     "skidbladnir: skipping {:?} in {location}: {err}",
                     item.file_name()
                 );
+                left_out = true;
                 continue;
             }
         };
         entries.push(entry_from_metadata(item.file_name(), &meta));
     }
-    Ok(entries)
+    Ok((entries, left_out))
 }
 
 fn metadata_blocking(location: &Location) -> Result<FileEntry, VfsError> {
@@ -717,6 +721,13 @@ impl Backend for LocalBackend {
     }
 
     async fn list(&self, location: &Location) -> Result<Vec<FileEntry>, VfsError> {
+        Ok(self.list_reporting_gaps(location).await?.0)
+    }
+
+    async fn list_reporting_gaps(
+        &self,
+        location: &Location,
+    ) -> Result<(Vec<FileEntry>, bool), VfsError> {
         let loc = location.clone();
         run_blocking(location, move || list_blocking(&loc)).await
     }

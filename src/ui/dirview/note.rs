@@ -361,7 +361,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for NoteBeside<'_, Me
                 },
                 at,
                 color,
-                part,
+                // A little more than the layer on purpose. The software
+                // renderer clips words to the layer only when their own
+                // bounds reach past it; the other one clips to both.
+                part.expand(1.0),
             );
         });
         let words = self.measure(&text, width + 0.5);
