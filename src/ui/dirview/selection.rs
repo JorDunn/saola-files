@@ -8,7 +8,7 @@
 //! resolves names back to rows when rendering. That keeps this module
 //! testable with plain names, no `FileEntry`/backend involved.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 
 #[derive(Debug, Clone, Default)]
@@ -28,6 +28,17 @@ pub struct Selection {
     /// What [`Self::hold`] took out, until the person selects something
     /// else.
     held: Option<Held>,
+    /// What a bulk rename took out (`batch.rs`), with the same end.
+    set_aside: Option<SetAside>,
+}
+
+/// The names of the items a bulk rename took out of the selection, and of
+/// those the cursor and the anchor were on.
+#[derive(Debug, Clone)]
+pub struct SetAside {
+    pub selected: Vec<OsString>,
+    pub cursor: Option<OsString>,
+    pub anchor: Option<OsString>,
 }
 
 /// An item that has lost its name for a moment: a rename of it is running,
@@ -111,6 +122,51 @@ impl Selection {
         }
     }
 
+    /// Takes the names `leaves` accepts out of the selection, and notes
+    /// them with the marked names.
+    pub fn set_aside(
+        &mut self,
+        leaves: impl Fn(&OsStr) -> bool,
+        cursor: Option<OsString>,
+        anchor: Option<OsString>,
+    ) {
+        let selected: Vec<OsString> = self
+            .selected
+            .iter()
+            .filter(|name| leaves(name))
+            .cloned()
+            .collect();
+        self.retain(|name| !leaves(name));
+        self.set_aside = Some(SetAside {
+            selected,
+            cursor,
+            anchor,
+        });
+    }
+
+    /// Gives each set-aside item the name `now` has for its old one.
+    pub fn rename_set_aside(&mut self, now: &HashMap<OsString, OsString>) {
+        let Some(aside) = self.set_aside.as_mut() else {
+            return;
+        };
+        let marks = aside.cursor.iter_mut().chain(&mut aside.anchor);
+        for name in aside.selected.iter_mut().chain(marks) {
+            if let Some(new) = now.get(name) {
+                *name = new.clone();
+            }
+        }
+    }
+
+    pub fn take_set_aside(&mut self) -> Option<SetAside> {
+        self.set_aside.take()
+    }
+
+    /// Selects `name` beside what is selected already.
+    pub fn add(&mut self, name: OsString) {
+        self.touch();
+        self.selected.insert(name);
+    }
+
     /// Moves the anchor alone, for when rows shift under it.
     pub fn set_anchor(&mut self, anchor: Option<usize>) {
         self.anchor = anchor;
@@ -123,6 +179,7 @@ impl Selection {
     pub fn clear(&mut self) {
         self.touch();
         self.held = None;
+        self.set_aside = None;
         self.selected.clear();
         self.anchor = None;
     }
@@ -132,6 +189,7 @@ impl Selection {
     pub fn click(&mut self, index: usize, name: OsString) {
         self.touch();
         self.held = None;
+        self.set_aside = None;
         self.selected.clear();
         self.selected.insert(name);
         self.cursor = Some(index);
@@ -145,6 +203,7 @@ impl Selection {
     pub fn toggle_click(&mut self, index: usize, name: OsString) {
         self.touch();
         self.held = None;
+        self.set_aside = None;
         if !self.selected.remove(&name) {
             self.selected.insert(name);
         }
@@ -160,6 +219,7 @@ impl Selection {
     pub fn range_select(&mut self, index: usize, names: impl IntoIterator<Item = OsString>) {
         self.touch();
         self.held = None;
+        self.set_aside = None;
         self.selected.clear();
         self.selected.extend(names);
         self.cursor = Some(index);
@@ -171,6 +231,7 @@ impl Selection {
     pub fn select_all(&mut self, names: impl IntoIterator<Item = OsString>) {
         self.touch();
         self.held = None;
+        self.set_aside = None;
         self.selected.clear();
         self.selected.extend(names);
     }
@@ -203,21 +264,15 @@ impl Selection {
         }
     }
 
-    /// Renames, each `(from, to)` pair, all at once: every `to` whose
-    /// `from` was selected becomes selected in its place. This is the whole
-    /// point of keying `selected` by name instead of by row index: a rename
-    /// doesn't have to know where either name currently sits in `visible`
-    /// for the selection to survive it. All the old names go before any new
-    /// one arrives, so that swapped names don't cancel each other.
-    pub fn rename_all(&mut self, renames: &[(&OsStr, &OsStr)]) {
-        let taken: Vec<OsString> = renames
-            .iter()
-            .filter(|(from, _)| self.selected.remove(*from))
-            .map(|(_, to)| to.to_os_string())
-            .collect();
-        if !taken.is_empty() {
+    /// A watched rename: if `from` was selected, `to` becomes selected in
+    /// its place. This is the whole point of keying `selected` by name
+    /// instead of by row index — a rename firing mid-burst doesn't have to
+    /// know or care where either name currently sits in `visible` for the
+    /// selection to survive it.
+    pub fn rename(&mut self, from: &OsStr, to: OsString) {
+        if self.selected.remove(from) {
             self.touch();
-            self.selected.extend(taken);
+            self.selected.insert(to);
         }
     }
 }
@@ -335,7 +390,7 @@ mod tests {
     fn rename_moves_a_selected_name_to_its_new_name() {
         let mut selection = Selection::new();
         selection.select_all([name("a"), name("b")]);
-        selection.rename_all(&[(&name("a"), &name("a-renamed"))]);
+        selection.rename(&name("a"), name("a-renamed"));
         assert!(!selection.is_selected(&name("a")));
         assert!(selection.is_selected(&name("a-renamed")));
         assert!(selection.is_selected(&name("b")));
@@ -346,17 +401,8 @@ mod tests {
     fn renaming_an_unselected_name_does_not_select_the_new_name() {
         let mut selection = Selection::new();
         selection.click(0, name("a"));
-        selection.rename_all(&[(&name("untouched"), &name("still-untouched"))]);
+        selection.rename(&name("untouched"), name("still-untouched"));
         assert!(!selection.is_selected(&name("still-untouched")));
-        assert_eq!(selection.len(), 1);
-    }
-
-    #[test]
-    fn swapped_names_do_not_cancel_each_other() {
-        let mut selection = Selection::new();
-        selection.click(0, name("a"));
-        selection.rename_all(&[(&name("a"), &name("b")), (&name("b"), &name("a"))]);
-        assert!(selection.is_selected(&name("b")));
         assert_eq!(selection.len(), 1);
     }
 }

@@ -50,7 +50,11 @@ impl DirectoryView {
             return (self.read_details(), None);
         }
         self.newest_landed = self.newest_landed.max(answered);
+        let listed = result.is_ok();
         let (task, event) = self.on_listed(location, result);
+        if listed {
+            self.finish_bulk_rename(answered);
+        }
         (Task::batch([task, self.read_details()]), event)
     }
 }

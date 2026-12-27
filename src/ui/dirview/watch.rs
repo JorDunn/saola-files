@@ -21,7 +21,7 @@ use std::time::Duration;
 use iced::Subscription;
 use iced::futures::stream::{self, BoxStream, Stream, StreamExt};
 
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 
 use iced::Task;
 
@@ -29,6 +29,18 @@ use crate::core::fs::entry::FileEntry;
 use crate::core::vfs::{DirEvent, Location};
 
 use super::{DirectoryView, Event, Message};
+
+#[cfg(test)]
+thread_local! {
+    /// Rows looked at by name lookups, so a test can bound the work.
+    static ROWS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts `rows` looked at, in tests.
+pub(super) fn visited(_rows: usize) {
+    #[cfg(test)]
+    ROWS_VISITED.with(|count| count.set(count.get() + _rows));
+}
 
 /// How long a burst of watch events must stay quiet before it's flushed as
 /// one [`Message::Watch`] batch. Bounds how many times `DirectoryView`
@@ -167,6 +179,9 @@ impl DirectoryView {
         {
             self.sent_renames.reports_lost();
             self.details.forget_removed();
+            if let Some(batch) = self.batch.as_mut() {
+                batch.reports_lost();
+            }
             return self.load();
         }
 
@@ -177,21 +192,38 @@ impl DirectoryView {
         let mut to_fetch: std::collections::HashSet<OsString> = std::collections::HashSet::new();
         let mut refocus = Task::none();
         let mut marks = self.marks();
+        // Built by the first event that needs it.
+        let mut index = None;
         for event in events {
-            // This view's own rename, which its result may have shown long
-            // ago: `from` can be another item's name by now.
-            if let DirEvent::Renamed { from, to } = &event
-                && let old_listed = self.has_entry(from)
-                && let Some(task) = self.own_rename_reported(from, to, &mut marks)
-            {
-                refocus = Task::batch([refocus, task]);
-                if old_listed {
-                    to_fetch.insert(from.clone());
+            if let DirEvent::Renamed { from, to } = &event {
+                // A step of a bulk rename: the rows and the selection are
+                // dealt with when it ends, so only look at both names.
+                if self.batch.as_mut().is_some_and(|b| b.claims(from, to)) {
+                    for name in [from, to] {
+                        self.details.void(name);
+                        to_fetch.insert(name.clone());
+                    }
+                    self.details.present(to);
+                    continue;
                 }
-                to_fetch.insert(to.clone());
-                self.details.void(from);
-                self.details.present(to);
-                continue;
+                // This view's own rename, which its result may have shown
+                // long ago: `from` can be another item's name by now.
+                if self.sent_renames.expects(&self.location, from, to) {
+                    if let Some(index) = index.take() {
+                        self.apply_removals(index);
+                    }
+                    let old_listed = self.has_entry(from);
+                    if let Some(task) = self.own_rename_reported(from, to, &mut marks) {
+                        refocus = Task::batch([refocus, task]);
+                        if old_listed {
+                            to_fetch.insert(from.clone());
+                        }
+                        to_fetch.insert(to.clone());
+                        self.details.void(from);
+                        self.details.present(to);
+                        continue;
+                    }
+                }
             }
             match event {
                 DirEvent::Created(name) | DirEvent::Changed(name) => {
@@ -217,7 +249,8 @@ impl DirectoryView {
                 }
                 DirEvent::Removed(name) => {
                     self.details.removed(&name, self.listing_awaited());
-                    self.remove_entry_by_name(&name);
+                    let at = index.get_or_insert_with(|| self.name_index());
+                    self.remove_row(at, &name);
                     self.selection.forget(&name);
                     // An item held under this name is gone too.
                     let _ = self.selection.release(&name);
@@ -225,14 +258,12 @@ impl DirectoryView {
                 DirEvent::Renamed { from, to } => {
                     let _ = self.selection.release(&from);
                     self.details.removed(&from, self.listing_awaited());
+                    self.details.void(&to);
                     self.details.present(&to);
                     // Keep the row under its new name until the fetch
-                    // below lands, or the resort would deselect it. No
-                    // `from` row means the rename is already applied.
-                    if self.entries.iter().any(|entry| entry.name == from) {
-                        // The row this rename replaces, if any.
-                        self.remove_entry_by_name(&to);
-                        self.rename_rows(&[(&from, &to)]);
+                    // below lands, or the resort would deselect it.
+                    let at = index.get_or_insert_with(|| self.name_index());
+                    if self.rename_row(at, &from, &to) {
                         marks.rename(&from, &to);
                     }
                     to_fetch.insert(to);
@@ -246,6 +277,9 @@ impl DirectoryView {
                 DirEvent::Overflow => {}
             }
         }
+        if let Some(index) = index {
+            self.apply_removals(index);
+        }
         self.doubt_sent_renames(&marks);
         // One resort for every synchronous removal/rename in the batch,
         // not one per event — the "debounced re-sort" the stage calls
@@ -256,15 +290,6 @@ impl DirectoryView {
 
         self.details.want(to_fetch);
         Task::batch([refocus, self.read_details()])
-    }
-
-    /// Removes `name` from `entries` if present — the synchronous half of
-    /// applying a `DirEvent::Removed`/rename's "from" half. A name that
-    /// isn't there (already removed, or never listed) is a no-op, not an
-    /// error: watch events and the in-flight listing they're layered on
-    /// top of can race harmlessly.
-    fn remove_entry_by_name(&mut self, name: &OsStr) {
-        self.entries.retain(|entry| entry.name.as_os_str() != name);
     }
 
     /// Puts `results` into the rows: a name with details is added or
@@ -296,7 +321,7 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
     use crate::keymap::Action;
-    use std::ffi::OsString;
+    use std::ffi::{OsStr, OsString};
 
     fn created(name: &str) -> DirEvent {
         DirEvent::Created(OsString::from(name))
@@ -583,5 +608,28 @@ mod tests {
         assert_on(&view, "c");
         assert_eq!(view.visible.len(), 2, "one row per name");
         assert_eq!(menu_trash(&mut view), ["c"]);
+    }
+
+    /// A long batch is one pass over the rows, not one for each event.
+    #[test]
+    fn many_watched_renames_and_removals_look_at_each_row_a_few_times() {
+        let files = 500;
+        let names: Vec<_> = (0..files).map(|i| file(&format!("a{i:04}"))).collect();
+        let mut view = listed_view(names);
+        act(&mut view, Action::SelectAll);
+        let events: Vec<DirEvent> = (0..files)
+            .map(|i| match i % 5 {
+                0 => DirEvent::Removed(format!("a{i:04}").into()),
+                _ => renamed(&format!("a{i:04}"), &format!("b{i:04}")),
+            })
+            .collect();
+        ROWS_VISITED.with(|count| count.set(0));
+
+        watch(&mut view, events);
+
+        assert_eq!(view.visible.len(), 400);
+        assert_eq!(view.selection.len(), 400);
+        let looked_at = ROWS_VISITED.with(|count| count.get());
+        assert!(looked_at <= 20 * files, "{looked_at} rows looked at");
     }
 }

@@ -21,7 +21,6 @@
 //! File methods and their `Message::Rename*`/`CreateResult` arms. What
 //! happens to a rename once it is sent is in `sent_rename.rs`.
 
-use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 
@@ -183,20 +182,6 @@ impl DirectoryView {
         (Task::none(), None)
     }
 
-    /// `update`'s `Message::RowsRenamed` arm.
-    pub(super) fn on_rows_renamed(
-        &mut self,
-        renames: &[(OsString, OsString)],
-    ) -> (Task<Message>, Option<Event>) {
-        let renames: Vec<(&OsStr, &OsStr)> = renames
-            .iter()
-            .map(|(from, to)| (from.as_os_str(), to.as_os_str()))
-            .collect();
-        self.rename_rows(&renames);
-        self.recompute_visible();
-        (Task::none(), self.thumbnail_event())
-    }
-
     /// `update`'s `Message::CreateResult` arm, moved here verbatim.
     pub(super) fn on_create_result(
         &mut self,
@@ -310,24 +295,6 @@ impl DirectoryView {
             // record is copied out of it rather than moved.
             move |result| Message::RenameResult(sent.clone(), result),
         )
-    }
-
-    /// Renames rows in place, each `(from, to)` pair, all at once (so a
-    /// swap works). A pair whose `from` has no row does nothing: that
-    /// rename is already applied.
-    ///
-    /// This is the only code that changes an entry's name. The same name in
-    /// `shown` and in the selection changes with it, so that the resort
-    /// (`follow_rows`) finds the file again instead of treating it as gone.
-    pub(super) fn rename_rows(&mut self, renames: &[(&OsStr, &OsStr)]) {
-        let by_old: HashMap<&OsStr, &OsStr> = renames.iter().copied().collect();
-        let names = self.entries.iter_mut().map(|entry| &mut entry.name);
-        for name in names.chain(&mut self.shown) {
-            if let Some(to) = by_old.get(name.as_os_str()) {
-                *name = to.to_os_string();
-            }
-        }
-        self.selection.rename_all(renames);
     }
 
     /// `Action::NewFolder`/the context menu's New Folder/New File, once the
@@ -940,12 +907,34 @@ mod tests {
         assert_eq!(selected(&view), ["z"]);
     }
 
+    /// A listing shows the new name before the result comes.
     #[test]
-    fn reported_renames_to_a_hidden_name_deselect_before_the_new_listing() {
+    fn a_new_hidden_name_listed_before_the_result_is_not_selected() {
         let mut view = on_a();
-        let _ = view.update(Message::RowsRenamed(vec![("a".into(), ".a".into())]));
+        let _ = view.start_rename_named(OsString::from("a"));
+        let sent = send_rename(&mut view, ".a");
+        let listing = vec![file(".a"), file("b"), file("c")];
+        let _ = view.update(Message::Listed(Location::local("/home"), Ok(listing)));
+        let _ = view.update(Message::RenameResult(sent, Ok(())));
         assert!(selected(&view).is_empty());
-        assert_eq!(cursor_name(&view).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_failed_rename_does_not_select_an_item_hidden_meanwhile() {
+        let mut view = listed_view(vec![file(".a"), file("b")]);
+        act(&mut view, Action::ToggleHidden);
+        act(&mut view, Action::MoveCursorDown); // ".a"
+        let _ = view.start_rename_named(OsString::from(".a"));
+        let sent = send_rename(&mut view, "z");
+        // Doubted, so held: a listing shows both names.
+        let listing = vec![file(".a"), file("b"), file("z")];
+        let _ = view.update(Message::Listed(Location::local("/home"), Ok(listing)));
+        act(&mut view, Action::ToggleHidden);
+        let refused = VfsError::Other {
+            message: "no".to_string(),
+        };
+        let _ = view.update(Message::RenameResult(sent, Err(refused)));
+        assert!(selected(&view).is_empty());
     }
 
     // ── names that are not UTF-8, on real files ─────────────────────────

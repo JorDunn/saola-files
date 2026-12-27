@@ -307,10 +307,4 @@ mod tests {
         };
         assert_eq!(asked_after(Message::Watch(vec![renamed])), ["new.jpg"]);
     }
-
-    #[test]
-    fn reported_renames_ask_for_the_new_name() {
-        let renames = vec![("old.jpg".into(), "new.jpg".into())];
-        assert_eq!(asked_after(Message::RowsRenamed(renames)), ["new.jpg"]);
-    }
 }

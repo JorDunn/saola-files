@@ -52,6 +52,7 @@
 // its parent's private fields, so the struct's fields stay private here;
 // methods one file calls from another are `pub(super)` (visible inside
 // `dirview` only, never to `ui::explorer` or the app).
+mod batch;
 mod bulk_rename;
 pub mod context;
 mod cursor;
@@ -61,6 +62,7 @@ mod keys;
 mod list;
 mod listing;
 pub mod menu;
+mod name_index;
 mod navigation;
 mod note;
 mod old_rows;
@@ -226,10 +228,15 @@ pub enum Message {
     /// is about. A batch can still be queued when the view leaves, and must
     /// not touch the same names in the next folder.
     WatchedIn(Location, Vec<DirEvent>),
-    /// The app renamed these `(from, to)` items in this folder, on a
-    /// backend that won't report it. Sent ahead of the re-listing, so the
-    /// selection and cursor stay on the files.
-    RowsRenamed(Vec<(OsString, OsString)>),
+    /// A bulk rename of these `(from, to)` items in this folder is starting;
+    /// see `batch.rs`.
+    BulkRenameStarted(Vec<(OsString, OsString)>),
+    /// It ended. `moved` and `steps` are the report's. Sent ahead of the
+    /// listing that follows.
+    BulkRenameEnded {
+        moved: Vec<(OsString, OsString)>,
+        steps: Vec<(OsString, OsString)>,
+    },
 }
 
 /// What the owner (the app, via `ui::explorer`) decides to act on. The
@@ -382,6 +389,8 @@ pub struct DirectoryView {
     /// The names on those rows when `visible` was last built, so the
     /// cursor and anchor can follow their files into the next build.
     shown: Vec<OsString>,
+    /// The bulk rename of this folder that the view last heard of.
+    batch: Option<batch::Batch>,
     selection: selection::Selection,
     sort: SortKey,
     sort_descending: bool,
@@ -514,6 +523,7 @@ impl DirectoryView {
             entries: Vec::new(),
             visible: Vec::new(),
             shown: Vec::new(),
+            batch: None,
             selection: selection::Selection::new(),
             sort: config.sort,
             sort_descending: config.sort_descending,
@@ -761,7 +771,14 @@ impl DirectoryView {
                 }
                 self.dispatch(Message::Watch(events))
             }
-            Message::RowsRenamed(renames) => self.on_rows_renamed(&renames),
+            Message::BulkRenameStarted(moves) => {
+                self.on_bulk_rename_started(&moves);
+                (Task::none(), None)
+            }
+            Message::BulkRenameEnded { moved, steps } => {
+                self.on_bulk_rename_ended(moved, steps);
+                (Task::none(), None)
+            }
         }
     }
 
