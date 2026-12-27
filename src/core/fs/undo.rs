@@ -46,7 +46,27 @@
 //! doesn't build). Excluding the whole op the moment *any* item in it hit
 //! a conflict is the simple, honest choice over trying to partially
 //! reconstruct which items are safe.
+//!
+//! **An undo acts on an item, not on a name.** An entry records names, and
+//! by the time it is undone something else can have one of them. That is
+//! most likely right after a refused undo: "New File" was renamed, another
+//! "New File" appeared, the rename can't be undone, and the entry below it
+//! (the creation) would now take the other file. So:
+//!
+//! - Once an entry is pushed, [`identify`] looks up what tells its items
+//!   from any other ([`Backend::identity`]), and an undo first checks that
+//!   they are still the ones under those names. The look comes after the
+//!   push, so an undo asked for within that moment goes unchecked.
+//! - Where the backend can't tell (SFTP), or the look failed, a refused undo
+//!   marks every name it involves ([`UndoStack::distrust`]), and older
+//!   entries that would act on one of them are refused too.
+//!
+//! Either way the person is told. The check and the rename or remove after
+//! it are two steps, so a swap exactly between them is not seen. A program
+//! that saves by writing a new file over the old one also makes it a
+//! different item: the undo is then refused rather than guessed at.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::Path;
 
@@ -56,7 +76,7 @@ use crate::core::fs::bulk_rename;
 use crate::core::fs::create::NewKind;
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::trash::{self, TrashId};
-use crate::core::vfs::{Backend, Caps, Location, VfsError};
+use crate::core::vfs::{Backend, Caps, FileId, Location, VfsError};
 use crate::tr;
 
 /// One undo-able action, pushed by `main.rs` the moment the corresponding
@@ -133,6 +153,35 @@ impl UndoEntry {
         }
     }
 
+    /// Where the items this would act on are now.
+    fn held_at(&self) -> Vec<Location> {
+        match self {
+            UndoEntry::Move { pairs } => pairs.iter().map(|(_, to)| to.clone()).collect(),
+            UndoEntry::Rename { to, .. } => vec![to.clone()],
+            UndoEntry::BulkRename { dir, moves } => {
+                moves.iter().map(|(current, _)| dir.join(current)).collect()
+            }
+            UndoEntry::Trash { id, .. } => vec![Location::local(id.files_path())],
+            UndoEntry::New { created } | UndoEntry::NewFile { created } => vec![created.clone()],
+        }
+    }
+
+    /// Every name this involves: where its items are and where they would
+    /// go.
+    fn names(&self) -> Vec<Location> {
+        let mut names = self.held_at();
+        match self {
+            UndoEntry::Move { pairs } => names.extend(pairs.iter().map(|(from, _)| from.clone())),
+            UndoEntry::Rename { from, .. } => names.push(from.clone()),
+            UndoEntry::BulkRename { dir, moves } => {
+                names.extend(moves.iter().map(|(_, original)| dir.join(original)));
+            }
+            UndoEntry::Trash { original, .. } => names.push(original.clone()),
+            UndoEntry::New { .. } | UndoEntry::NewFile { .. } => {}
+        }
+        names
+    }
+
     /// Short, human-facing wording for the undo toast — built from the
     /// entry's own data rather than anything re-derived at render time, so
     /// `ui::dialogs::undo_toast` never needs to pattern-match the variant
@@ -185,12 +234,67 @@ pub fn can_undo_rename(from: &Location, to: &Location) -> bool {
         .unwrap_or(false)
 }
 
+/// What is known about the item an entry left under a name.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Known {
+    /// It is this one.
+    Is(FileId),
+    /// It may be another one: an undo that involved the name was refused,
+    /// and nothing tells the items apart.
+    Unsure,
+}
+
+/// What [`identify`] found out about an entry's items, by where they are.
+pub type Identities = HashMap<Location, FileId>;
+
+/// An entry together with what is known about its items. One made straight
+/// from an entry knows nothing, so its undo goes by names alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoStep {
+    entry: UndoEntry,
+    known: HashMap<Location, Known>,
+}
+
+impl From<UndoEntry> for UndoStep {
+    fn from(entry: UndoEntry) -> Self {
+        UndoStep {
+            entry,
+            known: HashMap::new(),
+        }
+    }
+}
+
+impl UndoStep {
+    pub fn label(&self) -> String {
+        self.entry.label()
+    }
+}
+
+/// Names one push onto the stack, for an [`identify`] that ends later.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StepId(u64);
+
+/// Looks up what tells `entry`'s items from any others (module docs). An
+/// item that can't be looked at, or whose backend can't tell, is left out.
+pub async fn identify(entry: UndoEntry) -> Identities {
+    let mut found = Identities::new();
+    for location in entry.held_at() {
+        if let Some(backend) = crate::modules::resolve(&location)
+            && let Ok(Some(id)) = backend.identity(&location).await
+        {
+            found.insert(location, id);
+        }
+    }
+    found
+}
+
 /// The session undo stack itself: `App` owns exactly one (CLAUDE.md:
 /// "Shared caches … live on the App, never per-view"), the same
 /// one-per-`App` posture `ops::OpIdSource`/`ops::Clipboard` already take.
 #[derive(Debug, Default)]
 pub struct UndoStack {
-    entries: Vec<UndoEntry>,
+    steps: Vec<(StepId, UndoStep)>,
+    last_id: u64,
 }
 
 impl UndoStack {
@@ -198,20 +302,53 @@ impl UndoStack {
         Self::default()
     }
 
-    pub fn push(&mut self, entry: UndoEntry) {
-        self.entries.push(entry);
+    pub fn push(&mut self, step: impl Into<UndoStep>) -> StepId {
+        self.last_id = self.last_id.wrapping_add(1);
+        let id = StepId(self.last_id);
+        self.steps.push((id, step.into()));
+        id
     }
 
-    /// Pops the most recent entry — `main.rs::App::start_undo`'s first
-    /// step. Popped *before* the async `apply` call even starts (there is
-    /// no redo to put it back for, and re-attempting a failed undo isn't
-    /// this stage's job — see [`apply`]'s doc comment).
+    /// Stores what [`identify`] found for the entry pushed as `id`. Does
+    /// nothing if that has been popped, and never clears a doubt that
+    /// [`Self::distrust`] raised in the meantime.
+    pub fn record(&mut self, id: StepId, identities: Identities) {
+        if let Some((_, step)) = self.steps.iter_mut().find(|(other, _)| *other == id) {
+            for (location, found) in identities {
+                step.known.entry(location).or_insert(Known::Is(found));
+            }
+        }
+    }
+
+    /// An undo involving `names` was refused, so something unexpected may be
+    /// under them. Every entry that would act on one of them, and can't
+    /// tell its own item from another, is refused when its turn comes.
+    pub fn distrust(&mut self, names: &[Location]) {
+        let names: HashSet<&Location> = names.iter().collect();
+        for (_, step) in &mut self.steps {
+            for location in step.entry.held_at() {
+                if names.contains(&location) {
+                    step.known.entry(location).or_insert(Known::Unsure);
+                }
+            }
+        }
+    }
+
+    /// Pops the most recent step — `main.rs::App::start_undo`'s first
+    /// step. Popped *before* the async [`apply_step`] call even starts
+    /// (there is no redo to put it back for, and re-attempting a failed undo
+    /// isn't this stage's job — see [`apply`]'s doc comment).
+    pub fn pop_step(&mut self) -> Option<UndoStep> {
+        self.steps.pop().map(|(_, step)| step)
+    }
+
+    /// [`Self::pop_step`] without what is known about the items.
     pub fn pop(&mut self) -> Option<UndoEntry> {
-        self.entries.pop()
+        self.pop_step().map(|step| step.entry)
     }
 
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.steps.is_empty()
     }
 
     /// The label the undo toast would show for the current top of the
@@ -220,7 +357,7 @@ impl UndoStack {
     /// a live stack afterward (the toast holds its own frozen copy so it
     /// keeps reading correctly even after a later push replaces the top).
     pub fn peek_label(&self) -> Option<String> {
-        self.entries.last().map(UndoEntry::label)
+        self.steps.last().map(|(_, step)| step.label())
     }
 }
 
@@ -232,16 +369,21 @@ impl UndoStack {
 /// runs this via `Task::perform` and words a failure to stderr, the same
 /// "no error-dialog surface yet" posture every other backend failure in
 /// that file already takes.
-pub async fn apply(entry: UndoEntry) -> Result<Undone, String> {
-    apply_in(entry, None).await
+pub async fn apply(step: impl Into<UndoStep>) -> Result<Undone, String> {
+    apply_in(step, None).await
 }
 
 /// [`apply`] with the trash directory as a parameter: `None` is the real
 /// one, a test passes its own.
-pub async fn apply_in(entry: UndoEntry, trash_root: Option<&Path>) -> Result<Undone, String> {
+pub async fn apply_in(
+    step: impl Into<UndoStep>,
+    trash_root: Option<&Path>,
+) -> Result<Undone, String> {
+    let UndoStep { entry, known } = step.into();
     match entry {
         UndoEntry::NewFile { created } => {
             let backend = resolve(&created)?;
+            check_same(backend.as_ref(), &created, &created, &known).await?;
             return take_back_new_file(backend.as_ref(), &created, trash_root).await;
         }
         UndoEntry::Move { pairs } => {
@@ -252,7 +394,7 @@ pub async fn apply_in(entry: UndoEntry, trash_root: Option<&Path>) -> Result<Und
             // attempted regardless.
             let mut first_err = None;
             for (from, to) in pairs {
-                if let Err(err) = rename_back(&to, &from).await {
+                if let Err(err) = rename_back(&to, &from, &known).await {
                     first_err.get_or_insert(err);
                 }
             }
@@ -263,11 +405,16 @@ pub async fn apply_in(entry: UndoEntry, trash_root: Option<&Path>) -> Result<Und
         }
         UndoEntry::New { created } => {
             let backend = resolve(&created)?;
+            check_same(backend.as_ref(), &created, &created, &known).await?;
             remove_new_folder(backend.as_ref(), &created).await
         }
-        UndoEntry::Rename { from, to } => rename_back(&to, &from).await,
-        UndoEntry::BulkRename { dir, moves } => undo_bulk_rename(&dir, &moves).await.0,
-        UndoEntry::Trash { id, .. } => {
+        UndoEntry::Rename { from, to } => rename_back(&to, &from, &known).await,
+        UndoEntry::BulkRename { dir, moves } => undo_bulk_rename(&dir, &moves, &known).await.0,
+        UndoEntry::Trash { id, original } => {
+            // Another item can have the same name in the trash by now.
+            let in_trash = Location::local(id.files_path());
+            let backend = resolve(&in_trash)?;
+            check_same(backend.as_ref(), &in_trash, &original, &known).await?;
             // `restore` is blocking `std::fs` I/O (see `core::fs::trash`'s
             // own module doc comment on why it's allowed to be) — run on a
             // blocking-pool thread rather than the async task calling this,
@@ -283,41 +430,139 @@ pub async fn apply_in(entry: UndoEntry, trash_root: Option<&Path>) -> Result<Und
     .map(|()| Undone::Reverted)
 }
 
-/// [`apply`], but also hands back an entry to push onto the stack again
-/// when an undo of a bulk rename could not finish, covering exactly the
-/// items still away from their original names, so a later Ctrl+Z can retry.
-/// Every other kind of entry returns `None`.
-pub async fn apply_with_retry(entry: UndoEntry) -> (Result<Undone, String>, Option<UndoEntry>) {
-    match entry {
+/// What [`apply_step`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Applied {
+    pub result: Result<Undone, String>,
+    /// A step to push onto the stack again when an undo of a bulk rename
+    /// could not finish, covering exactly the items still away from their
+    /// original names, so a later Ctrl+Z can retry. `None` for every other
+    /// kind of entry.
+    pub retry: Option<UndoStep>,
+    /// After a refused undo, the names it involved and `retry` doesn't
+    /// cover; for [`UndoStack::distrust`].
+    pub unsettled: Vec<Location>,
+}
+
+/// [`apply`], but also says what the stack has to be told afterwards.
+pub async fn apply_step(step: UndoStep) -> Applied {
+    let names = step.entry.names();
+    let (result, retry) = match step.entry {
         UndoEntry::BulkRename { dir, moves } => {
-            let (result, retry) = undo_bulk_rename(&dir, &moves).await;
+            let (result, retry) = undo_bulk_rename(&dir, &moves, &step.known).await;
             (result.map(|()| Undone::Reverted), retry)
         }
-        other => (apply(other).await, None),
+        _ => (apply(step).await, None),
+    };
+    let covered: HashSet<Location> = retry.iter().flat_map(|retry| retry.entry.names()).collect();
+    let unsettled = match &result {
+        Ok(_) => Vec::new(),
+        Err(_) => names
+            .into_iter()
+            .filter(|name| !covered.contains(name))
+            .collect(),
+    };
+    Applied {
+        result,
+        retry,
+        unsettled,
     }
 }
 
 /// Inverts a [`UndoEntry::BulkRename`] through `bulk_rename::undo` (planner,
 /// checked renames, stop-at-stuck rollback), turning what it left behind
-/// into the result and an optional retry entry.
+/// into the result and an optional retry step.
 async fn undo_bulk_rename(
     dir: &Location,
     moves: &[(OsString, OsString)],
-) -> (Result<(), String>, Option<UndoEntry>) {
+    known: &HashMap<Location, Known>,
+) -> (Result<(), String>, Option<UndoStep>) {
     let Some(backend) = crate::modules::resolve(dir) else {
         return (
             Err(format!("no backend for scheme \"{}\"", dir.scheme)),
             None,
         );
     };
-    let outcome = bulk_rename::undo(backend.as_ref(), dir, moves).await;
-    let retry = (!outcome.remaining.is_empty()).then(|| UndoEntry::BulkRename {
-        dir: dir.clone(),
-        moves: outcome.remaining,
-    });
+    // The step for `left`, `(name now, original name)`, keeping what is
+    // known about each item. Looking again instead could take whatever has
+    // the name now for the item that was renamed.
+    let retry_of = |left: Vec<(OsString, OsString)>| {
+        let was_at: HashMap<&OsString, &OsString> = moves
+            .iter()
+            .map(|(current, original)| (original, current))
+            .collect();
+        let known = left
+            .iter()
+            .filter_map(|(now, original)| {
+                let known = known.get(&dir.join(was_at.get(original)?))?;
+                Some((dir.join(now), *known))
+            })
+            .collect();
+        UndoStep {
+            entry: UndoEntry::BulkRename {
+                dir: dir.clone(),
+                moves: left,
+            },
+            known,
+        }
+    };
+
+    let mut replaced = HashSet::new();
+    for (current, _) in moves {
+        match look(backend.as_ref(), &dir.join(current), known).await {
+            // One that is gone is the planner's to report.
+            Ok(Found::Same) | Err(VfsError::NotFound { .. }) => {}
+            Ok(Found::Another | Found::Unsure) => {
+                replaced.insert(current.clone());
+            }
+            Err(err) => return (Err(err.to_string()), Some(retry_of(moves.to_vec()))),
+        }
+    }
+
+    let outcome = bulk_rename::undo(backend.as_ref(), dir, moves, &replaced).await;
+    let retry = (!outcome.remaining.is_empty()).then(|| retry_of(outcome.remaining));
     match outcome.error {
         Some(error) => (Err(error), retry),
         None => (Ok(()), retry),
+    }
+}
+
+/// What is under a name an entry is about to act on.
+enum Found {
+    /// The entry's own item, as far as can be told.
+    Same,
+    Another,
+    Unsure,
+}
+
+/// Compares what is at `location` now with what is `known` about the item
+/// the entry left there. Asks the backend nothing when nothing is known.
+async fn look(
+    backend: &dyn Backend,
+    location: &Location,
+    known: &HashMap<Location, Known>,
+) -> Result<Found, VfsError> {
+    match known.get(location) {
+        None => Ok(Found::Same),
+        Some(Known::Unsure) => Ok(Found::Unsure),
+        Some(Known::Is(id)) if backend.identity(location).await? == Some(*id) => Ok(Found::Same),
+        Some(Known::Is(_)) => Ok(Found::Another),
+    }
+}
+
+/// Refuses the undo, in words, unless [`look`] finds the entry's own item at
+/// `location`. `called` is the name the person knows it by.
+async fn check_same(
+    backend: &dyn Backend,
+    location: &Location,
+    called: &Location,
+    known: &HashMap<Location, Known>,
+) -> Result<(), String> {
+    match look(backend, location, known).await {
+        Ok(Found::Same) => Ok(()),
+        Ok(Found::Another) => Err(tr!("undo-item-replaced", name = display_name(called))),
+        Ok(Found::Unsure) => Err(tr!("undo-item-unsure", name = display_name(called))),
+        Err(err) => Err(err.to_string()),
     }
 }
 
@@ -329,13 +574,19 @@ async fn undo_bulk_rename(
 /// Never replaces: if something has taken the old name since, the undo
 /// fails with "already exists" and both files stay where they are. Equal
 /// locations (a Move pasted back into its own folder) are already done.
-async fn rename_back(from: &Location, to: &Location) -> Result<(), String> {
+/// Something else under `from` stays where it is too ([`check_same`]).
+async fn rename_back(
+    from: &Location,
+    to: &Location,
+    known: &HashMap<Location, Known>,
+) -> Result<(), String> {
     if from == to {
         return Ok(());
     }
     let Some(backend) = crate::modules::resolve(from) else {
         return Err(format!("no backend for scheme \"{}\"", from.scheme));
     };
+    check_same(backend.as_ref(), from, from, known).await?;
     backend
         .rename_noreplace(from, to)
         .await
@@ -362,9 +613,10 @@ fn resolve(location: &Location) -> Result<Box<dyn Backend>, String> {
 /// remove (two round trips on SFTP, which has no "remove if empty") is lost.
 ///
 /// If the name now holds something other than a regular file (a symlink
-/// isn't followed), or can't be looked at, nothing is touched. Another
-/// regular file under the name can't be told apart, and is treated the same
-/// careful way as the one New File made.
+/// isn't followed), or can't be looked at, nothing is touched. The caller
+/// has turned away another regular file where it can be told apart
+/// ([`check_same`]); one that can't is treated the same careful way as the
+/// one New File made.
 async fn take_back_new_file(
     backend: &dyn Backend,
     created: &Location,
@@ -1039,6 +1291,157 @@ mod tests {
                 cleanup(dir);
             }
         }
+    }
+
+    // ── an undo acts on its own item, not on whatever has the name ──────
+
+    /// `entry` as the stack holds it once its items were looked up.
+    async fn identified(entry: UndoEntry) -> UndoStep {
+        let mut stack = UndoStack::new();
+        let id = stack.push(entry.clone());
+        stack.record(id, identify(entry).await);
+        stack.pop_step().unwrap()
+    }
+
+    fn inode(path: &Path) -> Option<u64> {
+        use std::os::unix::fs::MetadataExt;
+        std::fs::symlink_metadata(path).map(|meta| meta.ino()).ok()
+    }
+
+    #[tokio::test]
+    async fn another_item_under_the_name_is_left_alone_by_every_kind_of_undo() {
+        for replaced in [false, true] {
+            for kind in ["file", "folder", "rename", "move", "bulk", "trash"] {
+                let dir = tempdir();
+                let trash = dir.join("Trash");
+                let (old, new) = (dir.join("old"), dir.join("new"));
+                let at = Location::local;
+                match kind {
+                    "folder" => std::fs::create_dir(&new).unwrap(),
+                    _ => std::fs::write(&new, b"").unwrap(),
+                }
+                let mut held = new.clone();
+                let entry = match kind {
+                    "file" => UndoEntry::created(NewKind::File, at(&new)),
+                    "folder" => UndoEntry::created(NewKind::Folder, at(&new)),
+                    "rename" => UndoEntry::Rename {
+                        from: at(&old),
+                        to: at(&new),
+                    },
+                    "move" => UndoEntry::Move {
+                        pairs: vec![(at(&old), at(&new))],
+                    },
+                    "bulk" => UndoEntry::BulkRename {
+                        dir: at(&dir),
+                        moves: vec![("new".into(), "old".into())],
+                    },
+                    _ => {
+                        let id = trash::trash_into(&new, &trash).unwrap();
+                        held = id.files_path().to_path_buf();
+                        let original = at(&new);
+                        UndoEntry::Trash { id, original }
+                    }
+                };
+                let step = identified(entry).await;
+                if replaced {
+                    // Kept elsewhere, so its inode number isn't used again.
+                    std::fs::rename(&held, dir.join("aside")).unwrap();
+                    match kind {
+                        "folder" => std::fs::create_dir(&held).unwrap(),
+                        _ => std::fs::write(&held, b"").unwrap(),
+                    }
+                }
+                let before = inode(&held);
+
+                let undone = apply_in(step, Some(&trash)).await;
+                if replaced {
+                    assert_eq!(inode(&held), before, "{kind}: it was touched");
+                    let error = undone.expect_err(kind);
+                    assert!(error.contains("“new” has"), "{kind}: {error}");
+                } else {
+                    assert_eq!(undone, Ok(Undone::Reverted), "{kind}");
+                    assert_eq!(inode(&held), None, "{kind}: nothing was undone");
+                }
+                cleanup(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_bulk_undo_leaves_only_the_replaced_item_and_a_retry_still_knows_it() {
+        let dir = tempdir();
+        for name in ["a2", "b2"] {
+            std::fs::write(dir.join(name), name).unwrap();
+        }
+        let step = identified(UndoEntry::BulkRename {
+            dir: Location::local(&dir),
+            moves: vec![("a2".into(), "a".into()), ("b2".into(), "b".into())],
+        })
+        .await;
+        std::fs::rename(dir.join("a2"), dir.join("aside")).unwrap();
+        std::fs::write(dir.join("a2"), b"other").unwrap();
+
+        // The folder can't be read for a moment: everything is retried.
+        let hidden = dir.with_extension("hidden");
+        std::fs::rename(&dir, &hidden).unwrap();
+        std::fs::write(&dir, b"").unwrap();
+        let applied = apply_step(step.clone()).await;
+        assert!(applied.result.is_err());
+        assert_eq!(applied.retry.as_ref(), Some(&step), "nothing is forgotten");
+        assert_eq!(applied.unsettled, []);
+        std::fs::remove_file(&dir).unwrap();
+        std::fs::rename(&hidden, &dir).unwrap();
+
+        let applied = apply_step(applied.retry.unwrap()).await;
+        assert_eq!(std::fs::read(dir.join("a2")).unwrap(), b"other");
+        assert!(!dir.join("a").exists());
+        assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"b2");
+        assert!(applied.result.unwrap_err().contains("“a2”"));
+        assert_eq!(applied.retry, None);
+        assert!(applied.unsettled.contains(&Location::local(dir.join("a2"))));
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn doubt_reaches_only_entries_on_that_name_that_know_no_better() {
+        let dir = tempdir();
+        let at = |name: &str| Location::local(dir.join(name));
+        for name in ["known", "unknown", "elsewhere"] {
+            std::fs::create_dir(dir.join(name)).unwrap();
+        }
+        let mut stack = UndoStack::new();
+        for name in ["known", "unknown", "elsewhere"] {
+            let entry = UndoEntry::New { created: at(name) };
+            let id = stack.push(entry.clone());
+            if name == "known" {
+                stack.record(id, identify(entry).await);
+            }
+        }
+        stack.distrust(&[at("known"), at("unknown")]);
+
+        assert_eq!(apply(stack.pop_step().unwrap()).await, Ok(Undone::Reverted));
+        assert_eq!(
+            apply(stack.pop_step().unwrap()).await,
+            Err("“unknown” may be a different item by now, so it was left alone".to_owned())
+        );
+        assert!(dir.join("unknown").is_dir());
+        assert_eq!(apply(stack.pop_step().unwrap()).await, Ok(Undone::Reverted));
+        cleanup(dir);
+    }
+
+    #[test]
+    fn a_new_folder_and_a_new_file_get_their_own_entries() {
+        let created = Location::local("/a/New");
+        assert_eq!(
+            UndoEntry::created(NewKind::Folder, created.clone()),
+            UndoEntry::New {
+                created: created.clone()
+            }
+        );
+        assert_eq!(
+            UndoEntry::created(NewKind::File, created.clone()),
+            UndoEntry::NewFile { created }
+        );
     }
 
     #[tokio::test]

@@ -960,6 +960,8 @@ pub enum SkipReason {
     Missing,
     /// Something else now has the original name.
     Occupied,
+    /// Something else now has the renamed item's own name.
+    Replaced,
 }
 
 /// What an undo will do: the moves still safe to make, and the rest.
@@ -1020,10 +1022,14 @@ pub struct UndoOutcome {
 /// rollback that stops at a stuck step), and says what it left behind: the
 /// reason, the temporary name of any item stranded under one, and the items
 /// still away from their original names.
+///
+/// `replaced` holds the current names that are known to belong to something
+/// else by now; those items are left alone and reported.
 pub async fn undo(
     backend: &dyn Backend,
     dir: &Location,
     moves: &[(OsString, OsString)],
+    replaced: &HashSet<OsString>,
 ) -> UndoOutcome {
     let present: HashSet<OsString> = match backend.list(dir).await {
         Ok(entries) => entries.into_iter().map(|entry| entry.name).collect(),
@@ -1034,7 +1040,16 @@ pub async fn undo(
             };
         }
     };
-    let plan = plan_undo(moves, &present);
+    let (others, ours): (Vec<_>, Vec<_>) = moves
+        .iter()
+        .cloned()
+        .partition(|(current, _)| replaced.contains(current));
+    let mut plan = plan_undo(&ours, &present);
+    plan.skipped.extend(
+        others
+            .into_iter()
+            .map(|(current, _)| (current, SkipReason::Replaced)),
+    );
     let report = apply(backend, dir, &plan.moves).await;
 
     // `apply` talks about the names the undo *started* from; translate back
@@ -2059,7 +2074,7 @@ mod tests {
         let forward = apply(&backend, &dir(), &pairs(&[("a", "b"), ("b", "a")])).await;
         assert_eq!(forward.failure, None);
 
-        let outcome = undo(&backend, &dir(), &forward.moved).await;
+        let outcome = undo(&backend, &dir(), &forward.moved, &set(&[])).await;
         let error = outcome.error.expect("the undo did not complete");
         assert!(error.contains(".midgard-files-tmp-1"), "{error}");
         assert!(error.contains("“a”"), "{error}");
@@ -2079,7 +2094,13 @@ mod tests {
         assert_eq!(backend.content_of("a"), Some("content of b".into()));
 
         // And that retry entry works once the backend behaves.
-        let retry = undo(&MemBackend::from_files(&backend), &dir(), &remaining).await;
+        let retry = undo(
+            &MemBackend::from_files(&backend),
+            &dir(),
+            &remaining,
+            &set(&[]),
+        )
+        .await;
         assert_eq!(retry.error, None);
     }
 
