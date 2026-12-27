@@ -18,11 +18,12 @@
 //! - From `&mut self` code that already holds an incident:
 //!   `self.report_failures(incident, operation, failures)`.
 //! - To turn a request down because another operation is running:
-//!   `self.report_refusal(operation, failures)`, never `report_new`, which
-//!   would hide the running operation's own failures when it ends.
+//!   `self.report_refusal(operation, failures)`, never `report_new`: a
+//!   refusal is replaced by the next one, a failure never is.
 //!
-//! Failures sharing an incident aggregate into one notice; a newer incident
-//! replaces it; an older one is dropped (see `ui::dialogs::error_notice`).
+//! Failures sharing an incident and an operation aggregate into one notice;
+//! any other failure gets its own, so none hides another (see
+//! `ui::dialogs::error_notice`).
 //! The sentence, the grouping and the Details list are all derived; nothing
 //! here words anything. stderr logging stays at the call site, next to the
 //! code that knows the raw error.
@@ -56,7 +57,7 @@ use skidbladnir::core::vfs::{Location, VfsError};
 use skidbladnir::ui;
 use skidbladnir::ui::dialogs::error_notice;
 
-use super::{App, Message};
+use super::{App, KeyRoute, Message};
 
 /// The `Message` that reports `failures` of `operation`. For `Task::perform`
 /// completion closures; see the module docs.
@@ -91,7 +92,7 @@ impl Incidents {
 }
 
 /// True for an unmodified Escape key press: the only key that does anything
-/// while only the notice can take input.
+/// while only the notices can take input.
 pub(super) fn is_bare_escape(event: &keyboard::Event) -> bool {
     matches!(
         event,
@@ -101,6 +102,16 @@ pub(super) fn is_bare_escape(event: &keyboard::Event) -> bool {
             ..
         } if modifiers.is_empty()
     )
+}
+
+/// What a bare Escape does when it is the notices' to use: a press dismisses
+/// the newest one. The repeats of a key held down do nothing, so they can't
+/// clear away notices nobody has read yet.
+pub(super) fn escape_route(event: &keyboard::Event) -> KeyRoute {
+    match event {
+        keyboard::Event::KeyPressed { repeat: false, .. } => KeyRoute::DismissNotice,
+        _ => KeyRoute::Drop,
+    }
 }
 
 /// The failures of a copy/move op, as the notice wants them: each error
@@ -170,20 +181,15 @@ impl App {
     }
 
     /// Says that a request was turned down because another operation is
-    /// running. It never hides a real failure: neither one on screen now,
-    /// nor one the running operation reports later (`Slot::report_refusal`).
-    /// When it can't be shown it still goes to stderr.
+    /// running. The next refusal replaces it; it never replaces a failure.
     pub(super) fn report_refusal(&mut self, operation: Operation, failures: Vec<Failure>) {
-        if !self.error_notice.report_refusal(operation, failures) {
-            eprintln!("skidbladnir: {operation:?} refused: another operation is still running");
-        }
+        self.error_notice.report_refusal(operation, failures);
     }
 
     /// Called with a trash-browser message *before* the browser handles it:
     /// a failed restore or empty becomes a notice under the incident the
-    /// request carried (minted when it was made, so a late failure from an
-    /// older request is dropped when a newer notice is showing). The
-    /// browser's own stderr line stays.
+    /// request carried (minted when it was made). The browser's own stderr
+    /// line stays.
     pub(super) fn report_trash_failure(&mut self, message: &ui::trashview::Message) {
         use ui::trashview::Message as Trash;
         match message {
@@ -211,24 +217,24 @@ impl App {
         Task::none()
     }
 
-    /// Stacks the notice (when there is one) directly under `body`. The
+    /// Stacks the notices (when there are any) directly under `body`. The
     /// caller then adds the progress strip / undo toast *below the result*,
-    /// which is the whole ordering rule: the notice is a row in the footer
-    /// column, never an overlay, so it cannot cover the progress strip.
+    /// which is the whole ordering rule: the notices are rows in the footer
+    /// column, never an overlay, so they cannot cover the progress strip.
     pub(super) fn with_error_notice<'a>(
         &'a self,
         body: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        match self.error_notice.notice() {
-            Some(notice) => column![
-                body,
-                error_notice::view(&self.theme, notice).map(Message::ErrorNotice),
-            ]
-            .width(Fill)
-            .height(Fill)
-            .into(),
-            None => body,
+        if !self.error_notice.is_showing() {
+            return body;
         }
+        column![
+            body,
+            error_notice::view(&self.theme, &self.error_notice).map(Message::ErrorNotice),
+        ]
+        .width(Fill)
+        .height(Fill)
+        .into()
     }
 }
 
@@ -270,19 +276,17 @@ pub(super) mod refusal_checks {
     }
 
     pub(in crate::app) fn assert_shows_op_failure(app: &App, when: &str) {
-        let notice = app
-            .error_notice
-            .notice()
-            .unwrap_or_else(|| panic!("{when}: the op's failure is not shown at all"));
-        assert_eq!(notice.operation(), Operation::Delete, "{when}");
-        assert_eq!(notice.total(), 1, "{when}");
-        let headline = &notice.summary().headline;
-        assert!(headline.contains("busy.txt"), "{when}: got {headline:?}");
+        let shown = app.error_notice.notices().any(|notice| {
+            notice.operation() == Operation::Delete
+                && notice.total() == 1
+                && notice.summary().headline.contains("busy.txt")
+        });
+        assert!(shown, "{when}: the op's failure is not shown at all");
     }
 
     /// `refuse` asks for something while an op runs. However the person
     /// deals with that refusal, the op's own failure must still be shown,
-    /// and a failure already on screen must not be wiped by the refusal.
+    /// and a refusal and a failure already on screen are shown together.
     pub(in crate::app) fn assert_refusal_never_hides_a_failure(
         prepare: impl Fn(&mut App),
         refuse: impl Fn(&mut App),
@@ -294,7 +298,7 @@ pub(super) mod refusal_checks {
             refuse(&mut app);
             assert!(app.error_notice.is_showing(), "the refusal is worded");
             if dismissed {
-                let _ = app.handle_error_notice(error_notice::Message::Dismiss);
+                app.error_notice.dismiss_newest();
             }
             fail_op(&mut app);
             assert_shows_op_failure(&app, &format!("refusal dismissed: {dismissed}"));
@@ -312,12 +316,14 @@ pub(super) mod refusal_checks {
         );
         refuse(&mut app);
         assert_shows_op_failure(&app, "refusal over a showing failure");
+        let count = app.error_notice.notices().count();
+        assert_eq!(count, 2, "the refusal is shown too");
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::refusal_checks::{app, assert_refusal_never_hides_a_failure};
+    use super::refusal_checks::{app, assert_refusal_never_hides_a_failure, fail_op, start_op};
     use super::*;
     use skidbladnir::core::fs::{bulk_rename, undo};
     use ui::dirview::DeleteMode;
@@ -468,5 +474,395 @@ mod tests {
         let dest = Location::local("/d");
         assert_eq!(op_failures(OpKind::Copy, &dest, &[]).0, Operation::Copy);
         assert_eq!(op_failures(OpKind::Move, &dest, &[]).0, Operation::Move);
+    }
+
+    // --- several failures at once, in the real window ---
+
+    use crate::app::test_support::Screen;
+    use skidbladnir::core::failure::Cause;
+
+    const NO_APP: &str = "Couldn't open “x.zzz”: no app is set up to open this kind of file.";
+    const OP_FAILED: &str = "Couldn't delete “busy.txt”: permission denied.";
+    const OP_REFUSED: &str = "Couldn't delete “y”: another file operation is still running.";
+
+    fn window() -> Screen {
+        Screen::new(app(), 1100.0, 720.0)
+    }
+
+    /// Something unrelated fails: a file that no app opens.
+    fn fail_open(app: &mut App) {
+        app.report_new(
+            Operation::Open,
+            vec![Failure::new("x.zzz", Cause::NoDefaultApp)],
+        );
+    }
+
+    fn refuse_delete(app: &mut App) {
+        let _ = app.start_delete(
+            vec![Location::local("/nonexistent/y")],
+            DeleteMode::Permanent,
+        );
+    }
+
+    #[test]
+    fn a_failure_while_an_op_runs_does_not_hide_the_ops_errors() {
+        let mut screen = window();
+        start_op(&mut screen.app);
+        fail_open(&mut screen.app);
+        fail_op(&mut screen.app);
+        assert!(screen.find(OP_FAILED).is_some(), "the op's error");
+        assert!(screen.find(NO_APP).is_some(), "the other failure");
+    }
+
+    #[test]
+    fn a_failure_after_an_ops_errors_does_not_hide_them() {
+        let mut screen = window();
+        start_op(&mut screen.app);
+        fail_op(&mut screen.app);
+        fail_open(&mut screen.app);
+        assert!(screen.find(OP_FAILED).is_some(), "the op's error");
+        assert!(screen.find(NO_APP).is_some(), "the other failure");
+    }
+
+    #[test]
+    fn a_refusal_is_shown_beside_a_notice_that_is_already_up() {
+        let mut screen = window();
+        screen.app.report_new(
+            Operation::OpenedCopy,
+            vec![Failure::new("n.txt", Cause::from(String::new()))],
+        );
+        start_op(&mut screen.app);
+        refuse_delete(&mut screen.app);
+        assert!(screen.find(OP_REFUSED).is_some(), "the refusal");
+        assert!(
+            screen
+                .find_starting("Opened a read-only copy of “n.txt”")
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn an_op_that_succeeds_leaves_an_earlier_failure_up() {
+        let mut screen = window();
+        fail_open(&mut screen.app);
+        start_op(&mut screen.app);
+        let _ = screen.app.handle_op_event(ops::OpEvent::Finished {
+            errors: Vec::new(),
+            omitted: 0,
+        });
+        assert!(screen.app.active_op.is_none());
+        assert!(screen.find(NO_APP).is_some());
+    }
+
+    /// The middle of the close button on the strip whose headline is `text`.
+    fn close_button(screen: &mut Screen, text: &str) -> iced::Point {
+        let headline = screen.find(text).expect("the headline");
+        close_button_beside(screen, headline)
+    }
+
+    fn close_button_beside(screen: &Screen, headline: iced::Rectangle) -> iced::Point {
+        let t = &screen.app.theme;
+        // The headline ends where the gap before the button starts.
+        let button = t.sizes.icon_row + 2.0 * t.paddings.strip[1];
+        iced::Point::new(
+            headline.x + headline.width + t.sizes.pill_gap + button / 2.0,
+            headline.center_y(),
+        )
+    }
+
+    /// Moves the pointer onto `button` from somewhere else.
+    fn aim(screen: &mut Screen, button: iced::Point) {
+        screen.move_to(iced::Point::new(5.0, 5.0));
+        screen.move_to(button);
+    }
+
+    fn click_left(screen: &mut Screen) {
+        screen.click_here(iced::mouse::Button::Left);
+    }
+
+    #[test]
+    fn each_close_button_dismisses_its_own_notice() {
+        for (dismissed, kept) in [(OP_FAILED, NO_APP), (NO_APP, OP_FAILED)] {
+            let mut screen = window();
+            start_op(&mut screen.app);
+            fail_open(&mut screen.app);
+            fail_op(&mut screen.app);
+            let button = close_button(&mut screen, dismissed);
+            aim(&mut screen, button);
+            click_left(&mut screen);
+            assert_eq!(screen.find(dismissed), None);
+            assert!(screen.find(kept).is_some());
+        }
+    }
+
+    /// Closing a notice drops the ones above it by one place, the next one's
+    /// button under the pointer. A double-click must close only the notice
+    /// it was aimed at, whichever that is and however many are held.
+    #[test]
+    fn a_double_click_on_a_close_button_dismisses_one_notice() {
+        // The operation of each notice, oldest first, and its sentence.
+        let all = [
+            (Operation::Copy, "Couldn't copy “f”: "),
+            (Operation::Move, "Couldn't move “f”: "),
+            (Operation::Delete, "Couldn't delete “f”: "),
+            (Operation::Create, "Couldn't create “f”: "),
+            (Operation::Restore, "Couldn't restore “f” "),
+        ];
+        for held in 2..=all.len() {
+            for (_, target) in &all[held.saturating_sub(3)..held] {
+                let mut screen = window();
+                for (operation, _) in &all[..held] {
+                    let failure = Failure::new("f", Cause::NoDefaultApp);
+                    screen.app.report_new(*operation, vec![failure]);
+                }
+                let headline = screen.find_starting(target).expect("a headline");
+                let button = close_button_beside(&screen, headline);
+                aim(&mut screen, button);
+                click_left(&mut screen);
+                let case = format!("{held} held, {target:?}");
+                assert_eq!(
+                    screen.find_starting(target),
+                    None,
+                    "{case}: the first click"
+                );
+                click_left(&mut screen);
+                let left = screen.app.error_notice.notices().count();
+                assert_eq!(left, held - 1, "{case}: the second click");
+            }
+        }
+    }
+
+    /// Fails to open a file called `name`.
+    fn fail_named(app: &mut App, name: &str) {
+        app.report_new(
+            Operation::Open,
+            vec![Failure::new(name, Cause::NoDefaultApp)],
+        );
+    }
+
+    fn no_app(name: &str) -> String {
+        NO_APP.replace("x.zzz", name)
+    }
+
+    /// However many notices are up already, a click aimed at the top one's
+    /// button must not dismiss a notice that takes its place under the
+    /// pointer, not even when it arrives between press and release.
+    #[test]
+    fn a_click_never_dismisses_a_notice_that_just_arrived_under_the_pointer() {
+        use iced::{Event, mouse};
+        let left = mouse::Button::Left;
+        for pressed_before in [false, true] {
+            let mut screen = window();
+            // One more than fits: from here on each new notice takes the
+            // exact place of the one before.
+            for operation in [
+                Operation::Copy,
+                Operation::Move,
+                Operation::Delete,
+                Operation::Trash,
+            ] {
+                let denied = denied("/nonexistent/f").1;
+                screen
+                    .app
+                    .report_new(operation, vec![Failure::new("f", denied)]);
+            }
+            let top = "Couldn't move “f” to the trash: permission denied.";
+            let button = close_button(&mut screen, top);
+            aim(&mut screen, button);
+            if pressed_before {
+                screen.event(Event::Mouse(mouse::Event::ButtonPressed(left)));
+            }
+            fail_open(&mut screen.app);
+            assert_eq!(
+                close_button(&mut screen, NO_APP),
+                button,
+                "the case needs the new notice exactly here"
+            );
+            if pressed_before {
+                screen.event(Event::Mouse(mouse::Event::ButtonReleased(left)));
+            }
+            click_left(&mut screen);
+            click_left(&mut screen);
+            assert_eq!(screen.app.error_notice.notices().count(), 5);
+
+            // Nor does the press carry over when the pointer is dragged off
+            // the button and back.
+            aim(&mut screen, button);
+            screen.event(Event::Mouse(mouse::Event::ButtonPressed(left)));
+            let arrived = vec![Failure::new("y", Cause::NoDefaultApp)];
+            screen.app.report_new(Operation::Create, arrived);
+            aim(&mut screen, button);
+            screen.event(Event::Mouse(mouse::Event::ButtonReleased(left)));
+            assert!(screen.find_starting("Couldn't create “y”").is_some());
+            screen.app.error_notice.dismiss_newest();
+
+            // Aimed at on purpose, it goes.
+            aim(&mut screen, button);
+            click_left(&mut screen);
+            assert_eq!(screen.find(NO_APP), None);
+            assert_eq!(screen.app.error_notice.notices().count(), 4);
+        }
+    }
+
+    #[test]
+    fn a_new_notice_does_not_get_in_the_way_of_closing_an_older_one() {
+        let mut screen = window();
+        fail_named(&mut screen.app, "old");
+        let button = close_button(&mut screen, &no_app("old"));
+        aim(&mut screen, button);
+        fail_named(&mut screen.app, "new");
+        assert_eq!(close_button(&mut screen, &no_app("old")), button);
+        click_left(&mut screen);
+        assert_eq!(screen.find(&no_app("old")), None);
+        assert!(screen.find(&no_app("new")).is_some());
+    }
+
+    #[test]
+    fn notices_with_no_room_are_counted_and_come_back() {
+        let mut screen = window();
+        for operation in [
+            Operation::Copy,
+            Operation::Move,
+            Operation::Delete,
+            Operation::Create,
+            Operation::Restore,
+        ] {
+            let denied = denied("/nonexistent/f").1;
+            screen
+                .app
+                .report_new(operation, vec![Failure::new("f", denied)]);
+        }
+        let oldest = "Couldn't copy “f”: permission denied.";
+        assert!(screen.find("…and 2 earlier notices").is_some());
+        assert_eq!(screen.find(oldest), None);
+        for _ in 0..2 {
+            screen.press(keyboard::key::Named::Escape, keyboard::Modifiers::empty());
+        }
+        assert!(screen.find(oldest).is_some());
+        assert_eq!(screen.find_starting("…and"), None);
+    }
+
+    /// Whatever the window's size and however much there is to say, the
+    /// newest notice, its buttons and the running operation's strip are
+    /// whole, and nothing is silently missing.
+    #[test]
+    fn a_small_window_keeps_the_newest_notice_and_the_progress_strip_whole() {
+        for height in [260.0, 320.0, 400.0, 720.0] {
+            for details in [false, true] {
+                let mut screen = Screen::new(app(), 500.0, height);
+                for operation in [Operation::Copy, Operation::Move, Operation::Trash] {
+                    let failure = Failure::new("f", Cause::NoDefaultApp);
+                    screen.app.report_new(operation, vec![failure]);
+                }
+                let failures = (0..50)
+                    .map(|i| Failure::new(format!("f{i}"), Cause::NoDefaultApp))
+                    .collect();
+                screen.app.report_new(Operation::Delete, failures);
+                start_op(&mut screen.app);
+                screen.update(Message::OpEvent(ops::OpEvent::Started {
+                    files_total: 1,
+                    bytes_total: 1,
+                }));
+                if details {
+                    screen.click("Details");
+                }
+                let case = format!("height {height}, details {details}");
+                let line = iced::widget::text::LineHeight::default()
+                    .to_absolute(screen.app.theme.typography.size.secondary.into())
+                    .0;
+                let button = if details { "Hide details" } else { "Details" };
+                let mut last_bottom = 0.0;
+                for text in ["50 items couldn't be deleted", button, "Deleting"] {
+                    let bounds = screen
+                        .find_starting(text)
+                        .unwrap_or_else(|| panic!("{case}: no {text:?}"));
+                    assert!(bounds.height + 0.1 >= line, "{case}: {text:?} is cut");
+                    last_bottom = bounds.y + bounds.height;
+                }
+                assert!(last_bottom <= height, "{case}");
+                let older = [
+                    "Couldn't copy",
+                    "Couldn't move “f”:",
+                    "Couldn't move “f” to",
+                ];
+                let hidden = older
+                    .iter()
+                    .filter(|headline| screen.find_starting(headline).is_none())
+                    .count();
+                let line = match hidden {
+                    1 => "…and 1 earlier notice".to_owned(),
+                    n => format!("…and {n} earlier notices"),
+                };
+                assert_eq!(screen.find(&line).is_some(), hidden > 0, "{case}: {line}");
+            }
+        }
+    }
+
+    /// Notices in a short window leave some of the file list in view: one
+    /// row at least, as tall as it is in a roomy window.
+    #[test]
+    fn a_short_window_still_shows_a_file_row() {
+        let show = |height: f32, notices: usize| {
+            let mut screen = Screen::new(app(), 900.0, height);
+            let entry = skidbladnir::core::fs::entry::FileEntry {
+                name: "first-row.txt".into(),
+                kind: skidbladnir::core::fs::entry::EntryKind::File,
+                size: 1,
+                modified: None,
+                is_symlink: false,
+                mode: None,
+            };
+            let id = screen.app.focused;
+            screen.update(crate::app::directory_message((
+                id,
+                ui::dirview::Message::TargetResolved(
+                    Location::local("/nonexistent"),
+                    None,
+                    Ok(vec![entry]),
+                ),
+            )));
+            for operation in [Operation::Copy, Operation::Move, Operation::Delete]
+                .into_iter()
+                .cycle()
+                .take(notices)
+            {
+                let failure = Failure::new("f", Cause::NoDefaultApp);
+                screen.app.report_new(operation, vec![failure]);
+            }
+            let newest = screen.find_starting("Couldn't").is_some();
+            assert_eq!(newest, notices > 0, "{height}: a notice is drawn");
+            screen.find("first-row.txt").map(|bounds| bounds.height)
+        };
+        let whole = show(4000.0, 0).expect("a roomy window shows the row");
+        for height in [320.0, 360.0, 400.0, 480.0, 720.0] {
+            for notices in 1..=4 {
+                let row = show(height, notices)
+                    .unwrap_or_else(|| panic!("height {height}, {notices} notices: no row"));
+                assert!(
+                    row + 0.1 >= whole,
+                    "height {height}, {notices} notices: the row is cut to {row} of {whole}"
+                );
+            }
+        }
+    }
+
+    /// A copy with a full list of errors is up when another copy fails: the
+    /// new error can be read, not only counted.
+    #[test]
+    fn the_newest_failure_is_named_however_many_are_up() {
+        let mut screen = window();
+        let many = (0..9)
+            .map(|i| Failure::new(format!("f{i}"), Cause::NoDefaultApp))
+            .collect();
+        screen.app.report_new(Operation::Copy, many);
+        for (operation, name) in [
+            (Operation::Move, "m"),
+            (Operation::Trash, "t"),
+            (Operation::Copy, "precious"),
+        ] {
+            let failure = Failure::new(name, Cause::NoDefaultApp);
+            screen.app.report_new(operation, vec![failure]);
+        }
+        assert!(screen.find_starting("Couldn't copy “precious”").is_some());
     }
 }

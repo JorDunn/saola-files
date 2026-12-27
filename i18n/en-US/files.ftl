@@ -381,6 +381,11 @@ error-notice-dismiss = Dismiss
 error-notice-details = Details
 error-notice-hide-details = Hide details
 error-notice-more = …and { $count } more
+error-notice-earlier =
+    { $count ->
+        [one] …and { $count } earlier notice
+       *[other] …and { $count } earlier notices
+    }
 
 ## Status bar
 

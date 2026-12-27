@@ -202,7 +202,7 @@ pub(crate) enum KeyRoute {
     View,
     /// Answer, or move the focus in, the permanent-delete question.
     ConfirmDelete(ui::dialogs::confirm_delete::Message),
-    /// A bare Esc that dismisses the error notice.
+    /// A bare Esc that dismisses the newest error notice.
     DismissNotice,
     /// Nobody wants it.
     Drop,
@@ -409,8 +409,8 @@ pub(crate) struct App {
     /// The permanent-delete question currently showing, if any, holding the
     /// items it asks about. A modal: listed in [`App::keyboard_target`].
     pending_delete: Option<ui::dialogs::confirm_delete::ConfirmDelete>,
-    /// The failure notice in the footer band, if one is showing. Persists
-    /// until dismissed; see `ui::dialogs::error_notice` and `failures`.
+    /// The failure notices in the footer band. Each persists until
+    /// dismissed; see `ui::dialogs::error_notice` and `failures`.
     error_notice: ui::dialogs::error_notice::Slot,
     /// Each view's free-space reading for the status bar (`statusbar.rs`).
     free_space: statusbar::FreeSpace,
@@ -588,7 +588,7 @@ impl App {
                 }
                 KeyRoute::ConfirmDelete(answer) => self.handle_confirm_delete(answer),
                 KeyRoute::DismissNotice => {
-                    self.error_notice.dismiss();
+                    self.error_notice.dismiss_newest();
                     Task::none()
                 }
                 KeyRoute::Drop => Task::none(),
@@ -745,8 +745,9 @@ impl App {
     /// - Otherwise the focused view gets the key, except a bare Esc while a
     ///   notice is showing and the view has nothing of its own for Esc to
     ///   close (menu, Open with, rename, path editor): that one dismisses
-    ///   the notice. So with a popover open, the first Esc closes the
-    ///   popover and the second dismisses the notice.
+    ///   the newest notice. So with a popover open, the first Esc closes the
+    ///   popover and the second dismisses the notice. Holding Esc down does
+    ///   not count as more presses (`failures::escape_route`).
     pub(crate) fn key_route(&self, event: &keyboard::Event) -> KeyRoute {
         let escape = failures::is_bare_escape(event);
         match self.keyboard_target() {
@@ -759,12 +760,12 @@ impl App {
                     .map_or(KeyRoute::Drop, KeyRoute::ConfirmDelete),
             },
             KeyboardTarget::Nobody => KeyRoute::Drop,
-            KeyboardTarget::NoticeOnly if escape => KeyRoute::DismissNotice,
+            KeyboardTarget::NoticeOnly if escape => failures::escape_route(event),
             KeyboardTarget::NoticeOnly => KeyRoute::Drop,
             KeyboardTarget::FocusedView => {
                 let view_owns_escape = self.focused_view().is_some_and(|v| v.owns_escape());
                 if escape && self.error_notice.is_showing() && !view_owns_escape {
-                    KeyRoute::DismissNotice
+                    failures::escape_route(event)
                 } else {
                     KeyRoute::View
                 }
@@ -955,19 +956,25 @@ mod tests {
         }
     }
 
+    /// What is on screen, newest first: each notice's incident and count.
+    fn showing(app: &App) -> Vec<(core::failure::Incident, usize)> {
+        app.error_notice
+            .notices()
+            .map(|notice| (notice.incident(), notice.total()))
+            .collect()
+    }
+
     #[test]
-    fn two_failed_trash_requests_are_two_incidents_not_one_count() {
+    fn two_failed_trash_requests_are_two_notices_not_one_count() {
         use ui::trashview::Message as Trash;
         let mut app = app();
         let first = core::failure::Incident::mint();
         let second = core::failure::Incident::mint();
         // The second request's failure lands first, then the first's late
-        // one: the straggler is dropped, not merged ("2 items ...").
+        // one: neither hides the other, and they don't read "2 items ...".
         app.report_trash_failure(&Trash::RestoreResult(second, "b".into(), Err(denied())));
         app.report_trash_failure(&Trash::RestoreResult(first, "a".into(), Err(denied())));
-        let notice = app.error_notice.notice().expect("a notice");
-        assert_eq!(notice.incident(), second);
-        assert_eq!(notice.total(), 1);
+        assert_eq!(showing(&app), [(first, 1), (second, 1)]);
     }
 
     #[test]
@@ -1012,8 +1019,28 @@ mod tests {
         app.report_trash_failure(&Trash::RestoreResult(restore, "a".into(), Err(denied())));
         app.report_trash_failure(&Trash::EmptyResult(empty, Err(denied())));
         let notice = app.error_notice.notice().expect("a notice");
-        assert_eq!(notice.incident(), empty);
         assert_eq!(notice.operation(), core::failure::Operation::EmptyTrash);
+        assert_eq!(showing(&app), [(empty, 1), (restore, 1)]);
+    }
+
+    #[test]
+    fn each_press_of_esc_dismisses_one_notice_and_holding_it_no_more() {
+        for trash_active in [false, true] {
+            let mut app = app();
+            app.trash_active = trash_active;
+            show_notice(&mut app);
+            show_notice(&mut app);
+            let _ = app.update(Message::Keyboard(esc()));
+            assert_eq!(showing(&app).len(), 1);
+            let mut held = esc();
+            if let keyboard::Event::KeyPressed { repeat, .. } = &mut held {
+                *repeat = true;
+            }
+            let _ = app.update(Message::Keyboard(held));
+            assert_eq!(showing(&app).len(), 1, "holding Esc is one press");
+            let _ = app.update(Message::Keyboard(esc()));
+            assert!(!app.error_notice.is_showing());
+        }
     }
 
     #[test]
@@ -1031,7 +1058,7 @@ mod tests {
     }
 
     #[test]
-    fn a_notice_survives_navigation_and_other_incidents_replace_it() {
+    fn a_notice_survives_navigation() {
         let mut app = app();
         show_notice(&mut app);
         let _ = app.navigate_active(Location::local(PathBuf::from("/nonexistent")));
