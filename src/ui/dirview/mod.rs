@@ -194,6 +194,10 @@ pub enum Message {
     /// Right-click placement and selection for the context menu — see
     /// `context.rs`.
     Context(context::Message),
+    /// The app renamed these `(from, to)` items in this folder, on a
+    /// backend that won't report it. Sent ahead of the re-listing, so the
+    /// selection and cursor stay on the files.
+    RowsRenamed(Vec<(OsString, OsString)>),
 }
 
 /// What the owner (the app, via `ui::explorer`) decides to act on. The
@@ -646,6 +650,7 @@ impl DirectoryView {
             }
             // --- features (alphabetical) ---
             Message::Context(inner) => self.on_context(inner),
+            Message::RowsRenamed(renames) => self.on_rows_renamed(&renames),
         }
     }
 

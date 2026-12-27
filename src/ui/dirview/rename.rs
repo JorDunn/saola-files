@@ -20,6 +20,7 @@
 //! The `impl DirectoryView` block below holds the rename/New Folder/New
 //! File methods and their `Message::Rename*`/`CreateResult` arms.
 
+use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 
@@ -153,8 +154,7 @@ impl DirectoryView {
                     let new_name = OsString::from(state.buffer.trim());
                     let from = dir_location.join(&old_name);
                     let to = dir_location.join(&new_name);
-                    self.rename_entry_by_name(&old_name, new_name.clone());
-                    self.selection.rename(&old_name, new_name);
+                    self.rename_rows(&[(&old_name, &new_name)]);
                     self.recompute_visible();
                     (Task::none(), Some(Event::Renamed(from, to)))
                 } else {
@@ -174,6 +174,20 @@ impl DirectoryView {
                 (Task::none(), None)
             }
         }
+    }
+
+    /// `update`'s `Message::RowsRenamed` arm.
+    pub(super) fn on_rows_renamed(
+        &mut self,
+        renames: &[(OsString, OsString)],
+    ) -> (Task<Message>, Option<Event>) {
+        let renames: Vec<(&OsStr, &OsStr)> = renames
+            .iter()
+            .map(|(from, to)| (from.as_os_str(), to.as_os_str()))
+            .collect();
+        self.rename_rows(&renames);
+        self.recompute_visible();
+        (Task::none(), None)
     }
 
     /// `update`'s `Message::CreateResult` arm, moved here verbatim.
@@ -275,19 +289,22 @@ impl DirectoryView {
         )
     }
 
-    /// Renames `old_name` to `new_name` in `entries` in place, if present
-    /// — the optimistic local half of a successful `Message::RenameResult`
-    /// (no re-list round trip needed; a later watch event reconciling the
-    /// same change, if the backend emits one, is a harmless no-op layered
-    /// on top).
-    pub(super) fn rename_entry_by_name(&mut self, old_name: &OsStr, new_name: OsString) {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.name.as_os_str() == old_name)
-        {
-            entry.name = new_name;
+    /// Renames rows in place, each `(from, to)` pair, all at once (so a
+    /// swap works). A pair whose `from` has no row does nothing: that
+    /// rename is already applied.
+    ///
+    /// This is the only code that changes an entry's name. The same name in
+    /// `shown` and in the selection changes with it, so that the resort
+    /// (`follow_rows`) finds the file again instead of treating it as gone.
+    pub(super) fn rename_rows(&mut self, renames: &[(&OsStr, &OsStr)]) {
+        let by_old: HashMap<&OsStr, &OsStr> = renames.iter().copied().collect();
+        let names = self.entries.iter_mut().map(|entry| &mut entry.name);
+        for name in names.chain(&mut self.shown) {
+            if let Some(to) = by_old.get(name.as_os_str()) {
+                *name = to.to_os_string();
+            }
         }
+        self.selection.rename_all(renames);
     }
 
     /// `Action::NewFolder`/the context menu's New Folder/New File: offers
@@ -794,5 +811,88 @@ mod tests {
         assert_eq!(state.buffer, "b", "the typed name is kept");
         assert_eq!(state.error.as_deref(), Some("That name is taken"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ── the cursor and Shift anchor stay on a renamed file ──────────────
+
+    /// F2 on `from`, type `to`, and the backend says it worked.
+    fn rename_inline(view: &mut DirectoryView, from: &str, to: &str) {
+        let _ = view.start_rename_named(OsString::from(from));
+        let _ = view.update(Message::RenameChanged(to.to_string()));
+        let _ = view.update(Message::RenameResult(
+            Location::local("/home"),
+            OsString::from(from),
+            Ok(()),
+        ));
+    }
+
+    /// Rows `a`, `b`, `c`, with `a` under the cursor and selected.
+    fn on_a() -> DirectoryView {
+        let mut view = listed_view(vec![file("a"), file("b"), file("c")]);
+        act(&mut view, Action::MoveCursorDown);
+        view
+    }
+
+    #[test]
+    fn an_inline_rename_keeps_the_cursor_and_anchor_on_the_file() {
+        let mut view = on_a();
+        rename_inline(&mut view, "a", "a2");
+        assert_eq!(cursor_name(&view).as_deref(), Some("a2"));
+        assert_eq!(anchor_name(&view).as_deref(), Some("a2"));
+        assert_eq!(selected(&view), ["a2"]);
+        assert_eq!(menu_trash(&mut view), ["a2"]);
+    }
+
+    #[test]
+    fn shift_down_after_an_inline_rename_starts_at_the_renamed_file() {
+        let mut view = on_a();
+        rename_inline(&mut view, "a", "a2");
+        act(&mut view, Action::ExtendSelectionDown);
+        assert_eq!(selected(&view), ["a2", "b"]);
+    }
+
+    #[test]
+    fn the_cursor_follows_a_renamed_file_to_its_new_sort_position() {
+        let mut view = on_a();
+        rename_inline(&mut view, "a", "z");
+        assert_eq!(cursor_name(&view).as_deref(), Some("z"));
+        assert_eq!(anchor_name(&view).as_deref(), Some("z"));
+        assert_eq!(menu_trash(&mut view), ["z"]);
+    }
+
+    #[test]
+    fn an_inline_rename_to_a_hidden_name_moves_the_cursor_to_the_next_row() {
+        let mut view = on_a();
+        rename_inline(&mut view, "a", ".a");
+        assert!(selected(&view).is_empty());
+        assert_eq!(cursor_name(&view).as_deref(), Some("b"));
+        assert_eq!(anchor_name(&view).as_deref(), Some("b"));
+        assert_eq!(menu_trash(&mut view), ["b"]);
+    }
+
+    #[test]
+    fn a_rename_the_watcher_reports_before_the_result_keeps_the_cursor() {
+        let mut view = on_a();
+        let _ = view.start_rename_named(OsString::from("a"));
+        let _ = view.update(Message::RenameChanged("z".to_string()));
+        let _ = view.update(Message::Watch(vec![crate::core::vfs::DirEvent::Renamed {
+            from: OsString::from("a"),
+            to: OsString::from("z"),
+        }]));
+        let _ = view.update(Message::RenameResult(
+            Location::local("/home"),
+            OsString::from("a"),
+            Ok(()),
+        ));
+        assert_eq!(cursor_name(&view).as_deref(), Some("z"));
+        assert_eq!(selected(&view), ["z"]);
+    }
+
+    #[test]
+    fn reported_renames_to_a_hidden_name_deselect_before_the_new_listing() {
+        let mut view = on_a();
+        let _ = view.update(Message::RowsRenamed(vec![("a".into(), ".a".into())]));
+        assert!(selected(&view).is_empty());
+        assert_eq!(cursor_name(&view).as_deref(), Some("b"));
     }
 }

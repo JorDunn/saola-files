@@ -152,15 +152,21 @@ impl Selection {
         }
     }
 
-    /// A watched rename: if `from` was selected, `to` becomes selected in
-    /// its place. This is the whole point of keying `selected` by name
-    /// instead of by row index — a rename firing mid-burst doesn't have to
-    /// know or care where either name currently sits in `visible` for the
-    /// selection to survive it.
-    pub fn rename(&mut self, from: &OsStr, to: OsString) {
-        if self.selected.remove(from) {
+    /// Renames, each `(from, to)` pair, all at once: every `to` whose
+    /// `from` was selected becomes selected in its place. This is the whole
+    /// point of keying `selected` by name instead of by row index: a rename
+    /// doesn't have to know where either name currently sits in `visible`
+    /// for the selection to survive it. All the old names go before any new
+    /// one arrives, so that swapped names don't cancel each other.
+    pub fn rename_all(&mut self, renames: &[(&OsStr, &OsStr)]) {
+        let taken: Vec<OsString> = renames
+            .iter()
+            .filter(|(from, _)| self.selected.remove(*from))
+            .map(|(_, to)| to.to_os_string())
+            .collect();
+        if !taken.is_empty() {
             self.touch();
-            self.selected.insert(to);
+            self.selected.extend(taken);
         }
     }
 }
@@ -278,7 +284,7 @@ mod tests {
     fn rename_moves_a_selected_name_to_its_new_name() {
         let mut selection = Selection::new();
         selection.select_all([name("a"), name("b")]);
-        selection.rename(&name("a"), name("a-renamed"));
+        selection.rename_all(&[(&name("a"), &name("a-renamed"))]);
         assert!(!selection.is_selected(&name("a")));
         assert!(selection.is_selected(&name("a-renamed")));
         assert!(selection.is_selected(&name("b")));
@@ -289,8 +295,17 @@ mod tests {
     fn renaming_an_unselected_name_does_not_select_the_new_name() {
         let mut selection = Selection::new();
         selection.click(0, name("a"));
-        selection.rename(&name("untouched"), name("still-untouched"));
+        selection.rename_all(&[(&name("untouched"), &name("still-untouched"))]);
         assert!(!selection.is_selected(&name("still-untouched")));
+        assert_eq!(selection.len(), 1);
+    }
+
+    #[test]
+    fn swapped_names_do_not_cancel_each_other() {
+        let mut selection = Selection::new();
+        selection.click(0, name("a"));
+        selection.rename_all(&[(&name("a"), &name("b")), (&name("b"), &name("a"))]);
+        assert!(selection.is_selected(&name("b")));
         assert_eq!(selection.len(), 1);
     }
 }

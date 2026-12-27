@@ -181,13 +181,13 @@ impl DirectoryView {
                     self.selection.forget(&name);
                 }
                 DirEvent::Renamed { from, to } => {
-                    self.selection.rename(&from, to.clone());
                     // Keep the row under its new name until the fetch
                     // below lands, or the resort would deselect it. No
                     // `from` row means the rename is already applied.
                     if self.entries.iter().any(|entry| entry.name == from) {
+                        // The row this rename replaces, if any.
                         self.remove_entry_by_name(&to);
-                        self.rename_entry_by_name(&from, to.clone());
+                        self.rename_rows(&[(&from, &to)]);
                     }
                     to_fetch.insert(to);
                 }
@@ -257,6 +257,7 @@ impl DirectoryView {
 mod tests {
     use super::super::test_support::*;
     use super::*;
+    use crate::keymap::Action;
     use std::ffi::OsString;
 
     fn created(name: &str) -> DirEvent {
@@ -352,10 +353,8 @@ mod tests {
             from: OsString::from("old.txt"),
             to: OsString::from("new.txt"),
         }]);
-        // The "from" half is gone immediately; the "to" half isn't a row
-        // yet (still awaiting its metadata fetch) but is already selected
-        // — `Selection` is name-keyed, so this holds true even before the
-        // row exists.
+        // The row takes its new name immediately and stays selected; its
+        // metadata is still being fetched.
         assert!(!view.entries.iter().any(|e| e.name == "old.txt"));
         assert!(!view.selection.is_selected(OsStr::new("old.txt")));
         assert!(view.selection.is_selected(OsStr::new("new.txt")));
@@ -469,5 +468,82 @@ mod tests {
         }]);
 
         assert!(view.selection.is_selected(OsStr::new("new")));
+    }
+
+    // ── the cursor and Shift anchor stay on a renamed file ──────────────
+
+    fn renamed(from: &str, to: &str) -> DirEvent {
+        DirEvent::Renamed {
+            from: OsString::from(from),
+            to: OsString::from(to),
+        }
+    }
+
+    fn watch(view: &mut DirectoryView, events: Vec<DirEvent>) {
+        let _ = view.update(Message::Watch(events));
+    }
+
+    /// Rows `a`, `b`, `c`, with `a` under the cursor and selected.
+    fn on_a() -> DirectoryView {
+        let mut view = listed_view(vec![file("a"), file("b"), file("c")]);
+        act(&mut view, Action::MoveCursorDown);
+        view
+    }
+
+    fn assert_on(view: &DirectoryView, name: &str) {
+        assert_eq!(cursor_name(view).as_deref(), Some(name));
+        assert_eq!(anchor_name(view).as_deref(), Some(name));
+        assert_eq!(selected(view), [name]);
+    }
+
+    #[test]
+    fn a_watched_rename_keeps_the_cursor_and_anchor_on_the_file() {
+        let mut view = on_a();
+        watch(&mut view, vec![renamed("a", "z")]);
+        assert_on(&view, "z");
+        assert_eq!(menu_trash(&mut view), ["z"]);
+    }
+
+    #[test]
+    fn the_anchor_follows_a_watched_rename_apart_from_the_cursor() {
+        let mut view = on_a();
+        act(&mut view, Action::ExtendSelectionDown); // anchor "a", cursor "b"
+        watch(&mut view, vec![renamed("a", "z")]); // rows b, c, z
+        assert_eq!(cursor_name(&view).as_deref(), Some("b"));
+        assert_eq!(anchor_name(&view).as_deref(), Some("z"));
+        act(&mut view, Action::ExtendSelectionDown);
+        assert_eq!(selected(&view), ["c", "z"]);
+    }
+
+    #[test]
+    fn two_watched_renames_in_one_batch_keep_the_cursor_on_its_file() {
+        let mut view = on_a();
+        watch(&mut view, vec![renamed("a", "y"), renamed("b", "a")]);
+        assert_on(&view, "y");
+        assert_eq!(menu_trash(&mut view), ["y"]);
+    }
+
+    #[test]
+    fn a_watched_swap_moves_the_cursor_with_its_file() {
+        let mut view = on_a();
+        watch(
+            &mut view,
+            vec![
+                renamed("a", ".tmp"),
+                renamed("b", "a"),
+                renamed(".tmp", "b"),
+            ],
+        );
+        assert_on(&view, "b");
+        assert_eq!(menu_trash(&mut view), ["b"]);
+    }
+
+    #[test]
+    fn a_watched_rename_over_another_file_keeps_the_cursor_on_the_renamed_one() {
+        let mut view = on_a();
+        watch(&mut view, vec![renamed("a", "c")]);
+        assert_on(&view, "c");
+        assert_eq!(view.visible.len(), 2, "one row per name");
+        assert_eq!(menu_trash(&mut view), ["c"]);
     }
 }

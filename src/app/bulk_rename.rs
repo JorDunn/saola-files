@@ -11,8 +11,9 @@
 //!    [`run`] as a task. One incident is minted here, when the action starts,
 //!    so everything that fails in the batch is one notice.
 //! 3. [`App::handle_bulk_rename_done`] reports failures, pushes ONE
-//!    `UndoEntry::BulkRename` for whatever changed, and refreshes views of
-//!    the folder (a backend without `Caps::WATCH` wouldn't tell them).
+//!    `UndoEntry::BulkRename` for whatever changed, and, on a backend
+//!    without `Caps::WATCH` (which won't say so itself), tells the views of
+//!    the folder what was renamed and re-lists them.
 //!
 //! The dialog is a modal: it is listed in `App::keyboard_target`, so keys
 //! don't reach the directory behind it.
@@ -27,8 +28,8 @@ use skidbladnir::core::fs::undo;
 use skidbladnir::core::vfs::{Caps, Location, VfsError};
 use skidbladnir::keymap::Action;
 use skidbladnir::ui::dialogs::bulk_rename as dialog;
-use skidbladnir::ui::dirview::BulkRenameRequest;
-use skidbladnir::{modules, tr, ui};
+use skidbladnir::ui::dirview::{BulkRenameRequest, Message as ViewMessage};
+use skidbladnir::{modules, tr};
 
 use super::{App, Message};
 
@@ -142,19 +143,28 @@ impl App {
             self.report_failures(incident, Operation::Rename, failures);
         }
 
-        // Re-list every view of this folder: names changed, and a backend
-        // without `Caps::WATCH` won't say so itself. (Local watching also
-        // reports it; a second listing is harmless.)
+        // Views of a watched folder follow the renames through their
+        // watcher, in the order they happened. Re-listing them too would
+        // land first, with the old names gone, and lose the selection and
+        // cursor. A backend without `Caps::WATCH` won't say anything: give
+        // those views the renames, then re-list.
         let ids: Vec<_> = self
             .views
             .iter()
-            .filter(|(_, view)| *view.location() == dir)
+            .filter(|(_, view)| *view.location() == dir && !view.caps().contains(Caps::WATCH))
             .map(|(id, _)| *id)
             .collect();
-        let refreshes: Vec<Task<Message>> = ids
-            .into_iter()
-            .map(|id| self.update_view(id, ui::dirview::Message::Action(Action::Refresh)))
+        // `moved` holds `(current name, original name)`.
+        let renames: Vec<(OsString, OsString)> = report
+            .moved
+            .iter()
+            .map(|(to, from)| (from.clone(), to.clone()))
             .collect();
+        let mut refreshes = Vec::new();
+        for id in ids {
+            refreshes.push(self.update_view(id, ViewMessage::RowsRenamed(renames.clone())));
+            refreshes.push(self.update_view(id, ViewMessage::Action(Action::Refresh)));
+        }
         Task::batch(refreshes)
     }
 
@@ -256,6 +266,9 @@ async fn run(dir: Location, moves: Vec<(OsString, OsString)>) -> ApplyReport {
 mod tests {
     use super::*;
     use skidbladnir::core::fs::bulk_rename::StepFailure;
+    use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
+    use skidbladnir::core::vfs::DirEvent;
+    use skidbladnir::ui::dirview;
 
     #[test]
     fn failures_name_the_item_and_its_target_and_include_rollback_trouble() {
@@ -300,5 +313,135 @@ mod tests {
             ..ApplyReport::default()
         };
         assert!(failures_of(&report).is_empty());
+    }
+
+    // ── what the views of the folder do when a batch ends ───────────────
+
+    fn app() -> App {
+        App::new(
+            skidbladnir::config::Config::default(),
+            skidbladnir::cli::Cli::default(),
+            skidbladnir::core::state::Store::default(),
+        )
+        .0
+    }
+
+    fn entries(names: &[&str]) -> Vec<FileEntry> {
+        names
+            .iter()
+            .map(|name| FileEntry {
+                name: (*name).into(),
+                kind: EntryKind::File,
+                size: 1,
+                modified: None,
+                is_symlink: false,
+                mode: None,
+            })
+            .collect()
+    }
+
+    fn send(app: &mut App, message: dirview::Message) {
+        let id = app.focused;
+        let _ = app.update(crate::app::directory_message((id, message)));
+    }
+
+    /// Shows `dir` holding `a`, `b`, `c`, with `a` under the cursor.
+    fn show(app: &mut App, dir: &Location) {
+        let listing = entries(&["a", "b", "c"]);
+        send(
+            app,
+            dirview::Message::TargetResolved(dir.clone(), None, Ok(listing)),
+        );
+        send(app, dirview::Message::Action(Action::MoveCursorDown));
+    }
+
+    /// The batch ends having renamed each `(from, to)` pair.
+    fn finish(app: &mut App, dir: &Location, renames: &[(&str, &str)]) {
+        let report = ApplyReport {
+            moved: renames
+                .iter()
+                .map(|(from, to)| (OsString::from(to), OsString::from(from)))
+                .collect(),
+            ..ApplyReport::default()
+        };
+        let incident = app.new_incident();
+        let _ = app.update(Message::BulkRenameDone(incident, dir.clone(), report));
+    }
+
+    fn selected(app: &App) -> Vec<String> {
+        let mut names: Vec<String> = app
+            .focused_view()
+            .expect("a view")
+            .selected_entries()
+            .iter()
+            .map(|entry| entry.name.to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn a_watched_folder_is_left_to_its_watcher() {
+        let mut app = app();
+        let dir = Location::local("/nowhere-bulk-rename");
+        show(&mut app, &dir);
+
+        finish(&mut app, &dir, &[("a", "z")]);
+
+        // A listing landing before the watch events would drop the
+        // selection and move the cursor to another file.
+        assert!(!app.focused_view().expect("a view").is_loading());
+        send(
+            &mut app,
+            dirview::Message::Watch(vec![DirEvent::Renamed {
+                from: "a".into(),
+                to: "z".into(),
+            }]),
+        );
+        assert_eq!(selected(&app), ["z"]);
+        send(
+            &mut app,
+            dirview::Message::Action(Action::ExtendSelectionUp),
+        );
+        assert_eq!(selected(&app), ["c", "z"]);
+    }
+
+    #[cfg(feature = "sftp")]
+    #[test]
+    fn an_unwatched_folder_keeps_the_cursor_on_the_renamed_file() {
+        let mut app = app();
+        let dir = Location::parse("sftp://nobody@nowhere.invalid/d");
+        show(&mut app, &dir);
+
+        finish(&mut app, &dir, &[("a", "z")]);
+        assert!(app.focused_view().expect("a view").is_loading());
+        let listing = entries(&["z", "b", "c"]);
+        send(&mut app, dirview::Message::Listed(dir, Ok(listing)));
+
+        assert_eq!(selected(&app), ["z"]);
+        send(
+            &mut app,
+            dirview::Message::Action(Action::ExtendSelectionUp),
+        );
+        assert_eq!(selected(&app), ["c", "z"]);
+    }
+
+    #[cfg(feature = "sftp")]
+    #[test]
+    fn an_unwatched_swap_moves_the_cursor_with_its_file() {
+        let mut app = app();
+        let dir = Location::parse("sftp://nobody@nowhere.invalid/d");
+        show(&mut app, &dir);
+
+        finish(&mut app, &dir, &[("a", "b"), ("b", "a")]);
+        let listing = entries(&["a", "b", "c"]);
+        send(&mut app, dirview::Message::Listed(dir, Ok(listing)));
+
+        assert_eq!(selected(&app), ["b"]);
+        send(
+            &mut app,
+            dirview::Message::Action(Action::ExtendSelectionDown),
+        );
+        assert_eq!(selected(&app), ["b", "c"]);
     }
 }

@@ -181,26 +181,6 @@ mod tests {
 
     // ── a row that leaves the view is no longer selected ────────────────
 
-    fn selected(view: &DirectoryView) -> Vec<String> {
-        let mut names: Vec<String> = view
-            .selection
-            .selected_names()
-            .map(|name| name.to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        names
-    }
-
-    fn cursor_name(view: &DirectoryView) -> Option<String> {
-        let row = view.selection.cursor()?;
-        view.entry_at(row)
-            .map(|entry| entry.display_name().into_owned())
-    }
-
-    fn act(view: &mut DirectoryView, action: Action) {
-        let _ = view.update(Message::Action(action));
-    }
-
     fn relist(view: &mut DirectoryView, entries: Vec<FileEntry>) {
         let _ = view.update(Message::Listed(Location::local("/home"), Ok(entries)));
     }
