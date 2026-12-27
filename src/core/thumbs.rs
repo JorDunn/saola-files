@@ -613,6 +613,32 @@ const DECODE_MAX_DIMENSION: u32 = 16_384;
 /// a guard, not a guarantee.
 pub const DECODE_MAX_ALLOC_BYTES: u64 = 192 * 1024 * 1024;
 
+/// Largest EXIF chunk read from a WebP. Real ones are far smaller: a JPEG
+/// cannot hold more than 64 KiB of EXIF at all.
+const WEBP_EXIF_MAX_BYTES: usize = 64 * 1024;
+
+/// A WebP's EXIF orientation, without trusting the size its EXIF chunk claims.
+///
+/// `image`'s own WebP decoder allocates whatever the chunk header says (up to
+/// 4 GiB) and ignores our allocation cap, and a refused allocation aborts the
+/// process. `image-webp`, the crate underneath it, can be given a limit, so
+/// the chunk is read through that instead.
+fn webp_orientation(path: &Path) -> image::ImageResult<Orientation> {
+    let file = std::fs::File::open(path).map_err(image::ImageError::IoError)?;
+    let failed = |err: image_webp::DecodingError| {
+        image::ImageError::Decoding(image::error::DecodingError::new(
+            image::ImageFormat::WebP.into(),
+            err,
+        ))
+    };
+    let mut decoder = image_webp::WebPDecoder::new(BufReader::new(file)).map_err(failed)?;
+    decoder.set_memory_limit(WEBP_EXIF_MAX_BYTES);
+    let exif = decoder.exif_metadata().map_err(failed)?;
+    Ok(exif
+        .and_then(|chunk| Orientation::from_exif_chunk(&chunk))
+        .unwrap_or(Orientation::NoTransforms))
+}
+
 /// The `image` crate thumbnailer — every format that crate's
 /// `default-formats` feature decodes (jpeg/png/gif/webp/bmp/ico/tiff/…, see
 /// the dated survey comment on this crate's `image` dependency in
@@ -639,6 +665,7 @@ impl Thumbnailer for ImageThumbnailer {
         limits.max_image_height = Some(DECODE_MAX_DIMENSION);
         limits.max_alloc = Some(DECODE_MAX_ALLOC_BYTES);
         reader.limits(limits.clone());
+        let format = reader.format();
 
         let failed = |err| match err {
             // An I/O error mid-decode is a read problem, not a bad image.
@@ -651,9 +678,20 @@ impl Thumbnailer for ImageThumbnailer {
         let mut decoder = reader.into_decoder().map_err(failed)?;
         limits.reserve(decoder.total_bytes()).map_err(failed)?;
         decoder.set_limits(limits).map_err(failed)?;
+        // Only the formats whose orientation reading is known to stay within
+        // bounds are asked. JPEG: at most 64 KiB, out of a file already in
+        // memory. PNG: parsed with the header, under the decoder's limits.
+        // TIFF: the tag read is under the limits set above.
+        let orientation = match format {
+            Some(image::ImageFormat::Jpeg | image::ImageFormat::Png | image::ImageFormat::Tiff) => {
+                decoder.orientation()
+            }
+            Some(image::ImageFormat::WebP) => webp_orientation(path),
+            _ => Ok(Orientation::NoTransforms),
+        };
         // A missing or broken EXIF block is not a reason to have no
         // thumbnail: show the pixels as they are stored.
-        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let orientation = orientation.unwrap_or(Orientation::NoTransforms);
         let decoded = image::DynamicImage::from_decoder(decoder).map_err(failed)?;
         // Never upscale: a 32 px icon stays 32 px (the view scales it), so
         // the big cache directories do not fill with blurry enlargements.
@@ -1463,6 +1501,55 @@ mod tests {
         cleanup(dir);
     }
 
+    fn write_webp_with_exif(path: &Path, pixels: &image::RgbImage, exif: Vec<u8>) {
+        use image::ImageEncoder;
+
+        let file = std::fs::File::create(path).unwrap();
+        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(file);
+        encoder.set_exif_metadata(exif).unwrap();
+        let (width, height) = pixels.dimensions();
+        encoder
+            .write_image(pixels, width, height, image::ExtendedColorType::Rgb8)
+            .unwrap();
+    }
+
+    /// Rewrites the size that the EXIF chunk's header claims, leaving the
+    /// chunk's real content alone.
+    fn claim_webp_exif_size(path: &Path, size: u32) {
+        let mut bytes = std::fs::read(path).unwrap();
+        let chunk = bytes.windows(4).rposition(|four| four == b"EXIF").unwrap();
+        bytes[chunk + 4..chunk + 8].copy_from_slice(&size.to_le_bytes());
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    #[test]
+    fn a_webp_exif_chunk_over_the_cap_is_not_read() {
+        let dir = tempdir();
+        let path = dir.join("large-exif.webp");
+        // A real orientation tag in a chunk one byte over 64 KiB.
+        let mut exif = exif_block(6);
+        exif.resize(64 * 1024 + 1, 0);
+        write_webp_with_exif(&path, &stored_pixels(1, 64, 32), exif);
+        let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
+        assert_upright(&thumb, (64, 32), "oversized EXIF");
+        cleanup(dir);
+    }
+
+    #[test]
+    fn a_webp_claiming_a_huge_exif_chunk_is_refused_before_allocating() {
+        let dir = tempdir();
+        let path = dir.join("claims-much.webp");
+        write_webp_with_exif(&path, &stored_pixels(1, 64, 32), exif_block(6));
+        // Over the decode cap, though small enough to be harmless if the
+        // limit were ever lost.
+        claim_webp_exif_size(&path, 256 * 1024 * 1024);
+        let why = webp_orientation(&path).unwrap_err().to_string();
+        assert!(why.contains("limit"), "refused for its size: {why}");
+        let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
+        assert_upright(&thumb, (64, 32), "huge claim");
+        cleanup(dir);
+    }
+
     #[test]
     fn png_and_webp_exif_orientation_is_applied_too() {
         use image::ImageEncoder;
@@ -1477,10 +1564,7 @@ mod tests {
         let mut encoder = image::codecs::png::PngEncoder::new(file);
         encoder.set_exif_metadata(exif_block(6)).unwrap();
         encoder.write_image(&pixels, width, height, colour).unwrap();
-        let file = std::fs::File::create(&webp).unwrap();
-        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(file);
-        encoder.set_exif_metadata(exif_block(6)).unwrap();
-        encoder.write_image(&pixels, width, height, colour).unwrap();
+        write_webp_with_exif(&webp, &pixels, exif_block(6));
 
         for path in [png, webp] {
             let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
@@ -1509,6 +1593,14 @@ mod tests {
             let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
             assert_upright(&thumb, (64, 32), label);
         }
+        // The JPEG decoder shrugs all of those off. A WebP whose EXIF chunk
+        // runs past the end of the file makes reading the orientation fail.
+        let path = dir.join("cut-short.webp");
+        write_webp_with_exif(&path, &pixels, exif_block(6));
+        claim_webp_exif_size(&path, 4096);
+        assert!(webp_orientation(&path).is_err());
+        let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
+        assert_upright(&thumb, (64, 32), "WebP cut short");
         cleanup(dir);
     }
 
