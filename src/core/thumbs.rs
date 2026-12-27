@@ -24,7 +24,8 @@
 //! app's own nanosecond chunk when an entry has them.
 //!
 //! **A file that changes while it is being read.** The file's
-//! [`FileStamp`] is compared before and after decoding. A difference means
+//! [`FileStamp`] is compared before the cache is looked at and again after
+//! decoding. A difference means
 //! the pixels may be old or half written: nothing is stored, neither a
 //! thumbnail nor a fail marker, and the answer is [`Thumbnail::Changed`].
 //!
@@ -1020,6 +1021,12 @@ fn generate_blocking(
     }
     let uri = canonical_uri(&request.location.path);
     let stamp = request.stamp;
+    // Asked before anything else: the listing that named this version may be
+    // out of date, and then neither a cache hit nor a decode is of use.
+    let unchanged = || FileStamp::of(&request.location.path) == Some(stamp);
+    if !unchanged() {
+        return Err(NoThumb::Changed);
+    }
 
     if let Some(root) = cache_root {
         let path = cache_path(root, &uri, request.size);
@@ -1038,13 +1045,8 @@ fn generate_blocking(
     // thumbnailer might claim it), so it leaves no fail marker. The app
     // already filters with `Registry::handles`, so this is defence in depth.
     let thumbnailer = registry.find(&request.mimetype).ok_or(NoThumb::Failed)?;
-    // Asked both before (no point decoding a version that is already gone)
-    // and after (the file may have been rewritten while it was read).
-    let unchanged = || FileStamp::of(&request.location.path) == Some(stamp);
-    if !unchanged() {
-        return Err(NoThumb::Changed);
-    }
     let made = thumbnailer.generate(&request.location.path, request.size.max_pixels());
+    // Asked again: the file may have been rewritten while it was read.
     if !unchanged() {
         return Err(NoThumb::Changed);
     }
@@ -1083,8 +1085,8 @@ pub enum Thumbnail {
     Ready(ThumbHandle),
     /// This version of the file has no thumbnail: draw the glyph.
     Failed,
-    /// The file is no longer the version asked for. Nothing was stored; ask
-    /// again once a listing or a file event names the new version.
+    /// The file is no longer the version asked for. Nothing was stored, and
+    /// the caller should read its row again before asking again.
     Changed,
 }
 
@@ -1163,6 +1165,13 @@ mod tests {
 
     fn stamp_of(path: &Path) -> FileStamp {
         FileStamp::of(path).unwrap()
+    }
+
+    /// Makes `path` undecodable while its size and date stay as they are.
+    fn spoil(path: &Path) {
+        let stamp = stamp_of(path);
+        std::fs::write(path, vec![0; usize::try_from(stamp.bytes).unwrap()]).unwrap();
+        date(path, stamp.modified);
     }
 
     /// Dates `path` to `secs`, if it is there, and returns its stamp.
@@ -1335,9 +1344,10 @@ mod tests {
         assert!(first.is_ok());
         assert!(cache_path(&cache_root, &canonical_uri(&source_path), ThumbSize::Normal).exists());
 
-        // Delete the source — a second call must come back from the disk
-        // cache alone (proves the cache, not a fresh decode, served this).
-        std::fs::remove_file(&source_path).unwrap();
+        // Spoil the source without changing its stamp — a second call must
+        // come back from the disk cache alone (proves the cache, not a fresh
+        // decode, served this).
+        spoil(&source_path);
         let second = generate_blocking(&registry, Some(&cache_root), &request);
         assert!(second.is_ok());
 
@@ -1560,7 +1570,7 @@ mod tests {
             "only the requested size directory is written"
         );
 
-        std::fs::remove_file(&source).unwrap();
+        spoil(&source);
         assert!(generate_blocking(&registry, Some(&cache_root), &request).is_ok());
         cleanup(dir);
     }
@@ -2020,34 +2030,73 @@ mod tests {
         }
     }
 
+    /// Counts the decodes.
+    struct Counts(Arc<std::sync::atomic::AtomicUsize>);
+
+    impl Thumbnailer for Counts {
+        fn handles(&self, _mimetype: &str) -> bool {
+            true
+        }
+        fn generate(&self, _path: &Path, _: u32) -> Result<image::RgbaImage, ThumbError> {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            Ok(solid_image(2, 2))
+        }
+    }
+
     #[test]
     fn a_request_for_a_version_that_is_gone_decodes_nothing() {
         let dir = tempdir();
         let source = dir.join("a.png");
-        solid_image(4, 4).save(&source).unwrap();
+        std::fs::write(&source, b"old").unwrap();
         let old = request_for(&source, 1000, ThumbSize::Normal, "image/png");
         date(&source, at(2000).modified);
+        let decodes = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut registry = Registry::empty();
+        registry.register(Box::new(Counts(decodes.clone())));
 
         let cache_root = dir.join("cache");
-        let made = generate_blocking(&Registry::with_defaults(), Some(&cache_root), &old);
+        let made = generate_blocking(&registry, Some(&cache_root), &old);
 
         assert_eq!(made.err(), Some(NoThumb::Changed));
+        assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(!cache_root.exists());
         cleanup(dir);
     }
 
+    /// The listing that names a version may be older than the file: a cached
+    /// thumbnail of that version is then not the answer either.
+    #[test]
+    fn a_cached_version_that_is_gone_is_not_served() {
+        let dir = tempdir();
+        let cache_root = dir.join("cache");
+        let source = dir.join("a.png");
+        solid_image(4, 4).save(&source).unwrap();
+        let old = request_for(&source, 1000, ThumbSize::Normal, "image/png");
+        let registry = Registry::with_defaults();
+        generate_blocking(&registry, Some(&cache_root), &old).unwrap();
+        date(&source, at(2000).modified);
+
+        let made = generate_blocking(&registry, Some(&cache_root), &old);
+
+        assert_eq!(made.err(), Some(NoThumb::Changed));
+        cleanup(dir);
+    }
+
     /// A change within one second of the last one: `Thumb::MTime` is the
-    /// same, so the size or the nanoseconds have to tell them apart.
+    /// same, so the size or the nanoseconds have to tell them apart. The new
+    /// picture has another colour, so a stale cache hit shows.
     #[test]
     fn a_change_within_the_same_second_is_not_served_from_the_disk_cache() {
-        for (new_side, new_nanos) in [(8, 1), (4, 1), (8, 0)] {
+        const NEW: [u8; 4] = [10, 20, 30, 255];
+        // (other size, other nanoseconds)
+        for (side, nanos) in [(8, 500), (4, 500), (8, 0)] {
             let dir = tempdir();
             let cache_root = dir.join("cache");
             let source = dir.join("a.bmp");
             let registry = Registry::with_defaults();
             let second = at(1000).modified;
-            let write = |side, nanos| {
-                solid_image(side, side).save(&source).unwrap();
+            let write = |image: image::RgbaImage, nanos| {
+                image.save(&source).unwrap();
                 date(&source, second + std::time::Duration::from_nanos(nanos));
                 ThumbRequest {
                     location: Location::local(&source),
@@ -2056,13 +2105,15 @@ mod tests {
                     size: ThumbSize::Normal,
                 }
             };
-            let old = write(4, 0);
+            let old = write(solid_image(4, 4), 0);
             generate_blocking(&registry, Some(&cache_root), &old).unwrap();
 
-            let new = write(new_side, new_nanos * 500);
+            let new = image::RgbaImage::from_pixel(side, side, image::Rgba(NEW));
+            let new = write(new, nanos);
+            assert_eq!(new.stamp.bytes != old.stamp.bytes, side != 4);
             let made = generate_blocking(&registry, Some(&cache_root), &new).unwrap();
 
-            assert_eq!(made.width(), new_side, "nanos {new_nanos}");
+            assert_eq!(made.get_pixel(0, 0).0, NEW, "side {side}, nanos {nanos}");
             cleanup(dir);
         }
     }

@@ -177,6 +177,10 @@ pub(crate) enum Message {
     /// A batch of background content-sniff head reads finished
     /// (`app::sniff`).
     SniffReady(Vec<sniff::SniffOutcome>),
+    /// A file held back after a discarded thumbnail may be tried again
+    /// (`app/thumbs.rs`): its location, the timer's serial, and its row as
+    /// it is now.
+    ThumbnailHoldOver(Location, u64, Option<core::fs::entry::FileEntry>),
     /// An undo finished (`start_undo`): the incident minted when it
     /// started, its result, and, for a bulk-rename undo that could not
     /// finish, an entry to push back so a later Ctrl+Z can retry.
@@ -444,6 +448,14 @@ pub(crate) struct App {
     /// Files with a content-sniff head read in flight (`app::sniff`), so a
     /// second scroll batch does not queue a duplicate read.
     sniff_inflight: HashSet<Location>,
+    /// Files that are changing too fast to thumbnail, each waiting a while
+    /// (`app/thumbs.rs`).
+    thumb_held: HashMap<Location, thumbs::Hold>,
+    /// Numbers the starts and the hold timers.
+    thumb_serial: u64,
+    /// When each file of the folder last had a generation started, so that
+    /// those waiting longest go first.
+    thumb_turns: HashMap<Location, u64>,
     /// Thumbnails wanted and not yet started, each with its mimetype. Only
     /// `THUMB_MAX_CONCURRENT` are started at a time, and each new batch from
     /// the view replaces the rest, so files scrolled away don't hold up the
@@ -574,6 +586,9 @@ impl App {
             pending_open: None,
             session,
             sniff_inflight: HashSet::new(),
+            thumb_held: HashMap::new(),
+            thumb_serial: 0,
+            thumb_turns: HashMap::new(),
             thumb_queue: VecDeque::new(),
             thumb_folder: None,
         };
@@ -703,6 +718,9 @@ impl App {
             Message::ServiceRequestOverdue => Task::none(),
             Message::Session(inner) => self.handle_session_message(inner),
             Message::SniffReady(outcomes) => self.handle_sniff_ready(outcomes),
+            Message::ThumbnailHoldOver(location, serial, entry) => {
+                self.handle_thumbnail_hold_over(location, serial, entry)
+            }
             Message::UndoFinished(incident, result, retry) => {
                 self.handle_undo_finished(incident, result, retry)
             }

@@ -2,11 +2,14 @@
 //! background generation for viewport-visible rows, and folding a
 //! finished generation back into the shared cache.
 
+use std::time::Duration;
+
 use iced::Task;
 
+use core::fs::entry::FileEntry;
 use core::thumbs::{FileStamp, Thumbnail};
 use core::vfs::Location;
-use skidbladnir::{core, ui};
+use skidbladnir::{core, modules, ui};
 
 use super::sniff::{can_be_sniffed, has_local_path};
 use super::{App, Message};
@@ -42,6 +45,29 @@ fn stamp_of(candidate: &ui::dirview::ThumbCandidate) -> FileStamp {
         modified: candidate.modified,
         bytes: candidate.size_bytes,
     }
+}
+
+/// How long a file is held back after its first discarded thumbnail. Each
+/// further one doubles it, up to [`MAX_HOLD`].
+pub(super) const FIRST_HOLD: Duration = Duration::from_millis(500);
+/// The longest hold, and so the longest a final picture can lag behind the
+/// last write.
+pub(super) const MAX_HOLD: Duration = Duration::from_secs(4);
+/// How many discards of one and the same version end the attempts. A file
+/// being written has a new version each time, so only a listing that cannot
+/// be brought to agree with the disk gets here; it must not retry for ever.
+const SAME_VERSION_LIMIT: u8 = 3;
+
+/// A file whose last thumbnail was discarded because it was changing.
+pub(super) struct Hold {
+    /// The delay last used.
+    delay: Duration,
+    /// The serial of the one timer running for this file, if any. While it
+    /// runs, no generation starts for the file.
+    timer: Option<u64>,
+    /// The version last discarded, and how many times in a row.
+    version: FileStamp,
+    repeats: u8,
 }
 
 /// The App-owned decoded-thumbnail LRU's capacity (Stage 11 — CLAUDE.md's
@@ -81,7 +107,8 @@ impl App {
     /// `Message::ThumbnailReady` lands, so a file never has two generations
     /// running. A second batch naming the same version adds nothing; one
     /// naming a newer version (the file changed meanwhile) waits in the
-    /// queue, so the last change wins and the file events drive it all.
+    /// queue, so the last change wins. File events drive this; only a file
+    /// that changed while it was read waits on a delay ([`Self::hold_back`]).
     ///
     /// `candidates` is what is on screen now, so it replaces whatever was
     /// still waiting to start.
@@ -102,6 +129,8 @@ impl App {
         if folder != self.thumb_folder {
             self.thumb_queue.clear();
             self.thumb_awaiting_sniff.clear();
+            self.thumb_turns.clear();
+            self.thumb_held.clear();
             self.thumb_folder = folder;
         }
     }
@@ -184,14 +213,29 @@ impl App {
     fn start_thumbnails(&mut self) -> Task<Message> {
         let mut tasks = Vec::new();
         while self.thumb_inflight.len() < THUMB_MAX_CONCURRENT {
-            // A newer version of a file being made now keeps its place.
+            // Not a file being made or held back: a newer version of it
+            // keeps its place. Of the rest, the one whose last turn is the
+            // longest ago, those without a turn first (in view order), so
+            // files that keep changing cannot starve the others.
             let next = self
                 .thumb_queue
                 .iter()
-                .position(|(c, _)| !self.thumb_inflight.contains_key(&c.location));
+                .enumerate()
+                .filter(|(_, (c, _))| {
+                    !self.thumb_inflight.contains_key(&c.location)
+                        && self
+                            .thumb_held
+                            .get(&c.location)
+                            .is_none_or(|hold| hold.timer.is_none())
+                })
+                .min_by_key(|(_, (c, _))| self.thumb_turns.get(&c.location).copied())
+                .map(|(i, _)| i);
             let Some((candidate, mimetype)) = next.and_then(|i| self.thumb_queue.remove(i)) else {
                 break;
             };
+            self.thumb_serial += 1;
+            self.thumb_turns
+                .insert(candidate.location.clone(), self.thumb_serial);
             let stamp = stamp_of(&candidate);
             self.thumb_inflight
                 .insert(candidate.location.clone(), stamp);
@@ -240,6 +284,7 @@ impl App {
             Thumbnail::Ready(handle) => {
                 self.thumb_cache.insert(location.clone(), stamp, handle);
                 self.thumb_failed.remove(&location);
+                self.thumb_held.remove(&location);
             }
             Thumbnail::Failed => {
                 // With a newer version waiting, its result decides what is
@@ -249,15 +294,82 @@ impl App {
                 if !newer_waits {
                     self.thumb_cache.remove(&location);
                 }
+                self.thumb_held.remove(&location);
                 self.thumb_failed.insert(location, stamp);
             }
-            // The old picture stays. This version is not asked for again, so
-            // a view without file events cannot retry it on every scroll.
+            // The old picture stays, and the file waits before its next turn.
             Thumbnail::Changed => {
-                self.thumb_failed.insert(location, stamp);
+                let hold = self.hold_back(location, stamp);
+                return Task::batch([hold, self.start_thumbnails()]);
             }
         }
         self.start_thumbnails()
+    }
+
+    /// Holds `location` back after a discarded thumbnail: decoding it again
+    /// at once would mostly be discarded too while it is being written.
+    ///
+    /// **The one exception to "nothing ticks"** (AGENTS.md: signal, never
+    /// poll). It is a single-shot delay, started only by a discarded result,
+    /// at most one per file, never re-armed by itself, and a file that is
+    /// not changing never gets one. No file event can stand in for it: the
+    /// thing to wait for is the absence of events. When it ends, the file's
+    /// row is read again, so the last write wins even if its event was lost
+    /// (a write while the folder was being listed).
+    fn hold_back(&mut self, location: Location, version: FileStamp) -> Task<Message> {
+        let previous = self.thumb_held.get(&location);
+        let delay = previous.map_or(FIRST_HOLD, |hold| (hold.delay * 2).min(MAX_HOLD));
+        let repeats = previous
+            .filter(|hold| hold.version == version)
+            .map_or(1, |hold| hold.repeats.saturating_add(1));
+        if repeats >= SAME_VERSION_LIMIT {
+            self.thumb_held.remove(&location);
+            self.thumb_failed.insert(location, version);
+            return Task::none();
+        }
+        self.thumb_serial += 1;
+        let serial = self.thumb_serial;
+        self.thumb_held.insert(
+            location.clone(),
+            Hold {
+                delay,
+                timer: Some(serial),
+                version,
+                repeats,
+            },
+        );
+        Task::perform(
+            async move {
+                tokio::time::sleep(delay).await;
+                let entry = match modules::resolve(&location) {
+                    Some(backend) => backend.metadata(&location).await.ok(),
+                    None => None,
+                };
+                (location, entry)
+            },
+            move |(location, entry)| Message::ThumbnailHoldOver(location, serial, entry),
+        )
+    }
+
+    /// `Message::ThumbnailHoldOver`: hands the file's row, as it is now, to
+    /// the view, which asks for thumbnails as after any file event.
+    pub(super) fn handle_thumbnail_hold_over(
+        &mut self,
+        location: Location,
+        serial: u64,
+        entry: Option<FileEntry>,
+    ) -> Task<Message> {
+        // A timer of a folder left since, or an older one, means nothing.
+        match self.thumb_held.get_mut(&location) {
+            Some(hold) if hold.timer == Some(serial) => hold.timer = None,
+            _ => return Task::none(),
+        }
+        let (Some(dir), Some(name)) = (location.parent(), location.path.file_name()) else {
+            return Task::none();
+        };
+        let refreshed = ui::dirview::Message::WatchRefreshed(dir, vec![(name.to_owned(), entry)]);
+        let update = self.update_view(self.focused, refreshed);
+        Task::batch([update, self.start_thumbnails()])
     }
 }
 
@@ -658,11 +770,11 @@ mod changing_file_tests {
     use iced::futures::StreamExt;
     use iced_test::runtime::{Action, task};
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
-    use skidbladnir::core::vfs::Location;
+    use skidbladnir::core::vfs::{DirEvent, Location};
     use skidbladnir::ui::dirview;
     use skidbladnir::{cli, config, core};
 
-    use super::{App, FileStamp, Message};
+    use super::{App, FIRST_HOLD, FileStamp, Message, THUMB_MAX_CONCURRENT, Thumbnail};
     use crate::app::directory_message;
 
     struct Scratch(PathBuf);
@@ -691,6 +803,14 @@ mod changing_file_tests {
                 .save(&path)
                 .expect("a picture");
             self.dated(name, secs)
+        }
+
+        /// A picture named `plain`, with no extension.
+        fn untyped(&self, side: u32, secs: u64) -> FileEntry {
+            image::RgbaImage::from_pixel(side, side, image::Rgba([1, 2, 3, 255]))
+                .save_with_format(self.0.join("plain"), image::ImageFormat::Png)
+                .expect("a picture");
+            self.dated("plain", secs)
         }
 
         /// Dates `name` and describes it as a listing would.
@@ -741,6 +861,37 @@ mod changing_file_tests {
         )))
     }
 
+    fn send(app: &mut App, message: dirview::Message) -> Task<Message> {
+        let id = app.focused;
+        app.update(directory_message((id, message)))
+    }
+
+    fn removed(name: &str) -> DirEvent {
+        DirEvent::Removed(name.into())
+    }
+
+    /// Makes a task's ending explicit: it is never run.
+    trait Unrun {
+        fn unrun(self);
+    }
+
+    impl Unrun for Task<Message> {
+        fn unrun(self) {}
+    }
+
+    /// Runs `task` and returns what it says, without handing that to the app.
+    async fn results(task: Task<Message>) -> Vec<Message> {
+        let mut messages = Vec::new();
+        if let Some(mut stream) = task::into_stream(task) {
+            while let Some(action) = stream.next().await {
+                if let Action::Output(message) = action {
+                    messages.push(message);
+                }
+            }
+        }
+        messages
+    }
+
     /// Runs `task`, and everything that follows from it, to the end.
     async fn finish(app: &mut App, task: Task<Message>) {
         let mut tasks = vec![task];
@@ -789,7 +940,15 @@ mod changing_file_tests {
 
     /// The width of the picture drawn for `a.png`.
     fn drawn(app: &App, scratch: &Scratch) -> Option<u32> {
-        match app.thumb_cache.latest(&at(scratch))?.handle() {
+        width_of(app, &at(scratch))
+    }
+
+    fn untyped_width(app: &App, scratch: &Scratch) -> Option<u32> {
+        width_of(app, &Location::local(scratch.0.join("plain")))
+    }
+
+    fn width_of(app: &App, location: &Location) -> Option<u32> {
+        match app.thumb_cache.latest(location)?.handle() {
             iced::widget::image::Handle::Rgba { width, .. } => Some(width),
             _ => None,
         }
@@ -860,18 +1019,516 @@ mod changing_file_tests {
         assert_eq!(drawn(&app, &scratch), None);
     }
 
-    /// Without file events (no watch), nothing may retry on every scroll.
-    #[tokio::test]
-    async fn a_version_that_is_gone_is_not_asked_for_again() {
-        let scratch = Scratch::new("gone-version");
+    /// A write while the folder was being listed has no event left to
+    /// report it: the discarded result makes the app read the row again.
+    #[tokio::test(start_paused = true)]
+    async fn a_listing_that_is_out_of_date_is_read_again() {
+        let scratch = Scratch::new("stale-listing");
         let mut app = app(&scratch);
         let listed = scratch.picture("a.png", 4, 1000);
         scratch.picture("a.png", 8, 2000);
+        let before = tokio::time::Instant::now();
         let task = watched(&mut app, &listed);
         finish(&mut app, task).await;
 
-        let _ = watched(&mut app, &listed);
+        assert_eq!(drawn(&app, &scratch), Some(8));
+        assert_eq!(before.elapsed(), FIRST_HOLD);
+    }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_file_moved_away_and_put_back_with_its_old_date_gets_its_picture() {
+        let scratch = Scratch::new("put-back");
+        let mut app = app(&scratch);
+        let entry = scratch.picture("a.png", 4, 1000);
+        let held = watched(&mut app, &entry);
+        let aside = scratch.0.join("aside");
+        std::fs::rename(scratch.0.join("a.png"), &aside).expect("moved");
+        send(&mut app, dirview::Message::Watch(vec![removed("a.png")])).unrun();
+        // The request finds nothing where the file was.
+        let ready = results(held).await;
+        std::fs::rename(&aside, scratch.0.join("a.png")).expect("put back");
+        let back = watched(&mut app, &entry);
+        for message in ready {
+            let task = app.update(message);
+            finish(&mut app, task).await;
+        }
+        finish(&mut app, back).await;
+
+        assert_eq!(drawn(&app, &scratch), Some(4));
+    }
+
+    /// A result for `location` as if a generation had just ended.
+    fn end(app: &mut App, location: &Location, made: Thumbnail) -> Task<Message> {
+        let stamp = app.thumb_inflight[location];
+        app.update(Message::ThumbnailReady(location.clone(), stamp, made))
+    }
+
+    /// Five pictures, listed in order: the last one has to wait for a slot.
+    fn five(scratch: &Scratch, app: &mut App) -> Vec<Location> {
+        let names = ["a.png", "b.png", "c.png", "d.png", "e.png"];
+        let entries = names.map(|name| scratch.picture(name, 4, 1000));
+        let dir = app.focused_view().expect("a view").location().clone();
+        send(app, dirview::Message::Listed(dir, Ok(entries.to_vec()))).unrun();
+        names
+            .map(|name| Location::local(scratch.0.join(name)))
+            .to_vec()
+    }
+
+    #[tokio::test]
+    async fn files_that_keep_changing_do_not_starve_one_that_waits() {
+        let scratch = Scratch::new("starve");
+        let mut app = app(&scratch);
+        let files = five(&scratch, &mut app);
+        let (changing, quiet) = files.split_at(THUMB_MAX_CONCURRENT);
+        assert!(!app.thumb_inflight.contains_key(&quiet[0]));
+
+        // All four change before any of them ends.
+        for name in ["a.png", "b.png", "c.png", "d.png"] {
+            let entry = scratch.picture(name, 8, 2000);
+            watched(&mut app, &entry).unrun();
+        }
+        end(&mut app, &changing[0], Thumbnail::Failed).unrun();
+
+        assert!(app.thumb_inflight.contains_key(&quiet[0]));
+        // Then the file that asked again, as the next slot comes free.
+        end(&mut app, &changing[1], Thumbnail::Failed).unrun();
+        assert!(app.thumb_inflight.contains_key(&changing[0]));
+    }
+
+    #[tokio::test]
+    async fn a_changing_file_waits_longer_each_time_and_a_quiet_one_not_at_all() {
+        let scratch = Scratch::new("hold");
+        let mut app = app(&scratch);
+        let location = at(&scratch);
+        let mut delays = Vec::new();
+        let mut serials = Vec::new();
+        for n in 0..5 {
+            let entry = scratch.picture("a.png", 4 + n, 1000 + u64::from(n));
+            watched(&mut app, &entry).unrun();
+            assert!(app.thumb_inflight.contains_key(&location), "round {n}");
+            end(&mut app, &location, Thumbnail::Changed).unrun();
+
+            let hold = &app.thumb_held[&location];
+            delays.push(hold.delay);
+            let serial = hold.timer.expect("a timer");
+            serials.push(serial);
+            // A newer version waits out the delay.
+            let newer = scratch.picture("a.png", 4 + n, 1500 + u64::from(n));
+            watched(&mut app, &newer).unrun();
+            assert!(app.thumb_inflight.is_empty(), "held, round {n}");
+            // An earlier timer ends nothing.
+            app.update(Message::ThumbnailHoldOver(
+                location.clone(),
+                serial - 1,
+                Some(newer.clone()),
+            ))
+            .unrun();
+            assert!(app.thumb_inflight.is_empty());
+            app.update(Message::ThumbnailHoldOver(
+                location.clone(),
+                serial,
+                Some(newer),
+            ))
+            .unrun();
+            // That attempt succeeds as far as the delay is concerned only
+            // if it is not discarded too.
+            assert!(app.thumb_inflight.contains_key(&location));
+            app.thumb_inflight.clear();
+        }
+        let ms = Duration::from_millis;
+        assert_eq!(delays, [500, 1000, 2000, 4000, 4000].map(ms));
+
+        // A result that is not discarded ends the matter.
+        let entry = scratch.picture("a.png", 4, 3000);
+        watched(&mut app, &entry).unrun();
+        end(&mut app, &location, Thumbnail::Failed).unrun();
+        assert!(app.thumb_held.is_empty());
+
+        let quiet = scratch.picture("b.png", 4, 1000);
+        let task = watched(&mut app, &quiet);
+        finish(&mut app, task).await;
+        assert!(app.thumb_held.is_empty());
+    }
+
+    /// Only a listing that never agrees with the disk gets here.
+    #[tokio::test]
+    async fn one_version_is_not_retried_for_ever() {
+        let scratch = Scratch::new("for-ever");
+        let mut app = app(&scratch);
+        let location = at(&scratch);
+        let entry = scratch.picture("a.png", 4, 1000);
+        watched(&mut app, &entry).unrun();
+        for round in 1..=3 {
+            end(&mut app, &location, Thumbnail::Changed).unrun();
+            let Some(serial) = app.thumb_held.get(&location).and_then(|hold| hold.timer) else {
+                assert_eq!(round, 3);
+                break;
+            };
+            app.update(Message::ThumbnailHoldOver(
+                location.clone(),
+                serial,
+                Some(entry.clone()),
+            ))
+            .unrun();
+        }
+        assert!(app.thumb_held.is_empty() && app.thumb_inflight.is_empty());
+        assert!(app.thumb_failed.contains_key(&location));
+    }
+
+    #[tokio::test]
+    async fn leaving_the_folder_forgets_holds_and_turns() {
+        let scratch = Scratch::new("leave");
+        let mut app = app(&scratch);
+        let entry = scratch.picture("a.png", 4, 1000);
+        watched(&mut app, &entry).unrun();
+        end(&mut app, &at(&scratch), Thumbnail::Changed).unrun();
+        let serial = app.thumb_held[&at(&scratch)].timer.expect("a timer");
+
+        let elsewhere = Location::local(scratch.0.join("elsewhere"));
+        send(
+            &mut app,
+            dirview::Message::BreadcrumbClicked(elsewhere.clone()),
+        )
+        .unrun();
+
+        assert!(app.thumb_held.is_empty() && app.thumb_turns.is_empty());
+        app.update(Message::ThumbnailHoldOver(
+            at(&scratch),
+            serial,
+            Some(entry),
+        ))
+        .unrun();
         assert!(app.thumb_inflight.is_empty() && app.thumb_queue.is_empty());
+    }
+
+    /// A newer version waiting decides what is shown, so a failed older one
+    /// must not take the picture away in between.
+    #[tokio::test]
+    async fn a_failure_with_a_newer_version_waiting_keeps_the_picture() {
+        let scratch = Scratch::new("newer-waits");
+        let mut app = app(&scratch);
+        let first = scratch.picture("a.png", 4, 1000);
+        let task = watched(&mut app, &first);
+        finish(&mut app, task).await;
+
+        let second = scratch.picture("a.png", 8, 2000);
+        watched(&mut app, &second).unrun();
+        let third = scratch.picture("a.png", 12, 3000);
+        watched(&mut app, &third).unrun();
+        end(&mut app, &at(&scratch), Thumbnail::Failed).unrun();
+
+        assert_eq!(drawn(&app, &scratch), Some(4));
+    }
+
+    #[tokio::test]
+    async fn a_failure_with_a_newer_version_at_its_sniff_keeps_the_picture() {
+        let scratch = Scratch::new("newer-sniffed");
+        let mut app = app(&scratch);
+        let first = scratch.untyped(4, 1000);
+        let task = watched(&mut app, &first);
+        finish(&mut app, task).await;
+
+        let second = scratch.untyped(8, 2000);
+        let sniff = watched(&mut app, &second);
+        for message in results(sniff).await {
+            app.update(message).unrun();
+        }
+        let third = scratch.untyped(12, 3000);
+        watched(&mut app, &third).unrun();
+        let location = Location::local(scratch.0.join("plain"));
+        end(&mut app, &location, Thumbnail::Failed).unrun();
+
+        assert_eq!(untyped_width(&app, &scratch), Some(4));
+    }
+
+    #[tokio::test]
+    async fn a_picture_that_grows_past_the_size_limit_loses_its_thumbnail() {
+        let scratch = Scratch::new("too-big");
+        let mut app = app(&scratch);
+        let small = scratch.picture("a.png", 4, 1000);
+        let task = watched(&mut app, &small);
+        finish(&mut app, task).await;
+
+        app.thumbnail_max_mb = 1;
+        let mut big = scratch.picture("a.png", 4, 2000);
+        big.size = 2 * 1024 * 1024;
+        let task = watched(&mut app, &big);
+        finish(&mut app, task).await;
+
+        assert_eq!(drawn(&app, &scratch), None);
+    }
+
+    /// A file with no extension, so that only its content says what it is.
+    #[tokio::test]
+    async fn an_untyped_file_that_is_no_longer_a_picture_loses_its_thumbnail() {
+        let scratch = Scratch::new("untyped-text");
+        let mut app = app(&scratch);
+        let picture = scratch.untyped(4, 1000);
+        let task = watched(&mut app, &picture);
+        finish(&mut app, task).await;
+        assert_eq!(untyped_width(&app, &scratch), Some(4));
+
+        std::fs::write(scratch.0.join("plain"), "just some words\n").expect("written");
+        let text = scratch.dated("plain", 2000);
+        let task = watched(&mut app, &text);
+        finish(&mut app, task).await;
+
+        assert_eq!(untyped_width(&app, &scratch), None);
+    }
+
+    #[tokio::test]
+    async fn an_untyped_file_that_changes_during_its_sniff_is_sniffed_again() {
+        let scratch = Scratch::new("untyped-sniff");
+        let mut app = app(&scratch);
+        let first = scratch.untyped(4, 1000);
+        let task = watched(&mut app, &first);
+        finish(&mut app, task).await;
+
+        let second = scratch.untyped(8, 2000);
+        let held = watched(&mut app, &second);
+        let third = scratch.untyped(12, 3000);
+        let task = watched(&mut app, &third);
+        finish(&mut app, task).await;
+        finish(&mut app, held).await;
+
+        assert_eq!(untyped_width(&app, &scratch), Some(12));
+        assert!(app.thumb_awaiting_sniff.is_empty());
+    }
+
+    /// The writes stop while the file is being held back.
+    #[tokio::test(start_paused = true)]
+    async fn the_last_write_of_a_busy_file_ends_up_drawn() {
+        let scratch = Scratch::new("busy");
+        let mut app = app(&scratch);
+        let mut entry = scratch.picture("a.png", 4, 1000);
+        let mut running = watched(&mut app, &entry);
+        for n in 1..6 {
+            // Rewritten while each attempt is under way.
+            entry = scratch.picture("a.png", 4 + n, 1000 + u64::from(n));
+            watched(&mut app, &entry).unrun();
+            let mut next = Task::none();
+            for message in results(running).await {
+                let task = app.update(message);
+                next = Task::batch([next, task]);
+            }
+            running = next;
+        }
+        finish(&mut app, running).await;
+
+        assert_eq!(drawn(&app, &scratch), Some(9));
+        assert!(app.thumb_held.is_empty());
+    }
+
+    /// A small generator, so that a failing order can be run again.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 33) as usize % limit
+        }
+    }
+
+    const NAMES: [&str; 7] = [
+        "a.png", "b.png", "c.png", "d.png", "e.png", "f.png", "plain",
+    ];
+
+    /// Whether a message carries rows of the folder.
+    fn rows(message: &Message) -> bool {
+        !matches!(
+            message,
+            Message::ThumbnailReady(..) | Message::SniffReady(..)
+        )
+    }
+
+    /// A folder whose files change while their thumbnails are made, with
+    /// everything the app is told arriving late.
+    struct World {
+        scratch: Scratch,
+        app: App,
+        /// The width of each file's picture, if it is one.
+        pictures: [Option<u32>; NAMES.len()],
+        /// Changes the watcher has not reported yet.
+        unreported: Vec<usize>,
+        /// Work the app asked for that has not run.
+        tasks: Vec<Task<Message>>,
+        /// What finished work said and the app has not heard.
+        messages: Vec<Message>,
+        clock: u32,
+    }
+
+    impl World {
+        fn listing(&self) -> Vec<FileEntry> {
+            NAMES
+                .iter()
+                .filter_map(|name| {
+                    let metadata = std::fs::metadata(self.scratch.0.join(name)).ok()?;
+                    Some(FileEntry {
+                        name: (*name).into(),
+                        kind: EntryKind::File,
+                        size: metadata.len(),
+                        modified: metadata.modified().ok(),
+                        is_symlink: false,
+                        mode: None,
+                    })
+                })
+                .collect()
+        }
+
+        fn write(&mut self, file: usize, picture: bool) {
+            self.clock += 1;
+            let path = self.scratch.0.join(NAMES[file]);
+            self.pictures[file] = picture.then_some(1 + self.clock % 100);
+            match self.pictures[file] {
+                Some(side) => image::RgbaImage::new(side, side)
+                    .save_with_format(&path, image::ImageFormat::Png)
+                    .expect("a picture"),
+                None => std::fs::write(&path, "just some words\n").expect("written"),
+            }
+            self.scratch.dated(NAMES[file], u64::from(self.clock));
+            self.unreported.push(file);
+        }
+
+        /// Moves a file out of the folder, or back with its old date.
+        fn move_away_or_back(&mut self, file: usize) {
+            let here = self.scratch.0.join(NAMES[file]);
+            let aside = self.scratch.0.join(format!("aside-{file}"));
+            if std::fs::rename(&here, &aside).is_err() && std::fs::rename(&aside, &here).is_err() {
+                return;
+            }
+            self.unreported.push(file);
+        }
+
+        fn report(&mut self, which: usize) {
+            let file = self.unreported.remove(which);
+            let name = NAMES[file].into();
+            let event = if self.scratch.0.join(NAMES[file]).exists() {
+                DirEvent::Changed(name)
+            } else {
+                DirEvent::Removed(name)
+            };
+            let task = send(&mut self.app, dirview::Message::Watch(vec![event]));
+            self.tasks.push(task);
+        }
+
+        async fn run(&mut self, which: usize) {
+            let task = self.tasks.remove(which);
+            self.messages.extend(results(task).await);
+        }
+
+        /// Rows arrive in the order they were read; results in any order.
+        fn hear(&mut self, which: usize) {
+            let which = if rows(&self.messages[which]) {
+                self.messages.iter().position(rows).unwrap_or(which)
+            } else {
+                which
+            };
+            let message = self.messages.remove(which);
+            let task = self.app.update(message);
+            self.tasks.push(task);
+        }
+
+        fn leave_and_return(&mut self) {
+            // Rows already read reach the view before a later listing does.
+            while let Some(which) = self.messages.iter().position(rows) {
+                self.hear(which);
+            }
+            let dir = self.app.focused_view().expect("a view").location().clone();
+            let elsewhere = dir.join(std::ffi::OsStr::new("elsewhere"));
+            send(
+                &mut self.app,
+                dirview::Message::BreadcrumbClicked(elsewhere),
+            )
+            .unrun();
+            send(
+                &mut self.app,
+                dirview::Message::BreadcrumbClicked(dir.clone()),
+            )
+            .unrun();
+            // The new listing is as the disk is now.
+            self.unreported.clear();
+            let listed = dirview::Message::Listed(dir, Ok(self.listing()));
+            let task = send(&mut self.app, listed);
+            self.tasks.push(task);
+        }
+
+        async fn step(&mut self, random: &mut Random) {
+            let file = random.below(NAMES.len());
+            match random.below(16) {
+                0..=2 => self.write(file, true),
+                3 => self.write(file, false),
+                // Not the untyped file: moved away during its sniff, it is
+                // recorded as unreadable for that date (a known limit).
+                4 if NAMES[file] != "plain" => self.move_away_or_back(file),
+                5..=6 if !self.unreported.is_empty() => {
+                    self.report(random.below(self.unreported.len()));
+                }
+                7..=9 if !self.tasks.is_empty() => {
+                    self.run(random.below(self.tasks.len())).await;
+                }
+                10..=13 if !self.messages.is_empty() => {
+                    self.hear(random.below(self.messages.len()));
+                }
+                14 => {
+                    let size = iced::Size::new(800.0, 2000.0);
+                    let task = send(&mut self.app, dirview::Message::ListingResized(size));
+                    self.tasks.push(task);
+                }
+                15 if random.below(4) == 0 => self.leave_and_return(),
+                _ => {}
+            }
+        }
+
+        /// The changes stop; nothing but what is already under way happens.
+        async fn settle(&mut self) {
+            for _ in 0..10_000 {
+                if !self.unreported.is_empty() {
+                    self.report(0);
+                } else if !self.tasks.is_empty() {
+                    self.run(0).await;
+                } else if !self.messages.is_empty() {
+                    self.hear(0);
+                } else {
+                    return;
+                }
+            }
+            panic!("still busy");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn any_order_of_changes_and_results_ends_with_the_final_pictures() {
+        for seed in 0..60 {
+            let scratch = Scratch::new(&format!("order-{seed}"));
+            let app = app(&scratch);
+            let mut world = World {
+                scratch,
+                app,
+                pictures: [None; NAMES.len()],
+                unreported: Vec::new(),
+                tasks: Vec::new(),
+                messages: Vec::new(),
+                clock: 0,
+            };
+            let mut random = Random(seed);
+            for _ in 0..150 {
+                world.step(&mut random).await;
+            }
+            world.settle().await;
+
+            for (file, name) in NAMES.iter().enumerate() {
+                let location = Location::local(world.scratch.0.join(name));
+                if world.scratch.0.join(name).exists() {
+                    let drawn = width_of(&world.app, &location);
+                    assert_eq!(drawn, world.pictures[file], "seed {seed}, {name}");
+                }
+            }
+            assert!(world.app.thumb_inflight.is_empty(), "seed {seed}");
+            assert!(world.app.thumb_queue.is_empty(), "seed {seed}");
+            assert!(world.app.thumb_awaiting_sniff.is_empty(), "seed {seed}");
+        }
     }
 }
