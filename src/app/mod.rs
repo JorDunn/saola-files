@@ -32,7 +32,7 @@ mod test_support;
 mod thumbs;
 mod view;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -425,6 +425,11 @@ pub(crate) struct App {
     /// Files with a content-sniff head read in flight (`app::sniff`), so a
     /// second scroll batch does not queue a duplicate read.
     sniff_inflight: HashSet<Location>,
+    /// Thumbnails wanted and not yet started, each with its mimetype. Only
+    /// `THUMB_MAX_CONCURRENT` are started at a time, and each new batch from
+    /// the view replaces the rest, so files scrolled away don't hold up the
+    /// ones on screen (`app/thumbs.rs`).
+    thumb_queue: VecDeque<(ui::dirview::ThumbCandidate, String)>,
 }
 
 impl App {
@@ -545,6 +550,7 @@ impl App {
             pending_open: None,
             session,
             sniff_inflight: HashSet::new(),
+            thumb_queue: VecDeque::new(),
         };
         // Stage 14: publish this `App`'s `RemoteManager` pool for
         // `modules::resolve` to reach — see that function's own doc

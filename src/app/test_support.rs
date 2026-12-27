@@ -196,6 +196,41 @@ impl Screen {
         }
     }
 
+    /// Every text starting with `prefix` that is inside the window by more
+    /// than a sliver.
+    pub(super) fn texts_on_screen(&mut self, prefix: &str) -> Vec<String> {
+        struct Texts<'a>(&'a str, Vec<(Rectangle, String)>);
+        impl Operation for Texts<'_> {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+                if text.starts_with(self.0) {
+                    self.1.push((bounds, text.to_owned()));
+                }
+            }
+        }
+        let mut texts = Texts(prefix, Vec::new());
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut texts));
+        // Layout coordinates: take the listing's scroll offset off.
+        let (listing, offset) = *self.scrollables().last().expect("a listing");
+        texts
+            .1
+            .into_iter()
+            .filter(|(bounds, _)| {
+                let top = bounds.y - offset;
+                (top + bounds.height).min(listing.y + listing.height) - top.max(listing.y) > 4.0
+            })
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    /// Resizes the window and draws it.
+    pub(super) fn resize(&mut self, width: f32, height: f32) {
+        self.size = Size::new(width, height);
+        self.redraw();
+    }
+
     /// The id of the text field that would take the next key.
     pub(super) fn focused_field(&mut self) -> Option<Id> {
         let mut find = iced::advanced::widget::operation::focusable::find_focused();

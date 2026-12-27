@@ -78,7 +78,7 @@ impl<T> Operation<T> for Reveal {
             return;
         }
         // `update()` has no `Theme`; these are the tokens `view` draws with
-        // (see `grid::columns_for_scroll`).
+        // (see `grid::columns_for_width`).
         let (top, height) = item_span(self.mode, self.index, bounds.width, &Sizes::default());
         if let Some(y) = reveal_offset(top, height, translation.y, bounds.height) {
             state.scroll_to(AbsoluteOffset {

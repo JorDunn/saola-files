@@ -2,32 +2,17 @@
 //! bubbled as `Event::ThumbnailsNeeded`) and the per-row glyph/thumbnail
 //! lookups `list.rs`/`grid.rs` share.
 
-use iced::Task;
 use iced::widget::scrollable;
+use iced::{Size, Task};
+use saola_theme::tokens::Sizes;
 
+use crate::config::View;
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::core::vfs::Caps;
 
-use super::{DirectoryView, Event, Message, ThumbCandidate};
-
-/// Row-height guess used only to decide which entries are "near the
-/// viewport" for thumbnail-request scheduling (Stage 11) — the same
-/// placeholder posture as `PAGE_ROWS` (in `keys.rs`): `update()` has no
-/// `Theme` to read the real `sizes.list_row`/grid tile height from (only
-/// `view()` does — see `list.rs`/`grid.rs`'s own pixel-exact virtualization
-/// math, which this never touches). Deliberately generous: a miss here
-/// only ever costs a few thumbnails requested a little early or late,
-/// never a wrong row acted on the way `PAGE_ROWS` being off would be.
-const THUMB_ROW_HEIGHT_GUESS: f32 = 40.0;
-/// Rows' worth of candidates requested before the first `Scrolled` event
-/// lands — mirrors `list.rs`/`grid.rs`'s own pre-viewport `INITIAL_ROWS`
-/// fallback.
-const THUMB_INITIAL_ROWS: usize = 48;
-/// Extra rows beyond the visible band, both sides — generous on purpose,
-/// see `THUMB_ROW_HEIGHT_GUESS`'s doc comment.
-const THUMB_OVERSCAN_ROWS: usize = 8;
+use super::{DirectoryView, Event, Message, ThumbCandidate, grid, list};
 
 impl DirectoryView {
     /// `update`'s `Message::Scrolled` arm, moved here verbatim.
@@ -39,35 +24,55 @@ impl DirectoryView {
         (Task::none(), self.thumbnail_event())
     }
 
+    /// `update`'s `Message::ListingResized` arm.
+    pub(super) fn on_listing_resized(&mut self, size: Size) -> (Task<Message>, Option<Event>) {
+        self.listing_size = Some(size);
+        (Task::none(), self.thumbnail_event())
+    }
+
+    /// `update`'s `Message::ListingShown` arm.
+    pub(super) fn on_listing_shown(&mut self, size: Size) -> (Task<Message>, Option<Event>) {
+        // A new scrollable: what the old one reported no longer holds.
+        self.scroll = None;
+        self.on_listing_resized(size)
+    }
+
+    /// The listing's width, once it has been drawn: what decides the grid's
+    /// column count.
+    pub(super) fn listing_width(&self) -> Option<f32> {
+        self.listing_size
+            .map(|size| size.width)
+            .or_else(|| self.scroll.map(|viewport| viewport.bounds().width))
+    }
+
     // ── Stage 11: viewport-driven thumbnail requests ────────────────────
 
-    /// Which `visible` index range is in (or just outside) the viewport,
-    /// for thumbnail-request scheduling only — never used for rendering
-    /// (that's `list.rs::visible_range`/`grid.rs::visible_row_range`, both
-    /// pixel-exact against the real theme token/tile constants). Grid mode
-    /// treats one "row" as `row_step()` entries (a full tile row), the same
-    /// vertical-step unit `move_cursor` already uses; list mode's
-    /// `row_step()` is `1`, so this degenerates to plain item indices.
+    /// The `visible` index range that is drawn, margin rows included: the
+    /// same functions `list.rs` and `grid.rs` build their rows from.
     fn thumbnail_range(&self) -> (usize, usize) {
+        // `update()` has no `Theme`; these are the tokens `view` draws with
+        // (see `grid::columns_for_width`).
+        let sizes = Sizes::default();
         let total = self.visible.len();
-        let step = self.row_step().max(1) as usize;
-        let (first_row, row_span) = match self.scroll {
-            None => (0, THUMB_INITIAL_ROWS),
-            Some(viewport) => {
-                let offset = viewport.absolute_offset().y.max(0.0);
-                let bounds_height = viewport.bounds().height.max(0.0);
-                let first_row = (offset / THUMB_ROW_HEIGHT_GUESS).floor() as usize;
-                let row_span = (bounds_height / THUMB_ROW_HEIGHT_GUESS).ceil() as usize;
-                (first_row, row_span)
+        let offset = self
+            .scroll
+            .map_or(0.0, |viewport| viewport.absolute_offset().y);
+        let height = self
+            .listing_size
+            .map(|size| size.height)
+            .or_else(|| self.scroll.map(|viewport| viewport.bounds().height));
+        match self.view_mode {
+            View::List => list::drawn_items(total, offset, height, &sizes),
+            View::Grid => {
+                let columns = grid::columns_for_width(self.listing_width());
+                let (first, last) =
+                    grid::drawn_tile_rows(total.div_ceil(columns), offset, height, &sizes);
+                (
+                    first.saturating_mul(columns).min(total),
+                    last.saturating_mul(columns).min(total),
+                )
             }
-        };
-        let first_row = first_row.saturating_sub(THUMB_OVERSCAN_ROWS);
-        let last_row = first_row
-            .saturating_add(row_span)
-            .saturating_add(THUMB_OVERSCAN_ROWS * 2);
-        let first = first_row.saturating_mul(step).min(total);
-        let last = last_row.saturating_mul(step).min(total).max(first);
-        (first, last)
+        }
     }
 
     /// Regular, non-symlink files in (or near) the viewport with a known

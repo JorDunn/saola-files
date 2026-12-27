@@ -418,10 +418,10 @@ mod tests {
         cfg.view = View::Grid;
         let mut view = DirectoryView::new(Location::local("/home"), &cfg);
         // No scroll viewport has been reported in a headless test, so the
-        // step is whatever `columns_for_scroll` falls back to — asked here
+        // step is whatever `columns_for_width` falls back to — asked here
         // rather than assumed, so this test keeps testing *stepping by a
         // row* even after a token change moves how wide a row is.
-        let columns = grid::columns_for_scroll(None);
+        let columns = grid::columns_for_width(None);
         let names: Vec<_> = (0..(columns * 2))
             .map(|i| file(&format!("f{i:02}")))
             .collect();
