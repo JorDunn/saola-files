@@ -137,7 +137,8 @@ impl App {
         // One incident for the whole batch, minted as it starts.
         let incident = self.new_incident();
         // Views of the folder stop trusting the names until it has ended.
-        let told = self.tell_views_of(&dir, ui::dirview::Message::BulkRenameStarted(moves.clone()));
+        let started = ui::dirview::Message::BulkRenameStarted(dir.clone(), moves.clone());
+        let told = self.tell_all_views(started);
         let batch = Task::perform(run(dir.clone(), moves), move |report| {
             Message::BulkRenameDone(incident, dir.clone(), report)
         });
@@ -174,15 +175,27 @@ impl App {
         // Re-list every view of this folder: names changed, and a backend
         // without `Caps::WATCH` won't say so itself. (Local watching also
         // reports it, but its watch may be off; a second look is harmless.)
-        let ended = self.tell_views_of(
-            &dir,
-            ui::dirview::Message::BulkRenameEnded {
-                moved: report.moved,
-                steps: report.steps,
-            },
-        );
+        let ended = self.bulk_rename_ended(dir);
+        Task::batch([ended, identify])
+    }
+
+    /// A bulk rename or its undo is over: tells every view, then lists the
+    /// folder again where it is shown.
+    pub(super) fn bulk_rename_ended(&mut self, dir: Location) -> Task<Message> {
+        let ended = ui::dirview::Message::BulkRenameEnded(dir.clone());
+        let ended = self.tell_all_views(ended);
         let listed = self.tell_views_of(&dir, ui::dirview::Message::Action(Action::Refresh));
-        Task::batch([ended, listed, identify])
+        Task::batch([ended, listed])
+    }
+
+    /// Sends `message` to every view.
+    pub(super) fn tell_all_views(&mut self, message: ui::dirview::Message) -> Task<Message> {
+        let ids: Vec<_> = self.views.iter().map(|(id, _)| *id).collect();
+        let tasks: Vec<Task<Message>> = ids
+            .into_iter()
+            .map(|id| self.update_view(id, message.clone()))
+            .collect();
+        Task::batch(tasks)
     }
 
     /// Sends `message` to every view that shows `dir`.
@@ -393,7 +406,6 @@ mod tests {
                     .into_iter()
                     .map(|(from, to)| (to, from))
                     .collect(),
-                steps: pairs(moves),
                 ..ApplyReport::default()
             };
             let incident = self.app.new_incident();
@@ -438,48 +450,69 @@ mod tests {
             .collect()
     }
 
-    /// Watched, or not: the folder is listed again, and the selection is on
-    /// the same files when that lands.
-    fn a_swap_keeps_the_picked_file(dir: &str) {
+    const SWAP: [(&str, &str); 2] = [("a", "b"), ("b", "a")];
+
+    /// Watched, or not: the folder is listed again, and nothing that changed
+    /// its name is picked, not even when that listing has landed.
+    fn a_swap_picks_nothing(dir: &str) {
         let mut batch = Batch::on(dir);
         batch.act(Action::MoveCursorDown); // "a", file 1
-        batch.start(&[("a", "b"), ("b", "a")]);
+        batch.start(&SWAP);
         assert!(batch.selected().is_empty(), "the names are changing");
 
-        batch.done(&[("a", "b"), ("b", "a")]);
+        batch.done(&SWAP);
         assert!(batch.app.focused_view().expect("a view").is_loading());
         batch.list(&[("a", 2), ("b", 1), ("c", 3)]);
 
-        assert_eq!(batch.selected(), [1]);
-        batch.act(Action::ExtendSelectionDown);
-        assert_eq!(batch.selected(), [1, 3]);
+        assert!(batch.selected().is_empty());
+        batch.act(Action::MoveCursorDown);
+        assert_eq!(batch.selected(), [2], "picked afresh");
     }
 
     #[test]
-    fn a_swap_in_a_local_folder_keeps_the_picked_file() {
-        a_swap_keeps_the_picked_file("/nowhere-bulk-rename");
+    fn a_swap_in_a_local_folder_picks_nothing() {
+        a_swap_picks_nothing("/nowhere-bulk-rename");
     }
 
     #[cfg(feature = "sftp")]
     #[test]
-    fn a_swap_in_an_unwatched_folder_keeps_the_picked_file() {
-        a_swap_keeps_the_picked_file("sftp://nobody@nowhere.invalid/d");
+    fn a_swap_in_an_unwatched_folder_picks_nothing() {
+        a_swap_picks_nothing("sftp://nobody@nowhere.invalid/d");
     }
 
-    /// The file picked on a listing that already showed the new names is not
-    /// carried on to another one.
-    #[cfg(feature = "sftp")]
-    #[test]
-    fn a_pick_on_a_newer_listing_is_dropped_not_moved() {
-        let mut batch = Batch::on("sftp://nobody@nowhere.invalid/d");
-        batch.start(&[("b", "c2"), ("a", "b")]);
-        batch.list(&[("b", 1), ("c", 3), ("c2", 2)]);
-        batch.act(Action::MoveCursorDown); // "b", which is file 1 now
-        assert_eq!(batch.selected(), [1]);
+    /// The undo tells the views too: a name picked after the rename stands
+    /// for another file once it is undone.
+    fn an_undo_drops_a_pick_on_a_name_it_takes_away(dir: &str) {
+        let mut batch = Batch::on(dir);
+        batch.start(&SWAP);
+        batch.done(&SWAP);
+        batch.list(&[("a", 2), ("b", 1), ("c", 3)]);
+        batch.act(Action::MoveCursorDown); // "a", file 2
 
-        batch.done(&[("b", "c2"), ("a", "b")]);
-        batch.list(&[("b", 1), ("c", 3), ("c2", 2)]);
+        let _ = batch.app.start_undo();
+        assert!(batch.selected().is_empty(), "the names are changing");
+        let applied = undo::Applied {
+            result: Ok(undo::Undone::Reverted),
+            retry: None,
+            unsettled: Vec::new(),
+            bulk_rename: Some(batch.dir.clone()),
+        };
+        let incident = batch.app.new_incident();
+        let _ = batch.app.update(Message::UndoFinished(incident, applied));
+        assert!(batch.app.focused_view().expect("a view").is_loading());
+        batch.list(&[("a", 1), ("b", 2), ("c", 3)]);
 
         assert!(batch.selected().is_empty());
+    }
+
+    #[test]
+    fn an_undo_in_a_local_folder_drops_the_pick() {
+        an_undo_drops_a_pick_on_a_name_it_takes_away("/nowhere-bulk-rename");
+    }
+
+    #[cfg(feature = "sftp")]
+    #[test]
+    fn an_undo_in_an_unwatched_folder_drops_the_pick() {
+        an_undo_drops_a_pick_on_a_name_it_takes_away("sftp://nobody@nowhere.invalid/d");
     }
 }

@@ -1134,6 +1134,7 @@ mod tests {
             result: Err(taken.to_string()),
             retry: None,
             unsettled: Vec::new(),
+            bulk_rename: None,
         };
         let _ = app.handle_undo_finished(incident, applied);
         assert_eq!(
@@ -1782,6 +1783,7 @@ mod tests {
             result: Ok(undone),
             retry: None,
             unsettled: Vec::new(),
+            bulk_rename: None,
         };
         let _ = app.handle_undo_finished(incident(), applied(undo::Undone::Reverted));
         assert!(!app.error_notice.is_showing());
@@ -1811,6 +1813,7 @@ mod tests {
                 result: Err("stuck".to_owned()),
                 retry: Some(retry.clone().into()),
                 unsettled: Vec::new(),
+                bulk_rename: None,
             },
         );
         assert!(app.error_notice.is_showing());

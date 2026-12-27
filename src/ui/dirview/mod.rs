@@ -82,6 +82,7 @@ mod thumbs;
 mod typeahead;
 mod watch;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::{Arc, Weak};
 use std::time::SystemTime;
@@ -202,6 +203,12 @@ pub enum Message {
     /// second F2.
     CreateResult(Incident, Location, NewKind, OsString, Result<(), VfsError>),
     // --- features (alphabetical) ---
+    /// A bulk rename, or its undo, ended in this folder. Sent to every view,
+    /// ahead of the listing that follows; see `batch.rs`.
+    BulkRenameEnded(Location),
+    /// A bulk rename, or its undo, of these `(from, to)` items in this
+    /// folder is starting. Sent to every view.
+    BulkRenameStarted(Location, Vec<(OsString, OsString)>),
     /// Right-click placement and selection for the context menu — see
     /// `context.rs`.
     Context(context::Message),
@@ -228,15 +235,6 @@ pub enum Message {
     /// is about. A batch can still be queued when the view leaves, and must
     /// not touch the same names in the next folder.
     WatchedIn(Location, Vec<DirEvent>),
-    /// A bulk rename of these `(from, to)` items in this folder is starting;
-    /// see `batch.rs`.
-    BulkRenameStarted(Vec<(OsString, OsString)>),
-    /// It ended. `moved` and `steps` are the report's. Sent ahead of the
-    /// listing that follows.
-    BulkRenameEnded {
-        moved: Vec<(OsString, OsString)>,
-        steps: Vec<(OsString, OsString)>,
-    },
 }
 
 /// What the owner (the app, via `ui::explorer`) decides to act on. The
@@ -389,8 +387,6 @@ pub struct DirectoryView {
     /// The names on those rows when `visible` was last built, so the
     /// cursor and anchor can follow their files into the next build.
     shown: Vec<OsString>,
-    /// The bulk rename of this folder that the view last heard of.
-    batch: Option<batch::Batch>,
     selection: selection::Selection,
     sort: SortKey,
     sort_descending: bool,
@@ -462,6 +458,8 @@ pub struct DirectoryView {
     /// then type its name".
     pending_rename: bool,
     // --- features (alphabetical) ---
+    /// What the view has heard of bulk renames, by folder (`batch.rs`).
+    batches: HashMap<Location, batch::Batch>,
     /// Whether something is in front of this view; see
     /// [`Self::set_covered`].
     covered: bool,
@@ -523,7 +521,6 @@ impl DirectoryView {
             entries: Vec::new(),
             visible: Vec::new(),
             shown: Vec::new(),
-            batch: None,
             selection: selection::Selection::new(),
             sort: config.sort,
             sort_descending: config.sort_descending,
@@ -546,6 +543,7 @@ impl DirectoryView {
             rename: None,
             pending_rename: false,
             // --- features (alphabetical) ---
+            batches: HashMap::new(),
             covered: false,
             keymap: Arc::clone(&config.keys),
             listed: false,
@@ -705,6 +703,8 @@ impl DirectoryView {
         let entries_may_change = summary::may_change_entries(&message);
         let refresh_signal = summary::is_refresh_signal(&message);
         let result = self.dispatch(message);
+        // A batch can leave names unsure; no message may leave one picked.
+        self.drop_unsure_picks();
         // The one place that notices a popover has closed, however it was
         // closed (about twenty sites clear the flags) — see `context.rs`.
         self.drop_stale_menu_anchor();
@@ -750,6 +750,14 @@ impl DirectoryView {
                 self.on_create_result(incident, dir, kind, name, result)
             }
             // --- features (alphabetical) ---
+            Message::BulkRenameEnded(dir) => {
+                self.on_bulk_rename_ended(dir);
+                (Task::none(), None)
+            }
+            Message::BulkRenameStarted(dir, moves) => {
+                self.on_bulk_rename_started(dir, moves);
+                (Task::none(), None)
+            }
             Message::Context(inner) => self.on_context(inner),
             Message::DetailsRead(number, location, results) => {
                 self.on_details_read(number, location, results)
@@ -770,14 +778,6 @@ impl DirectoryView {
                     return (Task::none(), None);
                 }
                 self.dispatch(Message::Watch(events))
-            }
-            Message::BulkRenameStarted(moves) => {
-                self.on_bulk_rename_started(&moves);
-                (Task::none(), None)
-            }
-            Message::BulkRenameEnded { moved, steps } => {
-                self.on_bulk_rename_ended(moved, steps);
-                (Task::none(), None)
             }
         }
     }

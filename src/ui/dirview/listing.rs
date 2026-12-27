@@ -87,7 +87,14 @@ impl DirectoryView {
             let name = self.shown.get(old)?;
             rows.get(name.as_os_str()).copied()
         };
-        let cursor = self.selection.cursor().and_then(|old| {
+        // Nor does a mark on a name of a running batch move to a neighbour.
+        let sure = |old: &usize| {
+            !self
+                .shown
+                .get(*old)
+                .is_some_and(|name| self.is_unsure(name))
+        };
+        let cursor = self.selection.cursor().filter(sure).and_then(|old| {
             now_at(old)
                 // Outwards from the old row, the one below first.
                 .or_else(|| {
@@ -102,6 +109,7 @@ impl DirectoryView {
         let anchor = self
             .selection
             .anchor()
+            .filter(sure)
             .and_then(|old| now_at(old).or(cursor));
         self.selection.set_cursor(cursor);
         self.selection.set_anchor(anchor);

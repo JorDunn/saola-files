@@ -179,9 +179,6 @@ impl DirectoryView {
         {
             self.sent_renames.reports_lost();
             self.details.forget_removed();
-            if let Some(batch) = self.batch.as_mut() {
-                batch.reports_lost();
-            }
             return self.load();
         }
 
@@ -192,20 +189,12 @@ impl DirectoryView {
         let mut to_fetch: std::collections::HashSet<OsString> = std::collections::HashSet::new();
         let mut refocus = Task::none();
         let mut marks = self.marks();
+        // Names in reports that involve a bulk rename.
+        let mut unpicked = std::collections::HashSet::new();
         // Built by the first event that needs it.
         let mut index = None;
         for event in events {
             if let DirEvent::Renamed { from, to } = &event {
-                // A step of a bulk rename: the rows and the selection are
-                // dealt with when it ends, so only look at both names.
-                if self.batch.as_mut().is_some_and(|b| b.claims(from, to)) {
-                    for name in [from, to] {
-                        self.details.void(name);
-                        to_fetch.insert(name.clone());
-                    }
-                    self.details.present(to);
-                    continue;
-                }
                 // This view's own rename, which its result may have shown
                 // long ago: `from` can be another item's name by now.
                 if self.sent_renames.expects(&self.location, from, to) {
@@ -223,6 +212,18 @@ impl DirectoryView {
                         self.details.present(to);
                         continue;
                     }
+                }
+                // Possibly a step of a bulk rename, or older than one: it says
+                // nothing certain about the rows, so only look at both
+                // names, and pick neither.
+                if self.involves_a_batch(from, to) {
+                    for name in [from, to] {
+                        unpicked.insert(name.clone());
+                        self.details.void(name);
+                        to_fetch.insert(name.clone());
+                    }
+                    self.details.present(to);
+                    continue;
                 }
             }
             match event {
@@ -287,6 +288,7 @@ impl DirectoryView {
         // one, for whatever this call kicks off fetching.
         self.recompute_visible();
         self.follow(&marks);
+        self.unpick(&unpicked);
 
         self.details.want(to_fetch);
         Task::batch([refocus, self.read_details()])
@@ -608,6 +610,22 @@ mod tests {
         assert_on(&view, "c");
         assert_eq!(view.visible.len(), 2, "one row per name");
         assert_eq!(menu_trash(&mut view), ["c"]);
+    }
+
+    /// A look asked for before a rename is not about the file that has the
+    /// new name after it.
+    #[test]
+    fn a_look_at_the_new_name_asked_for_before_a_rename_is_dropped() {
+        let mut view = on_a();
+        let _ = view.update(Message::ReadDetails(vec!["b".into()]));
+        watch(&mut view, vec![renamed("a", "b")]);
+        let old = FileEntry {
+            size: 99,
+            ..file("b")
+        };
+        let home = Location::local("/home");
+        let _ = view.update(Message::DetailsRead(1, home, vec![("b".into(), Some(old))]));
+        assert!(view.entries.iter().all(|entry| entry.size != 99));
     }
 
     /// A long batch is one pass over the rows, not one for each event.

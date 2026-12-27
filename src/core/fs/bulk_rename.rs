@@ -793,9 +793,6 @@ pub struct ApplyReport {
     /// The rollback step that could not be undone, if any. The rollback
     /// stops there (see [`apply`]), so there is at most one.
     pub stuck: Vec<StepFailure>,
-    /// Every rename that happened, `(from, to)`, in order: forward steps and
-    /// rollback steps. A watcher reports exactly these.
-    pub steps: Vec<(OsString, OsString)>,
 }
 
 /// Renames `step.from` to `step.to` in `dir`, refusing to land on a name
@@ -898,13 +895,11 @@ pub async fn apply(
     };
 
     let mut done = 0;
-    let mut renamed = Vec::new();
     let mut failure = None;
     for step in &steps {
         match rename_step(backend, dir, step).await {
             Ok(()) => {
                 set_current(&mut current, step.item, &step.to);
-                renamed.push((step.from.clone(), step.to.clone()));
                 done += 1;
             }
             Err(error) => {
@@ -924,10 +919,7 @@ pub async fn apply(
                 to: step.from.clone(),
             };
             match rename_step(backend, dir, &back).await {
-                Ok(()) => {
-                    set_current(&mut current, back.item, &back.to);
-                    renamed.push((back.from.clone(), back.to.clone()));
-                }
+                Ok(()) => set_current(&mut current, back.item, &back.to),
                 Err(error) => {
                     stuck.push(failure_for(moves, step, error));
                     break;
@@ -957,7 +949,6 @@ pub async fn apply(
         parked,
         failure,
         stuck,
-        steps: renamed,
     }
 }
 
@@ -1855,27 +1846,6 @@ mod tests {
         moved.sort();
         // (current, original): the item now called "a" was "b", and back.
         assert_eq!(moved, pairs(&[("a", "b"), ("b", "a")]));
-    }
-
-    /// What a watcher of the folder reports, temporary names and all.
-    #[tokio::test]
-    async fn the_report_lists_every_rename_in_order_also_those_rolled_back() {
-        let backend = MemBackend::new(&["a", "b"], &[]);
-        let swap = apply(&backend, &dir(), &pairs(&[("a", "b"), ("b", "a")])).await;
-        let parked = swap.steps.first().map(|(_, to)| to.clone());
-        let parked = parked.expect("a first step");
-        assert_eq!(
-            swap.steps,
-            vec![
-                (os("a"), parked.clone()),
-                (os("b"), os("a")),
-                (parked, os("b")),
-            ]
-        );
-
-        let backend = MemBackend::new(&["a", "b"], &[2]);
-        let undone = apply(&backend, &dir(), &pairs(&[("a", "A"), ("b", "B")])).await;
-        assert_eq!(undone.steps, pairs(&[("a", "A"), ("A", "a")]));
     }
 
     #[tokio::test]

@@ -8,7 +8,7 @@
 //! resolves names back to rows when rendering. That keeps this module
 //! testable with plain names, no `FileEntry`/backend involved.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 
 #[derive(Debug, Clone, Default)]
@@ -28,17 +28,6 @@ pub struct Selection {
     /// What [`Self::hold`] took out, until the person selects something
     /// else.
     held: Option<Held>,
-    /// What a bulk rename took out (`batch.rs`), with the same end.
-    set_aside: Option<SetAside>,
-}
-
-/// The names of the items a bulk rename took out of the selection, and of
-/// those the cursor and the anchor were on.
-#[derive(Debug, Clone)]
-pub struct SetAside {
-    pub selected: Vec<OsString>,
-    pub cursor: Option<OsString>,
-    pub anchor: Option<OsString>,
 }
 
 /// An item that has lost its name for a moment: a rename of it is running,
@@ -122,51 +111,6 @@ impl Selection {
         }
     }
 
-    /// Takes the names `leaves` accepts out of the selection, and notes
-    /// them with the marked names.
-    pub fn set_aside(
-        &mut self,
-        leaves: impl Fn(&OsStr) -> bool,
-        cursor: Option<OsString>,
-        anchor: Option<OsString>,
-    ) {
-        let selected: Vec<OsString> = self
-            .selected
-            .iter()
-            .filter(|name| leaves(name))
-            .cloned()
-            .collect();
-        self.retain(|name| !leaves(name));
-        self.set_aside = Some(SetAside {
-            selected,
-            cursor,
-            anchor,
-        });
-    }
-
-    /// Gives each set-aside item the name `now` has for its old one.
-    pub fn rename_set_aside(&mut self, now: &HashMap<OsString, OsString>) {
-        let Some(aside) = self.set_aside.as_mut() else {
-            return;
-        };
-        let marks = aside.cursor.iter_mut().chain(&mut aside.anchor);
-        for name in aside.selected.iter_mut().chain(marks) {
-            if let Some(new) = now.get(name) {
-                *name = new.clone();
-            }
-        }
-    }
-
-    pub fn take_set_aside(&mut self) -> Option<SetAside> {
-        self.set_aside.take()
-    }
-
-    /// Selects `name` beside what is selected already.
-    pub fn add(&mut self, name: OsString) {
-        self.touch();
-        self.selected.insert(name);
-    }
-
     /// Moves the anchor alone, for when rows shift under it.
     pub fn set_anchor(&mut self, anchor: Option<usize>) {
         self.anchor = anchor;
@@ -179,7 +123,6 @@ impl Selection {
     pub fn clear(&mut self) {
         self.touch();
         self.held = None;
-        self.set_aside = None;
         self.selected.clear();
         self.anchor = None;
     }
@@ -189,7 +132,6 @@ impl Selection {
     pub fn click(&mut self, index: usize, name: OsString) {
         self.touch();
         self.held = None;
-        self.set_aside = None;
         self.selected.clear();
         self.selected.insert(name);
         self.cursor = Some(index);
@@ -203,7 +145,6 @@ impl Selection {
     pub fn toggle_click(&mut self, index: usize, name: OsString) {
         self.touch();
         self.held = None;
-        self.set_aside = None;
         if !self.selected.remove(&name) {
             self.selected.insert(name);
         }
@@ -219,7 +160,6 @@ impl Selection {
     pub fn range_select(&mut self, index: usize, names: impl IntoIterator<Item = OsString>) {
         self.touch();
         self.held = None;
-        self.set_aside = None;
         self.selected.clear();
         self.selected.extend(names);
         self.cursor = Some(index);
@@ -231,7 +171,6 @@ impl Selection {
     pub fn select_all(&mut self, names: impl IntoIterator<Item = OsString>) {
         self.touch();
         self.held = None;
-        self.set_aside = None;
         self.selected.clear();
         self.selected.extend(names);
     }
