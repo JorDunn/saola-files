@@ -275,6 +275,10 @@ impl App {
                 Some(Task::none())
             }
             ops::OpEvent::Finished { errors, .. } => {
+                let cancelled = self
+                    .active_op
+                    .as_ref()
+                    .is_some_and(ops::OpRequest::cancel_requested);
                 let pending = self.pending_open.take()?;
                 self.clear_active_op();
                 if pending.conflicted {
@@ -290,10 +294,19 @@ impl App {
                     for (location, err) in errors {
                         eprintln!("skidbladnir: downloading {location}: {err}");
                     }
-                    let failures = errors
+                    let mut failures: Vec<Failure> = errors
                         .iter()
                         .map(|(location, err)| Failure::at(location, err.clone()))
                         .collect();
+                    if cancelled {
+                        // The others didn't fail, but they don't open either.
+                        let others = pending.request.sources.iter().filter(|source| {
+                            !errors.iter().any(|(location, _)| location == *source)
+                        });
+                        failures.extend(others.map(|location| {
+                            Failure::at(location, Cause::from(tr!("open-cancelled")))
+                        }));
+                    }
                     return Some(self.abandon(pending, failures));
                 }
                 let names: Vec<OsString> = pending
@@ -396,7 +409,8 @@ impl App {
 
         let terminal = core::apps::resolve_terminal_from_env(self.terminal.as_deref());
         let mut failures = Vec::new();
-        let mut launched = 0usize;
+        // The files an application was started for.
+        let mut opened: Vec<&Location> = Vec::new();
         match &request.launch {
             Launch::Default => {
                 for (source, copy) in request.sources.iter().zip(&copies) {
@@ -407,7 +421,7 @@ impl App {
                         continue;
                     };
                     match core::apps::open(entry, std::slice::from_ref(&copy.path), &terminal) {
-                        Ok(()) => launched += 1,
+                        Ok(()) => opened.push(source),
                         Err(err) => {
                             eprintln!("skidbladnir: could not open {source}: {err}");
                             failures.push(Failure::at(source, Cause::launch(&err)));
@@ -422,7 +436,7 @@ impl App {
                         Failure::at(source, Cause::AppUninstalled).to(desktop_id.as_str())
                     })),
                     Some(entry) => match core::apps::open(&entry, &paths, &terminal) {
-                        Ok(()) => launched = paths.len(),
+                        Ok(()) => opened.extend(&request.sources),
                         Err(err) => failures.extend(request.sources.iter().map(|source| {
                             Failure::at(source, Cause::launch(&err)).to(entry_name(&entry))
                         })),
@@ -431,12 +445,16 @@ impl App {
             }
             Launch::Custom(exec) => {
                 let paths: Vec<PathBuf> = copies.iter().map(|copy| copy.path.clone()).collect();
-                for argv in core::apps::build_argv(exec, &paths) {
+                let argvs = core::apps::build_argv(exec, &paths);
+                // One program per file, or one for all of them.
+                let one_each = argvs.len() == request.sources.len();
+                for (index, argv) in argvs.into_iter().enumerate() {
                     let Some((program, args)) = argv.split_first() else {
                         continue;
                     };
                     match core::apps::spawn_argv(program, args) {
-                        Ok(()) => launched += 1,
+                        Ok(()) if one_each => opened.extend(request.sources.get(index)),
+                        Ok(()) => opened.extend(&request.sources),
                         Err(err) => {
                             eprintln!("skidbladnir: custom action \"{exec}\" failed: {err}");
                             failures.push(Failure::new(program.clone(), Cause::launch(&err)));
@@ -446,20 +464,16 @@ impl App {
             }
         }
 
-        let nothing_launched = launched == 0;
-        if failures.is_empty() {
-            // The caveat: one entry per copy, so several read "Opened
-            // read-only copies of 3 items". It stays until it is dismissed
-            // or another open replaces it.
-            let caveats = request
-                .sources
-                .iter()
-                .map(|source| Failure::at(source, Cause::from(String::new())))
-                .collect();
-            self.report_failures(request.incident, Operation::OpenedCopy, caveats);
-        } else {
-            self.report_failures(request.incident, operation, failures);
-        }
+        // The caveat: one entry per copy, so several read "Opened read-only
+        // copies of 3 items". It stays until it is dismissed or another open
+        // replaces it. Failures are reported after it, so they are on top.
+        let nothing_launched = opened.is_empty();
+        let caveats = opened
+            .into_iter()
+            .map(|source| Failure::at(source, Cause::from(String::new())))
+            .collect();
+        self.report_failures(request.incident, Operation::OpenedCopy, caveats);
+        self.report_failures(request.incident, operation, failures);
         // No application holds the copy when nothing launched: nothing to
         // protect, so it goes.
         nothing_launched.then_some(slot)
@@ -1125,6 +1139,87 @@ mod tests {
         open_copy::remove_slot(&slot);
         assert!(!slot.exists(), "nothing holds the copy, so it is deleted");
         let _ = std::fs::remove_dir_all(scratch_top(&base));
+    }
+
+    #[test]
+    fn a_file_no_app_opens_does_not_hide_the_read_only_warning_of_another() {
+        let base = scratch_root("one-of-two");
+        let slot = open_copy::create_slot(&base).expect("slot");
+        let names = [OsString::from("a.txt"), OsString::from("b.html")];
+        for name in &names {
+            std::fs::write(slot.join(name), b"abc").expect("file");
+        }
+        let sealed = open_copy::seal(&slot, &names, &[Some(3); 2]).expect("seal");
+
+        // An app database that opens the first file's type and nothing else.
+        let mut app = app();
+        let opens = app.mime_db.guess(&names[0], None);
+        assert_ne!(opens, app.mime_db.guess(&names[1], None));
+        let data = scratch_top(&base).join("data");
+        std::fs::create_dir_all(data.join("applications")).expect("dir");
+        std::fs::write(
+            data.join("applications/viewer.desktop"),
+            format!("[Desktop Entry]\nName=Viewer\nExec=true %f\nMimeType={opens};\n"),
+        )
+        .expect("desktop entry");
+        std::fs::write(
+            data.join("mimeapps.list"),
+            format!("[Default Applications]\n{opens}=viewer.desktop\n"),
+        )
+        .expect("mimeapps");
+        let dirs = [data];
+        app.apps_db = core::apps::AppsDb::build(&dirs, &dirs);
+
+        let request = OpenRequest {
+            incident: Incident::mint(),
+            launch: Launch::Default,
+            sources: vec![remote("/srv/a.txt"), remote("/srv/b.html")],
+        };
+        let unused = app.launch_and_report(request, slot.clone(), Ok(sealed));
+        assert_eq!(unused, None, "an app holds one of the copies");
+        let shown: Vec<_> = app
+            .error_notice
+            .notices()
+            .map(|notice| (notice.operation(), notice.summary().headline.as_str()))
+            .collect();
+        let [(Operation::Open, failure), (Operation::OpenedCopy, caveat)] = shown[..] else {
+            panic!("the failure, then the warning: {shown:?}");
+        };
+        assert!(failure.contains("“b.html”"), "{failure}");
+        assert!(caveat.contains("“a.txt”"), "{caveat}");
+        open_copy::remove_slot(&slot);
+        let _ = std::fs::remove_dir_all(scratch_top(&base));
+    }
+
+    #[test]
+    fn a_cancelled_download_says_which_file_failed_and_which_was_cancelled() {
+        let mut app = app();
+        start_download(&mut app, &std::env::temp_dir());
+        let second = remote("/srv/second.txt");
+        if let Some(pending) = app.pending_open.as_mut() {
+            pending.request.sources.push(second.clone());
+        }
+        app.active_op.as_ref().expect("an op").request_cancel();
+        let err = VfsError::Other {
+            message: "disk full".to_owned(),
+        };
+        let _ = app.remote_open_event(&ops::OpEvent::Finished {
+            errors: vec![(remote("/srv/note.txt"), err)],
+            omitted: 0,
+        });
+        let notice = app.error_notice.notice().expect("a notice");
+        assert_eq!(
+            notice.failures(),
+            [
+                Failure::at(
+                    &remote("/srv/note.txt"),
+                    VfsError::Other {
+                        message: "disk full".to_owned()
+                    }
+                ),
+                Failure::at(&second, Cause::from(tr!("open-cancelled"))),
+            ]
+        );
     }
 
     #[test]

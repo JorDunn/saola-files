@@ -210,6 +210,12 @@ impl OpRequest {
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
+
+    /// Whether [`Self::request_cancel`] was called. The op may still have
+    /// reached its end before it noticed.
+    pub fn cancel_requested(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
 }
 
 /// Manual `Hash`, by `id` alone. `Subscription::run_with` requires `Data:
@@ -277,8 +283,11 @@ pub enum OpEvent {
         conflict: Conflict,
         reply: mpsc::Sender<ConflictDecision>,
     },
-    /// The op ran to completion (possibly with per-item errors, e.g. one
-    /// unreadable file in a large tree) rather than being cancelled.
+    /// The op is over: it ran to completion (possibly with per-item errors,
+    /// e.g. one unreadable file in a large tree), or it was cancelled after
+    /// something had already failed. With `errors` and
+    /// [`OpRequest::cancel_requested`], the items not in `errors` may
+    /// therefore not have been reached.
     Finished {
         errors: Vec<(Location, VfsError)>,
         /// Failures beyond `errors` (a removal keeps only the first few
@@ -289,7 +298,8 @@ pub enum OpEvent {
     /// or because nobody was listening on a *must-deliver* event anymore
     /// (the progress UI was torn down mid-conflict-prompt — see
     /// `send_event`'s doc comment) and continuing unattended would be
-    /// worse than stopping.
+    /// worse than stopping. Only when nothing had failed by then; otherwise
+    /// it ends in `Finished`, so the errors are not lost.
     Cancelled,
 }
 
@@ -489,7 +499,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
         ctx.copy_item(source, dest).await;
     }
 
-    if ctx.cancelled {
+    if ctx.cancelled && ctx.errors.is_empty() {
         send_event(&mut ctx.tx, OpEvent::Cancelled).await;
     } else {
         send_event(
@@ -4427,6 +4437,39 @@ mod tests {
 
         cleanup(src_root);
         cleanup(dst_root);
+    }
+
+    #[tokio::test]
+    async fn cancelling_a_copy_or_move_after_a_failure_still_reports_that_failure() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let (src_root, dst_root) = (tempdir(), tempdir());
+            std::fs::write(src_root.join("a.txt"), b"new").unwrap();
+            std::fs::write(dst_root.join("a.txt"), b"old").unwrap();
+            let gone = Location::local(src_root.join("gone.txt"));
+            let request = OpRequest::new(
+                OpIdSource::default().alloc(),
+                kind,
+                vec![gone.clone(), Location::local(src_root.join("a.txt"))],
+                Location::local(&dst_root),
+            );
+            let mut stream = run(&request);
+            let mut last = None;
+            while let Some(event) = stream.next().await {
+                // Dropping the question's reply channel cancels the op.
+                if !matches!(event, OpEvent::Conflict { .. }) {
+                    last = Some(event);
+                }
+            }
+            let Some(OpEvent::Finished { errors, omitted: 0 }) = last else {
+                panic!("{kind:?}: the failure is lost: {last:?}");
+            };
+            assert_eq!(errors.len(), 1, "{kind:?}: {errors:?}");
+            assert_eq!(errors[0].0, gone);
+            assert_eq!(std::fs::read(src_root.join("a.txt")).unwrap(), b"new");
+            assert_eq!(std::fs::read(dst_root.join("a.txt")).unwrap(), b"old");
+            cleanup(src_root);
+            cleanup(dst_root);
+        }
     }
 
     #[tokio::test]
