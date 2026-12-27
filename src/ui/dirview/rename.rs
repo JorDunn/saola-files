@@ -35,6 +35,7 @@ use crate::tr;
 // A module importing itself by name: the methods below moved here from
 // `mod.rs`, where they spelled these items `rename::RenameState` etc.;
 // this keeps those paths resolving unchanged.
+use super::note::Note;
 use super::rename;
 use super::sent_rename::SentRename;
 use super::{DirectoryView, Event, Message};
@@ -142,6 +143,16 @@ async fn rename_item(from: &Location, to: &Location) -> Result<(), VfsError> {
 }
 
 impl DirectoryView {
+    /// What is said beside the open name field, wherever it is (`note.rs`).
+    /// This is the one source of those words.
+    pub(super) fn rename_note(&self) -> Option<Note> {
+        let state = self.rename.as_ref()?;
+        let text = state.error.as_deref()?;
+        let folder = self.location.to_string();
+        let name = state.original.to_string_lossy().into_owned();
+        Some(Note::new(text, [folder, name]))
+    }
+
     /// `update`'s `Message::RenameChanged` arm, moved here verbatim.
     pub(super) fn on_rename_changed(&mut self, value: String) -> (Task<Message>, Option<Event>) {
         if let Some(state) = self.rename.as_mut() {

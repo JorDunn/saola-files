@@ -243,9 +243,8 @@ impl DirectoryView {
                 // Without its row the field would take the keys unseen.
                 self.rename = None;
             } else if sender && state.typed() == sent.new_name && !self.covered {
-                // Short on purpose: the field's error has room for a few
-                // words, and the usual "<path> already exists" would be cut
-                // off before it says what is wrong.
+                // Short on purpose: beside the field, the usual "<path>
+                // already exists" says where before it says what is wrong.
                 state.error = Some(match err {
                     VfsError::AlreadyExists { .. } => crate::tr!("dirview-rename-taken"),
                     other => other.to_string(),
