@@ -1,5 +1,5 @@
 //! The streaming directory-size counter behind the properties dialog
-//! (`ui::dialogs::properties`, Stage 13) — recursively totals the files and
+//! (`ui::dialogs::properties`, Stage 13) — totals the files and
 //! bytes under one or more [`Location`]s, live, and can be cancelled
 //! mid-walk.
 //!
@@ -11,11 +11,11 @@
 //! `ui::dialogs::properties`'s job, one layer up, the same split
 //! `ui::dialogs::progress::subscription` already draws over `ops::run`.
 //! [`SizeRequest`] carries an `Arc<AtomicBool>` cancel flag exactly like
-//! [`super::ops::OpRequest`] does, checked at every recursion step (each
+//! [`super::ops::OpRequest`] does, checked at every step of the walk (each
 //! directory entered, each file counted) so a cancel lands within one
 //! `list()`/`metadata()` call of being requested rather than at the end of
 //! a whole tree. Unlike `ops`, there is nothing to conflict-prompt or write
-//! — this only ever reads, so the engine is a plain recursive walk with no
+//! — this only ever reads, so the engine is a plain walk with no
 //! `ExecContext`-style bundled mutable state beyond the running totals.
 //!
 //! **Why not just reuse `ops::count_tree`?** That function is a private
@@ -61,7 +61,7 @@ impl SizeIdSource {
 /// One "how big is this selection" request: `roots` are the top-level
 /// locations selected in the properties dialog (one for a single
 /// selection, several for a multi-selection) — directories are walked
-/// recursively, plain files are counted directly. `Clone` so the UI can
+/// with everything in them, plain files are counted directly. `Clone` so the UI can
 /// hand a `&SizeRequest` to both `ui::dialogs::properties::subscription`
 /// (which needs an owned copy for `Subscription::run_with`'s `Data`) and
 /// keep its own copy in `App` state to expose `Self::request_cancel` when
@@ -84,7 +84,7 @@ impl SizeRequest {
 
     /// Requests cancellation — fire-and-forget, same posture as
     /// `ops::OpRequest::request_cancel`: the walk notices on its next
-    /// recursion step and reports back via `SizeEvent::Cancelled` on its
+    /// step of the walk and reports back via `SizeEvent::Cancelled` on its
     /// own event stream, there is nothing to await here.
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
@@ -123,7 +123,7 @@ pub enum SizeEvent {
 /// task immediately (like `ops::run`, this function itself never
 /// `.await`s) — dropping the returned stream doesn't stop the walk (there's
 /// no way to un-read a directory listing already in flight), only
-/// `request.cancel` does that, checked at the next recursion step.
+/// `request.cancel` does that, checked at the next step of the walk.
 pub fn run(request: &SizeRequest) -> BoxStream<'static, SizeEvent> {
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     tokio::spawn(execute(request.clone(), tx));

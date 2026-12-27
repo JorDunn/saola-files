@@ -127,6 +127,11 @@ progress-trashing = Moving to Trash… { $done } of { $total }
 progress-trashing-named = Moving { $name } to Trash… { $done } of { $total }
 progress-deleting = Deleting… { $done } of { $total }
 progress-deleting-named = Deleting { $name }… { $done } of { $total }
+# Finishes "Couldn't copy “x”: ...", and the same for moving.
+cancel-partial-left = it was cancelled, and the partial copy “{ $name }” couldn't be removed
+# A move to another disk, after the copy: the folder's originals are removed.
+progress-removing-originals = Removing the copied originals… { $done } of { $total }. Cancel won't stop this, only later items.
+progress-removing-originals-last = Removing the copied originals… { $done } of { $total }. This can't be cancelled.
 progress-downloading = Downloading… { $done } of { $total }
 progress-downloading-named = Downloading { $name }… { $done } of { $total }
 
@@ -295,6 +300,8 @@ trash-empty-button = Empty Trash
 trash-confirm-empty = Permanently delete everything in the trash?
 trash-files-changed = files changed in the meantime; check the list and try again
 trash-restore = Restore
+# Finishes "Couldn't delete “x”: ..." after Empty Trash.
+trash-item-too-deep = its folders are nested too deeply, so it can be restored but not emptied from this app
 
 ## Failures
 ##
@@ -324,6 +331,12 @@ failure-restore = Couldn't restore “{ $name }” from the trash: { $reason }.
 failure-restore-unnamed = Couldn't restore an item from the trash: { $reason }.
 failure-empty-trash = Couldn't empty the trash: { $reason }.
 failure-clipboard = Couldn't share the copied items with other apps: { $reason }.
+# Under the errors of an operation that was also cancelled. `{ $name }` is
+# the folder things were going to.
+notice-cancelled-copy = You cancelled the copy. What it had copied by then is in “{ $name }”, and the rest was not copied.
+notice-cancelled-move = You cancelled the move. What it had moved or copied by then is in “{ $name }”, and the rest is where it was.
+notice-cancelled-delete = You cancelled the delete. What it had not reached is still there.
+notice-cancelled-trash = You cancelled moving to the trash. What it had not reached is where it was.
 failure-show = Couldn't show “{ $name }”: { $reason }.
 failure-show-unnamed = Couldn't show what was asked for: { $reason }.
 

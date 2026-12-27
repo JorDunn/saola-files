@@ -56,6 +56,7 @@ impl App {
             }
             ops::OpEvent::FileStarted { name } => {
                 if let Some(progress) = self.active_op_progress.as_mut() {
+                    progress.removing = None;
                     progress.current_name = Some(name);
                 }
             }
@@ -64,8 +65,22 @@ impl App {
                 bytes_done,
             } => {
                 if let Some(progress) = self.active_op_progress.as_mut() {
+                    progress.removing = None;
                     progress.files_done = files_done;
                     progress.bytes_done = bytes_done;
+                }
+            }
+            ops::OpEvent::CancelledWithErrors => {
+                // Its own notice, reported first so the errors lie on top.
+                if let Some(request) = &self.active_op {
+                    let operation = Operation::Cancelled(request.kind);
+                    let folder = Failure::at(&request.dest_dir, String::new());
+                    self.report_new(operation, vec![folder]);
+                }
+            }
+            ops::OpEvent::Removing { done, total, more } => {
+                if let Some(progress) = self.active_op_progress.as_mut() {
+                    progress.removing = Some((done, total, more));
                 }
             }
             ops::OpEvent::Trashed { original, id } => {
@@ -110,6 +125,11 @@ impl App {
                 let had_conflict = self.active_op_had_conflict;
                 let move_undo = self.active_op.as_ref().and_then(|request| {
                     if request.kind != ops::OpKind::Move || had_conflict {
+                        return None;
+                    }
+                    // Cancelled after a failure: nothing says which of the
+                    // others were moved before that.
+                    if request.cancel_requested() && !errors.is_empty() {
                         return None;
                     }
                     let pairs: Vec<(Location, Location)> = request
