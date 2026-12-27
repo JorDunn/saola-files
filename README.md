@@ -36,9 +36,10 @@ skidbladnir [OPTIONS] [PATH|URI]
 
   PATH|URI            directory: browse it; file: reveal it in its parent
                        — `skidbladnir /some/file` is a universal "reveal"
-                       command, and a `scheme://` URI opens that backend
-                       directly (e.g. an `sftp://` location already saved
-                       under `[[server]]`, see below)
+                       command. An `sftp://[user@]host[:port]/path`
+                       address connects first, with the same host-key and
+                       sign-in prompts as "Connect to Server…"; a password
+                       written in it is ignored
   --select <PATH>     reveal PATH (same as passing a file positional)
   --config-dir <DIR>  read files.toml from DIR instead of the standard
                        resolution chain

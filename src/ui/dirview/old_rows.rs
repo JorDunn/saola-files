@@ -136,6 +136,17 @@ impl DirectoryView {
     pub fn expect_target(&mut self) {
         self.awaited_target = AwaitedTarget::Awaited;
     }
+
+    /// Drops a target still on its way, because a newer request decides
+    /// where to go. The listing it may have stopped is asked for again.
+    pub fn overtake_target(&mut self) -> Task<Message> {
+        self.forget_reveal();
+        if self.awaited_target != AwaitedTarget::Awaited {
+            return Task::none();
+        }
+        self.awaited_target = AwaitedTarget::Overtaken;
+        self.list_if_stopped()
+    }
 }
 
 #[cfg(test)]

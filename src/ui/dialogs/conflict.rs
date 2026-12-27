@@ -9,7 +9,7 @@
 //! only ever renders it and emits [`Message`]; the reply send itself
 //! happens in `App::update`, the one place that also owns the channel.
 
-use iced::widget::{button, checkbox, column, container, row, text};
+use iced::widget::{button, checkbox, column, container, row, scrollable, text};
 use iced::{Center, Element, Fill, Length};
 use saola_theme::icon::{self, Icon};
 use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style};
@@ -86,14 +86,17 @@ pub fn view<'a>(t: &'a Theme, conflict: &'a Conflict, apply_to_all: bool) -> Ele
         .spacing(t.sizes.popover_padding / 2.0)
         .width(Length::Fixed(t.sizes.dialog_width));
 
+    // Scrolls when the window is too short for it, so every answer and the
+    // checkbox stay reachable.
+    let content = scrollable(container(content).padding(t.sizes.popover_padding))
+        .style(style::scrollable::rest(t, Surface::Paper))
+        .height(Length::Shrink);
+
     // Stage 12: `style::dialog::surface` — the dialog kit's card recipe
     // (paper-surface card at `radii.card` with the popover shadow; always
     // this recipe, never a `Surface`-dependent one, since a dialog is a
     // light window by definition — see that helper's doc comment).
-    container(content)
-        .style(style::dialog::surface(t))
-        .padding(t.sizes.popover_padding)
-        .into()
+    container(content).style(style::dialog::surface(t)).into()
 }
 
 fn choice_button<'a>(

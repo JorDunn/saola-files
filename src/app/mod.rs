@@ -59,13 +59,18 @@ use ui::explorer::{ViewId, ViewIdSource};
 use core::remote;
 
 use bulk_rename::PendingBulkRename;
-use connect::PendingConnect;
+use connect::{Arrival, PendingConnect};
 use escape::{Dialog, is_repeat};
 use file_ops::{PendingConflict, PendingLinkConflict};
 use folders::Folders;
 use properties::PendingProperties;
 pub(crate) use service::Service;
 use thumbs::{THUMB_LRU_CAPACITY, THUMB_MAX_CONCURRENT};
+
+/// The smallest window the app asks for (logical pixels): low enough for
+/// three stacked windows on a 1080-pixel screen. What does not fit at this
+/// size scrolls.
+pub(crate) const MIN_WINDOW_SIZE: iced::Size = iced::Size::new(360.0, 320.0);
 
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
@@ -130,7 +135,7 @@ pub(crate) enum Message {
     /// connect::subscription`) — the same "translate the raw event into
     /// App/dialog state, the dialog module never sees it directly" split
     /// `Message::OpEvent`/`Message::SizeEvent` already establish.
-    ConnectEvent(remote::ConnectEvent),
+    ConnectEvent(remote::ConnectId, remote::ConnectEvent),
     /// A decoded D-Bus call (Stage 15) — `org.freedesktop.FileManager1`/
     /// `io.nodetwo.Midgard.Files1`, bridged from
     /// `integration::dbus::subscription` exactly like every other worker's
@@ -147,6 +152,9 @@ pub(crate) enum Message {
     /// Nothing to do: what a task that has nothing to report resolves to.
     Noop,
     // --- features (alphabetical) ---
+    /// What an address from outside names, on a connected server: the
+    /// request's number, the location, and whether it is a file.
+    AddressProbed(u64, Location, Location, bool),
     /// The bulk-rename dialog's controls, Apply and Cancel.
     BulkRename(ui::dialogs::bulk_rename::Message),
     /// A bulk rename finished or stopped (`app::bulk_rename`); carries the
@@ -422,6 +430,9 @@ pub(crate) struct App {
     /// gets to do anything else with it.
     activation: cli::Cli,
     // --- features (alphabetical) ---
+    /// Numbers the addresses opened, so only the latest one's look at the
+    /// server is acted on.
+    address_seq: u64,
     /// The bulk-rename dialog currently showing, if any. A modal: listed
     /// in [`App::keyboard_target`].
     pending_bulk_rename: Option<PendingBulkRename>,
@@ -537,20 +548,38 @@ impl App {
         // if this turns out to be a second instance.
         let activation = args.clone();
         let mut session = session::Session::new(state, fallback.clone());
-        let (mut view, task) = if let Some(select) = args.select {
-            ui::dirview::DirectoryView::open_select(select, fallback, &config)
-        } else if let Some(target) = args.target {
-            ui::dirview::DirectoryView::open_target(target, fallback, &config)
-        } else {
-            // No path given: reopen where the last session ended.
-            let start = match session.last_location() {
-                Some(last) => {
-                    session.begin_restore(last.clone());
-                    last
-                }
-                None => fallback,
-            };
-            ui::dirview::DirectoryView::open(start, &config)
+        // A server address asked for on the command line, opened once `App`
+        // exists (it needs the connect dialog).
+        let mut address = None;
+        let (mut view, task) = match args.start() {
+            cli::Start::Select(select) => {
+                ui::dirview::DirectoryView::open_select(select, fallback, &config)
+            }
+            cli::Start::Target(target) => {
+                ui::dirview::DirectoryView::open_target(target, fallback, &config)
+            }
+            cli::Start::Address { location, reveal } => {
+                let arrival = if reveal {
+                    Arrival::Reveal
+                } else {
+                    Arrival::Open
+                };
+                address = Some((location, arrival));
+                // Where the window waits, and stays if the server can't
+                // be reached.
+                ui::dirview::DirectoryView::open(fallback, &config)
+            }
+            cli::Start::LastSession => {
+                // Nothing asked for: reopen where the last session ended.
+                let start = match session.last_location() {
+                    Some(last) => {
+                        session.begin_restore(last.clone());
+                        last
+                    }
+                    None => fallback,
+                };
+                ui::dirview::DirectoryView::open(start, &config)
+            }
         };
 
         // The one-arm translation of the config vocabulary ("paper"/"ink")
@@ -605,6 +634,7 @@ impl App {
             pending_connect: None,
             activation,
             // --- features (alphabetical) ---
+            address_seq: 0,
             pending_bulk_rename: None,
             confirm_permanent_delete: config.confirm_permanent_delete,
             pending_delete: None,
@@ -629,10 +659,15 @@ impl App {
         // comment and `core::remote`'s module docs for why this is safe
         // (single-instance app) and why it happens exactly once, here.
         app.remote.install_global();
+        let connect_task = match address {
+            Some((location, arrival)) => app.open_address(location, arrival),
+            None => Task::none(),
+        };
         (
             app,
             Task::batch([
                 directory_task(view_id, task),
+                connect_task,
                 remote_open::startup_sweep(open_copies),
             ]),
         )
@@ -746,7 +781,7 @@ impl App {
             }
             Message::SizeEvent(event) => self.handle_size_event(event),
             Message::Connect(inner) => self.handle_connect_message(inner),
-            Message::ConnectEvent(event) => self.handle_connect_event(event),
+            Message::ConnectEvent(id, event) => self.handle_connect_event(id, event),
             Message::Dbus(event) => {
                 self.dbus_gate.delivered();
                 self.handle_dbus_event(event)
@@ -756,6 +791,9 @@ impl App {
                 self.open_properties(items)
             }
             // --- features (alphabetical) ---
+            Message::AddressProbed(seq, from, location, is_file) => {
+                self.handle_address_probed(seq, from, location, is_file)
+            }
             Message::BulkRename(inner) => self.handle_bulk_rename_message(inner),
             Message::BulkRenameDone(incident, dir, report) => {
                 self.handle_bulk_rename_done(incident, dir, report)

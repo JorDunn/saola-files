@@ -479,3 +479,25 @@ fn every_modal_scrim_is_the_shared_one() {
     walk(&src, &mut found);
     assert_eq!(found, [src.join("ui/shield.rs")]);
 }
+
+/// Three windows stacked on a 1080-pixel screen are about this tall each.
+#[cfg(feature = "sftp")]
+#[test]
+fn the_conflict_question_can_be_scrolled_to_its_end_in_the_smallest_window() {
+    let scratch = Scratch::new();
+    let (mut screen, _) = ready(Modal::Conflict, &scratch);
+    open(&mut screen, Modal::Conflict);
+    let size = super::MIN_WINDOW_SIZE;
+    screen.resize(size.width, size.height);
+    screen.move_to(Point::new(size.width / 2.0, size.height / 2.0));
+    screen.event(Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -100.0 },
+    }));
+    let last = "Apply to all conflicts in this operation";
+    let (bounds, visible) = screen.find_bounds(last).expect("drawn");
+    let visible = visible.expect("in view after scrolling");
+    assert!(
+        visible.height + 0.5 >= bounds.height,
+        "{bounds:?}: {visible:?}"
+    );
+}
