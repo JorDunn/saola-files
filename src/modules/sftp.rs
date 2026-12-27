@@ -688,7 +688,8 @@ fn open_attrs(options: WriteOptions) -> FileAttributes {
 ///
 /// Generic over `AsyncWrite` (not tied to `russh_sftp`'s `File`) so a test
 /// can inject a writer that fails, the same seam `modules::local`'s
-/// `write_chunks` has; there is no fake SFTP session to test against.
+/// `write_chunks` has, without standing up the fake SFTP server the tests
+/// below use for whole requests.
 ///
 /// Why each step reports: russh-sftp pipelines writes, so `write_all`
 /// returning only means the request was queued; a server's refusal of an
