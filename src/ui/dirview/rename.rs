@@ -231,6 +231,8 @@ impl DirectoryView {
         self.rename = Some(rename::RenameState::new(name));
         self.menu_open = false;
         self.open_with_open = false;
+        // One field at a time, so that one Esc closes what is being typed in.
+        self.path_edit = None;
         Task::batch([
             iced::widget::operation::focus(rename::RENAME_INPUT_ID),
             iced::widget::operation::select_all(rename::RENAME_INPUT_ID),

@@ -791,7 +791,7 @@ mod tests {
                 })
                 .collect()
         }
-        let keyboard = hashes(iced::keyboard::listen().map(Message::Keyboard));
+        let keyboard = hashes(crate::app::escape::keyboard_subscription());
         let listens = |app: &App| hashes(app.subscription()).contains(&keyboard[0]);
 
         let mut app = app();
