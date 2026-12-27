@@ -332,7 +332,9 @@ pub(super) mod refusal_checks {
 
 #[cfg(test)]
 mod tests {
-    use super::refusal_checks::{app, assert_refusal_never_hides_a_failure, fail_op, start_op};
+    use super::refusal_checks::{
+        app, assert_refusal_never_hides_a_failure, assert_shows_op_failure, fail_op, start_op,
+    };
     use super::*;
     use skidbladnir::core::fs::{bulk_rename, undo};
     use ui::dirview::DeleteMode;
@@ -397,25 +399,31 @@ mod tests {
     #[test]
     fn a_refused_bulk_rename_apply_never_hides_a_failure() {
         use ui::dialogs::bulk_rename::{Message as Dialog, Mode};
-        assert_refusal_never_hides_a_failure(
-            // The dialog is already open when the op starts.
-            |app| {
-                let _ = app.open_bulk_rename(bulk_request());
-                for message in [
-                    Dialog::ModeSelected(Mode::Numbering),
-                    Dialog::PatternChanged("new {n}".to_owned()),
-                ] {
-                    let _ = app.handle_bulk_rename_message(message);
-                }
-            },
-            |app| {
-                let _ = app.handle_bulk_rename_message(Dialog::ApplyRequested);
-                assert!(
-                    app.pending_bulk_rename.is_some(),
-                    "refused, so the typed pattern is kept"
-                );
-            },
-        );
+        // The dialog says why it refused, so the refusal is no notice.
+        let refuse = |app: &mut App| {
+            let before = app.error_notice.notices().count();
+            let _ = app.handle_bulk_rename_message(Dialog::ApplyRequested);
+            assert!(
+                app.pending_bulk_rename.is_some(),
+                "refused, so the typed pattern is kept"
+            );
+            assert_eq!(app.error_notice.notices().count(), before);
+        };
+        let mut app = app();
+        // The dialog is already open when the op starts.
+        let _ = app.open_bulk_rename(bulk_request());
+        for message in [
+            Dialog::ModeSelected(Mode::Numbering),
+            Dialog::PatternChanged("new {n}".to_owned()),
+        ] {
+            let _ = app.handle_bulk_rename_message(message);
+        }
+        start_op(&mut app);
+        refuse(&mut app);
+        fail_op(&mut app);
+        assert_shows_op_failure(&app, "refused before the failure");
+        refuse(&mut app);
+        assert_shows_op_failure(&app, "refused after the failure");
     }
 
     #[test]

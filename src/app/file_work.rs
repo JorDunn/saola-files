@@ -47,6 +47,9 @@ pub(super) struct FileWork {
     started: u64,
     /// `started` when the permanent-delete question opened.
     pub(super) delete_asked_at: u64,
+    /// `started` when Empty Trash was last asked for, which opens its "really
+    /// empty?" strip.
+    empty_asked_at: u64,
 }
 
 impl FileWork {
@@ -163,6 +166,24 @@ impl App {
             self.report_refusal(operation, vec![Failure::new(name, busy())]);
             return Task::none();
         }
+        let started = self.file_work.started();
+        match message {
+            trashview::Message::EmptyRequested => self.file_work.empty_asked_at = started,
+            // Work that ended while the strip was open can have put a file
+            // into the trash that the list does not show. The strip closes,
+            // the list is read again, and the person can look and ask again.
+            trashview::Message::EmptyConfirmClicked if started != self.file_work.empty_asked_at => {
+                let changed = VfsError::Other {
+                    message: tr!("trash-files-changed"),
+                };
+                self.report_refusal(operation, vec![Failure::new(name, changed)]);
+                let close = self
+                    .trash_view
+                    .update(trashview::Message::EmptyCancelClicked);
+                return trash_task(Task::batch([close, self.trash_view.load()]));
+            }
+            _ => {}
+        }
         let task = trash_task(self.trash_view.update(message));
         self.hold(task)
     }
@@ -174,8 +195,8 @@ mod tests {
     use std::pin::pin;
     use std::sync::Arc;
 
-    use iced::Task;
     use iced::futures::{FutureExt, StreamExt, future};
+    use iced::{Rectangle, Task};
     use iced_test::runtime::{Action as Work, task};
 
     use super::super::test_support::{Screen, other_work};
@@ -859,8 +880,6 @@ mod tests {
             let apply = Message::BulkRename(bulk_rename::Message::ApplyRequested);
             let _ = bench.app.update(apply);
             assert!(!bench.app.file_work_busy(), "nothing is renamed");
-            let notice = bench.app.error_notice.notice().expect("a notice");
-            assert_eq!(notice.operation(), Operation::Rename);
             assert!(bench.app.pending_bulk_rename.is_some(), "the pattern stays");
         }
     }
@@ -880,7 +899,6 @@ mod tests {
         ));
         let apply = Message::BulkRename(bulk_rename::Message::ApplyRequested);
         let _ = bench.app.update(apply.clone());
-        assert!(bench.app.error_notice.is_showing());
         assert!(bench.app.pending_bulk_rename.is_some(), "the pattern stays");
 
         let _ = bench.app.update(Message::OpEvent(ops::OpEvent::Finished {
@@ -900,9 +918,7 @@ mod tests {
         bench.app.trash_active = true;
         let _undo = bench.app.start_undo();
         let _ = EMPTY(&mut bench);
-        // `Bench` cleans up when dropped, so its app is swapped out.
-        let app = std::mem::replace(&mut bench.app, new_app(""));
-        let mut screen = Screen::new(app, 1100.0, 720.0);
+        let mut screen = screen(&mut bench, (1100.0, 720.0));
         assert!(screen.find(question).is_some());
     }
 
@@ -914,5 +930,172 @@ mod tests {
         assert!(bench.app.file_work_busy());
         assert_eq!(bench.app.update(press).units(), 0);
         assert!(!bench.app.error_notice.is_showing());
+    }
+
+    // --- a refusal can be read ---
+
+    const APPLY: Message = Message::BulkRename(bulk_rename::Message::ApplyRequested);
+    const BUSY: &str = "Nothing was renamed, because another file operation is still running. \
+                        Try again when it has finished.";
+    const CHANGED: &str = "Nothing was renamed, because files were changed while this window was \
+                           open. Press Cancel, then select the items and open it again.";
+    /// The usual size, the sizes from the review, and very small ones.
+    const SIZES: [(f32, f32); 5] = [
+        (1100.0, 720.0),
+        (900.0, 600.0),
+        (700.0, 420.0),
+        (480.0, 360.0),
+        (360.0, 300.0),
+    ];
+
+    fn screen(bench: &mut Bench, (width, height): (f32, f32)) -> Screen {
+        // `Bench` cleans up when dropped, so its app is swapped out.
+        let app = std::mem::replace(&mut bench.app, new_app(""));
+        Screen::new(app, width, height)
+    }
+
+    fn paper(screen: &Screen) -> iced::Color {
+        saola_theme::ColorExt::into_iced(screen.app.theme.palette.paper)
+    }
+
+    #[test]
+    fn a_refused_bulk_rename_says_why_inside_its_dialog() {
+        for size in SIZES {
+            for (reason, busy) in [(BUSY, true), (CHANGED, false)] {
+                let when = format!("{size:?}, busy: {busy}");
+                let mut bench = Bench::new(Ending::Success);
+                bench.open_bulk_rename();
+                let work = other_work(&mut bench.app);
+                let _work = busy.then_some(work);
+                let mut screen = screen(&mut bench, size);
+                assert_eq!(screen.find(reason), None, "{when}: not refused yet");
+
+                let apply = screen.text_bounds("Rename 2 items").expect("the button");
+                screen.move_to(apply.center());
+                screen.click_here(iced::mouse::Button::Left);
+
+                let ground = paper(&screen);
+                screen.assert_readable(reason, ground, &when);
+                let window = Rectangle::with_size(iced::Size::new(size.0, size.1));
+                for button in ["Cancel", "Rename 2 items"] {
+                    let bounds = screen.text_bounds(button).expect("a button");
+                    assert!(bounds.is_within(&window), "{when}: {button} {bounds:?}");
+                }
+                assert!(!screen.app.error_notice.is_showing(), "said once");
+                screen.click("Cancel");
+                assert!(screen.app.pending_bulk_rename.is_none(), "{when}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_reason_goes_when_it_is_over_or_the_pattern_changes() {
+        let edit = Message::BulkRename(bulk_rename::Message::PatternChanged("x {n}".to_owned()));
+        let mut bench = Bench::new(Ending::Success);
+        bench.open_bulk_rename();
+        let work = other_work(&mut bench.app);
+        let mut screen = screen(&mut bench, (1100.0, 720.0));
+        screen.update(APPLY);
+        assert!(screen.find(BUSY).is_some());
+        screen.update(edit.clone());
+        assert_eq!(screen.find(BUSY), None, "the person changed something");
+
+        // The work ends. What it leaves behind is the other reason, and the
+        // way on is said at once.
+        screen.update(APPLY);
+        drop(work);
+        assert_eq!(screen.find(BUSY), None, "no longer true");
+        assert!(screen.find(CHANGED).is_some());
+        screen.update(edit);
+        assert_eq!(screen.find(CHANGED), None);
+        screen.update(APPLY);
+        assert!(screen.find(CHANGED).is_some(), "still refused, still said");
+
+        // Following it works.
+        screen.click("Cancel");
+        let dir = screen
+            .app
+            .focused_view()
+            .expect("a view")
+            .location()
+            .clone();
+        let _ = screen.app.open_bulk_rename(BulkRenameRequest {
+            dir,
+            selected: vec!["a".into(), "b".into()],
+            others: vec!["c".into()],
+        });
+        for message in [
+            bulk_rename::Message::ModeSelected(bulk_rename::Mode::Numbering),
+            bulk_rename::Message::PatternChanged("new {n}".to_owned()),
+        ] {
+            screen.update(Message::BulkRename(message));
+        }
+        let _work = screen.app.update(APPLY);
+        assert!(screen.app.pending_bulk_rename.is_none());
+        assert!(screen.app.file_work_busy());
+    }
+
+    /// The delete question closes when it is refused, so nothing is over
+    /// the notice at the bottom of the window.
+    #[test]
+    fn a_refused_delete_says_why_with_nothing_over_it() {
+        for size in [(1100.0, 720.0), (900.0, 600.0), (700.0, 420.0)] {
+            for (reason, busy) in [
+                (
+                    "Couldn't delete “a”: another file operation is still running.",
+                    true,
+                ),
+                (
+                    "Couldn't delete “a”: files changed in the meantime; try again.",
+                    false,
+                ),
+            ] {
+                let when = format!("{size:?}, busy: {busy}");
+                let mut bench = Bench::new(Ending::Success);
+                let targets = vec![bench.dir.join("a")];
+                let _ = bench.event(Event::DeleteRequested(targets, DeleteMode::Permanent));
+                let work = other_work(&mut bench.app);
+                let _work = busy.then_some(work);
+                let mut screen = screen(&mut bench, size);
+                screen.click("Delete permanently");
+                assert!(screen.app.pending_delete.is_none(), "{when}");
+                let ground = paper(&screen);
+                screen.assert_readable(reason, ground, &when);
+            }
+        }
+    }
+
+    /// Undo of New File moves a file with contents to the trash, and the
+    /// list behind the question does not show it.
+    #[tokio::test]
+    async fn emptying_the_trash_confirmed_after_files_changed_is_refused() {
+        let question = "Permanently delete everything in the trash?";
+        let mut bench = Bench::new(Ending::Success);
+        bench.app.trash_active = true;
+        let _ = bench.app.update(Message::Trash(Trash::EmptyRequested));
+        bench.gate.add_permits(1000);
+        let undone = result(UNDO(&mut bench)).await.expect("a result");
+        let _ = bench.app.update(undone);
+        assert!(!bench.app.file_work_busy());
+
+        // Not run: it lists the real trash.
+        let list = EMPTY(&mut bench);
+        assert!(!bench.app.file_work_busy(), "nothing is emptied");
+        assert!(list.units() > 0 && bench.app.trash_view.is_loading());
+
+        let mut screen = screen(&mut bench, (1100.0, 720.0));
+        assert_eq!(screen.find(question), None, "it has to be asked again");
+        let reason = "Couldn't empty the trash: files changed in the meantime; \
+                      check the list and try again.";
+        let ground = paper(&screen);
+        screen.assert_readable(reason, ground, "over the trash");
+
+        // Asked again, it is about the trash as it is now.
+        screen.click("Empty Trash");
+        assert!(screen.find(question).is_some());
+        let _work = screen
+            .app
+            .update(Message::Trash(Trash::EmptyConfirmClicked));
+        assert!(screen.app.file_work_busy());
     }
 }

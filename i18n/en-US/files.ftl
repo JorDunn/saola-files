@@ -116,7 +116,7 @@ confirm-delete-title =
     }
 confirm-delete-body = This cannot be undone. A folder is deleted with everything in it.
 confirm-delete-button = Delete permanently
-confirm-delete-files-changed = other files were changed while the question was open, so check the folder and try again
+confirm-delete-files-changed = files changed in the meantime; try again
 
 ## Copy and move progress
 
@@ -280,7 +280,9 @@ bulk-rename-regex-hint = In the replacement, ${"{"}name{"}"} or $1 inserts a mat
 bulk-rename-parked = it is now stored as “{ $temp }”, a hidden file in the same folder
 undo-bulk-rename-stuck = { $reason }; for “{ $name }”, { $parked }
 bulk-rename-busy = another operation is still running; try again when it has finished
-bulk-rename-files-changed = files were changed while this window was open; close it and select the items again
+# Shown in the dialog itself when Apply did not start.
+bulk-rename-refused-busy = Nothing was renamed, because another file operation is still running. Try again when it has finished.
+bulk-rename-refused-files-changed = Nothing was renamed, because files were changed while this window was open. Press Cancel, then select the items and open it again.
 bulk-rename-operation = renaming items
 bulk-rename-no-backend = nothing is connected for “{ $scheme }” locations
 
@@ -290,6 +292,7 @@ trash-title = Trash
 trash-empty-state = Trash is empty
 trash-empty-button = Empty Trash
 trash-confirm-empty = Permanently delete everything in the trash?
+trash-files-changed = files changed in the meantime; check the list and try again
 trash-restore = Restore
 
 ## Failures
