@@ -18,7 +18,7 @@ use async_trait::async_trait;
 use futures::sink::Sink;
 use futures::stream::BoxStream;
 
-use crate::core::fs::entry::FileEntry;
+use crate::core::fs::entry::{EntryKind, FileEntry};
 
 /// Where a directory view is pointed: a URI-shaped triple, kept structured
 /// (not a pre-formatted `String`) so backends can compare/join paths
@@ -289,6 +289,17 @@ pub type ReadStream = BoxStream<'static, Result<Vec<u8>, VfsError>>;
 /// removing its source, an Overwrite replacing the old file).
 pub type WriteSink = Pin<Box<dyn Sink<Vec<u8>, Error = VfsError> + Send>>;
 
+/// What [`Backend::read_link`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkTarget {
+    /// The stored target, exactly as written: often relative, and not
+    /// necessarily there.
+    pub path: PathBuf,
+    /// What the link leads to in the end, through further links. `None` when
+    /// there is nothing there (a broken link) or it can't be looked at.
+    pub leads_to: Option<EntryKind>,
+}
+
 /// How [`Backend::write_with`] opens its file. `Default` is what plain
 /// [`Backend::write`] does: create or truncate, no flush to stable storage.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -478,6 +489,15 @@ pub trait Backend: Send + Sync {
         })
     }
 
+    /// The target of the symbolic link `link`, and what it leads to. The
+    /// target can be handed to [`Self::symlink`] to make the same link again.
+    /// The default says [`VfsError::Unsupported`].
+    async fn read_link(&self, _link: &Location) -> Result<LinkTarget, VfsError> {
+        Err(VfsError::Unsupported {
+            operation: "reading links".to_owned(),
+        })
+    }
+
     /// Set the permission bits of `location` (chmod). Only the low 12 bits
     /// (`0o7777`) of `mode` are used; file-type bits are ignored. Follows
     /// a symlink to its target, like `chmod(1)`. Needs
@@ -583,6 +603,10 @@ impl Backend for std::sync::Arc<dyn Backend> {
 
     async fn symlink(&self, target: &Path, link: &Location) -> Result<(), VfsError> {
         self.as_ref().symlink(target, link).await
+    }
+
+    async fn read_link(&self, link: &Location) -> Result<LinkTarget, VfsError> {
+        self.as_ref().read_link(link).await
     }
 
     async fn set_permissions(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
@@ -836,6 +860,14 @@ impl Backend for FakeBackend {
             link: link.clone(),
         });
         self.require(Caps::SYMLINK, "creating links")
+    }
+
+    /// Holds no links, so there is never one to read.
+    async fn read_link(&self, link: &Location) -> Result<LinkTarget, VfsError> {
+        self.require(Caps::SYMLINK, "reading links")?;
+        Err(VfsError::NotFound {
+            location: link.to_string(),
+        })
     }
 
     async fn set_permissions(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
@@ -1124,6 +1156,7 @@ mod tests {
         let backend = BareBackend;
         let here = Location::local("/x");
         assert!(is_unsupported(backend.symlink(Path::new("t"), &here).await));
+        assert!(is_unsupported(backend.read_link(&here).await));
         assert!(is_unsupported(backend.set_permissions(&here, 0o644).await));
         assert!(is_unsupported(backend.statfs(&here).await));
     }
@@ -1187,6 +1220,13 @@ mod tests {
         assert_eq!(
             Backend::symlink(&inner, Path::new("t"), &here).await,
             Ok(())
+        );
+        assert_eq!(
+            Backend::read_link(&inner, &here).await,
+            Err(VfsError::NotFound {
+                location: "/x".to_owned()
+            }),
+            "the default body would say `Unsupported`"
         );
         assert_eq!(Backend::statfs(&inner, &here).await, Ok(stats));
         // A missed `set_permissions` forwarder would answer `Unsupported`

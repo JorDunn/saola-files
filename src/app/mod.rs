@@ -1324,6 +1324,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Copies are not undoable, so undo can never take the original for one.
+    #[tokio::test]
+    async fn a_folder_copied_beside_itself_leaves_nothing_to_undo() {
+        use iced::futures::StreamExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-app-beside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let folder = root.join("d");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut app = app();
+        let request = ops::OpRequest::new(
+            app.op_ids.alloc(),
+            ops::OpKind::Copy,
+            vec![Location::local(&folder)],
+            Location::local(&root),
+        );
+        app.active_op = Some(request.clone());
+        let mut events = ops::run(&request);
+        while let Some(event) = events.next().await {
+            let _ = app.handle_op_event(event);
+        }
+        assert!(root.join("d (copy)").is_dir());
+        assert!(app.undo_stack.is_empty() && app.undo_toast.is_none());
+        let _ = app.start_undo();
+        assert!(folder.is_dir());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     /// New File found "New File" taken on disk and made "New File (2)".
     #[tokio::test]
     async fn undoing_a_new_file_removes_the_one_created_not_the_one_in_the_way() {

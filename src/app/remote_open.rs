@@ -222,12 +222,16 @@ impl App {
         }
         let id = self.op_ids.alloc();
         self.active_op_had_conflict = false;
-        self.active_op = Some(ops::OpRequest::new(
-            id,
-            ops::OpKind::Copy,
-            request.sources.clone(),
-            Location::local(slot.clone()),
-        ));
+        self.active_op = Some(
+            ops::OpRequest::new(
+                id,
+                ops::OpKind::Copy,
+                request.sources.clone(),
+                Location::local(slot.clone()),
+            )
+            // A link in the slot would open a file of this computer.
+            .contents_only(),
+        );
         self.pending_open = Some(PendingOpen {
             op: id,
             request,
@@ -1007,6 +1011,42 @@ mod tests {
             .is_none()
         );
         assert!(app.pending_open.is_some(), "the open is still waiting");
+    }
+
+    /// A server's link names a path on the server. Made again in the slot it
+    /// would lead to a file of this computer, which would then be opened.
+    #[tokio::test]
+    async fn a_download_never_makes_a_link() {
+        use iced::futures::StreamExt;
+        let root = scratch_root("links");
+        let slot = root.join("slot");
+        std::fs::create_dir_all(&slot).unwrap();
+        for target in ["gone", "slot"] {
+            let link = root.join(format!("to-{target}"));
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let mut app = app();
+            let request = OpenRequest {
+                incident: Incident::mint(),
+                launch: Launch::Default,
+                sources: vec![Location::local(&link)],
+            };
+            let prepared = Prepared {
+                slot: slot.clone(),
+                sizes: vec![None],
+            };
+            let _ = app.remote_open_prepared(request, Ok(prepared));
+            let op = app.active_op.clone().expect("the download is submitted");
+            let mut events = ops::run(&op);
+            let mut failed = 0;
+            while let Some(event) = events.next().await {
+                if let ops::OpEvent::Finished { errors, .. } = event {
+                    failed = errors.len();
+                }
+            }
+            assert_eq!(failed, 1, "{target}");
+            assert_eq!(std::fs::read_dir(&slot).unwrap().count(), 0, "{target}");
+        }
+        std::fs::remove_dir_all(scratch_top(&root)).unwrap();
     }
 
     #[test]

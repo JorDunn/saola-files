@@ -67,7 +67,8 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::{
-    Backend, Caps, DirEvent, FsStats, Location, ReadStream, VfsError, WriteOptions, WriteSink,
+    Backend, Caps, DirEvent, FsStats, LinkTarget, Location, ReadStream, VfsError, WriteOptions,
+    WriteSink,
 };
 
 /// Bytes read/written per chunk on `read`/`write` — big enough that a
@@ -410,6 +411,16 @@ fn set_times_blocking(
 /// exactly as given.
 fn symlink_blocking(target: &Path, link: &Location) -> Result<(), VfsError> {
     std::os::unix::fs::symlink(target, &link.path).map_err(|err| io_error(link, err))
+}
+
+/// `fs::read_link` gives the target's raw bytes; `fs::metadata` follows the
+/// whole chain, so any failure there means "leads nowhere we can see".
+fn read_link_blocking(link: &Location) -> Result<LinkTarget, VfsError> {
+    let path = fs::read_link(&link.path).map_err(|err| io_error(link, err))?;
+    let leads_to = fs::metadata(&link.path)
+        .ok()
+        .map(|meta| entry_from_metadata(OsString::new(), &meta).kind);
+    Ok(LinkTarget { path, leads_to })
 }
 
 /// chmod. `from_mode` keeps only what the caller passes; masking to
@@ -799,6 +810,11 @@ impl Backend for LocalBackend {
         // `'static`, so it cannot borrow the arguments.
         let (target, link_owned) = (target.to_path_buf(), link.clone());
         run_blocking(link, move || symlink_blocking(&target, &link_owned)).await
+    }
+
+    async fn read_link(&self, link: &Location) -> Result<LinkTarget, VfsError> {
+        let loc = link.clone();
+        run_blocking(link, move || read_link_blocking(&loc)).await
     }
 
     async fn set_permissions(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
@@ -1314,6 +1330,33 @@ mod tests {
             std::fs::read_link(&link).unwrap(),
             Path::new("../sibling/x")
         );
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn read_link_gives_the_stored_target_and_what_it_leads_to() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempdir();
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        std::fs::write(dir.join("file"), b"x").unwrap();
+        for (name, target, leads_to) in [
+            ("a", &b"folder"[..], Some(EntryKind::Directory)),
+            ("b", b"./file", Some(EntryKind::File)),
+            ("c", b"a", Some(EntryKind::Directory)),
+            ("d", b"gone-\xff", None),
+            ("e", b"e", None),
+        ] {
+            let (link, target) = (dir.join(name), std::ffi::OsStr::from_bytes(target));
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let expected = LinkTarget {
+                path: target.into(),
+                leads_to,
+            };
+            let answer = backend().read_link(&Location::local(&link)).await;
+            assert_eq!(answer, Ok(expected), "{name}");
+        }
+        let not_a_link = Location::local(dir.join("file"));
+        assert!(backend().read_link(&not_a_link).await.is_err());
         cleanup(dir);
     }
 

@@ -143,6 +143,11 @@ move-into-itself = a folder can't be moved into itself
 # The same, when it can't be told whether the destination is inside the
 # folder; `$reason` is why the check failed.
 copy-into-itself-unknown = it couldn't be checked whether the destination is inside this folder, so it was left where it is ({ $reason })
+# Copying a link itself, not what it leads to (src/core/fs/ops.rs), to a place
+# that has no links.
+copy-link-unsupported = this is a link, and links can't be saved there
+# A link whose stored target can't be sent to a server (src/modules/sftp.rs).
+link-target-not-text = the server can't store where this link points
 # A rename that only changes upper and lower case on a case-insensitive folder
 # goes through a temporary name (src/modules/local.rs) and got stuck there.
 rename-stranded = the new name couldn't be set, and neither could the old one; the item is saved as “{ $temp }”

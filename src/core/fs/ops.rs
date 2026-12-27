@@ -64,6 +64,13 @@
 //! other way back into the source. (A fast-path Move needs no check: a rename
 //! into itself is an error that changes nothing, and lands in the first.)
 //!
+//! **Copying a folder into the folder it is already in** makes a copy beside
+//! it, `name (copy)`, without asking (`ExecContext::make_folder_beside`).
+//!
+//! **Links.** A symlink that leads to a folder, or nowhere, is copied as a
+//! link with the same target; one that leads to a file is copied as that
+//! file. An op built with [`OpRequest::contents_only`] never makes links.
+//!
 //! **Deletes and trashing** ([`OpKind::Trash`], [`OpKind::Delete`]) run
 //! through the same engine, so they get the same progress strip, Cancel and
 //! failure reporting as copy and move. They have no destination: the
@@ -105,7 +112,7 @@ use futures::stream::{BoxStream, StreamExt};
 
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::trash::{self, TrashId};
-use crate::core::vfs::{Backend, Caps, Location, VfsError, WriteOptions};
+use crate::core::vfs::{Backend, Caps, LinkTarget, Location, VfsError, WriteOptions};
 
 /// Chunk size the engine re-batches a backend's own read-stream chunks
 /// into before handing them to the destination's write sink — PLAN.md's
@@ -167,6 +174,8 @@ pub struct OpRequest {
     /// real trash, resolved from the environment by `core::fs::trash`;
     /// tests pass a temp directory so they never touch it.
     trash_root: Option<PathBuf>,
+    /// See [`OpRequest::contents_only`].
+    contents_only: bool,
 }
 
 impl OpRequest {
@@ -178,7 +187,16 @@ impl OpRequest {
             dest_dir,
             cancel: Arc::new(AtomicBool::new(false)),
             trash_root: None,
+            contents_only: false,
         }
+    }
+
+    /// Never create a link: one that doesn't lead to a file is an error. For
+    /// a download that is about to be opened, where a link made from a
+    /// server's answer would lead to a file on this computer instead.
+    pub fn contents_only(mut self) -> Self {
+        self.contents_only = true;
+        self
     }
 
     /// A [`OpKind::Trash`] or [`OpKind::Delete`] request: no destination.
@@ -470,6 +488,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>) {
         is_move,
         root: dest_dir.clone(), // set per source below
         rename_moves: false,    // set per source below
+        contents_only: request.contents_only,
         errors,
         cancelled: false,
     };
@@ -932,6 +951,8 @@ struct ExecContext {
     /// item is renamed where possible and copied only if that fails (across
     /// filesystems, say). Always `false` for a Copy.
     rename_moves: bool,
+    /// [`OpRequest::contents_only`].
+    contents_only: bool,
     errors: Vec<(Location, VfsError)>,
     /// Set the moment `cancel` is observed (or a must-deliver event finds
     /// nobody listening) — every remaining recursive call becomes a no-op
@@ -987,8 +1008,17 @@ impl ExecContext {
             if meta.kind == EntryKind::Directory {
                 self.copy_dir(source, dest, source_backend.as_ref()).await;
             } else {
+                let link = if meta.is_symlink && !self.contents_only {
+                    link_to_copy(source_backend.as_ref(), &source).await
+                } else {
+                    None
+                };
+                if link.is_some() && !self.dest_backend.caps().contains(Caps::SYMLINK) {
+                    self.errors.push((source, link_unsupported()));
+                    return;
+                }
                 let size = meta.size;
-                self.copy_file(source_backend.as_ref(), source, dest, size)
+                self.copy_file(source_backend.as_ref(), source, dest, size, link)
                     .await;
             }
         })
@@ -1007,6 +1037,15 @@ impl ExecContext {
             .ok()
             .map(|entry| entry.kind);
         let final_dest = match existing_kind {
+            Some(EntryKind::Directory) if self.is_copy_onto_itself(&source, &dest).await => {
+                match self.make_folder_beside(&dest).await {
+                    Ok(made) => made,
+                    Err(err) => {
+                        self.errors.push((source, err));
+                        return;
+                    }
+                }
+            }
             Some(EntryKind::Directory) => dest.clone(),
             Some(_) => match self.resolve_conflict(&source, &dest).await {
                 Some(resolved) => resolved,
@@ -1091,13 +1130,43 @@ impl ExecContext {
         }
     }
 
+    /// Whether this is a Copy of a top-level folder into the folder it is
+    /// already in, however that is spelled (through a symlink, say). When it
+    /// can't be told the answer is `false`, and [`Self::check_merge`] then
+    /// refuses with the reason.
+    async fn is_copy_onto_itself(&self, source: &Location, dest: &Location) -> bool {
+        !self.is_move
+            && *source == self.root
+            && same_backend(source, dest)
+            && matches!(self.dest_backend.same_file(source, dest).await, Ok(true))
+    }
+
+    /// Creates an empty folder beside `folder` under the first free
+    /// "keep both" name. `mkdir` never takes over an existing folder, so if
+    /// another program takes the name first, the next free one is tried.
+    async fn make_folder_beside(&self, folder: &Location) -> Result<Location, VfsError> {
+        let backend = self.dest_backend.as_ref();
+        for _ in 0..FREE_NAME_ATTEMPTS {
+            let candidate = unique_rename_dest(backend, folder, true).await;
+            match backend.mkdir(&candidate).await {
+                Ok(()) => return Ok(candidate),
+                Err(VfsError::AlreadyExists { .. }) => {}
+                Err(err) => return Err(err),
+            }
+        }
+        Err(VfsError::AlreadyExists {
+            location: folder.to_string(),
+        })
+    }
+
     /// Refuses to merge the folder `source` into the existing `dest` when
     /// that is inside the top-level folder being copied ([`Self::root`]).
     /// The whole of it, not just `source`: writing into a part that is still
     /// to be read would copy those files again.
     ///
-    /// Merging a folder with itself is let through: that is what pasting it
-    /// where it already is comes to, and it adds no folders, so it ends.
+    /// Merging a folder with itself is let through: it adds no folders, so
+    /// it ends. (A Move onto itself, which then changes nothing. A Copy got
+    /// a new folder instead; see [`Self::is_copy_onto_itself`].)
     async fn check_merge(&self, source: &Location, dest: &Location) -> Result<(), VfsError> {
         if !same_backend(&self.root, dest) {
             return Ok(());
@@ -1114,12 +1183,15 @@ impl ExecContext {
         }
     }
 
+    /// Copies one file, or with `link` the symlink `source` itself: a new
+    /// link with that target. Conflicts are settled the same way for both.
     async fn copy_file(
         &mut self,
         source_backend: &dyn Backend,
         source: Location,
         dest: Location,
         size: u64,
+        link: Option<PathBuf>,
     ) {
         try_send_event(
             &mut self.tx,
@@ -1142,19 +1214,24 @@ impl ExecContext {
                 sync: self.is_move,
                 owner_only: false,
             };
-            let outcome = copy_bytes(
-                source_backend,
-                self.dest_backend.as_ref(),
-                &source,
-                &dest,
-                options,
-                &mut Transfer {
-                    cancel: &self.cancel,
-                    bytes_done: &mut self.bytes_done,
-                    tx: &mut self.tx,
-                },
-            )
-            .await;
+            let outcome = match &link {
+                Some(target) => self.make_link(target, &dest, size).await,
+                None => {
+                    copy_bytes(
+                        source_backend,
+                        self.dest_backend.as_ref(),
+                        &source,
+                        &dest,
+                        options,
+                        &mut Transfer {
+                            cancel: &self.cancel,
+                            bytes_done: &mut self.bytes_done,
+                            tx: &mut self.tx,
+                        },
+                    )
+                    .await
+                }
+            };
             self.finish_file(source_backend, source, outcome, true)
                 .await;
             return;
@@ -1164,10 +1241,12 @@ impl ExecContext {
         // for any taken name) so that no answer can copy a file onto itself:
         // reading and writing one file at once is how an Overwrite used to
         // empty it, and a Move would then remove the only copy.
-        let identity = if same_backend(&source, &dest) {
-            self.dest_backend.same_file(&source, &dest).await
-        } else {
+        let identity = if !same_backend(&source, &dest) {
             Ok(false)
+        } else if link.is_some() {
+            same_entry(self.dest_backend.as_ref(), &source, &dest).await
+        } else {
+            self.dest_backend.same_file(&source, &dest).await
         };
         let same = matches!(identity, Ok(true));
         let Some(choice) = self.ask_conflict(&source, &dest).await else {
@@ -1228,24 +1307,37 @@ impl ExecContext {
                         }
                     }
                 }
-                let outcome = replace_file(
-                    source_backend,
-                    self.dest_backend.as_ref(),
-                    &source,
-                    &dest,
-                    &existing,
-                    &mut Transfer {
-                        cancel: &self.cancel,
-                        bytes_done: &mut self.bytes_done,
-                        tx: &mut self.tx,
-                    },
-                )
-                .await;
+                let outcome = match &link {
+                    Some(target) => {
+                        let placed =
+                            replace_with_link(self.dest_backend.as_ref(), target, &dest, &existing)
+                                .await;
+                        if placed.is_ok() {
+                            self.bytes_done += size;
+                        }
+                        placed
+                    }
+                    None => {
+                        replace_file(
+                            source_backend,
+                            self.dest_backend.as_ref(),
+                            &source,
+                            &dest,
+                            &existing,
+                            &mut Transfer {
+                                cancel: &self.cancel,
+                                bytes_done: &mut self.bytes_done,
+                                tx: &mut self.tx,
+                            },
+                        )
+                        .await
+                    }
+                };
                 self.finish_file(source_backend, source, outcome, true)
                     .await;
             }
             ConflictChoice::RenameCopy => {
-                let target = unique_rename_dest(self.dest_backend.as_ref(), &dest).await;
+                let target = unique_rename_dest(self.dest_backend.as_ref(), &dest, false).await;
                 if !same && self.move_by_rename(&source, &target).await {
                     return;
                 }
@@ -1256,25 +1348,46 @@ impl ExecContext {
                     sync: self.is_move && !same,
                     owner_only: false,
                 };
-                let outcome = copy_bytes(
-                    source_backend,
-                    self.dest_backend.as_ref(),
-                    &source,
-                    &target,
-                    options,
-                    &mut Transfer {
-                        cancel: &self.cancel,
-                        bytes_done: &mut self.bytes_done,
-                        tx: &mut self.tx,
-                    },
-                )
-                .await;
+                let outcome = match &link {
+                    Some(link_target) => self.make_link(link_target, &target, size).await,
+                    None => {
+                        copy_bytes(
+                            source_backend,
+                            self.dest_backend.as_ref(),
+                            &source,
+                            &target,
+                            options,
+                            &mut Transfer {
+                                cancel: &self.cancel,
+                                bytes_done: &mut self.bytes_done,
+                                tx: &mut self.tx,
+                            },
+                        )
+                        .await
+                    }
+                };
                 // Keep both onto itself keeps both, even for a Move: the
                 // source is the original the copy sits beside.
                 self.finish_file(source_backend, source, outcome, !same)
                     .await;
             }
         }
+    }
+
+    /// Creates a link to `target` at `dest`, which must be free: anything
+    /// there is "already exists", never replaced.
+    async fn make_link(
+        &mut self,
+        target: &Path,
+        dest: &Location,
+        size: u64,
+    ) -> Result<CopyOutcome, VfsError> {
+        self.dest_backend
+            .symlink(target, dest)
+            .await
+            .map_err(link_error)?;
+        self.bytes_done += size;
+        Ok(CopyOutcome::Done)
     }
 
     /// Moves `source` to `dest` with one no-replace rename, if this op may
@@ -1355,7 +1468,7 @@ impl ExecContext {
             ConflictChoice::Overwrite => Some(dest.clone()),
             ConflictChoice::Skip => None,
             ConflictChoice::RenameCopy => {
-                Some(unique_rename_dest(self.dest_backend.as_ref(), dest).await)
+                Some(unique_rename_dest(self.dest_backend.as_ref(), dest, true).await)
             }
         }
     }
@@ -1420,6 +1533,42 @@ impl ExecContext {
 fn identity_unknown(err: &VfsError) -> VfsError {
     VfsError::Other {
         message: crate::tr!("copy-identity-unknown", reason = err.to_string()),
+    }
+}
+
+/// The target to give a copy of the symlink `source`, or `None` to copy what
+/// it leads to instead: a link to a file is copied as the file, and so is one
+/// that can't be read (the copy then reports what is wrong).
+async fn link_to_copy(source_backend: &dyn Backend, source: &Location) -> Option<PathBuf> {
+    let LinkTarget { path, leads_to } = source_backend.read_link(source).await.ok()?;
+    matches!(leads_to, Some(EntryKind::Directory) | None).then_some(path)
+}
+
+/// The error for a link going to a place that can't hold one.
+fn link_unsupported() -> VfsError {
+    VfsError::Other {
+        message: crate::tr!("copy-link-unsupported"),
+    }
+}
+
+/// Words a failure to create a link. A server can only say that it has no
+/// links when asked to make one.
+fn link_error(err: VfsError) -> VfsError {
+    match err {
+        VfsError::Unsupported { .. } => link_unsupported(),
+        other => other,
+    }
+}
+
+/// Whether two locations on `backend` are one and the same directory entry:
+/// the same name in the same folder. For a symlink, where
+/// [`Backend::same_file`] would compare what the two links lead to.
+async fn same_entry(backend: &dyn Backend, a: &Location, b: &Location) -> Result<bool, VfsError> {
+    match (a.parent(), b.parent()) {
+        (Some(in_a), Some(in_b)) if a.path.file_name() == b.path.file_name() => {
+            backend.same_file(&in_a, &in_b).await
+        }
+        _ => Ok(false),
     }
 }
 
@@ -1708,6 +1857,34 @@ async fn replace_file(
     place_over(dest_backend, &temp, dest).await
 }
 
+/// Overwrite with a link, as safely as [`replace_file`]: makes the link to
+/// `target` under a temporary name and then puts it in `dest`'s place.
+async fn replace_with_link(
+    dest_backend: &dyn Backend,
+    target: &Path,
+    dest: &Location,
+    existing: &crate::core::fs::entry::FileEntry,
+) -> Result<CopyOutcome, VfsError> {
+    let is_folder = VfsError::IsADirectory {
+        location: dest.to_string(),
+    };
+    if existing.kind == EntryKind::Directory {
+        return Err(is_folder);
+    }
+    let parent = dest.parent().ok_or(is_folder)?;
+    for _ in 0..TEMP_NAME_ATTEMPTS {
+        let temp = parent.join(temp_name(PARTIAL_PREFIX));
+        match dest_backend.symlink(target, &temp).await {
+            Ok(()) => return place_over(dest_backend, &temp, dest).await,
+            Err(VfsError::AlreadyExists { .. }) => {}
+            Err(err) => return Err(link_error(err)),
+        }
+    }
+    Err(VfsError::AlreadyExists {
+        location: dest.to_string(),
+    })
+}
+
 /// Puts the finished temporary file `temp` in `dest`'s place. Both are in
 /// one folder. In every failure `temp` is removed (the source still has the
 /// data), except the stranded case below.
@@ -1816,6 +1993,10 @@ async fn abort_write(
     err
 }
 
+/// How many times [`ExecContext::make_folder_beside`] looks for a free name
+/// again after losing one to another program.
+const FREE_NAME_ATTEMPTS: usize = 8;
+
 /// Computes a "keep both" destination for [`ConflictChoice::RenameCopy`]:
 /// `name (copy).ext`, then `name (copy 2).ext`, `name (copy 3).ext`, … —
 /// the first that doesn't already exist at the destination. Bounded at
@@ -1824,8 +2005,18 @@ async fn abort_write(
 /// ceiling is never reached in practice. If it somehow were, `dest` itself
 /// comes back, and the caller's exclusive create refuses it ("already
 /// exists") instead of overwriting.
-async fn unique_rename_dest(dest_backend: &dyn Backend, dest: &Location) -> Location {
-    let (stem, extension) = split_extension(&dest.path);
+///
+/// A folder has no extension: `v1.2` becomes `v1.2 (copy)`.
+async fn unique_rename_dest(
+    dest_backend: &dyn Backend,
+    dest: &Location,
+    is_folder: bool,
+) -> Location {
+    let (stem, extension) = if is_folder {
+        (file_name_of(dest), String::new())
+    } else {
+        split_extension(&dest.path)
+    };
     for n in 1..1000u32 {
         let candidate_name = if n == 1 {
             format!("{stem} (copy){extension}")
@@ -2041,6 +2232,16 @@ mod safety_tests {
         RefuseAll,
     }
 
+    /// What [`FaultyBackend`] says about creating links.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Links {
+        Work,
+        /// No `Caps::SYMLINK`.
+        Unclaimed,
+        /// Claimed, then refused when asked: an SFTP server without them.
+        Refused,
+    }
+
     /// The local backend with injected faults and a choice of rename
     /// semantics: a stand-in for a remote (or failing) backend, since
     /// there is no fake SFTP session.
@@ -2062,6 +2263,9 @@ mod safety_tests {
         /// When a `PARTIAL_PREFIX` temporary is renamed, record whether
         /// this source path still exists.
         source_at_place: Option<(PathBuf, Arc<Mutex<Option<bool>>>)>,
+        /// Another program takes the name first for this many `mkdir`s.
+        mkdir_races: Mutex<usize>,
+        links: Links,
         /// Create this file as soon as something is renamed to a
         /// `REPLACED_PREFIX` name.
         plant_after_aside: Option<PathBuf>,
@@ -2079,6 +2283,8 @@ mod safety_tests {
                 identity_fails: false,
                 generic_exclusive_clash: false,
                 source_at_place: None,
+                mkdir_races: Mutex::new(0),
+                links: Links::Work,
                 plant_after_aside: None,
             }
         }
@@ -2157,7 +2363,9 @@ mod safety_tests {
             "file"
         }
         fn caps(&self) -> Caps {
-            self.inner.caps()
+            let mut caps = self.inner.caps();
+            caps.set(Caps::SYMLINK, self.links != Links::Unclaimed);
+            caps
         }
         async fn list(&self, l: &Location) -> Result<Vec<FileEntry>, VfsError> {
             self.inner.list(l).await
@@ -2215,7 +2423,22 @@ mod safety_tests {
             self.inner.is_inside(l, folder).await
         }
         async fn mkdir(&self, l: &Location) -> Result<(), VfsError> {
+            {
+                let mut races = self.mkdir_races.lock().unwrap();
+                if *races > 0 {
+                    *races -= 1;
+                    std::fs::create_dir(&l.path).unwrap();
+                }
+            }
             self.inner.mkdir(l).await
+        }
+        async fn symlink(&self, target: &Path, link: &Location) -> Result<(), VfsError> {
+            if self.links != Links::Work {
+                return Err(VfsError::Unsupported {
+                    operation: "that operation".to_owned(),
+                });
+            }
+            self.inner.symlink(target, link).await
         }
         async fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
             self.renamed
@@ -2309,6 +2532,7 @@ mod safety_tests {
             is_move,
             root: Location::local("/nowhere"), // the merge tests set it
             rename_moves: false,               // the copy path; the rename tests set it
+            contents_only: false,
             errors: Vec::new(),
             cancelled: false,
         };
@@ -2355,6 +2579,7 @@ mod safety_tests {
             Location::local(source),
             Location::local(dest),
             size,
+            None,
         )
         .await;
         ctx
@@ -3861,21 +4086,223 @@ mod safety_tests {
     }
 
     #[tokio::test]
-    async fn pasting_a_folder_where_it_already_is_offers_keep_both() {
+    async fn pasting_a_folder_where_it_already_is_makes_a_copy_beside_it() {
         // Directly, and through a link to its parent.
         for through_link in [false, true] {
             let (root, folder) = nest_fixture();
             std::os::unix::fs::symlink(root.join("src"), root.join("link")).unwrap();
             let into = root.join(if through_link { "link" } else { "src" });
-            let choice = ConflictChoice::RenameCopy;
-            let (prompts, errors) = paste(OpKind::Copy, &[&folder], &into, choice).await;
-            assert!(errors.is_empty(), "{errors:?}");
-            // The folder merges with itself, so each file in it asks.
-            assert_eq!(prompts, 2);
-            for name in ["f", "f (copy)", "sub/deep/g", "sub/deep/g (copy)"] {
-                assert_eq!(read(folder.join(name)), OLD, "{name}");
+            let before = snapshot(&folder);
+            for copy in ["the-folder (copy)", "the-folder (copy 2)"] {
+                // The answer must not matter: nothing may ask.
+                let choice = ConflictChoice::Overwrite;
+                let (prompts, errors) = paste(OpKind::Copy, &[&folder], &into, choice).await;
+                assert!(errors.is_empty(), "{errors:?}");
+                assert_eq!(prompts, 0);
+                let copy = root.join("src").join(copy);
+                assert_eq!(read(copy.join("f")), OLD);
+                assert_eq!(read(copy.join("sub/deep/g")), OLD);
+                assert_eq!(snapshot(&copy).len(), before.len());
+                assert_eq!(snapshot(&folder), before, "the original is untouched");
             }
             cleanup_nest(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_copy_beside_works_for_an_empty_folder_and_keeps_dots_in_the_name() {
+        let root = tempdir();
+        let folder = root.join("v1.2");
+        std::fs::create_dir(&folder).unwrap();
+        let choice = ConflictChoice::Skip;
+        let (prompts, errors) = paste(OpKind::Copy, &[&folder], &root, choice).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(prompts, 0);
+        let expected = [(folder, None), (root.join("v1.2 (copy)"), None)];
+        assert_eq!(snapshot(&root), expected);
+        cleanup(root);
+    }
+
+    #[tokio::test]
+    async fn a_copy_beside_never_uses_a_folder_another_program_just_made() {
+        let root = tempdir();
+        let folder = root.join("d");
+        std::fs::create_dir(&folder).unwrap();
+        std::fs::write(folder.join("f"), NEW).unwrap();
+        let mut backend = FaultyBackend::new(Fault::None);
+        backend.mkdir_races = Mutex::new(1);
+        let choice = ConflictChoice::Overwrite;
+        let (mut ctx, _rx) = context(Box::new(backend), false, choice, no_cancel());
+        ctx.root = Location::local(&folder);
+        ctx.copy_item(Location::local(&folder), Location::local(&folder))
+            .await;
+        assert!(ctx.errors.is_empty(), "{:?}", ctx.errors);
+        assert_eq!(snapshot(&root.join("d (copy)")), [], "theirs stays theirs");
+        assert_eq!(read(root.join("d (copy 2)/f")), NEW);
+        cleanup(root);
+    }
+
+    // ── links ────────────────────────────────────────────────────────────
+
+    /// `src/real/f`, an empty `dst`, and `src/l` linking to `target`.
+    fn link_fixture(target: &str) -> (PathBuf, PathBuf) {
+        let root = tempdir();
+        std::fs::create_dir_all(root.join("src/real")).unwrap();
+        std::fs::create_dir(root.join("dst")).unwrap();
+        std::fs::write(root.join("src/real/f"), OLD).unwrap();
+        let link = root.join("src/l");
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        (root, link)
+    }
+
+    fn target_of(link: impl AsRef<Path>) -> PathBuf {
+        std::fs::read_link(link).unwrap()
+    }
+
+    #[tokio::test]
+    async fn copying_a_link_to_a_folder_or_to_nothing_copies_the_link() {
+        for target in ["real", "../src/real", "again", "gone", "l"] {
+            let (root, link) = link_fixture(target);
+            std::os::unix::fs::symlink("real", root.join("src/again")).unwrap();
+            let (dst, choice) = (root.join("dst"), ConflictChoice::Skip);
+            let before = snapshot(&root.join("src"));
+            let (prompts, errors) = paste(OpKind::Copy, &[&link], &dst, choice).await;
+            assert!(errors.is_empty(), "{target}: {errors:?}");
+            assert_eq!(prompts, 0);
+            assert_eq!(target_of(dst.join("l")), Path::new(target));
+            assert_eq!(snapshot(&root.join("src")), before);
+            // The same inside a folder that is copied.
+            let src = root.join("src");
+            let (_, errors) = paste(OpKind::Copy, &[&src], &dst, choice).await;
+            assert!(errors.is_empty(), "{target}: {errors:?}");
+            assert_eq!(target_of(dst.join("src/l")), Path::new(target));
+            cleanup(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn copying_a_link_to_a_file_still_copies_the_file() {
+        let (root, link) = link_fixture("real/f");
+        let dst = root.join("dst");
+        let (_, errors) = paste(OpKind::Copy, &[&link], &dst, ConflictChoice::Skip).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(
+            !std::fs::symlink_metadata(dst.join("l"))
+                .unwrap()
+                .is_symlink()
+        );
+        assert_eq!(read(dst.join("l")), OLD);
+        cleanup(root);
+    }
+
+    #[tokio::test]
+    async fn a_link_going_to_a_taken_name_asks_and_obeys_the_answer() {
+        use ConflictChoice::{Overwrite, RenameCopy, Skip};
+        for holder in ["file", "link", "folder"] {
+            for choice in [Skip, Overwrite, RenameCopy] {
+                let (root, link) = link_fixture("real");
+                let (dst, taken) = (root.join("dst"), root.join("dst/l"));
+                let kept = root.join("kept");
+                std::fs::write(&kept, NEW).unwrap();
+                match holder {
+                    "file" => std::fs::write(&taken, NEW).unwrap(),
+                    "link" => std::os::unix::fs::symlink(&kept, &taken).unwrap(),
+                    _ => std::fs::create_dir(&taken).unwrap(),
+                }
+                let before = snapshot(&dst);
+                let (prompts, errors) = paste(OpKind::Copy, &[&link], &dst, choice).await;
+                let what = format!("{holder}, {choice:?}");
+                assert_eq!(prompts, 1, "{what}");
+                assert_eq!(read(&kept), NEW, "{what}: never written through");
+                assert_eq!(target_of(&link), Path::new("real"), "{what}");
+                assert!(temporaries(&dst).is_empty(), "{what}");
+                match choice {
+                    Overwrite if holder == "folder" => {
+                        assert_eq!(errors.len(), 1, "{what}");
+                        assert!(errors[0].1.to_string().contains("is a folder"));
+                        assert_eq!(snapshot(&dst), before, "{what}");
+                    }
+                    Overwrite => assert_eq!(target_of(&taken), Path::new("real"), "{what}"),
+                    Skip => assert_eq!(snapshot(&dst), before, "{what}"),
+                    RenameCopy => {
+                        assert_eq!(target_of(dst.join("l (copy)")), Path::new("real"));
+                        assert_eq!(snapshot(&dst).len(), 2, "{what}");
+                    }
+                }
+                assert_eq!(errors.is_empty(), choice != Overwrite || holder != "folder");
+                cleanup(root);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_pasted_where_it_already_is_is_never_lost() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            for target in ["real", "gone"] {
+                for choice in [ConflictChoice::Overwrite, ConflictChoice::RenameCopy] {
+                    let (root, link) = link_fixture(target);
+                    // Through a link to the folder, so a Move can't tell by
+                    // the path alone.
+                    let via = root.join("via");
+                    std::os::unix::fs::symlink(root.join("src"), &via).unwrap();
+                    let (_, errors) = paste(kind, &[&link], &via, choice).await;
+                    assert!(errors.is_empty(), "{errors:?}");
+                    let copy = root.join("src/l (copy)");
+                    if choice == ConflictChoice::RenameCopy {
+                        assert_eq!(target_of(copy), Path::new(target));
+                    } else {
+                        assert!(!present(copy));
+                    }
+                    assert_eq!(target_of(&link), Path::new(target), "{kind:?} {choice:?}");
+                    cleanup(root);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn moving_a_link_across_disks_moves_the_link() {
+        for taken in [false, true] {
+            let (root, link) = link_fixture("real");
+            let dest = root.join("dst/l");
+            if taken {
+                std::fs::write(&dest, NEW).unwrap();
+            }
+            let backend = FaultyBackend::new(Fault::None).renames(Renames::CrossDevice);
+            let choice = ConflictChoice::Overwrite;
+            let (mut ctx, _rx) = context(Box::new(backend), true, choice, no_cancel());
+            ctx.rename_moves = true;
+            ctx.copy_item(Location::local(&link), Location::local(&dest))
+                .await;
+            assert!(ctx.errors.is_empty(), "{:?}", ctx.errors);
+            assert_eq!(target_of(&dest), Path::new("real"));
+            assert!(!present(&link));
+            assert_eq!(read(root.join("src/real/f")), OLD);
+            cleanup(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_going_where_links_are_not_supported_is_reported_and_kept() {
+        for is_move in [false, true] {
+            for claims_links in [false, true] {
+                let (root, link) = link_fixture("real");
+                let mut backend = FaultyBackend::new(Fault::None);
+                backend.links = if claims_links {
+                    Links::Refused
+                } else {
+                    Links::Unclaimed
+                };
+                let choice = ConflictChoice::Overwrite;
+                let (mut ctx, _rx) = context(Box::new(backend), is_move, choice, no_cancel());
+                let dest = Location::local(root.join("dst/l"));
+                ctx.copy_item(Location::local(&link), dest).await;
+                assert_eq!(ctx.errors.len(), 1);
+                assert_eq!(ctx.errors[0].1, link_unsupported());
+                assert_eq!(snapshot(&root.join("dst")), []);
+                assert_eq!(target_of(&link), Path::new("real"));
+                cleanup(root);
+            }
         }
     }
 
