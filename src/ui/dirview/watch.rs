@@ -166,7 +166,7 @@ impl DirectoryView {
             .any(|event| matches!(event, DirEvent::Overflow))
         {
             self.sent_renames.reports_lost();
-            self.details.reports_lost();
+            self.details.forget_removed();
             return self.load();
         }
 

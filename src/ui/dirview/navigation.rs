@@ -44,8 +44,6 @@ impl DirectoryView {
                 (task, self.thumbnail_event())
             }
             Err(err) => {
-                // No rows to read details into.
-                self.details.leave();
                 self.entries.clear();
                 self.visible.clear();
                 self.error = Some(err);
@@ -264,6 +262,8 @@ impl DirectoryView {
 
     /// Lists the current folder, for a view whose first listing was stopped.
     pub fn list_again(&mut self) -> Task<Message> {
+        // A stopped listing of the start target never answers.
+        self.awaited_target = AwaitedTarget::default();
         self.load()
     }
 
@@ -271,9 +271,7 @@ impl DirectoryView {
     pub(super) fn load(&mut self) -> Task<Message> {
         self.loading = true;
         self.listed = false;
-        self.details.overtake();
-        self.readings = self.readings.wrapping_add(1);
-        let number = self.readings;
+        let number = self.number_listing();
         let location_for_task = self.location.clone();
         let location_for_message = self.location.clone();
         Task::perform(
@@ -289,7 +287,7 @@ impl DirectoryView {
                     }),
                 }
             },
-            move |result| Message::Read(number, location_for_message.clone(), result),
+            move |result| Message::Read(number, location_for_message, result),
         )
     }
 

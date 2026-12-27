@@ -636,6 +636,7 @@ impl App {
         // The one place every change of folder passes, however it was asked
         // for and whether or not the new folder has anything to thumbnail.
         self.forget_left_folder();
+        self.forget_idle_holds();
         match self.report_unshown() {
             Some(scroll) => Task::batch([task, scroll]),
             None => task,

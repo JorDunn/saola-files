@@ -97,8 +97,9 @@ impl DetailsReads {
         self.removed_from_listing.remove(name);
     }
 
-    /// Reports were lost, so a removed name may be back without a word.
-    pub(super) fn reports_lost(&mut self) {
+    /// Drops the removed names: reports were lost, so one may be back
+    /// without a word, or no listing that could hold one is left.
+    pub(super) fn forget_removed(&mut self) {
         self.removed_from_listing.clear();
     }
 
@@ -161,16 +162,25 @@ impl DetailsReads {
         self.waiting.extend(self.after_listing.drain());
     }
 
-    /// Takes what was removed while the listing was on the way.
-    fn take_removed(&mut self) -> HashSet<OsString> {
-        std::mem::take(&mut self.removed_from_listing)
+    /// What was removed while listings were on the way, kept while another
+    /// one, which may still hold it, is to come.
+    fn removed_names(&mut self, more_to_come: bool) -> HashSet<OsString> {
+        if more_to_come {
+            self.removed_from_listing.clone()
+        } else {
+            std::mem::take(&mut self.removed_from_listing)
+        }
     }
 }
 
 impl DirectoryView {
     /// Whether a listing of this folder is still to come.
     pub(super) fn listing_awaited(&self) -> bool {
-        self.loading || self.awaited_target == AwaitedTarget::Awaited
+        self.awaited_target == AwaitedTarget::Awaited
+            || self
+                .listings
+                .iter()
+                .any(|(folder, number)| number.strong_count() > 0 && *folder == self.location)
     }
 
     /// Starts reading what waits to be read, if nothing is in the way.
@@ -231,7 +241,8 @@ impl DirectoryView {
     /// on the way.
     pub(super) fn drop_removed_from(&mut self, entries: &mut Vec<FileEntry>) {
         self.details.overtake();
-        let removed = self.details.take_removed();
+        let more_to_come = self.listing_awaited();
+        let removed = self.details.removed_names(more_to_come);
         if !removed.is_empty() {
             entries.retain(|entry| !removed.contains(&entry.name));
         }
@@ -246,7 +257,7 @@ mod tests {
 
     use super::super::test_support::*;
     use super::super::{DirectoryView, Message};
-    use crate::core::vfs::{DirEvent, Location};
+    use crate::core::vfs::{DirEvent, Location, VfsError};
     use crate::keymap::Action;
 
     /// A folder on disk, removed on drop.
@@ -330,6 +341,20 @@ mod tests {
     fn size(view: &DirectoryView, name: &str) -> Option<u64> {
         let entry = view.entries.iter().find(|entry| entry.name == name);
         entry.map(|entry| entry.size)
+    }
+
+    impl DirectoryView {
+        /// What `app/dbus.rs` sends for a "show in folder" request.
+        fn load_target(&mut self, folder: Location) -> Task<Message> {
+            let listed = folder.clone();
+            Task::perform(
+                async move {
+                    let backend = crate::modules::resolve(&listed).expect("a backend");
+                    backend.list(&listed).await
+                },
+                move |result| Message::TargetResolved(folder, None, result),
+            )
+        }
     }
 
     #[tokio::test]
@@ -489,6 +514,105 @@ mod tests {
         assert_eq!(size(&view, "a"), Some(3));
     }
 
+    /// Selects `from`, F2, types the name of a folder, Enter: the returned
+    /// rename will be refused when it runs.
+    fn refused_rename(view: &mut DirectoryView, from: &str, taken: &str) -> Task<Message> {
+        let row = (0..view.visible.len())
+            .find(|&row| view.entry_at(row).is_some_and(|entry| entry.name == from))
+            .expect("a row");
+        view.selection.click(row, from.into());
+        let _ = view.update(Message::Action(Action::Rename));
+        let _ = view.update(Message::RenameChanged(taken.to_owned()));
+        let _ = view.update(Message::RenameSubmitted);
+        view.submit_rename()
+    }
+
+    #[tokio::test]
+    async fn a_refused_rename_and_listings_out_of_order_do_not_freeze_the_sizes() {
+        let folder = Folder::new("refused");
+        folder.write("a", 1);
+        std::fs::create_dir(folder.0.join("taken")).expect("a folder");
+        let mut view = folder.view().await;
+
+        let rename = refused_rename(&mut view, "a", "taken");
+        let first = view.load();
+        let first = run(first).await;
+        let second = view.load();
+        let second = run(second).await;
+        settle(&mut view, second).await;
+        settle(&mut view, first).await;
+        settle(&mut view, run(rename).await).await;
+
+        assert!(!view.is_loading());
+        folder.write("a", 4);
+        let read = changed(&mut view, "a");
+        settle(&mut view, run(read).await).await;
+        assert_eq!(size(&view, "a"), Some(4));
+    }
+
+    #[tokio::test]
+    async fn a_file_removed_with_two_listings_on_the_way_does_not_come_back() {
+        let folder = Folder::new("two-removed");
+        folder.write("a", 1);
+        let mut view = folder.view().await;
+
+        let first = view.load();
+        let first = run(first).await;
+        let second = view.load();
+        let second = run(second).await;
+        folder.remove("a");
+        let gone = removed(&mut view, "a");
+        settle(&mut view, run(gone).await).await;
+        settle(&mut view, first).await;
+        settle(&mut view, second).await;
+
+        assert_eq!(size(&view, "a"), None);
+    }
+
+    /// The listing of a "show in folder" request, as the app asks for it.
+    async fn target(view: &mut DirectoryView, folder: &Folder) -> Vec<Message> {
+        view.expect_target();
+        let listed = view.load_target(folder.location());
+        run(listed).await
+    }
+
+    #[tokio::test]
+    async fn an_older_listing_answered_after_a_requested_one_does_not_keep_its_rows() {
+        let folder = Folder::new("target-first");
+        folder.write("a", 1);
+        folder.write("b", 1);
+        let mut view = folder.view().await;
+
+        let older = view.load();
+        let older = run(older).await;
+        let shown = target(&mut view, &folder).await;
+        settle(&mut view, shown).await;
+        folder.write("a", 3);
+        let read = changed(&mut view, "a");
+        settle(&mut view, run(read).await).await;
+        folder.remove("b");
+        let gone = removed(&mut view, "b");
+        settle(&mut view, run(gone).await).await;
+        settle(&mut view, older).await;
+
+        assert_eq!(size(&view, "a"), Some(3));
+        assert_eq!(size(&view, "b"), None);
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_is_dropped_is_not_waited_for() {
+        let folder = Folder::new("dropped");
+        folder.write("a", 1);
+        let mut view = folder.view().await;
+
+        drop(view.load());
+        folder.write("a", 2);
+        let read = changed(&mut view, "a");
+        settle(&mut view, run(read).await).await;
+
+        assert_eq!(size(&view, "a"), Some(2));
+    }
+
     #[tokio::test]
     async fn a_read_of_a_folder_left_since_is_dropped() {
         let folder = Folder::new("left");
@@ -535,6 +659,251 @@ mod tests {
         let state = view.rename.as_ref().expect("the field");
         assert_eq!(Some(state.original.clone()), field);
         assert_eq!(state.buffer, "typed");
+    }
+
+    /// A small generator, so that a failing order can be run again.
+    struct Random(u64);
+
+    impl Random {
+        fn below(&mut self, limit: usize) -> usize {
+            self.0 = self
+                .0
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1);
+            (self.0 >> 33) as usize % limit
+        }
+    }
+
+    const NAMES: [&str; 4] = ["a", "b", "c", "d"];
+
+    /// What a task is, for the operations that pick one.
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        Listing,
+        /// The listing of a "show in folder" request.
+        Target,
+        Other,
+    }
+
+    /// A folder that changes while its view is told late, in any order. The
+    /// disk is the model: in the end the rows must say what it says.
+    struct World {
+        folder: Folder,
+        view: DirectoryView,
+        /// Work that has not looked at the disk yet.
+        tasks: Vec<(Kind, Task<Message>)>,
+        /// Answers the view has not heard.
+        messages: Vec<(Kind, Message)>,
+        /// Changes the watcher has not reported yet, in order.
+        unreported: Vec<DirEvent>,
+        clock: usize,
+    }
+
+    impl World {
+        fn path(&self, name: &str) -> PathBuf {
+            self.folder.0.join(name)
+        }
+
+        fn write(&mut self, name: &str) {
+            self.clock += 1;
+            self.folder.write(name, self.clock);
+            self.unreported.push(DirEvent::Changed(name.into()));
+        }
+
+        fn remove(&mut self, name: &str) {
+            if std::fs::remove_file(self.path(name)).is_ok() {
+                self.unreported.push(DirEvent::Removed(name.into()));
+            }
+        }
+
+        fn rename(&mut self, from: &str, to: &str) {
+            if from != to && std::fs::rename(self.path(from), self.path(to)).is_ok() {
+                let (from, to) = (from.into(), to.into());
+                self.unreported.push(DirEvent::Renamed { from, to });
+            }
+        }
+
+        fn update(&mut self, message: Message) {
+            let (task, _) = self.view.update(message);
+            self.tasks.push((Kind::Other, task));
+        }
+
+        fn report(&mut self) {
+            if !self.unreported.is_empty() {
+                let event = self.unreported.remove(0);
+                self.update(Message::Watch(vec![event]));
+            }
+        }
+
+        async fn run(&mut self, which: usize) {
+            let (kind, task) = self.tasks.remove(which);
+            let answers = run(task).await;
+            self.messages.extend(answers.into_iter().map(|m| (kind, m)));
+        }
+
+        fn hear(&mut self, which: usize) {
+            let (_, message) = self.messages.remove(which);
+            self.update(message);
+        }
+
+        fn list(&mut self) {
+            let task = self.view.load();
+            self.tasks.push((Kind::Listing, task));
+        }
+
+        fn drop_waiting(&mut self, kind: Kind) {
+            self.tasks.retain(|(k, _)| *k != kind);
+            self.messages.retain(|(k, _)| *k != kind);
+        }
+
+        /// A newer request takes the place of the one before.
+        fn show_in_folder(&mut self) {
+            self.drop_waiting(Kind::Target);
+            self.view.expect_target();
+            let task = self.view.load_target(self.folder.location());
+            self.tasks.push((Kind::Target, task));
+        }
+
+        /// The service aborts the listing it started a window with, and
+        /// lists the folder anew.
+        fn abort_start(&mut self) {
+            self.drop_waiting(Kind::Target);
+            let task = self.view.list_again();
+            self.tasks.push((Kind::Listing, task));
+        }
+
+        fn lose_reports(&mut self) {
+            self.unreported.clear();
+            let (task, _) = self.view.update(Message::Watch(vec![DirEvent::Overflow]));
+            self.tasks.push((Kind::Listing, task));
+        }
+
+        /// The first listing waiting fails.
+        fn fail(&mut self) {
+            let found = self.messages.iter_mut().find_map(|(_, m)| match m {
+                Message::Read(_, _, result) => Some(result),
+                _ => None,
+            });
+            if let Some(result) = found {
+                *result = Err(VfsError::Other {
+                    message: "gone".to_owned(),
+                });
+            }
+        }
+
+        fn rename_is_refused(&mut self, name: &str) {
+            if !self.view.entries.iter().any(|entry| entry.name == name) {
+                return;
+            }
+            let _ = self.view.update(Message::RenameCancelled);
+            let task = refused_rename(&mut self.view, name, "taken");
+            self.tasks.push((Kind::Other, task));
+        }
+
+        fn leave_and_return(&mut self) {
+            let elsewhere = Location::local(self.path("taken"));
+            let away = self.view.navigate(elsewhere);
+            self.tasks.push((Kind::Other, away));
+            let back = self.view.navigate(self.folder.location());
+            self.tasks.push((Kind::Listing, back));
+        }
+
+        async fn step(&mut self, random: &mut Random) {
+            let name = NAMES[random.below(NAMES.len())];
+            match random.below(32) {
+                0..=2 => self.write(name),
+                3 | 4 => self.remove(name),
+                5 => self.rename(name, NAMES[random.below(NAMES.len())]),
+                6..=10 => self.report(),
+                11..=16 if !self.tasks.is_empty() => {
+                    self.run(random.below(self.tasks.len())).await;
+                }
+                17..=21 if !self.messages.is_empty() => {
+                    self.hear(random.below(self.messages.len()));
+                }
+                22..=25 => self.list(),
+                26 => self.show_in_folder(),
+                27 => self.abort_start(),
+                28 => self.fail(),
+                29 => self.rename_is_refused(name),
+                30 if random.below(3) == 0 => self.leave_and_return(),
+                31 if random.below(3) == 0 => self.lose_reports(),
+                _ => {}
+            }
+        }
+
+        /// The changes stop; only what is under way still happens.
+        async fn settle(&mut self) {
+            for _ in 0..10_000 {
+                if !self.unreported.is_empty() {
+                    self.report();
+                } else if !self.tasks.is_empty() {
+                    self.run(0).await;
+                } else if !self.messages.is_empty() {
+                    self.hear(0);
+                } else {
+                    return;
+                }
+            }
+            panic!("still busy");
+        }
+
+        fn disk(&self) -> Vec<(&'static str, u64)> {
+            NAMES
+                .iter()
+                .filter_map(|&name| {
+                    let metadata = std::fs::metadata(self.path(name)).ok()?;
+                    Some((name, metadata.len()))
+                })
+                .collect()
+        }
+
+        fn rows(&self) -> Vec<(&'static str, u64)> {
+            NAMES
+                .iter()
+                .filter_map(|&name| Some((name, size(&self.view, name)?)))
+                .collect()
+        }
+    }
+
+    const SEEDS: u64 = 1500;
+
+    #[tokio::test(start_paused = true)]
+    async fn any_order_of_changes_listings_and_reads_ends_as_the_disk_is() {
+        let mut wrong = Vec::new();
+        for seed in 0..SEEDS {
+            let folder = Folder::new(&format!("order-{seed}"));
+            std::fs::create_dir(folder.0.join("taken")).expect("a folder");
+            folder.write("a", 1);
+            folder.write("b", 2);
+            let view = folder.view().await;
+            let mut world = World {
+                folder,
+                view,
+                tasks: Vec::new(),
+                messages: Vec::new(),
+                unreported: Vec::new(),
+                clock: 2,
+            };
+            let mut random = Random(seed);
+            for _ in 0..40 {
+                world.step(&mut random).await;
+            }
+            world.settle().await;
+            // A failed listing left as the last one shows its error.
+            if world.view.error.is_some() {
+                continue;
+            }
+            if world.rows() != world.disk() || world.view.is_loading() {
+                wrong.push((seed, world.rows(), world.disk()));
+            }
+        }
+        assert!(
+            wrong.is_empty(),
+            "{} wrong: {:?}",
+            wrong.len(),
+            wrong.first()
+        );
     }
 
     #[tokio::test]

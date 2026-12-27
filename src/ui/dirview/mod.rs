@@ -80,7 +80,7 @@ mod typeahead;
 mod watch;
 
 use std::ffi::OsString;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
 use iced::widget::{Id, scrollable};
@@ -207,7 +207,7 @@ pub enum Message {
     DetailsRead(u64, Location, Vec<(OsString, Option<FileEntry>)>),
     /// The answer to the reading with this number: a [`Message::Listed`]
     /// that is ignored when it is out of date (`reread.rs`).
-    Read(u64, Location, Result<Vec<FileEntry>, VfsError>),
+    Read(Arc<u64>, Location, Result<Vec<FileEntry>, VfsError>),
     /// Read these files of the folder again, and ask for thumbnails from
     /// what is read.
     ReadDetails(Vec<OsString>),
@@ -475,6 +475,10 @@ pub struct DirectoryView {
     /// has landed (`reread.rs`).
     readings: u64,
     newest_landed: u64,
+    /// The numbered readings that have not answered, each with its folder.
+    /// One is on the way for as long as its number is alive: an aborted or
+    /// dropped one stops counting by itself.
+    listings: Vec<(Location, Weak<u64>)>,
     /// The reads of the details of files that changed (`details.rs`).
     details: details::DetailsReads,
     /// The list is being scrolled to the open rename field, which gets the
@@ -532,6 +536,7 @@ impl DirectoryView {
             rows_ready: false,
             readings: 0,
             newest_landed: 0,
+            listings: Vec::new(),
             details: details::DetailsReads::default(),
             reveal: None,
             show_report: None,

@@ -121,15 +121,27 @@ impl App {
         // here for the old folder's.
         self.forget_left_folder();
         self.thumb_queue.clear();
-        self.forget_idle_holds(&candidates);
         self.queue_thumbnails(candidates)
     }
 
     /// A file off screen whose delay is over starts afresh: a change much
     /// later must not start at the delay it had reached. One whose delay
     /// still runs keeps it, as its end is what reads the file again.
-    fn forget_idle_holds(&mut self, on_screen: &[ui::dirview::ThumbCandidate]) {
-        let on_screen: HashSet<&Location> = on_screen.iter().map(|c| &c.location).collect();
+    ///
+    /// Asks the view what is on screen, because a view that shows no file
+    /// that could have a picture asks for nothing.
+    pub(super) fn forget_idle_holds(&mut self) {
+        if self.thumb_held.values().all(|hold| hold.timer.is_some()) {
+            return;
+        }
+        let Some(view) = self.focused_view() else {
+            return;
+        };
+        let on_screen: HashSet<Location> = view
+            .thumbnail_candidates()
+            .into_iter()
+            .map(|candidate| candidate.location)
+            .collect();
         let inflight = &self.thumb_inflight;
         self.thumb_held.retain(|location, hold| {
             hold.timer.is_some() || inflight.contains_key(location) || on_screen.contains(location)
@@ -1179,25 +1191,41 @@ mod changing_file_tests {
         assert!(app.thumb_failed.contains_key(&location));
     }
 
-    /// Files off screen are not asked for, so nothing else would end their
-    /// hold.
+    /// Rows without a file that could have a picture are not asked about at
+    /// all, so scrolling to them sends nothing.
     #[tokio::test]
     async fn a_file_scrolled_away_after_its_delay_starts_from_the_first_delay() {
         let scratch = Scratch::new("scrolled-away");
         let mut app = app(&scratch);
         let location = at(&scratch);
-        let entry = scratch.picture("a.png", 4, 1000);
-        watched(&mut app, &entry).unrun();
+        let mut entries: Vec<FileEntry> = (0..200)
+            .map(|n| FileEntry {
+                name: format!("folder-{n:03}").into(),
+                kind: EntryKind::Directory,
+                size: 0,
+                modified: None,
+                is_symlink: false,
+                mode: None,
+            })
+            .collect();
+        entries.push(scratch.picture("a.png", 4, 1000));
+        let dir = Location::local(&scratch.0);
+        send(&mut app, dirview::Message::Listed(dir, Ok(entries))).unrun();
+        // Tall enough for every row, so the picture is asked for.
+        let tall = iced::Size::new(800.0, 100_000.0);
+        send(&mut app, dirview::Message::ListingResized(tall)).unrun();
         end(&mut app, &location, Thumbnail::Changed).unrun();
         let serial = app.thumb_held[&location].timer.expect("a timer");
+        let short = iced::Size::new(800.0, 100.0);
 
-        // Still running: scrolled away, it is kept.
-        app.request_thumbnails(Vec::new()).unrun();
+        // While the delay runs, scrolled away, it is kept.
+        send(&mut app, dirview::Message::ListingResized(short)).unrun();
         assert!(app.thumb_held.contains_key(&location));
 
+        send(&mut app, dirview::Message::ListingResized(tall)).unrun();
         hold_over(&mut app, &location, serial).await;
         app.thumb_inflight.clear();
-        app.request_thumbnails(Vec::new()).unrun();
+        send(&mut app, dirview::Message::ListingResized(short)).unrun();
 
         assert!(app.thumb_held.is_empty());
     }
