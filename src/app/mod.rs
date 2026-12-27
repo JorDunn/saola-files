@@ -22,6 +22,7 @@ mod escape;
 mod failures;
 mod file_ops;
 mod file_work;
+mod folders;
 mod navigation;
 mod properties;
 mod remote_open;
@@ -55,6 +56,7 @@ use bulk_rename::PendingBulkRename;
 use connect::PendingConnect;
 use escape::{Dialog, is_repeat};
 use file_ops::PendingConflict;
+use folders::Folders;
 use properties::PendingProperties;
 pub(crate) use service::Service;
 use thumbs::{THUMB_LRU_CAPACITY, THUMB_MAX_CONCURRENT};
@@ -478,6 +480,10 @@ impl App {
         args: cli::Cli,
         state: core::state::Store,
     ) -> (Self, Task<Message>) {
+        Self::new_in(config, args, state, Self::real_folders())
+    }
+
+    fn real_folders() -> Folders {
         // `$HOME` unset (e.g. a minimal CI sandbox) falls back to `/`
         // rather than failing to start — the config loader takes the same
         // posture for its own directory chain.
@@ -485,14 +491,28 @@ impl App {
             .filter(|value| !value.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| PathBuf::from("/"));
+        Folders::under(home)
+    }
+
+    /// [`Self::new`], with the person's folders given.
+    fn new_in(
+        config: config::Config,
+        args: cli::Cli,
+        state: core::state::Store,
+        folders: Folders,
+    ) -> (Self, Task<Message>) {
+        let Folders {
+            home,
+            user_dirs,
+            bookmarks,
+            apps,
+            open_copies,
+            thumbnails,
+        } = folders;
 
         // The sidebar's place list (Stage 7): built once, the same
         // "walk it at startup, never again" posture `mime_db`/`apps_db`
-        // already take below — `core::places::UserDirs::load`/
-        // `load_bookmarks` degrade to empty on a missing/unreadable file,
-        // never fail `App::new` itself.
-        let user_dirs = core::places::UserDirs::load(&home);
-        let bookmarks = core::places::load_bookmarks(&home);
+        // already take below.
         let places = core::places::build(&home, &user_dirs, &bookmarks, &config.servers);
 
         let fallback = Location::local(home);
@@ -553,7 +573,7 @@ impl App {
             view_ids,
             sidebar: ui::sidebar::Sidebar::new(places),
             mime_db: core::mime::MimeDb::new(),
-            apps_db: core::apps::AppsDb::load(),
+            apps_db: apps,
             terminal: config.terminal.clone(),
             clipboard: ops::Clipboard::new(),
             op_ids: ops::OpIdSource::default(),
@@ -568,7 +588,7 @@ impl App {
             thumb_cache: core::thumbs::ThumbCache::new(THUMB_LRU_CAPACITY),
             thumb_registry: Arc::new(core::thumbs::Registry::with_defaults()),
             thumb_semaphore: Arc::new(tokio::sync::Semaphore::new(THUMB_MAX_CONCURRENT)),
-            thumb_cache_root: core::thumbs::resolve_cache_root(),
+            thumb_cache_root: thumbnails,
             thumb_inflight: HashMap::new(),
             thumb_failed: HashMap::new(),
             thumb_awaiting_sniff: HashMap::new(),
@@ -606,7 +626,10 @@ impl App {
         app.remote.install_global();
         (
             app,
-            Task::batch([directory_task(view_id, task), remote_open::startup_sweep()]),
+            Task::batch([
+                directory_task(view_id, task),
+                remote_open::startup_sweep(open_copies),
+            ]),
         )
     }
 
@@ -615,7 +638,10 @@ impl App {
         // The one place every change of folder passes, however it was asked
         // for and whether or not the new folder has anything to thumbnail.
         self.forget_left_folder();
-        task
+        match self.report_unshown() {
+            Some(scroll) => Task::batch([task, scroll]),
+            None => task,
+        }
     }
 
     /// The message match `update` wraps.
@@ -763,7 +789,6 @@ impl App {
         }
         let epoch_before = view.refresh_epoch();
         let (task, event) = view.update(message);
-        let shown = view.take_show_report();
         // A listing or watch batch landed: the free space may have changed.
         let refreshed = view.refresh_epoch() != epoch_before;
         // A view-mode or sort change (or back/forward) is a session event.
@@ -772,13 +797,6 @@ impl App {
         let mut tasks = vec![directory_task(id, task), session_task, free_space_task];
         if let Some(event) = event {
             tasks.push(self.handle_directory_event(id, event));
-        }
-        if let Some(unshown) = shown {
-            // After the folder's saved view settings, which move the items.
-            if let Some(view) = ui::explorer::find(&self.views, id) {
-                tasks.push(directory_task(id, view.show_cursor()));
-            }
-            self.report_new(core::failure::Operation::Show, unshown);
         }
         Task::batch(tasks)
     }

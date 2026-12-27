@@ -448,8 +448,8 @@ pub struct DirectoryView {
     awaited_target: old_rows::AwaitedTarget,
     /// A "show in folder" request waiting for its listing (`show.rs`).
     reveal: Option<show::Reveal>,
-    /// What the last such request could not show, until the app takes it.
-    show_report: Option<Vec<crate::core::failure::Failure>>,
+    /// How the last such request ended, until the app takes it.
+    show_report: Option<show::Report>,
     /// The rows of the folder just left, for drawing only.
     old_rows: Option<old_rows::OldRows>,
     /// Whether `entries` is a listing of `location`: false from leaving a

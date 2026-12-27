@@ -98,17 +98,22 @@ impl App {
     /// The further items of one request. Those in the folder being shown are
     /// selected with the first; the window can't show another folder.
     fn also_show(&mut self, locations: Vec<Location>) {
-        let reason = if self.is_typing() {
-            tr!("show-reason-typing")
-        } else {
-            tr!("show-reason-one-folder")
-        };
-        let mut view = ui::explorer::find_mut(&mut self.views, self.focused);
-        let failures = locations
-            .into_iter()
-            .filter(|location| !view.as_mut().is_some_and(|v| v.also_reveal(location)))
-            .map(|location| unshown(core::failure::display_name(&location), reason.clone()))
-            .collect();
+        let typing = self.is_typing();
+        let mut failures = Vec::new();
+        for location in locations {
+            let view = ui::explorer::find_mut(&mut self.views, self.focused);
+            if view.is_some_and(|view| view.also_reveal(&location)) {
+                continue;
+            }
+            let reason = if typing {
+                tr!("show-reason-typing")
+            } else if !location.is_local() && self.remote.pooled(&location).is_none() {
+                tr!("show-reason-not-connected")
+            } else {
+                tr!("show-reason-one-folder")
+            };
+            failures.push(unshown(core::failure::display_name(&location), reason));
+        }
         self.report_new(Operation::Show, failures);
     }
 
@@ -121,6 +126,26 @@ impl App {
         }
     }
 
+    /// Puts what a request could not show in a notice. Looked at after
+    /// every message, since going elsewhere also ends a request. The task
+    /// scrolls to what was selected, after the folder's saved view settings
+    /// have moved the items.
+    pub(super) fn report_unshown(&mut self) -> Option<Task<Message>> {
+        let mut scroll = None;
+        let mut failures = Vec::new();
+        for (id, view) in &mut self.views {
+            let Some(report) = view.take_show_report() else {
+                continue;
+            };
+            failures.extend(report.failures);
+            if report.listed {
+                scroll = Some(directory_task(*id, view.show_cursor()));
+            }
+        }
+        self.report_new(Operation::Show, failures);
+        scroll
+    }
+
     /// Several calls can arrive close together, above all when D-Bus started
     /// the app and hands over everything it kept waiting. The last one wins,
     /// so the listing an earlier one still waits for is stopped. Not for a
@@ -129,6 +154,13 @@ impl App {
     fn supersede_listing(&mut self, location: &Location) {
         if location.is_local() {
             self.dbus_listing.abort();
+        }
+        // The older request gives way without a word. A server that still
+        // has to be connected to leaves the view, and the request, alone.
+        if (location.is_local() || self.remote.pooled(location).is_some())
+            && let Some(view) = ui::explorer::find_mut(&mut self.views, self.focused)
+        {
+            view.forget_reveal();
         }
     }
 
@@ -159,7 +191,7 @@ impl App {
             return self.navigate_active(parent);
         }
         if let Some(view) = ui::explorer::find_mut(&mut self.views, self.focused) {
-            view.expect_reveal(parent.clone());
+            view.expect_reveal(parent.clone(), name.clone());
         }
         directory_task(
             self.focused,
@@ -230,6 +262,7 @@ mod tests {
     use skidbladnir::keymap::Action as Action_;
 
     use super::*;
+    use crate::app::Folders;
     use crate::app::test_support::Screen;
 
     /// The directory messages `task` ends up sending.
@@ -258,7 +291,12 @@ mod tests {
             ..Default::default()
         };
 
-        let (mut app, start) = App::new(Default::default(), args, Default::default());
+        let (mut app, start) = App::new_in(
+            Default::default(),
+            args,
+            Default::default(),
+            Folders::nowhere(),
+        );
         let reveal = app.handle_dbus_event(Event::Reveal(file.clone()));
         let browse = app.handle_dbus_event(Event::Browse(folder));
         assert_eq!(listings(start).await, 0, "the start's own listing");
@@ -300,7 +338,13 @@ mod tests {
 
     /// An app whose start listing is never run.
     fn app() -> App {
-        App::new(Default::default(), Default::default(), Default::default()).0
+        App::new_in(
+            Default::default(),
+            Default::default(),
+            Default::default(),
+            Folders::nowhere(),
+        )
+        .0
     }
 
     /// Sends a request and runs everything it causes.
@@ -393,7 +437,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_item_that_is_not_there_is_reported() {
-        let folder = Folder::new("missing", &["a", "100%zz"]);
+        let folder = Folder::new("missing", &["a"]);
         let mut app = app();
         request(&mut app, Event::Reveal(folder.item("gone"))).await;
         assert_eq!(here(&app), folder.here());
@@ -466,6 +510,9 @@ mod tests {
                 assert_eq!(here(&app), folder.here());
             }
             assert!(told(&app, &["“b”", "being typed"]));
+            let more = vec![folder.item("more")];
+            request(&mut app, Event::AlsoAsked(more)).await;
+            assert!(told(&app, &["“more”", "being typed"]));
         }
     }
 
@@ -511,7 +558,7 @@ mod tests {
             .collect();
         let id = app.focused;
         let view = ui::explorer::find_mut(&mut app.views, id).expect("a view");
-        view.expect_reveal(dir.clone());
+        view.expect_reveal(dir.clone(), "file-100".into());
         let mut screen = Screen::new(app, 1100.0, 720.0);
         screen.update(crate::app::directory_message((
             id,
@@ -519,5 +566,94 @@ mod tests {
         )));
         let offset = screen.scroll_offsets().pop().expect("a listing");
         assert!(offset > 0.0);
+    }
+
+    /// Sends a `ShowItems` whose listing has not arrived yet.
+    fn pending(app: &mut App, item: Location) -> Task<Message> {
+        app.update(Message::Dbus(Event::Reveal(item)))
+    }
+
+    #[tokio::test]
+    async fn going_elsewhere_while_a_request_is_listed_says_so() {
+        let folder = Folder::new("left", &["a", "b"]);
+        let elsewhere = Folder::new("left-elsewhere", &[]);
+        let mut app = app();
+        let waiting = pending(&mut app, folder.item("a"));
+        drop(app.update(Message::Dbus(Event::AlsoAsked(vec![folder.item("b")]))));
+        let task = app.navigate_active(elsewhere.here());
+        assert!(notices(&app).is_empty(), "looked at after a message");
+        let next = app.update(Message::Noop);
+        settle(&mut app, Task::batch([task, next, waiting])).await;
+        assert_eq!(here(&app), elsewhere.here());
+        assert!(told(&app, &["“a”", "went elsewhere"]));
+        assert!(told(&app, &["“b”", "went elsewhere"]));
+    }
+
+    #[tokio::test]
+    async fn opening_the_trash_while_a_request_is_listed_says_so() {
+        let start = Folder::new("covered-start", &["s"]);
+        let folder = Folder::new("covered", &["a"]);
+        let mut app = app();
+        // The view's own first listing, which the request stops.
+        drop(app.navigate_active(start.here()));
+        let waiting = pending(&mut app, folder.item("a"));
+        // As the sidebar's Trash place does, without listing the real trash.
+        let id = app.focused;
+        app.trash_active = true;
+        let relist = app.cover_view(id);
+        let next = app.update(Message::Noop);
+        settle(&mut app, Task::batch([relist, next, waiting])).await;
+        assert!(told(&app, &["“a”", "went elsewhere"]));
+        assert_eq!(here(&app), start.here());
+        assert!(selected(&app).is_empty(), "nothing selected unseen");
+        assert!(app.focused_view().is_some_and(|view| view.has_listed()));
+    }
+
+    #[tokio::test]
+    async fn a_newer_request_replaces_an_older_one_without_a_word() {
+        let folder = Folder::new("newer", &["a"]);
+        let other = Folder::new("newer-other", &["b"]);
+        for newer in [Event::Reveal(other.item("b")), Event::Browse(other.here())] {
+            let mut app = app();
+            let waiting = pending(&mut app, folder.item("a"));
+            request(&mut app, newer).await;
+            settle(&mut app, waiting).await;
+            assert_eq!(here(&app), other.here());
+            assert!(notices(&app).is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_request_turned_down_leaves_the_start_folder_listed() {
+        let start = Folder::new("relist-start", &["s"]);
+        let folder = Folder::new("relist", &["a"]);
+        let args = skidbladnir::cli::Cli {
+            target: Some(start.0.as_os_str().to_owned()),
+            ..Default::default()
+        };
+        let (mut app, first) = App::new_in(
+            Default::default(),
+            args,
+            Default::default(),
+            Folders::nowhere(),
+        );
+        let waiting = pending(&mut app, folder.item("a"));
+        let edit = ui::dirview::Message::Action(Action_::EditPath);
+        drop(app.update_view(app.focused, edit));
+        settle(&mut app, Task::batch([first, waiting])).await;
+        assert!(told(&app, &["“a”", "being typed"]));
+        assert_eq!(here(&app), start.here());
+        assert!(app.focused_view().is_some_and(|view| view.has_listed()));
+        assert!(app.is_typing());
+    }
+
+    #[tokio::test]
+    async fn two_items_on_a_server_that_is_not_connected_say_why() {
+        let mut app = app();
+        let item = |name| Location::parse("sftp://me@nowhere.invalid/srv").join(name);
+        request(&mut app, Event::Reveal(item("a"))).await;
+        request(&mut app, Event::AlsoAsked(vec![item("b")])).await;
+        assert!(told(&app, &["“b”", "isn't connected"]));
+        assert!(!told(&app, &["only one folder"]));
     }
 }

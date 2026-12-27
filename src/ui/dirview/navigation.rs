@@ -56,15 +56,15 @@ impl DirectoryView {
         result: Result<Vec<FileEntry>, VfsError>,
     ) -> (Task<Message>, Option<Event>) {
         if std::mem::take(&mut self.awaited_target) == AwaitedTarget::Overtaken {
-            self.reveal = None;
             return (Task::none(), None);
+        }
+        // Something may have been opened for typing while the folder was
+        // being listed. Leaving now would throw it away.
+        if self.reveal.is_some() && (self.rename.is_some() || self.path_edit.is_some()) {
+            self.end_reveal(tr!("show-reason-typing"));
+            return (self.list_if_stopped(), None);
         }
         let reveal = self.reveal.take();
-        if let (Some(reveal), Some(name)) = (&reveal, &select)
-            && self.turn_down_reveal(reveal, name)
-        {
-            return (Task::none(), None);
-        }
         if location != self.location {
             // Leaves the old folder behind like any other change of folder
             // (selection, rename, menus). The task would fetch the listing
@@ -76,7 +76,7 @@ impl DirectoryView {
             return self.update(Message::Listed(location, result));
         };
         let (task, event) = self.update(Message::Listed(location, result));
-        let event = self.select_revealed(reveal, select).or(event);
+        let event = self.select_revealed(reveal).or(event);
         (task, event)
     }
 

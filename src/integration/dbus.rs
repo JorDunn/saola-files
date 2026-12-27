@@ -235,8 +235,8 @@ impl Gate {
         Ok(())
     }
 
-    /// Call before ending the process. `None`: no names are held, so end
-    /// now. Otherwise the future says whether to end (`true`) or to stay
+    /// Call before ending the process. `None`: no names are held and nothing
+    /// is on its way to the app, so end now. Otherwise the future says whether to end (`true`) or to stay
     /// because a request came in (`false`).
     pub fn retire(&self) -> Option<BoxFuture<'static, bool>> {
         // Read now, not inside the future: a request the app takes while the
@@ -247,6 +247,11 @@ impl Gate {
             match state.bus.clone() {
                 Some(bus) => (bus, seen),
                 None => {
+                    // The names are claimed a moment before the connection
+                    // is recorded, so a call can already have been taken.
+                    if state.accepted != seen {
+                        return Some(futures::future::ready(false).boxed());
+                    }
                     state.closed = true;
                     return None;
                 }
@@ -311,10 +316,9 @@ trait EventSink {
 
 impl EventSink for mpsc::Sender<Event> {
     fn emit(&mut self, event: Event) -> bool {
-        // A full channel means `App` fell behind processing D-Bus events
-        // (vanishingly unlikely at this volume). CLAUDE.md's
-        // bounded-bridging rule says not to block, so the call returns at
-        // once, with an error.
+        // Never blocks (CLAUDE.md's bounded-bridging rule). Each event is
+        // sent through a sender of its own, which has a free slot, so this
+        // fails only when the app's end of the channel has gone.
         self.try_send(event).is_ok()
     }
 }
@@ -381,11 +385,15 @@ impl Files1Handler {
 /// All the events of one `ShowItems` or `ShowFolders` call: `first`, then
 /// what else the call named.
 fn call_events(first: Event, uris: &[String]) -> Vec<Event> {
-    let rest: Vec<Location> = uris
-        .iter()
-        .filter_map(|uri| decode_file_uri(uri))
-        .skip(1)
-        .collect();
+    let mut locations = uris.iter().filter_map(|uri| decode_file_uri(uri));
+    let head = locations.next();
+    // The same address twice is one item.
+    let mut rest: Vec<Location> = Vec::new();
+    for location in locations {
+        if Some(&location) != head.as_ref() && !rest.contains(&location) {
+            rest.push(location);
+        }
+    }
     let mut events = vec![first];
     if !rest.is_empty() {
         events.push(Event::AlsoAsked(rest));
@@ -464,12 +472,14 @@ fn encode_file_uri(path: &Path) -> String {
 /// there's nothing to decode there). An empty result either way is `None`
 /// — nothing to reveal or browse to.
 fn decode_file_uri(uri: &str) -> Option<Location> {
-    let Some(rest) = uri.strip_prefix("file://") else {
+    let Some(rest) = uri.strip_prefix("file:") else {
         if uri.contains("://") {
             return Some(Location::parse(uri));
         }
         return (!uri.is_empty()).then(|| Location::local(PathBuf::from(uri)));
     };
+    // `file:/path` is as valid as `file:///path`.
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
     let mut bytes = percent_decode(rest.as_bytes());
     // `file://host/path`: only this computer's own name is a local path.
     if bytes.starts_with(b"localhost/") {
@@ -526,13 +536,11 @@ fn hex_value(digit: u8) -> Option<u8> {
 /// session bus can't be reached at all — logs once and idles (CLAUDE.md:
 /// "Bus unavailable ⇒ run standalone, log once, never crash").
 ///
-/// A free function taking `&Cli`, matching `core::remote::connect`'s own
-/// shape — `main.rs`'s `App::subscription` passes this directly as
+/// A free function taking `&Activation`, matching `core::remote::connect`'s
+/// own shape — `App::subscription` passes this directly as
 /// `Subscription::run_with`'s builder (`fn(&D) -> S`, the documented iced
-/// 0.14 gotcha), keyed on `App::activation` (a `Cli` clone taken once at
-/// `App::new`, never touched again — see that field's doc comment for why
-/// `Cli` derives `Hash` only to satisfy this bound, not to meaningfully
-/// distinguish values).
+/// 0.14 gotcha). The activation is hashed by its arguments only, which never
+/// change after `App::new`, so iced keeps the one worker running.
 pub fn subscription(activation: &Activation) -> BoxStream<'static, Event> {
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     // `tokio::spawn` schedules onto whatever runtime is already driving
@@ -605,7 +613,7 @@ async fn join<'a>(
 }
 
 /// The outcome of trying to become the primary instance.
-enum Acquired {
+pub enum Acquired {
     /// This process now owns [`FILES_NAME`] and is serving both
     /// interfaces on this connection.
     Primary(zbus::Connection),
@@ -618,7 +626,7 @@ enum Acquired {
 
 /// `bus` says which bus to join: [`worker`] passes the session bus, the
 /// tests a private one.
-async fn acquire(
+pub async fn acquire(
     bus: zbus::Result<zbus::connection::Builder<'_>>,
     events: mpsc::Sender<Event>,
     gate: &Gate,
@@ -798,7 +806,12 @@ fn absolute(path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
+#[path = "private_bus.rs"]
+mod private_bus;
+
+#[cfg(test)]
 mod tests {
+    use super::private_bus::PrivateBus;
     use super::*;
 
     impl EventSink for Vec<Event> {
@@ -990,62 +1003,6 @@ mod tests {
 
     // -- against a private bus ----------------------------------------------
 
-    /// A `dbus-daemon` of the test's own, never the session bus. It offers
-    /// no services to start, so a name without an owner is an error.
-    struct PrivateBus {
-        daemon: std::process::Child,
-        address: String,
-        dir: PathBuf,
-    }
-
-    impl PrivateBus {
-        /// `test` names the scratch directory. `None` where `dbus-daemon`
-        /// is not installed.
-        fn start(test: &str) -> Option<Self> {
-            use std::io::BufRead;
-            let dir = std::env::temp_dir().join(format!("skid-{test}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("a scratch directory");
-            let config = dir.join("bus.conf");
-            let text = format!(
-                "<busconfig><type>session</type><listen>unix:dir={}</listen>\
-                 <policy context=\"default\"><allow send_destination=\"*\"/>\
-                 <allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>",
-                dir.display()
-            );
-            std::fs::write(&config, text).expect("the bus configuration is written");
-            let mut daemon = std::process::Command::new("dbus-daemon")
-                .arg("--nofork")
-                .arg("--print-address")
-                .arg(format!("--config-file={}", config.display()))
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .inspect_err(|_| drop(std::fs::remove_dir_all(&dir)))
-                .ok()?;
-            let mut address = String::new();
-            let stdout = daemon.stdout.take().expect("stdout is piped");
-            std::io::BufReader::new(stdout)
-                .read_line(&mut address)
-                .expect("the bus prints its address");
-            Some(PrivateBus {
-                daemon,
-                address: address.trim().to_owned(),
-                dir,
-            })
-        }
-
-        fn builder(&self) -> zbus::Result<zbus::connection::Builder<'_>> {
-            zbus::connection::Builder::address(self.address.as_str())
-        }
-    }
-
-    impl Drop for PrivateBus {
-        fn drop(&mut self) {
-            let _ = self.daemon.kill();
-            let _ = self.daemon.wait();
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
     #[tokio::test]
     async fn the_running_app_answers_once_another_file_manager_quits() {
         let Some(bus) = PrivateBus::start("queue") else {
@@ -1204,6 +1161,36 @@ mod tests {
         let mut sink: Vec<Event> = Vec::new();
         assert!(gate.accept(&mut sink, Event::Raise).is_err());
         assert!(sink.is_empty());
+    }
+
+    #[test]
+    fn a_call_taken_before_the_connection_is_recorded_calls_the_end_off() {
+        let gate = Gate::default();
+        let mut sink: Vec<Event> = Vec::new();
+        gate.accept(&mut sink, Event::Raise).expect("accepted");
+        let off = gate.retire().expect("something is on its way");
+        assert_eq!(off.now_or_never(), Some(false));
+        gate.delivered();
+        assert!(gate.retire().is_none());
+    }
+
+    #[test]
+    fn a_file_address_with_one_slash_is_a_path_and_with_none_is_unreadable() {
+        assert_eq!(
+            decode_file_uri("file:/etc/a%20b"),
+            Some(Location::local("/etc/a b"))
+        );
+        assert_eq!(decode_file_uri("file:foo"), None);
+        assert_eq!(decode_file_uri("file:"), None);
+    }
+
+    #[test]
+    fn the_same_address_twice_is_one_item() {
+        let uris = ["file:///a", "file:///a/", "file:/a"].map(str::to_owned);
+        assert_eq!(
+            call_events(browse_event(&uris), &uris),
+            [Event::Browse(Location::local("/a"))]
+        );
     }
 
     /// An instance that is ending: it still has the name when the second

@@ -483,12 +483,12 @@ fn entry_name(entry: &DesktopEntry) -> &str {
 }
 
 /// The startup task: remove slots left by earlier runs that are older than
-/// `open_copy::STALE_AFTER`.
-pub(super) fn startup_sweep() -> Task<Message> {
+/// `open_copy::STALE_AFTER`. `root` is where the copies are kept.
+pub(super) fn startup_sweep(root: Option<PathBuf>) -> Task<Message> {
     Task::perform(
-        blocking(|| {
+        blocking(move || {
             // No cache directory: nothing was ever stored, nothing to sweep.
-            let Some(root) = open_copy::open_root_from_env() else {
+            let Some(root) = root else {
                 return Ok(0);
             };
             Ok(open_copy::sweep_stale(

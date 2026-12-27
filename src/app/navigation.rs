@@ -46,7 +46,8 @@ impl App {
     pub(super) fn navigate_view(&mut self, id: ViewId, location: Location) -> Task<Message> {
         if location == core::places::trash_location() {
             self.trash_active = true;
-            return trash_task(self.trash_view.load());
+            let listing = self.cover_view(id);
+            return Task::batch([listing, trash_task(self.trash_view.load())]);
         }
         self.leave_trash();
 
@@ -69,6 +70,15 @@ impl App {
         let task = view.navigate(location);
         let session_task = self.session_view_updated(id);
         Task::batch([directory_task(id, task), session_task])
+    }
+
+    /// The Trash view is about to cover view `id`: a request it still waits
+    /// for ends here, with a notice, instead of being selected unseen.
+    pub(super) fn cover_view(&mut self, id: ViewId) -> Task<Message> {
+        match ui::explorer::find_mut(&mut self.views, id) {
+            Some(view) => directory_task(id, view.give_up_reveal()),
+            None => Task::none(),
+        }
     }
 
     /// Puts the folder view back in place of the Trash view. A question to

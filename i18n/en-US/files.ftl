@@ -347,6 +347,7 @@ failure-reason-unsupported = this location doesn't support { $operation }
 ## completes a failure-show sentence.
 
 show-reason-connecting = the connection dialog is open. Finish or cancel it, then ask again
+show-reason-left = you went elsewhere before it was listed
 show-reason-missing = there is no item with that name in the folder
 show-reason-not-connected = that server isn't connected
 show-reason-one-folder = only one folder can be shown at a time
