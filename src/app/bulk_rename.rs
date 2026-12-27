@@ -142,12 +142,14 @@ impl App {
     ) -> Task<Message> {
         // What changed, if anything, is ONE undo step. After a clean
         // rollback `moved` is empty, so a failed batch leaves no entry.
-        if !report.moved.is_empty() {
+        let identify = if report.moved.is_empty() {
+            Task::none()
+        } else {
             self.push_undo(undo::UndoEntry::BulkRename {
                 dir: dir.clone(),
                 moves: report.moved.clone(),
-            });
-        }
+            })
+        };
 
         let failures = failures_of(&report);
         if !failures.is_empty() {
@@ -171,7 +173,7 @@ impl App {
             .into_iter()
             .map(|id| self.update_view(id, ui::dirview::Message::Action(Action::Refresh)))
             .collect();
-        Task::batch(refreshes)
+        Task::batch(refreshes.into_iter().chain([identify]))
     }
 
     /// The modal layer for the bulk-rename dialog, stacked over `below`

@@ -3,6 +3,8 @@
 
 use std::ffi::OsString;
 
+use skidbladnir::ui::explorer;
+
 use super::*;
 
 /// The bench's rename field holds "typed" for the file `a`.
@@ -237,11 +239,15 @@ async fn a_folder_that_is_loading_when_a_rename_ends_is_listed_again() {
     let again = bench.app.update(ended);
     let old = result(refresh).await.expect("a listing");
     let _ = bench.app.update(old);
-    let listed = result(again).await.expect("another listing");
-    let Message::Explorer(skidbladnir::ui::explorer::Message::Directory(_, listed)) = listed else {
-        panic!("not for the view: {listed:?}");
-    };
-    assert!(matches!(listed, dirview::Message::Listed(dir, _) if dir == bench.dir));
+    // The look at the renamed item, for its undo entry, comes back as well.
+    let mut again = task::into_stream(again).expect("work");
+    let mut listed = false;
+    while let Some(action) = again.next().await {
+        if let Work::Output(Message::Explorer(explorer::Message::Directory(_, message))) = action {
+            listed |= matches!(message, dirview::Message::Read(_, dir, _) if dir == bench.dir);
+        }
+    }
+    assert!(listed, "not listed again");
 }
 
 /// The field moves with its row. Its focus has to come along, or what is

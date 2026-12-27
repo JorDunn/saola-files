@@ -36,6 +36,7 @@ use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::tr_static;
 
+use super::note::NoteBeside;
 use super::rename::RENAME_INPUT_ID;
 use super::rows::drawn_rows;
 use super::{DirectoryView, Message, row_icon, thumbnail_for};
@@ -394,13 +395,8 @@ fn tile<'a>(
 }
 
 /// The inline-rename presentation of one tile: same glyph, a `text_input`
-/// in place of the name label below it. No error-message slot the way
-/// `list.rs::renaming_row`'s date column has (a tile has no second text
-/// line to spare) — a rejected rename's message still lands in the field
-/// via `RenameState::error`, it just isn't rendered here; the field stays
-/// open either way, so nothing is silently lost, only the specific reason
-/// isn't shown in grid view. Worth a follow-up if this proves confusing in
-/// practice; not blocking for this stage.
+/// in place of the name label below it. Why a name was refused is said on a
+/// card beside the field (`note.rs`).
 fn renaming_tile<'a>(
     t: &'a Theme,
     s: Surface,
@@ -440,7 +436,7 @@ fn renaming_tile<'a>(
             .height(Length::Fixed(t.sizes.grid_tile))
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(Center),
-        field,
+        NoteBeside::new(field, state.rename_note(), t),
     ]
     .width(Length::Fixed(t.sizes.grid_tile))
     .align_x(Center);

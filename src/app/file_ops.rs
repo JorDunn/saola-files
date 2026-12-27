@@ -56,6 +56,7 @@ impl App {
             }
             ops::OpEvent::FileStarted { name } => {
                 if let Some(progress) = self.active_op_progress.as_mut() {
+                    progress.removing = None;
                     progress.current_name = Some(name);
                 }
             }
@@ -64,14 +65,28 @@ impl App {
                 bytes_done,
             } => {
                 if let Some(progress) = self.active_op_progress.as_mut() {
+                    progress.removing = None;
                     progress.files_done = files_done;
                     progress.bytes_done = bytes_done;
+                }
+            }
+            ops::OpEvent::CancelledWithErrors => {
+                // Its own notice, reported first so the errors lie on top.
+                if let Some(request) = &self.active_op {
+                    let operation = Operation::Cancelled(request.kind);
+                    let folder = Failure::at(&request.dest_dir, String::new());
+                    self.report_new(operation, vec![folder]);
+                }
+            }
+            ops::OpEvent::Removing { done, total, more } => {
+                if let Some(progress) = self.active_op_progress.as_mut() {
+                    progress.removing = Some((done, total, more));
                 }
             }
             ops::OpEvent::Trashed { original, id } => {
                 // The same entry (and toast) the pre-engine trash path
                 // pushed per item; see `core::fs::undo`.
-                self.push_undo(undo::UndoEntry::Trash { id, original });
+                return self.push_undo(undo::UndoEntry::Trash { id, original });
             }
             ops::OpEvent::Conflict { conflict, reply } => {
                 self.active_op_had_conflict = true;
@@ -112,6 +127,11 @@ impl App {
                     if request.kind != ops::OpKind::Move || had_conflict {
                         return None;
                     }
+                    // Cancelled after a failure: nothing says which of the
+                    // others were moved before that.
+                    if request.cancel_requested() && !errors.is_empty() {
+                        return None;
+                    }
                     let pairs: Vec<(Location, Location)> = request
                         .sources
                         .iter()
@@ -129,7 +149,7 @@ impl App {
                 self.active_op_progress = None;
                 self.pending_conflict = None;
                 if let Some(entry) = move_undo {
-                    self.push_undo(entry);
+                    return self.push_undo(entry);
                 }
             }
             ops::OpEvent::Cancelled => {
@@ -252,13 +272,23 @@ impl App {
     /// separately, keeping `undo_toast`'s "always reflects the current
     /// top of the stack" invariant (see `App::undo_toast`'s own doc
     /// comment) in exactly one place.
-    pub(super) fn push_undo(&mut self, entry: undo::UndoEntry) {
-        let label = entry.label();
-        self.undo_stack.push(entry);
+    ///
+    /// The returned task looks up which items the entry is about, so that
+    /// undoing it later can't act on others that took their names.
+    pub(super) fn push_undo(&mut self, entry: undo::UndoEntry) -> Task<Message> {
+        let id = self.push_undo_step(entry.clone().into());
+        Task::perform(undo::identify(entry), move |identities| {
+            Message::UndoIdentified(id, identities)
+        })
+    }
+
+    /// [`Self::push_undo`] for a step whose items were looked up before.
+    fn push_undo_step(&mut self, step: undo::UndoStep) -> undo::StepId {
         self.undo_toast = Some(ui::dialogs::undo_toast::Toast::new(
-            label,
+            step.label(),
             std::time::Instant::now(),
         ));
+        self.undo_stack.push(step)
     }
 
     /// Every undo request (shortcut, toast button) comes through here. The
@@ -290,25 +320,31 @@ impl App {
             self.report_refusal(Operation::Undo, vec![Failure::new(OsString::new(), busy)]);
             return Task::none();
         }
-        let Some(entry) = self.undo_stack.pop() else {
+        let Some(step) = self.undo_stack.pop_step() else {
             return Task::none();
         };
         self.undo_toast = None;
         let incident = self.new_incident();
-        Task::perform(undo::apply_with_retry(entry), move |(result, retry)| {
-            Message::UndoFinished(incident, result, retry)
+        Task::perform(undo::apply_step(step), move |applied| {
+            Message::UndoFinished(incident, applied)
         })
     }
 
     /// `Message::UndoFinished`: word a failure, say when a new file was kept
     /// in the trash because something had been written to it, and put back the entry for
     /// whatever a stuck bulk-rename undo left away from its original names.
+    /// After a refused undo, older entries that would act on the same names
+    /// are no longer trusted blindly (`UndoStack::distrust`).
     pub(super) fn handle_undo_finished(
         &mut self,
         incident: Incident,
-        result: Result<undo::Undone, String>,
-        retry: Option<undo::UndoEntry>,
+        applied: undo::Applied,
     ) -> Task<Message> {
+        let undo::Applied {
+            result,
+            retry,
+            unsettled,
+        } = applied;
         match result {
             Ok(undo::Undone::Reverted) => {}
             Ok(undo::Undone::KeptInTrash(name)) => {
@@ -326,8 +362,9 @@ impl App {
                 );
             }
         }
-        if let Some(entry) = retry {
-            self.push_undo(entry);
+        self.undo_stack.distrust(&unsettled);
+        if let Some(step) = retry {
+            self.push_undo_step(step);
         }
         Task::none()
     }

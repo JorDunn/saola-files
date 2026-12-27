@@ -67,7 +67,8 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::{
-    Backend, Caps, DirEvent, FsStats, Location, ReadStream, VfsError, WriteOptions, WriteSink,
+    Backend, Caps, DirEvent, FileId, FsStats, Location, ReadStream, VfsError, WriteOptions,
+    WriteSink,
 };
 
 /// Bytes read/written per chunk on `read`/`write` — big enough that a
@@ -525,6 +526,18 @@ fn same_inode(a: &Location, b: &Location) -> Result<bool, VfsError> {
     }
 }
 
+/// [`LocalBackend::identity`]'s look, at the entry itself
+/// (`symlink_metadata`).
+fn identity_blocking(location: &Location) -> Result<FileId, VfsError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(&location.path).map_err(|err| io_error(location, err))?;
+    Ok(FileId {
+        device: meta.dev(),
+        inode: meta.ino(),
+        created: meta.created().ok(),
+    })
+}
+
 /// [`LocalBackend::is_inside`]'s check: resolves `location` to its real path
 /// and compares each folder on the way up with `folder` by device and inode.
 /// The real path sees through symlinks. The inodes see through what it keeps:
@@ -799,6 +812,11 @@ impl Backend for LocalBackend {
     async fn is_inside(&self, location: &Location, folder: &Location) -> Result<bool, VfsError> {
         let (inner, outer) = (location.clone(), folder.clone());
         run_blocking(location, move || is_inside_blocking(&inner, &outer)).await
+    }
+
+    async fn identity(&self, location: &Location) -> Result<Option<FileId>, VfsError> {
+        let loc = location.clone();
+        run_blocking(location, move || identity_blocking(&loc).map(Some)).await
     }
 
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError> {
@@ -1867,6 +1885,28 @@ mod tests {
         // A symlink loop can't be examined: an error, not a guess.
         std::os::unix::fs::symlink(dir.join("loop"), dir.join("loop")).unwrap();
         assert!(b.same_file(&at("file"), &at("loop")).await.is_err());
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn an_item_keeps_its_identity_through_a_rename_and_no_other_has_it() {
+        let dir = tempdir();
+        let at = |name: &str| Location::local(dir.join(name));
+        let b = LocalBackend::new();
+        std::fs::write(dir.join("a"), b"").unwrap();
+        std::os::unix::fs::symlink("a", dir.join("link")).unwrap();
+        let first = b.identity(&at("a")).await.unwrap();
+        assert!(first.is_some());
+        assert_ne!(b.identity(&at("link")).await.unwrap(), first);
+
+        std::fs::rename(dir.join("a"), dir.join("b")).unwrap();
+        std::fs::write(dir.join("a"), b"").unwrap();
+        assert_eq!(b.identity(&at("b")).await, Ok(first));
+        assert_ne!(b.identity(&at("a")).await.unwrap(), first);
+        assert!(matches!(
+            b.identity(&at("gone")).await,
+            Err(VfsError::NotFound { .. })
+        ));
         cleanup(dir);
     }
 

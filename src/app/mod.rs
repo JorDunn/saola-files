@@ -30,6 +30,8 @@ mod properties;
 mod remote_open;
 mod service;
 mod session;
+#[cfg(test)]
+mod small_window_tests;
 mod sniff;
 mod statusbar;
 mod subscription;
@@ -178,17 +180,13 @@ pub(crate) enum Message {
     /// (`app::sniff`).
     SniffReady(Vec<sniff::SniffOutcome>),
     /// A file held back after a discarded thumbnail may be tried again
-    /// (`app/thumbs.rs`): its location, the timer's serial, and its row as
-    /// it is now.
-    ThumbnailHoldOver(Location, u64, Option<core::fs::entry::FileEntry>),
+    /// (`app/thumbs.rs`): its location and the timer's serial.
+    ThumbnailHoldOver(Location, u64),
     /// An undo finished (`start_undo`): the incident minted when it
-    /// started, its result, and, for a bulk-rename undo that could not
-    /// finish, an entry to push back so a later Ctrl+Z can retry.
-    UndoFinished(
-        core::failure::Incident,
-        Result<undo::Undone, String>,
-        Option<undo::UndoEntry>,
-    ),
+    /// started, and what came of it.
+    UndoFinished(core::failure::Incident, undo::Applied),
+    /// Which items a pushed undo entry is about (`push_undo`).
+    UndoIdentified(undo::StepId, undo::Identities),
 }
 
 /// Where a raw key event should go; see [`App::keyboard_target`].
@@ -637,6 +635,7 @@ impl App {
         // The one place every change of folder passes, however it was asked
         // for and whether or not the new folder has anything to thumbnail.
         self.forget_left_folder();
+        self.forget_idle_holds();
         match self.report_unshown() {
             Some(scroll) => Task::batch([task, scroll]),
             None => task,
@@ -759,11 +758,15 @@ impl App {
             Message::ServiceRequestOverdue => Task::none(),
             Message::Session(inner) => self.handle_session_message(inner),
             Message::SniffReady(outcomes) => self.handle_sniff_ready(outcomes),
-            Message::ThumbnailHoldOver(location, serial, entry) => {
-                self.handle_thumbnail_hold_over(location, serial, entry)
+            Message::ThumbnailHoldOver(location, serial) => {
+                self.handle_thumbnail_hold_over(location, serial)
             }
-            Message::UndoFinished(incident, result, retry) => {
-                self.handle_undo_finished(incident, result, retry)
+            Message::UndoFinished(incident, applied) => {
+                self.handle_undo_finished(incident, applied)
+            }
+            Message::UndoIdentified(id, identities) => {
+                self.undo_stack.record(id, identities);
+                Task::none()
             }
         }
     }
@@ -1115,7 +1118,12 @@ mod tests {
             "Couldn't restore “a.txt” from the trash: something with that name already exists."
         );
         let incident = core::failure::Incident::mint();
-        let _ = app.handle_undo_finished(incident, Err(taken.to_string()), None);
+        let applied = undo::Applied {
+            result: Err(taken.to_string()),
+            retry: None,
+            unsettled: Vec::new(),
+        };
+        let _ = app.handle_undo_finished(incident, applied);
         assert_eq!(
             app.error_notice
                 .notice()
@@ -1162,6 +1170,102 @@ mod tests {
         assert_eq!(
             summary.details[0],
             "Couldn't delete “a”: permission denied."
+        );
+    }
+
+    #[test]
+    fn a_cancel_beside_errors_is_said_and_offers_no_undo() {
+        let (a, b) = (
+            Location::local("/nonexistent/a"),
+            Location::local("/nonexistent/b"),
+        );
+        for (kind, said) in [
+            (ops::OpKind::Copy, "You cancelled the copy."),
+            (ops::OpKind::Move, "You cancelled the move."),
+            (ops::OpKind::Delete, "You cancelled the delete."),
+            (ops::OpKind::Trash, "You cancelled moving to the trash."),
+        ] {
+            let mut app = app();
+            let sources = vec![a.clone(), b.clone()];
+            if matches!(kind, ops::OpKind::Copy | ops::OpKind::Move) {
+                let _ = app.submit_paste_op(kind, sources, Location::local("/nonexistent/to"));
+            } else {
+                app.submit_removal(kind, sources);
+            }
+            app.active_op.as_ref().expect("an op").request_cancel();
+            let err = core::vfs::VfsError::PermissionDenied {
+                location: a.to_string(),
+            };
+            let _ = app.handle_op_event(ops::OpEvent::CancelledWithErrors);
+            let _ = app.handle_op_event(ops::OpEvent::Finished {
+                errors: vec![(a.clone(), err)],
+                omitted: 0,
+            });
+            let lines: Vec<&str> = app
+                .error_notice
+                .notices()
+                .map(|notice| notice.summary().headline.as_str())
+                .collect();
+            // The failure on top, the cancel under it.
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[0].contains("“a”"), "{lines:?}");
+            assert!(lines[1].starts_with(said), "{lines:?}");
+            if matches!(kind, ops::OpKind::Copy | ops::OpKind::Move) {
+                assert!(lines[1].contains("“to”"), "{lines:?}");
+            }
+            // Nothing says whether `b` was reached before the cancel.
+            assert!(app.undo_stack.is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_strip_enters_and_leaves_the_removal_of_the_originals() {
+        let mut app = app();
+        let _ = app.submit_paste_op(
+            ops::OpKind::Move,
+            vec![Location::local("/nonexistent/a")],
+            Location::local("/nonexistent/to"),
+        );
+        let _ = app.handle_op_event(ops::OpEvent::Started {
+            files_total: 1,
+            bytes_total: 1,
+        });
+        let removing = |app: &App| app.active_op_progress.as_ref().expect("a strip").removing;
+        for end in [
+            ops::OpEvent::Progress {
+                files_done: 1,
+                bytes_done: 1,
+            },
+            ops::OpEvent::FileStarted { name: "b".into() },
+        ] {
+            let _ = app.handle_op_event(ops::OpEvent::Removing {
+                done: 1,
+                total: 3,
+                more: true,
+            });
+            assert_eq!(removing(&app), Some((1, 3, true)));
+            let _ = app.handle_op_event(end);
+            assert_eq!(removing(&app), None);
+        }
+    }
+
+    #[test]
+    fn an_item_too_deep_to_empty_is_said_to_be_restorable() {
+        use super::core::fs::trash::Undeleted;
+        use ui::trashview::Message as Trash;
+        let mut app = app();
+        let incident = core::failure::Incident::mint();
+        let deep = Undeleted {
+            name: "deep".into(),
+            error: super::core::vfs::VfsError::TooDeep,
+        };
+        let emptied = Trash::EmptyResult(incident, Ok(vec![deep]));
+        let _ = app.update(Message::Trash(emptied));
+        let summary = app.error_notice.notice().expect("a notice").summary();
+        assert_eq!(
+            summary.headline,
+            "Couldn't delete “deep”: its folders are nested too deeply, so it can be \
+             restored but not emptied from this app."
         );
     }
 
@@ -1392,7 +1496,7 @@ mod tests {
         ];
         for (name, ask) in asks {
             let mut app = app();
-            app.push_undo(entry.clone());
+            let _ = app.push_undo(entry.clone());
             running_delete(&mut app);
             ask(&mut app);
             let notice = app.error_notice.notice().expect("a busy notice");
@@ -1507,6 +1611,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Runs `task` to its end and hands every message it causes to the app.
+    /// (`Screen::run` drops whatever has to wait, such as disk work.)
+    async fn settle(app: &mut App, task: Task<Message>) {
+        use iced::futures::StreamExt;
+        use iced_test::runtime::{Action, task};
+
+        let mut waiting = vec![task];
+        while let Some(task) = waiting.pop() {
+            let Some(mut actions) = task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = actions.next().await {
+                if let Action::Output(message) = action {
+                    waiting.push(app.update(message));
+                }
+            }
+        }
+    }
+
+    /// New Folder, renamed; then another folder takes the first name. The
+    /// undo of the rename is refused, and the next undo must not remove the
+    /// other folder. `known` is false where the location can't tell one
+    /// item from another (SFTP).
+    #[tokio::test]
+    async fn after_a_refused_undo_the_next_one_leaves_another_item_of_that_name_alone() {
+        for known in [true, false] {
+            let root = std::env::temp_dir().join(format!(
+                "skidbladnir-undo-refused-{known}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let (first, renamed) = (root.join("New Folder"), root.join("photos"));
+            let mut app = app();
+            let view = app.focused;
+
+            std::fs::create_dir(&first).unwrap();
+            let created = ui::dirview::Event::Created(
+                Location::local(&first),
+                core::fs::create::NewKind::Folder,
+            );
+            let task = app.handle_directory_event(view, created);
+            if known {
+                settle(&mut app, task).await;
+            }
+            std::fs::rename(&first, &renamed).unwrap();
+            let event =
+                ui::dirview::Event::Renamed(Location::local(&first), Location::local(&renamed));
+            let task = app.handle_directory_event(view, event);
+            if known {
+                settle(&mut app, task).await;
+            }
+            std::fs::create_dir(&first).unwrap(); // somebody else's
+
+            for undos in 1..=2 {
+                let task = app.start_undo();
+                settle(&mut app, task).await;
+                assert!(first.is_dir(), "known: {known}, undo {undos}");
+                assert!(renamed.is_dir(), "known: {known}, undo {undos}");
+                assert_eq!(app.error_notice.notices().count(), undos);
+            }
+            let told = &app
+                .error_notice
+                .notice()
+                .expect("a notice")
+                .summary()
+                .headline;
+            let why = if known {
+                "“New Folder” has been replaced since then"
+            } else {
+                "“New Folder” may be a different item by now"
+            };
+            assert!(told.contains(why), "{told}");
+            assert!(app.undo_stack.is_empty());
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn a_move_that_failed_in_part_still_offers_to_undo_the_rest() {
+        let (a, b) = (
+            Location::local("/nonexistent/a"),
+            Location::local("/nonexistent/b"),
+        );
+        let to = Location::local("/nonexistent/to");
+        let mut app = app();
+        let _ = app.submit_paste_op(ops::OpKind::Move, vec![a.clone(), b.clone()], to.clone());
+        let err = core::vfs::VfsError::PermissionDenied {
+            location: a.to_string(),
+        };
+        let _ = app.handle_op_event(ops::OpEvent::Finished {
+            errors: vec![(a, err)],
+            omitted: 0,
+        });
+        assert!(app.error_notice.is_showing());
+        let pairs = vec![(b, to.join("b"))];
+        assert_eq!(app.undo_stack.pop(), Some(undo::UndoEntry::Move { pairs }));
+    }
+
     #[test]
     fn undo_waits_for_a_running_bulk_rename_and_keeps_its_entry() {
         let mut app = app();
@@ -1526,11 +1732,16 @@ mod tests {
     fn an_undo_that_kept_a_file_in_the_trash_says_so_and_a_plain_one_is_silent() {
         let mut app = app();
         let incident = core::failure::Incident::mint;
-        let _ = app.handle_undo_finished(incident(), Ok(undo::Undone::Reverted), None);
+        let applied = |undone| undo::Applied {
+            result: Ok(undone),
+            retry: None,
+            unsettled: Vec::new(),
+        };
+        let _ = app.handle_undo_finished(incident(), applied(undo::Undone::Reverted));
         assert!(!app.error_notice.is_showing());
 
         let kept = undo::Undone::KeptInTrash("notes.txt".into());
-        let _ = app.handle_undo_finished(incident(), Ok(kept), None);
+        let _ = app.handle_undo_finished(incident(), applied(kept));
         assert_eq!(
             app.error_notice
                 .notice()
@@ -1550,8 +1761,11 @@ mod tests {
         };
         let _ = app.handle_undo_finished(
             core::failure::Incident::mint(),
-            Err("stuck".to_owned()),
-            Some(retry.clone()),
+            undo::Applied {
+                result: Err("stuck".to_owned()),
+                retry: Some(retry.clone().into()),
+                unsettled: Vec::new(),
+            },
         );
         assert!(app.error_notice.is_showing());
         assert_eq!(app.undo_stack.pop(), Some(retry));

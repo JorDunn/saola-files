@@ -170,6 +170,11 @@ impl SentRenames {
         })
     }
 
+    /// Whether any rename is running, as far as the view has heard.
+    pub(super) fn any_running(&self) -> bool {
+        self.0.iter().any(|known| known.heard == Heard::Nothing)
+    }
+
     /// Whether a rename of `name` in `dir` is running, as far as the view
     /// has heard.
     pub(super) fn is_running(&self, dir: &Location, name: &OsStr) -> bool {
@@ -238,9 +243,8 @@ impl DirectoryView {
                 // Without its row the field would take the keys unseen.
                 self.rename = None;
             } else if sender && state.typed() == sent.new_name && !self.covered {
-                // Short on purpose: the field's error has room for a few
-                // words, and the usual "<path> already exists" would be cut
-                // off before it says what is wrong.
+                // Short on purpose: beside the field, the usual "<path>
+                // already exists" says where before it says what is wrong.
                 state.error = Some(match err {
                     VfsError::AlreadyExists { .. } => crate::tr!("dirview-rename-taken"),
                     other => other.to_string(),
@@ -294,6 +298,9 @@ impl DirectoryView {
     fn show_new_name(&mut self, known: &Tracked, marks: &mut Marks) -> Task<Message> {
         let (old, new) = (&known.sent.old_name, &known.sent.new_name);
         let row_before = self.row_of(old);
+        // A read asked for before this would bring the old name back.
+        self.details.void(old);
+        self.details.void(new);
         if known.doubted {
             // What has the old name now, in the rows or the selection, can
             // be another file. Only what was held is the renamed item.
