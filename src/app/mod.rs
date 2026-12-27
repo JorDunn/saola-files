@@ -23,6 +23,8 @@ mod failures;
 mod file_ops;
 mod file_work;
 mod navigation;
+#[cfg(test)]
+mod pointer_tests;
 mod properties;
 mod remote_open;
 mod service;
@@ -134,14 +136,7 @@ pub(crate) enum Message {
     /// simply missing from this list (see `resolve_dbus_properties`'s own
     /// doc comment) rather than failing the whole call.
     DbusPropertiesResolved(Vec<(Location, FileEntry)>),
-    /// Swallows a click on the conflict dialog's modal scrim — the dialog
-    /// must be answered via one of its three buttons, never dismissed by
-    /// clicking outside it (there is no sane default resolution to assume).
-    /// The iced 0.14 gotcha CLAUDE.md documents: a `mouse_area` needs a
-    /// real `.on_press` to actually capture the click, the same "no
-    /// `.on_press` = doesn't capture its press" behavior a bare `button`
-    /// has (`ui::menus`'s popover scrim is the same trick, there closing
-    /// the menu instead of doing nothing).
+    /// Nothing to do: what a task that has nothing to report resolves to.
     Noop,
     // --- features (alphabetical) ---
     /// The bulk-rename dialog's controls, Apply and Cancel.

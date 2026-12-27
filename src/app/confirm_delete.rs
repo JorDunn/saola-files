@@ -75,9 +75,7 @@ impl App {
     }
 
     /// The question, stacked over `below` when it is open. The scrim doesn't
-    /// close it on a click. It is `opaque`, not a `mouse_area` with only a
-    /// left press: that would let a right-click through, and a context menu
-    /// could open behind the question.
+    /// close it on a click.
     pub(super) fn with_confirm_delete<'a>(
         &'a self,
         below: iced::Element<'a, Message>,
@@ -90,15 +88,7 @@ impl App {
             return iced::widget::stack![below].into();
         };
         let t = &self.theme;
-        let scrim = iced::widget::opaque(
-            iced::widget::container(iced::widget::Space::new())
-                .style(saola_theme::style::container::scrim(
-                    t,
-                    saola_theme::style::container::ScrimKind::Modal,
-                ))
-                .width(iced::Fill)
-                .height(iced::Fill),
-        );
+        let scrim = skidbladnir::ui::shield::scrim(t, None);
         let card = iced::widget::container(dialog::view(t, pending).map(Message::ConfirmDelete))
             .width(iced::Fill)
             .height(iced::Fill)
