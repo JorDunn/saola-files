@@ -221,7 +221,6 @@ impl App {
             return remove_slot_task(slot);
         }
         let id = self.op_ids.alloc();
-        self.active_op_had_conflict = false;
         self.active_op = Some(
             ops::OpRequest::new(
                 id,

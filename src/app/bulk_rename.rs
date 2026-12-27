@@ -496,6 +496,8 @@ mod tests {
             retry: None,
             unsettled: Vec::new(),
             bulk_rename: Some(batch.dir.clone()),
+            partly: false,
+            made_again: Vec::new(),
         };
         let incident = batch.app.new_incident();
         let _ = batch.app.update(Message::UndoFinished(incident, applied));
@@ -514,6 +516,44 @@ mod tests {
     #[test]
     fn an_undo_in_an_unwatched_folder_drops_the_pick() {
         an_undo_drops_a_pick_on_a_name_it_takes_away("sftp://nobody@nowhere.invalid/d");
+    }
+
+    /// An undo that is given up, because there is no such folder any more, is
+    /// over too: the names of the folder can be picked again.
+    #[tokio::test]
+    async fn an_undo_in_a_folder_that_is_gone_lets_names_be_picked_again() {
+        let place = std::env::temp_dir().join(format!(
+            "skidbladnir-bulk-gone-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let dir = place.to_str().expect("a plain path");
+        for is_file in [false, true] {
+            if is_file {
+                std::fs::write(&place, b"").unwrap();
+            }
+            let mut batch = Batch::on(dir);
+            batch.start(&SWAP);
+            batch.done(&SWAP);
+            batch.list(&[("a", 2), ("b", 1), ("c", 3)]);
+
+            let undo = batch.app.start_undo();
+            batch.act(Action::SelectAll);
+            assert_eq!(batch.selected(), [3], "the names are changing");
+            crate::app::tests::settle(&mut batch.app, undo).await;
+            assert!(batch.app.undo_stack.is_empty(), "it was given up");
+            let told = batch.app.error_notice.notice().expect("a notice");
+            let told = told.summary().headline.clone();
+            assert!(told.contains("isn't there any more"), "{told}");
+
+            batch.list(&[("a", 2), ("b", 1), ("c", 3)]);
+            batch.act(Action::SelectAll);
+            assert_eq!(batch.selected(), [1, 2, 3], "a file there: {is_file}");
+        }
+        let _ = std::fs::remove_file(&place);
     }
 
     #[test]

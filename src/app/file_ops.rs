@@ -95,8 +95,12 @@ impl App {
                 // pushed per item; see `core::fs::undo`.
                 return self.push_undo(undo::UndoEntry::Trash { id, original });
             }
+            ops::OpEvent::Moved(record) => {
+                // Before the last event, however the Move ends: what a
+                // cancelled or partly failed one did move can be undone too.
+                return self.push_undo(undo::UndoEntry::Move(record));
+            }
             ops::OpEvent::Conflict { conflict, reply } => {
-                self.active_op_had_conflict = true;
                 self.pending_conflict = Some(PendingConflict {
                     conflict,
                     reply,
@@ -104,9 +108,6 @@ impl App {
                 });
             }
             ops::OpEvent::LinkConflict { conflict, reply } => {
-                // Also rules out an undo: a Merge or an Overwrite can't be
-                // taken back exactly.
-                self.active_op_had_conflict = true;
                 self.pending_link_conflict = Some(PendingLinkConflict {
                     conflict,
                     reply,
@@ -132,43 +133,10 @@ impl App {
                     self.report_failures_omitting(incident, operation, failures, omitted);
                 }
 
-                // Stage 10: a clean (zero-conflict) Move is undo-able —
-                // see `core::fs::undo`'s module doc comment for exactly
-                // why a conflict-touched op is excluded wholesale rather
-                // than partially reconstructed. `had_conflict` is read
-                // into a local first so this closure doesn't need to
-                // borrow `self` a second way while `self.active_op` is
-                // already borrowed below.
-                let had_conflict = self.active_op_had_conflict;
-                let move_undo = self.active_op.as_ref().and_then(|request| {
-                    if request.kind != ops::OpKind::Move || had_conflict {
-                        return None;
-                    }
-                    // Cancelled after a failure: nothing says which of the
-                    // others were moved before that.
-                    if request.cancel_requested() && !errors.is_empty() {
-                        return None;
-                    }
-                    let pairs: Vec<(Location, Location)> = request
-                        .sources
-                        .iter()
-                        .filter(|source| !errors.iter().any(|(loc, _)| loc == *source))
-                        .filter_map(|source| {
-                            let name = source.path.file_name()?;
-                            let to = request.dest_dir.join(name);
-                            undo::can_undo_rename(source, &to).then(|| (source.clone(), to))
-                        })
-                        .collect();
-                    (!pairs.is_empty()).then_some(undo::UndoEntry::Move { pairs })
-                });
-
                 self.active_op = None;
                 self.active_op_progress = None;
                 self.pending_conflict = None;
                 self.pending_link_conflict = None;
-                if let Some(entry) = move_undo {
-                    return self.push_undo(entry);
-                }
             }
             ops::OpEvent::Cancelled => {
                 self.incidents
@@ -207,6 +175,9 @@ impl App {
             }
             ui::dialogs::link_conflict::Message::ChoiceSelected(choice) => {
                 if let Some(mut pending) = self.pending_link_conflict.take() {
+                    if choice == ops::LinkChoice::Overwrite {
+                        self.doubt_what_replaces_links(&pending);
+                    }
                     let _ = pending.reply.try_send(ops::LinkDecision {
                         choice,
                         apply_to_all: pending.apply_to_all,
@@ -214,6 +185,18 @@ impl App {
                 }
             }
         }
+    }
+
+    /// An older undo step may be about the link that is being replaced, or
+    /// about something it reached through the link. Where the backend can't
+    /// tell items apart, it would act on the new folder instead.
+    fn doubt_what_replaces_links(&mut self, pending: &PendingLinkConflict) {
+        // An answer for all covers links nobody will ask about.
+        let dest = match &self.active_op {
+            Some(request) if pending.apply_to_all => &request.dest_dir,
+            _ => &pending.conflict.dest,
+        };
+        self.undo_stack.distrust(std::slice::from_ref(dest));
     }
 
     /// `Event::PasteRequested`'s handling: the internal clipboard
@@ -299,7 +282,6 @@ impl App {
         self.file_work.note_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
-        self.active_op_had_conflict = false;
         self.active_op = Some(ops::OpRequest::new(id, kind, sources, dest_dir));
         Task::none()
     }
@@ -320,12 +302,13 @@ impl App {
         })
     }
 
-    /// [`Self::push_undo`] for a step whose items were looked up before.
+    /// [`Self::push_undo`] for a step whose items were looked up before. One
+    /// that can't bring anything back is not offered in a toast; asked for
+    /// with Ctrl+Z, it says why.
     fn push_undo_step(&mut self, step: undo::UndoStep) -> undo::StepId {
-        self.undo_toast = Some(ui::dialogs::undo_toast::Toast::new(
-            step.label(),
-            std::time::Instant::now(),
-        ));
+        self.undo_toast = step
+            .can_be_undone()
+            .then(|| ui::dialogs::undo_toast::Toast::new(step.label(), std::time::Instant::now()));
         self.undo_stack.push(step)
     }
 
@@ -394,8 +377,11 @@ impl App {
             result,
             retry,
             unsettled,
+            partly,
+            made_again,
             bulk_rename,
         } = applied;
+        self.undo_stack.recognise(&made_again);
         match result {
             Ok(undo::Undone::Reverted) => {}
             Ok(undo::Undone::KeptInTrash(name)) => {
@@ -406,9 +392,14 @@ impl App {
             }
             Err(err) => {
                 eprintln!("skidbladnir: couldn't undo: {err}");
+                let operation = if partly {
+                    Operation::UndoPartly
+                } else {
+                    Operation::Undo
+                };
                 self.report_failures(
                     incident,
-                    Operation::Undo,
+                    operation,
                     vec![Failure::new(OsString::new(), err)],
                 );
             }
@@ -490,7 +481,6 @@ impl App {
         self.file_work.note_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
-        self.active_op_had_conflict = false;
         self.active_op = Some(ops::OpRequest::removal(id, kind, locations));
     }
 }

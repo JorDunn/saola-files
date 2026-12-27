@@ -1,5 +1,5 @@
 //! The question about a folder that meets a link, in the app's window: its
-//! buttons and keys, its layout, and that nothing is offered to be undone.
+//! buttons and keys, its layout, and what can be undone afterwards.
 
 use std::path::{Path, PathBuf};
 
@@ -8,10 +8,12 @@ use iced::futures::channel::mpsc;
 use iced::keyboard::{Modifiers, key::Named};
 use iced::{Rectangle, Size};
 use skidbladnir::core::fs::ops::{self, LinkChoice, LinkConflict, LinkDecision, MergeOffer};
+use skidbladnir::core::fs::undo;
 use skidbladnir::core::vfs::Location;
 use skidbladnir::{cli, config, core};
 
 use super::test_support::Screen;
+use super::tests::settle;
 use super::{App, Message};
 
 fn app() -> App {
@@ -193,7 +195,7 @@ fn the_widest_name_leaves_the_title_readable() {
 
 /// The whole way on real files, from the paste to the end.
 #[tokio::test]
-async fn an_answered_question_is_carried_out_and_offers_no_undo() {
+async fn an_answered_question_is_carried_out_and_a_merge_can_be_undone() {
     for kind in [ops::OpKind::Copy, ops::OpKind::Move] {
         for button in ["Merge", "Overwrite", "Cancel"] {
             let root = std::env::temp_dir().join(format!(
@@ -236,9 +238,81 @@ async fn an_answered_question_is_carried_out_and_offers_no_undo() {
             let stays = kind == ops::OpKind::Copy || button == "Cancel";
             assert_eq!(is("src/x/new", b"new"), stays, "{when}");
             assert!(is("home/old", b"old"), "{when}");
-            assert!(screen.app.undo_stack.is_empty(), "{when}");
-            assert!(screen.app.undo_toast.is_none(), "{when}");
+            let offered = kind == ops::OpKind::Move && button == "Merge";
+            assert_eq!(screen.app.undo_toast.is_some(), offered, "{when}");
+            let moved = kind == ops::OpKind::Move && button != "Cancel";
+            assert_eq!(!screen.app.undo_stack.is_empty(), moved, "{when}");
+
+            let task = screen.app.start_undo();
+            settle(&mut screen.app, task).await;
+            assert!(is("home/old", b"old"), "{when}");
+            assert_eq!(is("src/x/new", b"new"), stays || offered, "{when}");
+            let notice = screen.app.error_notice.notice();
+            let told = notice.map(|notice| notice.summary().headline.clone());
+            if offered {
+                assert_eq!(told, None, "{when}");
+                assert!(is_link(&at("dst/x")) && !at("home/new").exists(), "{when}");
+            } else if moved {
+                let told = told.expect("a notice");
+                assert!(told.contains("“x” replaced another item"), "{told}");
+                assert!(is("dst/x/new", b"new"), "{when}");
+            }
             let _ = std::fs::remove_dir_all(&root);
         }
+    }
+}
+
+/// The link was renamed before it was replaced. Without what tells items
+/// apart, as on a server, the undo of that rename must not take the folder.
+#[tokio::test]
+async fn an_older_undo_step_leaves_the_folder_that_replaced_its_link() {
+    for for_all in [false, true] {
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-app-link-older-{}-{for_all}",
+            std::process::id()
+        ));
+        let at = |path: &str| root.join(path);
+        for folder in ["src/w", "src/x", "dst", "home"] {
+            std::fs::create_dir_all(at(folder)).unwrap();
+        }
+        for link in ["dst/w", "dst/x"] {
+            std::os::unix::fs::symlink(at("home"), at(link)).unwrap();
+        }
+        // With an answer for all, `x` is replaced without a question.
+        let names: &[&str] = if for_all {
+            &["src/w", "src/x"]
+        } else {
+            &["src/x"]
+        };
+        let mut screen = Screen::new(app(), 1100.0, 720.0);
+        screen.app.undo_stack.push(undo::UndoEntry::Rename {
+            from: Location::local(at("dst/before")),
+            to: Location::local(at("dst/x")),
+        });
+        let _ = screen.app.submit_paste_op(
+            ops::OpKind::Copy,
+            names.iter().map(|name| Location::local(at(name))).collect(),
+            Location::local(at("dst")),
+        );
+        let mut events = ops::run(screen.app.active_op.as_ref().expect("it started"));
+        while let Some(event) = events.next().await {
+            let asks = matches!(event, ops::OpEvent::LinkConflict { .. });
+            screen.update(Message::OpEvent(event));
+            if asks {
+                screen.resize(1100.0, 720.0);
+                if for_all {
+                    screen.click(FOR_ALL);
+                }
+                screen.click("Overwrite");
+            }
+        }
+        let is_folder =
+            || std::fs::symlink_metadata(at("dst/x")).is_ok_and(|meta| meta.file_type().is_dir());
+        assert!(is_folder(), "it was replaced");
+        let task = screen.app.start_undo();
+        settle(&mut screen.app, task).await;
+        assert!(is_folder() && !at("dst/before").exists(), "{for_all}");
+        assert!(screen.app.error_notice.is_showing(), "it says why");
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

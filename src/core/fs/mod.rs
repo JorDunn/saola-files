@@ -19,6 +19,7 @@ pub mod bulk_rename;
 pub mod create;
 pub mod entry;
 pub mod format;
+pub mod move_record;
 pub mod ops;
 pub mod size;
 pub mod sort;

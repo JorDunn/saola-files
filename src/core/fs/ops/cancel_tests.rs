@@ -13,17 +13,17 @@ use std::time::SystemTime;
 
 /// Called with what the backend is about to do ("open", "remove") or just did
 /// ("read", "renamed", "removed", "mkdir", "caps"), and to which path.
-type Hook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
+pub(super) type Hook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 
 /// The local backend, telling a hook about each step.
 #[derive(Clone)]
-struct Disk {
-    hook: Hook,
+pub(super) struct Disk {
+    pub(super) hook: Hook,
     /// Whether it can rename, so a Move is on one disk; without it a Move
     /// has to copy, as onto another disk.
-    one_disk: bool,
+    pub(super) one_disk: bool,
     /// Steps that fail: "read" or "remove", and the end of the path.
-    broken: Vec<(&'static str, String)>,
+    pub(super) broken: Vec<(&'static str, String)>,
 }
 
 impl Disk {
@@ -127,7 +127,7 @@ impl Backend for Disk {
 }
 
 /// An operation to run: `names` in `dir/src`, into `dir/out`.
-fn request(dir: &DeepDir, kind: OpKind, names: &[&str]) -> OpRequest {
+pub(super) fn request(dir: &DeepDir, kind: OpKind, names: &[&str]) -> OpRequest {
     let id = OpIdSource::default().alloc();
     let sources = names
         .iter()
@@ -144,7 +144,7 @@ fn request(dir: &DeepDir, kind: OpKind, names: &[&str]) -> OpRequest {
 }
 
 /// `src` and an empty `out`, with `files` in `src`, each holding "new".
-fn fixture(files: &[&str]) -> DeepDir {
+pub(super) fn fixture(files: &[&str]) -> DeepDir {
     let dir = DeepDir::new();
     dir.dir("src");
     dir.dir("out");
@@ -154,23 +154,28 @@ fn fixture(files: &[&str]) -> DeepDir {
     dir
 }
 
-fn put(dir: &DeepDir, path: &str, contents: &str) {
+pub(super) fn put(dir: &DeepDir, path: &str, contents: &str) {
     let path = dir.at(path);
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(path, contents).unwrap();
 }
 
-fn read(dir: &DeepDir, path: &str) -> Option<String> {
+pub(super) fn read(dir: &DeepDir, path: &str) -> Option<String> {
     std::fs::read_to_string(dir.at(path)).ok()
 }
 
-fn exists(dir: &DeepDir, path: &str) -> bool {
+pub(super) fn exists(dir: &DeepDir, path: &str) -> bool {
     dir.at(path).symlink_metadata().is_ok()
 }
 
 /// A disk that cancels `request` right after it did `step` to a path ending
 /// in `path` (any path when empty).
-fn cancel_after(request: &OpRequest, one_disk: bool, step: &'static str, path: &str) -> Disk {
+pub(super) fn cancel_after(
+    request: &OpRequest,
+    one_disk: bool,
+    step: &'static str,
+    path: &str,
+) -> Disk {
     let (request, path) = (request.clone(), PathBuf::from(path));
     Disk {
         hook: Arc::new(move |did, at| {
@@ -185,7 +190,7 @@ fn cancel_after(request: &OpRequest, one_disk: bool, step: &'static str, path: &
 
 /// Runs `request` on `disk`, answering every conflict with `choice`, and
 /// returns every event.
-async fn run_on(disk: Disk, request: OpRequest, choice: ConflictChoice) -> Vec<OpEvent> {
+pub(super) async fn run_on(disk: Disk, request: OpRequest, choice: ConflictChoice) -> Vec<OpEvent> {
     let resolve: Resolve = Arc::new(move |_| Some(Box::new(disk.clone())));
     let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     tokio::spawn(execute(request, tx, resolve));
@@ -335,15 +340,10 @@ async fn a_cancel_while_the_last_conflict_is_answered_with_skip_reports_finished
                 last = Some(event);
             }
         }
-        // The folder left behind by a Move is reported: it isn't empty.
         let Some(OpEvent::Finished { errors, .. }) = last else {
             panic!("{kind:?}: {last:?}");
         };
-        assert_eq!(
-            errors.len(),
-            usize::from(kind == OpKind::Move),
-            "{errors:?}"
-        );
+        assert_eq!(errors, [], "{kind:?}: the skip is no error");
         assert_eq!(read(&dir, "out/t/b").as_deref(), Some("old"));
         assert_eq!(read(&dir, "src/t/b").as_deref(), Some("new"));
     }

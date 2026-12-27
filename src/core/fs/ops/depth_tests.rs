@@ -307,6 +307,7 @@ fn a_move_on_one_disk_takes_a_tree_of_any_depth_in_one_step() {
     tokio::runtime::Runtime::new()
         .unwrap()
         .block_on(execute(request, tx, resolve));
+    assert!(matches!(rx.try_recv(), Ok(OpEvent::Moved(_))));
     assert_eq!(errors(rx.try_recv().unwrap()), []);
     assert!(out.join(end.strip_prefix(&dir.0).unwrap()).exists());
     assert!(!dir.at("t").exists());

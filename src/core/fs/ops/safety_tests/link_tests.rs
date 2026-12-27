@@ -4,6 +4,8 @@
 use super::*;
 use crate::core::vfs::FileId;
 
+mod undo;
+
 /// The local backend, playing a disk or a server, whose every call can be
 /// made to go wrong.
 #[derive(Clone)]
@@ -23,6 +25,9 @@ struct Steps {
     /// Cancel is pressed while the folder of this name is listed, once the
     /// flag is set.
     cancel_at_list: Option<(&'static str, Arc<AtomicBool>)>,
+    /// Lists the item of this name at this place, and the others by name.
+    /// Without it the order is the disk's own, which no test may rely on.
+    listed_at: Option<(&'static str, usize)>,
     trip: Arc<Trip>,
 }
 
@@ -104,7 +109,14 @@ impl Backend for Steps {
         caps
     }
     async fn list(&self, l: &Location) -> Result<Vec<FileEntry>, VfsError> {
-        let listed = self.trip.call(LocalBackend::new().list(l)).await;
+        let mut listed = self.trip.call(LocalBackend::new().list(l)).await;
+        if let (Some((name, place)), Ok(entries)) = (self.listed_at, &mut listed) {
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            if let Some(now) = entries.iter().position(|entry| entry.name == name) {
+                let entry = entries.remove(now);
+                entries.insert(place.min(entries.len()), entry);
+            }
+        }
         if let Some((name, armed)) = &self.cancel_at_list
             && l.path.ends_with(name)
             && armed.load(Ordering::Relaxed)
@@ -150,10 +162,15 @@ impl Backend for Steps {
         })
     }
     async fn identity(&self, l: &Location) -> Result<Option<FileId>, VfsError> {
+        if !self.tells_disks && !self.remote {
+            return self.trip.call(LocalBackend::new().identity(l)).await;
+        }
         Ok(self.tells_disks.then(|| FileId {
             device: u64::from(l.path.ends_with("dst")),
             inode: 1,
             created: None,
+            is_folder: true,
+            is_link: false,
         }))
     }
     async fn mkdir(&self, l: &Location) -> Result<(), VfsError> {
@@ -269,6 +286,7 @@ impl Places {
             intruder: None,
             tells_disks: false,
             cancel_at_list: None,
+            listed_at: None,
             trip: Trip::never(),
         }
     }
@@ -281,6 +299,8 @@ struct Went {
     errors: Vec<(Location, VfsError)>,
     cancelled: bool,
     cancel_requested: bool,
+    /// What a Move wrote down for its undo.
+    record: Option<MoveRecord>,
 }
 
 /// Pastes `sources` into `into`, asking `on_link` and `on_name` what the
@@ -315,6 +335,7 @@ async fn paste_with(
         errors: Vec::new(),
         cancelled: false,
         cancel_requested: false,
+        record: None,
     };
     let mut ended = false;
     while let Some(event) = events.next().await {
@@ -346,6 +367,7 @@ async fn paste_with(
             OpEvent::Finished { errors, .. } => (went.errors, ended) = (errors, true),
             OpEvent::Cancelled => (went.cancelled, ended) = (true, true),
             OpEvent::CancelledWithErrors => went.cancelled = true,
+            OpEvent::Moved(record) => went.record = Some(record),
             _ => {}
         }
     }
@@ -516,7 +538,7 @@ async fn merge_fills_the_folder_behind_the_link_and_keeps_the_link() {
                         }
                         _ => assert!(!present(&first), "{what}: {:?}", went.errors),
                     }
-                    assert_eq!(went.errors.is_empty(), kind == OpKind::Copy || !skipped);
+                    assert_eq!(went.errors, [], "{what}: what was skipped is no error");
                     cleanup(root);
                 }
             }

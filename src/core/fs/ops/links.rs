@@ -18,6 +18,10 @@
 //! replaced and would lead somewhere else afterwards, so all of them are
 //! turned into real paths first (`ExecContext::settle_paths`).
 //!
+//! **Undo** takes a Merge back like any other merge: item by item, out of the
+//! folder the link leads to. A folder that took a link's place stays, and the
+//! undo says so: it is written down as one [`MoveStep::Replaced`].
+//!
 //! **Cancel** stops the operation, like Cancel in the progress strip.
 
 use std::path::PathBuf;
@@ -68,9 +72,11 @@ pub(super) struct Swap {
     link: Location,
     /// What the link said when the person was asked.
     was: Option<PathBuf>,
-    /// The length of `ExecContext::moved` and `errors` when it began.
+    /// The length of `ExecContext::moved`, `errors` and `record` when it
+    /// began.
     moved_before: usize,
     errors_before: usize,
+    recorded_before: usize,
 }
 
 /// Why a folder didn't get a link's place.
@@ -85,6 +91,16 @@ enum SwapFailed {
     Stranded(VfsError),
 }
 
+impl OpenFolder {
+    /// The step for a folder that has taken the place of a link.
+    pub(super) fn replaced_link(&self) -> Option<MoveStep> {
+        self.swap.as_ref().map(|swap| MoveStep::Replaced {
+            from: self.source.clone(),
+            to: swap.link.clone(),
+        })
+    }
+}
+
 impl ExecContext {
     /// Asks what to do with the folder `source`, whose name the link `dest`
     /// has, and does it.
@@ -92,6 +108,7 @@ impl ExecContext {
         &mut self,
         source: Location,
         dest: Location,
+        before: FileEntry,
         source_backend: &dyn Backend,
     ) {
         let link = self.dest_backend.read_link(&dest).await.ok();
@@ -123,11 +140,11 @@ impl ExecContext {
         }
         let begun = match choice {
             LinkChoice::Merge => {
-                self.merge_through(&source, &dest, place, source_backend)
+                self.merge_through(&source, &dest, before, place, source_backend)
                     .await
             }
             LinkChoice::Overwrite => {
-                self.overwrite_link(&source, &dest, was, source_backend)
+                self.overwrite_link(&source, &dest, before, was, source_backend)
                     .await
             }
             LinkChoice::Cancel => {
@@ -159,6 +176,7 @@ impl ExecContext {
         if decision.apply_to_all {
             self.remembered_link = Some(decision.choice);
         }
+        self.confirm_paths().await;
         decision.choice
     }
 
@@ -195,6 +213,7 @@ impl ExecContext {
         &mut self,
         source: &Location,
         dest: &Location,
+        before: FileEntry,
         place: Option<Location>,
         source_backend: &dyn Backend,
     ) -> Result<(), VfsError> {
@@ -206,6 +225,7 @@ impl ExecContext {
         self.open.push(OpenFolder {
             source: source.clone(),
             dest: now,
+            before,
             children: children.into_iter(),
             swap: None,
         });
@@ -219,6 +239,7 @@ impl ExecContext {
         &mut self,
         source: &Location,
         dest: &Location,
+        before: FileEntry,
         was: Option<PathBuf>,
         source_backend: &dyn Backend,
     ) -> Result<(), VfsError> {
@@ -234,13 +255,25 @@ impl ExecContext {
             return Err(link_changed(&dest));
         };
         let children = source_backend.list(&source).await?;
+        let replaced = MoveStep::Replaced {
+            from: source.clone(),
+            to: dest.clone(),
+        };
         if self.may_rename() && !self.on_two_disks(&source, &parent).await {
             match self.swap_in(&source, &dest, was.as_deref()).await {
                 Ok(leftover) => {
+                    self.record.push(replaced);
                     self.count_tree_done(&dest).await;
                     return leftover.map_or(Ok(()), Err);
                 }
-                Err(SwapFailed::Refused(err) | SwapFailed::Stranded(err)) => return Err(err),
+                Err(SwapFailed::Refused(err)) => return Err(err),
+                Err(SwapFailed::Stranded(err)) => {
+                    // It may have been moved all the same.
+                    if let Err(VfsError::NotFound { .. }) = source_backend.metadata(&source).await {
+                        self.record.push(replaced);
+                    }
+                    return Err(err);
+                }
                 // Another disk, say. A copy can still do it.
                 Err(SwapFailed::NotRenamed(_)) => {}
             }
@@ -259,12 +292,14 @@ impl ExecContext {
             self.open.push(OpenFolder {
                 source,
                 dest: temp,
+                before,
                 children: children.into_iter(),
                 swap: Some(Swap {
                     link: dest,
                     was,
                     moved_before: self.moved.len(),
                     errors_before: self.errors.len(),
+                    recorded_before: self.record.step_count(),
                 }),
             });
             return Ok(());
@@ -298,6 +333,9 @@ impl ExecContext {
         let Some(swap) = &folder.swap else {
             return true;
         };
+        // Folders made under the temporary name. Nothing else can have been
+        // written down since: nothing is renamed into a folder being built.
+        self.record.forget_folders_made_since(swap.recorded_before);
         if self.is_cancelled() {
             self.give_up_swap(folder).await;
             return false;
@@ -314,6 +352,11 @@ impl ExecContext {
                 Ok(leftover) => {
                     if let Some(err) = leftover {
                         self.errors.push((folder.source.clone(), err));
+                    }
+                    // Removing any of the originals makes the whole folder
+                    // one that is here to stay.
+                    for moved in self.moved.iter_mut().skip(swap.moved_before) {
+                        moved.step = folder.replaced_link();
                     }
                     return true;
                 }
@@ -345,6 +388,7 @@ impl ExecContext {
             return;
         };
         self.moved.truncate(swap.moved_before);
+        self.record.forget_folders_made_since(swap.recorded_before);
         let (tx, _) = mpsc::channel(1); // nobody needs to hear of this
         let mut removal = RemovalState {
             cancel: Arc::new(AtomicBool::new(false)),
@@ -474,10 +518,24 @@ impl ExecContext {
         self.settle_paths(source, dest).await
     }
 
+    /// Looks whether the paths of a Move still lead where they did, after a
+    /// time in which anything can have happened. If not, it can't be undone.
+    pub(super) async fn confirm_paths(&mut self) {
+        if self.is_move
+            && !self
+                .real_names
+                .still_lead_there(&self.resolve, self.settled)
+                .await
+        {
+            self.record.doubt();
+        }
+    }
+
     /// Turns every path this operation still uses into its real one, so that
     /// none goes through a link that is about to be replaced. An item whose
     /// folder is gone is reported and left out: its path could lead to
-    /// another item later. Changes nothing if anything else fails. Returns
+    /// another item later. What was written down for the undo is turned too
+    /// ([`RealNames`]). Changes nothing if anything else fails. Returns
     /// `source` and `dest` the same way.
     async fn settle_paths(
         &mut self,
@@ -487,6 +545,10 @@ impl ExecContext {
         if self.settled {
             return Ok((source.clone(), dest.clone()));
         }
+        if self.real_names.incomplete {
+            return Err(path_unknown());
+        }
+        self.confirm_paths().await;
         let mut real = RealPaths {
             resolve: self.resolve.clone(),
             must_know: self.dest_dir.clone(),
@@ -526,13 +588,176 @@ impl ExecContext {
         }
         for moved in &mut self.moved {
             moved.source = rebase(&moved.source);
+            if let Some(step) = &mut moved.step {
+                self.real_names.respell(step);
+            }
         }
+        self.kept = self.kept.iter().map(rebase).collect();
+        self.record.respell(|step| self.real_names.respell(step));
         self.waiting = waiting;
         self.errors.extend(gone);
         self.dest_dir = dest_dir;
         self.settled = true;
         Ok((new_source, new_dest))
     }
+}
+
+/// Where the paths of a Move really led before it changed anything. The steps
+/// of the Move are written down as its paths are spelled, and turned into real
+/// ones with this at the end, or before a link that they may go through is
+/// replaced. By then it is too late to look: the Move may have taken away the
+/// folders, or a link among them.
+#[derive(Default)]
+pub(super) struct RealNames {
+    /// Each picked item.
+    sources: HashMap<Location, Location>,
+    /// The destination folder.
+    dest: HashMap<Location, Location>,
+    /// Something couldn't be looked up, so no such link may be replaced.
+    incomplete: bool,
+    /// Something is known to be reached in a way that can't be looked up, so
+    /// nothing may be undone.
+    unsure: bool,
+    /// Every folder that was looked up: as spelled, really, and which one it
+    /// was, where that can be told.
+    folders: Vec<(Location, Location, Option<FileId>)>,
+}
+
+impl RealNames {
+    pub(super) async fn of(sources: &[Location], dest_dir: &Location, resolve: &Resolve) -> Self {
+        let mut real = RealPaths {
+            resolve: resolve.clone(),
+            must_know: dest_dir.clone(),
+            seen: Vec::new(),
+        };
+        let mut names = RealNames::default();
+        let mut found = real.folder(dest_dir).await;
+        if found.is_err() {
+            // Again, so that one lost request changes nothing.
+            found = real.folder(dest_dir).await;
+        }
+        match found {
+            Ok(found) => {
+                names.dest.insert(dest_dir.clone(), found);
+            }
+            Err(err) => names.miss(&err),
+        }
+        for source in sources {
+            let mut found = real.entry(source).await;
+            if found.is_err() {
+                found = real.entry(source).await;
+            }
+            match found {
+                Ok(found) => {
+                    names.sources.insert(source.clone(), found);
+                }
+                // Gone already, so nothing of it will be moved.
+                Err(VfsError::NotFound { .. } | VfsError::NotADirectory { .. }) => {}
+                Err(err) => names.miss(&err),
+            }
+        }
+        for (spelled, real) in real.seen {
+            let id = identity_of(resolve, &real).await;
+            names.folders.push((spelled, real, id));
+        }
+        names
+    }
+
+    fn miss(&mut self, err: &VfsError) {
+        self.incomplete = true;
+        // A backend that never tells is taken by its word, as always.
+        self.unsure |= !matches!(err, VfsError::Unsupported { .. });
+    }
+
+    /// Whether every path still leads to the folder it led to at the start.
+    /// Another program can point a link elsewhere while a question is open.
+    /// Then the Move goes on in another folder than the record says. With
+    /// `settled` only the real paths are in use any more.
+    pub(super) async fn still_lead_there(&self, resolve: &Resolve, settled: bool) -> bool {
+        for (spelled, real, id) in &self.folders {
+            let spelled = if settled { real } else { spelled };
+            let mut now = RealPaths {
+                resolve: resolve.clone(),
+                must_know: real.clone(),
+                seen: Vec::new(),
+            };
+            let mut found = now.folder(spelled).await;
+            if found.is_err() {
+                found = now.folder(spelled).await;
+            }
+            match found {
+                Ok(found) if found == *real => {
+                    let now = identity_of(resolve, real).await;
+                    if id.is_some() && now.is_some() && now != *id {
+                        return false;
+                    }
+                }
+                // The Move itself can have taken it, with another picked item.
+                // Nothing leads elsewhere then.
+                Err(VfsError::NotFound { .. }) if spelled == real => {}
+                _ => return false,
+            }
+        }
+        true
+    }
+
+    /// Turns a finished `record` into real paths, unless that `is_done`: the
+    /// Move may have taken away a link that its own paths go through. Paths
+    /// that couldn't be looked up stay as they were spelled.
+    pub(super) async fn settle(&self, record: &mut MoveRecord, resolve: &Resolve, is_done: bool) {
+        if !record.is_empty() && (self.unsure || !self.still_lead_there(resolve, is_done).await) {
+            record.doubt();
+        }
+        if !is_done {
+            record.respell(|step| self.respell(step));
+        }
+        if !self.incomplete {
+            record.has_real_paths();
+        }
+        record.look_for_nested(self.sources.values());
+        for (spelled, real) in &self.dest {
+            record.add_alias(real.clone(), spelled.clone());
+        }
+        for (spelled, real) in &self.sources {
+            if let (Some(spelled), Some(real)) = (spelled.parent(), real.parent()) {
+                record.add_alias(real, spelled);
+            }
+        }
+        record.finish();
+    }
+
+    fn respell(&self, step: &mut MoveStep) {
+        match step {
+            MoveStep::Renamed { from, to, .. }
+            | MoveStep::Replaced { from, to }
+            | MoveStep::Copied { from, to }
+            | MoveStep::FolderMade { from, to, .. } => {
+                *from = real_name(&self.sources, from);
+                *to = real_name(&self.dest, to);
+            }
+            MoveStep::FolderRemoved(folder) => folder.at = real_name(&self.sources, &folder.at),
+        }
+    }
+}
+
+async fn identity_of(resolve: &Resolve, at: &Location) -> Option<FileId> {
+    resolve(at)?.identity(at).await.ok().flatten()
+}
+
+/// `at` with the innermost of `names` that it is, or is in, in its real
+/// spelling. One that is in none has its real spelling already.
+fn real_name(names: &HashMap<Location, Location>, at: &Location) -> Location {
+    let mut above = Some(at.clone());
+    while let Some(folder) = above {
+        if let Some(real) = names.get(&folder) {
+            return match at.path.strip_prefix(&folder.path) {
+                Ok(rest) if !rest.as_os_str().is_empty() => real.join(rest),
+                _ => real.clone(),
+            };
+        }
+        above = folder.parent();
+    }
+    at.clone()
 }
 
 /// Looks up real paths, each folder once.
@@ -570,14 +795,19 @@ impl RealPaths {
         let mut above = Some(real.clone());
         while let Some(folder) = above {
             if backend.metadata(&folder).await?.is_symlink {
-                return Err(VfsError::Other {
-                    message: crate::tr!("link-overwrite-path-unknown"),
-                });
+                return Err(path_unknown());
             }
             above = folder.parent();
         }
         self.seen.push((at.clone(), real.clone()));
         Ok(real)
+    }
+}
+
+/// The error for a link that stays because it isn't known what goes through it.
+fn path_unknown() -> VfsError {
+    VfsError::Other {
+        message: crate::tr!("link-overwrite-path-unknown"),
     }
 }
 

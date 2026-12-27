@@ -373,6 +373,8 @@ pub struct FileId {
     /// When it was created, where the filesystem says. Inode numbers are
     /// used again after a delete, often at once; this tells those apart.
     pub created: Option<SystemTime>,
+    pub is_folder: bool,
+    pub is_link: bool,
 }
 
 /// A chunk stream from [`Backend::read`]. Chunks are plain `Vec<u8>` (no

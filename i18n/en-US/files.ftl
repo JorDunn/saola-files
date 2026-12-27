@@ -260,12 +260,34 @@ undo-bulk-rename-skipped =
        *[other] { $count } items have changed since they were renamed, so they were left as they are (starting with “{ $name }”)
     }
 
+undo-folder-gone = the folder “{ $name }” isn't there any more
 undo-item-replaced = “{ $name }” has been replaced since then, so it was left alone
 undo-item-unsure = “{ $name }” may be a different item by now, so it was left alone
+# What an undo of a move leaves where it is.
+undo-move-copied =
+    { $count ->
+        [one] “{ $name }” was copied to another place and its original removed, so it was left where it is
+       *[other] { $count } items were copied to another place and their originals removed, so they were left where they are (starting with “{ $name }”)
+    }
+undo-move-replaced =
+    { $count ->
+        [one] “{ $name }” replaced another item when it was moved, so it was left where it is
+       *[other] { $count } items replaced others when they were moved, so they were left where they are (starting with “{ $name }”)
+    }
+# Two picked folders with one name were put together, say, and something in them was replaced or copied.
+undo-move-tangled = that move replaced or copied items that it had moved itself, so nothing was put back
+# A folder, or a link that leads to one, was changed or taken away while the move was running, by another program or by the move itself. Or it couldn't be looked up.
+undo-move-unsure = a folder or link on the way to the moved items changed during the move or couldn't be looked up, so it isn't certain where they belong and nothing was put back
+# Beside the reason for the first of several items.
+undo-move-left = { $count } items in all were not put back
+# What `{ $name }` is now leads to another folder.
+undo-folder-elsewhere = “{ $name }” leads to another folder now, so nothing was put into it
 undo-new-file-changed = “{ $name }” is no longer empty and there is no trash here, so it was left alone
 undo-new-file-not-trashed = “{ $name }” couldn't be moved to the trash, so it was left where it is ({ $reason })
 undo-new-folder-not-empty = the folder “{ $name }” isn't empty, so it was left alone
 undo-new-replaced = “{ $name }” is no longer what was created, so it was left alone
+# Two reasons for one undo.
+undo-reasons = { $first }; { $second }
 notice-undo-kept-in-trash = “{ $name }” was moved to the trash because it was no longer empty.
 notice-undo-kept-in-trash-many =
     { $count ->
@@ -376,6 +398,8 @@ failure-open-with = Couldn't open “{ $name }” with { $destination }: { $reas
 failure-open-terminal = Couldn't open a terminal in “{ $name }”: { $reason }.
 failure-run-action = Couldn't run “{ $name }”: { $reason }.
 failure-undo = Couldn't undo that: { $reason }.
+# Some items went back and some didn't.
+failure-undo-partly = That was undone only in part: { $reason }.
 # A file name inside a reason, such as “a.txt” already exists.
 failure-quoted-name = “{ $name }”
 failure-restore = Couldn't restore “{ $name }” from the trash: { $reason }.
