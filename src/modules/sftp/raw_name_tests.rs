@@ -550,7 +550,7 @@ async fn a_bulk_rename_and_its_undo_put_everything_back_when_one_is_refused() {
 
     // Undo towards a name that isn't exact.
     let back = [("plain.txt".into(), OsStr::from_bytes(b"b\xff").into())];
-    let outcome = bulk_rename::undo(&server.backend, &at("/d"), &back).await;
+    let outcome = bulk_rename::undo(&server.backend, &at("/d"), &back, &Default::default()).await;
     assert!(outcome.error.is_some());
     assert_eq!(outcome.remaining, back);
     assert_eq!(server.now(), two_alike());
