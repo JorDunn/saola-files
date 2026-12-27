@@ -414,7 +414,10 @@ async fn take_back_new_file(
 
 /// Whether reading `location` finds no contents. The size isn't enough: a
 /// server may leave it out, and that arrives here as 0.
-async fn reads_as_empty(backend: &dyn Backend, location: &Location) -> Result<bool, VfsError> {
+pub(super) async fn reads_as_empty(
+    backend: &dyn Backend,
+    location: &Location,
+) -> Result<bool, VfsError> {
     match backend.read(location).await?.next().await {
         None => Ok(true),
         Some(Ok(_)) => Ok(false),

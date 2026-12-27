@@ -720,7 +720,11 @@ impl App {
     /// a rename result) for a closed view are expected, not an error.
     fn update_view(&mut self, id: ViewId, message: ui::dirview::Message) -> Task<Message> {
         let Some(view) = ui::explorer::find_mut(&mut self.views, id) else {
-            return Task::none();
+            // A New Folder reply for a closed view still has to be undoable.
+            return match ui::dirview::event_without_view(message) {
+                Some(event) => self.handle_directory_event(id, event),
+                None => Task::none(),
+            };
         };
         // A New Folder reply can land while the permanent-delete question is
         // up. The new entry is listed, but its rename box must not take the
