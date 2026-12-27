@@ -419,19 +419,8 @@ fn renaming_tile<'a>(
         .font(convert::ui_font(t))
         .size(t.typography.size.secondary);
 
-    // A warning takes the glyph's place: it must be read before Enter, and
-    // a tile has no other room for it.
-    let above: Element<'a, Message> = match state.rename_warning() {
-        Some(warning) => text(warning)
-            .size(t.typography.size.secondary)
-            .font(convert::ui_font_regular(t))
-            .align_x(iced::alignment::Horizontal::Center)
-            .into(),
-        None => glyph.into(),
-    };
-
     let content = column![
-        container(above)
+        container(glyph)
             .width(Fill)
             .height(Length::Fixed(t.sizes.grid_tile))
             .align_x(iced::alignment::Horizontal::Center)

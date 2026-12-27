@@ -155,10 +155,11 @@ impl DirectoryView {
     }
 
     /// What is said beside the open name field, wherever it is (`note.rs`).
-    /// This is the one source of those words.
+    /// This is the one source of those words. Why a name was refused goes
+    /// before the warning about the name, which returns with the next change.
     pub(super) fn rename_note(&self) -> Option<Note> {
         let state = self.rename.as_ref()?;
-        let text = state.error.as_deref()?;
+        let text = state.error.as_deref().or_else(|| self.rename_warning())?;
         let folder = self.location.to_string();
         let name = state.original.to_string_lossy().into_owned();
         Some(Note::new(text, [folder, name]))

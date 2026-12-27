@@ -1,12 +1,17 @@
 //! Words read whole in small windows: a refused name's reason on its card
 //! beside the field, in both views, and the undo notice.
 
+use std::ffi::OsString;
+use std::os::unix::ffi::OsStringExt;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
+use iced::advanced::text::{Paragraph as _, Renderer};
 use iced::futures::StreamExt;
-use iced::{Event, Rectangle, Task, mouse};
+use iced::widget::text::{LineHeight, Shaping, Wrapping};
+use iced::{Event, Pixels, Rectangle, Size, Task, mouse};
 use iced_test::runtime::{Action, task};
+use saola_theme::{Theme, convert};
 
 use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
 use skidbladnir::core::vfs::{Location, VfsError};
@@ -61,7 +66,13 @@ fn name(n: usize) -> String {
     format!("file-{n:02}")
 }
 
-fn screen(view: &str, folder: &Path, files: usize, (width, height): (f32, f32)) -> Screen {
+fn screen(view: &str, folder: &Path, files: usize, size: (f32, f32)) -> Screen {
+    let names: Vec<_> = (0..files).map(|n| name(n).into()).collect();
+    screen_of(view, folder, &names, size)
+}
+
+/// [`screen`] with the names of the files given.
+fn screen_of(view: &str, folder: &Path, names: &[OsString], (width, height): (f32, f32)) -> Screen {
     let contents = format!("view = \"{view}\"\n");
     let mut app = App::new(
         config::Config::parse(&contents).expect("valid TOML"),
@@ -69,11 +80,12 @@ fn screen(view: &str, folder: &Path, files: usize, (width, height): (f32, f32)) 
         core::state::Store::default(),
     )
     .0;
-    let entries = (0..files)
-        .map(|n| {
-            std::fs::write(folder.join(name(n)), b"x").expect("a file");
+    let entries = names
+        .iter()
+        .map(|name| {
+            std::fs::write(folder.join(name), b"x").expect("a file");
             FileEntry {
-                name: name(n).into(),
+                name: name.clone(),
                 kind: EntryKind::File,
                 size: 1,
                 modified: None,
@@ -227,12 +239,13 @@ fn assert_beside(screen: &mut Screen, view: &str, when: &str) {
     assert!(away <= 24.0, "{when}: {away} px from the field");
 }
 
-/// #222's warning, which will use the same card.
-const WARNING: &str = "This name can't be shown exactly. If you change it, its unusual \
-characters will be replaced by \"\u{FFFD}\".";
+/// What an open field says about a name that is not text.
+fn warning() -> String {
+    tr!("dirview-rename-inexact")
+}
 
 /// Every reason the app words itself, the longest ones a disk or a server
-/// gives about an item at `at`, and the warning to come.
+/// gives about an item at `at`, and the warning about an unusual name.
 fn reasons(at: &str) -> Vec<String> {
     let at = || at.to_owned();
     let mut all: Vec<String> = [
@@ -257,7 +270,7 @@ fn reasons(at: &str) -> Vec<String> {
     .collect();
     all.push(tr!("dirview-rename-invalid"));
     all.push(tr!("dirview-rename-taken"));
-    all.push(WARNING.to_owned());
+    all.push(warning());
     all
 }
 
@@ -382,7 +395,7 @@ fn assert_as_whole_as_the_room_allows(screen: &mut Screen, view: &str, when: &st
         anchor.height = row;
     }
     let area = card_area(screen, view);
-    let (words, _) = card(screen).unwrap_or_else(|| panic!("{when}: no card"));
+    let (words, text) = card(screen).unwrap_or_else(|| panic!("{when}: no card"));
     let at = format!("{when}: {words:?} by {anchor:?} in {area:?}");
 
     assert!(words.x >= area.x - 0.5, "{at}: cut at the left");
@@ -420,12 +433,142 @@ fn assert_as_whole_as_the_room_allows(screen: &mut Screen, view: &str, when: &st
     if !is_below {
         assert!(words.y <= area.y + pad + 1.0, "{at}: room left unused");
     }
-    // A long text uses the width there is, so its lines are few.
+    // The height the text needs is laid out here: a card that is too narrow
+    // or has lines too tall can't show by its own size that it has no room.
     let widest = area.width - gap - clear - 2.0 * side_pad;
+    let needed = height_at(&screen.app.theme, &text, widest);
     assert!(
-        words.width >= widest * 0.7,
-        "{at}: narrower than it need be"
+        words.height <= needed + 0.5,
+        "{at}: taller than the {needed} its text needs"
     );
+}
+
+/// How high `text` is when wrapped to `width` in the face of the card.
+fn height_at(theme: &Theme, text: &str, width: f32) -> f32 {
+    type Paragraph = <iced::Renderer as Renderer>::Paragraph;
+    let words = iced::advanced::text::Text {
+        content: text,
+        bounds: Size::new(width, f32::INFINITY),
+        size: Pixels(theme.typography.size.secondary),
+        line_height: LineHeight::default(),
+        font: convert::ui_font_regular(theme),
+        align_x: iced::advanced::text::Alignment::Default,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: Shaping::Advanced,
+        wrapping: Wrapping::WordOrGlyph,
+    };
+    Paragraph::with_text(words).min_height()
+}
+
+/// The warning about a name that is not text is on the card as soon as the
+/// field opens, whole, and a refused name takes its place until the next
+/// change.
+#[test]
+fn an_unusual_name_is_warned_about_on_the_card_in_both_views() {
+    let odd = OsString::from_vec(b"caf\xe9.txt".to_vec());
+    for view in ["grid", "list"] {
+        for size in [(420.0, 360.0), (640.0, 480.0), (1100.0, 720.0)] {
+            let when = format!("{view}, {size:?}");
+            let folder = Folder::new(0);
+            let mut screen = screen_of(view, &folder.shown, std::slice::from_ref(&odd), size);
+            rename(&mut screen, 0);
+            let (_, text) = card(&mut screen).unwrap_or_else(|| panic!("{when}: no card"));
+            assert_eq!(text, warning(), "{when}");
+            assert_beside(&mut screen, view, &when);
+
+            enter(&mut screen, "a/b", None);
+            let (_, text) = card(&mut screen).expect("a card");
+            assert_eq!(text, tr!("dirview-rename-invalid"), "{when}");
+            send(&mut screen, dirview::Message::RenameChanged("a".to_owned()));
+            let (_, text) = card(&mut screen).expect("a card");
+            assert_eq!(text, warning(), "{when}");
+        }
+    }
+}
+
+#[test]
+fn a_name_that_holds_the_replacement_character_has_no_card() {
+    let real = OsString::from("caf\u{FFFD}.txt");
+    for view in ["grid", "list"] {
+        let folder = Folder::new(0);
+        let names = std::slice::from_ref(&real);
+        let mut screen = screen_of(view, &folder.shown, names, (640.0, 480.0));
+        rename(&mut screen, 0);
+        assert!(screen.focused_bounds().is_some(), "{view}");
+        assert!(card(&mut screen).is_none(), "{view}");
+    }
+}
+
+/// A card too tall for the room above the field is cut off there, and is
+/// not painted on over the field's row.
+#[test]
+fn a_card_that_is_cut_off_does_not_paint_over_the_field_row() {
+    for view in ["grid", "list"] {
+        let folder = Folder::new(0);
+        let mut screen = screen(view, &folder.shown, 40, (420.0, 360.0));
+        rename(&mut screen, 30);
+        to_bottom_edge(&mut screen);
+        let answer = VfsError::Other {
+            message: [warning(), warning(), warning(), warning()].join(" "),
+        };
+        enter(&mut screen, "new", Some(answer));
+        let _ = std::fs::rename(folder.shown.join("new"), folder.shown.join(name(30)));
+
+        let (field, listing) = field_and_listing(&mut screen);
+        let (words, _) = card(&mut screen).expect("a card");
+        assert!(words.y < field.y, "{view}: the card is above");
+        assert!(words.y + words.height > field.y, "{view}: and cut off");
+        let row = if view == "list" {
+            let height = screen.app.theme.sizes.list_row;
+            Rectangle {
+                y: field.center_y() - height / 2.0,
+                height,
+                ..field
+            }
+        } else {
+            field
+        };
+        // What is beside the field in its row. The field itself changes
+        // with its caret.
+        let beside = [
+            (listing.x, field.x - 1.0),
+            (field.x + field.width + 1.0, listing.x + listing.width),
+        ]
+        .map(|(left, right)| Rectangle {
+            x: left,
+            width: (right - left).max(0.0),
+            ..row
+        });
+        let drawn = |screen: &mut Screen| {
+            beside
+                .into_iter()
+                .filter(|part| part.width >= 1.0)
+                .flat_map(|part| screen.pixels(part))
+                .collect::<Vec<_>>()
+        };
+        let under_the_card = drawn(&mut screen);
+        // The same field without a reason, so without a card.
+        send(
+            &mut screen,
+            dirview::Message::RenameChanged("new".to_owned()),
+        );
+        assert!(card(&mut screen).is_none(), "{view}");
+        // The card's shadow may lie over the row: the software renderer of
+        // the tests does not clip shadows. It only darkens a little, while
+        // the card itself and its words change a pixel far more.
+        let most = drawn(&mut screen)
+            .iter()
+            .zip(&under_the_card)
+            .map(|(without, with)| without.abs_diff(*with))
+            .max();
+        assert!(most.is_some_and(|most| most <= 80), "{view}: {most:?}");
+    }
+}
+
+#[test]
+fn the_server_name_reason_is_short_enough_for_a_small_window() {
+    let reason = tr!("sftp-name-not-exact");
+    assert!(reason.chars().count() <= 115, "{reason}");
 }
 
 #[test]
@@ -508,9 +651,7 @@ fn the_card_moves_nothing_and_takes_no_events() {
         let before = listed(&mut screen);
 
         // A reason long enough to lie over other files.
-        let long = VfsError::Other {
-            message: WARNING.to_owned(),
-        };
+        let long = VfsError::Other { message: warning() };
         enter(&mut screen, "new", Some(long));
         let _ = std::fs::rename(folder.shown.join("new"), folder.shown.join(name(0)));
         let (words, _) = card(&mut screen).expect("a card");
@@ -696,9 +837,7 @@ fn the_words_are_painted_where_they_were_measured() {
     for view in ["grid", "list"] {
         let mut screen = screen(view, &folder.shown, 3, (640.0, 480.0));
         rename(&mut screen, 0);
-        let long = VfsError::Other {
-            message: WARNING.to_owned(),
-        };
+        let long = VfsError::Other { message: warning() };
         enter(&mut screen, "new", Some(long));
         let _ = std::fs::rename(folder.shown.join("new"), folder.shown.join(name(0)));
         let (words, _) = card(&mut screen).expect("a card");
@@ -731,9 +870,7 @@ fn a_wide_card_in_the_last_column_stays_inside_the_listing() {
             .map(|(n, _)| n)
             .expect("a first row");
         rename(&mut screen, last);
-        let long = VfsError::Other {
-            message: WARNING.to_owned(),
-        };
+        let long = VfsError::Other { message: warning() };
         enter(&mut screen, "new", Some(long));
         let _ = std::fs::rename(folder.shown.join("new"), folder.shown.join(name(last)));
         let (field, _) = field_and_listing(&mut screen);
