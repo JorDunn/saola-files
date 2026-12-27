@@ -575,3 +575,22 @@ fn no_lossy_text_can_reach_the_server() {
     let to_text = code.iter().filter(|line| line.contains(".to_str()"));
     assert_eq!(to_text.count(), 1, "only `wire_text` reads a path as text");
 }
+
+/// A name that would be joined onto a path as something else is not listed,
+/// and whoever counts the folder has to hear of that.
+#[tokio::test]
+async fn a_listing_says_that_it_left_an_item_out() {
+    let mut tree = Tree::new();
+    tree.insert(b"/d".to_vec(), Node::Folder);
+    tree.insert(b"/d/kept".to_vec(), file("kept"));
+    let server = Server::holding(tree.clone()).await;
+    let (_, left_out) = server.backend.list_reporting_gaps(&at("/d")).await.unwrap();
+    assert!(!left_out);
+
+    // An item whose name is empty.
+    tree.insert(b"/d/".to_vec(), file("nameless"));
+    let server = Server::holding(tree).await;
+    let (listed, left_out) = server.backend.list_reporting_gaps(&at("/d")).await.unwrap();
+    assert_eq!(listed.len(), 1);
+    assert!(left_out);
+}

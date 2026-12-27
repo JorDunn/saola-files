@@ -353,6 +353,16 @@ pub trait Backend: Send + Sync {
 
     async fn list(&self, location: &Location) -> Result<Vec<FileEntry>, VfsError>;
 
+    /// [`Self::list`], and whether it had to leave out an item that it could
+    /// not read or use. For callers that add up what a folder holds. A
+    /// backend whose `list` never leaves anything out keeps this one.
+    async fn list_reporting_gaps(
+        &self,
+        location: &Location,
+    ) -> Result<(Vec<FileEntry>, bool), VfsError> {
+        Ok((self.list(location).await?, false))
+    }
+
     async fn metadata(&self, location: &Location) -> Result<FileEntry, VfsError>;
 
     async fn read(&self, location: &Location) -> Result<ReadStream, VfsError>;
@@ -548,6 +558,13 @@ impl Backend for std::sync::Arc<dyn Backend> {
 
     async fn list(&self, location: &Location) -> Result<Vec<FileEntry>, VfsError> {
         self.as_ref().list(location).await
+    }
+
+    async fn list_reporting_gaps(
+        &self,
+        location: &Location,
+    ) -> Result<(Vec<FileEntry>, bool), VfsError> {
+        self.as_ref().list_reporting_gaps(location).await
     }
 
     async fn metadata(&self, location: &Location) -> Result<FileEntry, VfsError> {

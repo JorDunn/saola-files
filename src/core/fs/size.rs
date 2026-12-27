@@ -209,8 +209,9 @@ async fn walk(
         };
         if meta.kind == EntryKind::Directory {
             if depth < MAX_WALK_DEPTH
-                && let Ok(children) = backend.list(&location).await
+                && let Ok((children, gaps)) = backend.list_reporting_gaps(&location).await
             {
+                totals.left_out |= gaps;
                 pending.extend(
                     children
                         .iter()
@@ -482,5 +483,36 @@ mod tests {
             })
         );
         cleanup(root);
+    }
+
+    /// Listed but not entered (mode 0444): the names can be read, the items
+    /// behind them cannot, and the listing leaves them out.
+    #[tokio::test]
+    async fn a_folder_that_cannot_be_entered_makes_the_total_incomplete() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = tempdir();
+        let shut = root.join("shut");
+        std::fs::create_dir(&shut).unwrap();
+        std::fs::write(shut.join("a.txt"), b"hello").unwrap();
+        let mode = |bits| {
+            std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(bits)).unwrap();
+        };
+        mode(0o444);
+
+        let roots = vec![Location::local(&root)];
+        let request = SizeRequest::new(SizeIdSource::default().alloc(), roots);
+        let events = drain(run(&request)).await;
+        // Before any assertion, so that a failure leaves nothing behind.
+        mode(0o755);
+        cleanup(root);
+
+        assert_eq!(
+            events.last(),
+            Some(&SizeEvent::Finished {
+                files: 0,
+                bytes: 0,
+                complete: false
+            })
+        );
     }
 }
