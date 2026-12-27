@@ -25,7 +25,7 @@ use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::tr_static;
 
-use super::note::note_line;
+use super::note::NoteBeside;
 use super::rename::RENAME_INPUT_ID;
 use super::rows::drawn_rows;
 use super::{DirectoryView, Message, row_icon, thumbnail_for};
@@ -193,12 +193,6 @@ pub(super) fn view<'a>(
             .on_resize(Message::ListingResized);
 
         column![header_row(state, t, s), body]
-            // At the end, so the listing keeps its place in the tree.
-            .extend(
-                state
-                    .rename_note()
-                    .map(|note| note_line(t, s, note, height, row_height)),
-            )
             .width(Fill)
             .height(Fill)
             .into()
@@ -490,7 +484,8 @@ fn entry_row<'a>(
 /// The inline-rename presentation of one row: the ordinary glyph, plus a
 /// `text_input` in place of the name label. Size/date columns stay put so
 /// the row's width/height don't jump while editing. Why a name was refused
-/// is said under the list (`note.rs`).
+/// is said on a card beside the row (`note.rs`): a narrow window leaves the
+/// field itself no width to go by.
 fn renaming_row<'a>(
     t: &'a Theme,
     s: Surface,
@@ -542,10 +537,13 @@ fn renaming_row<'a>(
     // `align_y` so a row mid-rename sits on the same centre line as the
     // ordinary rows around it (a `container` — unlike a `button` — does
     // align its child, so this is all that's needed here).
-    container(content)
+    let row = container(content)
         .width(Fill)
         .height(t.sizes.list_row)
-        .align_y(iced::Center)
+        .align_y(iced::Center);
+    // The column header is one row tall too.
+    NoteBeside::new(row, state.rename_note(), t)
+        .headroom(t.sizes.list_row)
         .into()
 }
 

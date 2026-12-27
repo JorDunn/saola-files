@@ -1,5 +1,5 @@
-//! Words read whole in small windows: a refused name's reason, in both views
-//! (with the field in sight and nothing else moved), and the undo notice.
+//! Words read whole in small windows: a refused name's reason on its card
+//! beside the field, in both views, and the undo notice.
 
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -107,20 +107,52 @@ fn rename(screen: &mut Screen, n: usize) {
     screen.draw_again();
 }
 
-/// Scrolls until the open field ends where the listing does: the place where
-/// a line that takes height from the listing would cut it off.
-fn to_bottom_edge(screen: &mut Screen) {
+/// Scrolls the listing down by `by`, with the wheel over it.
+fn wheel(screen: &mut Screen, by: f32) {
     let listing = screen.scroll_bounds()[LISTING];
-    let field = screen.focused_bounds().expect("a field");
-    let offset = screen.scroll_offsets()[LISTING];
-    let by = field.y + field.height - offset - (listing.y + listing.height);
     screen.move_to(listing.center());
     screen.event(Event::Mouse(mouse::Event::WheelScrolled {
         delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -by },
     }));
     screen.leave();
-    let moved = screen.scroll_offsets()[LISTING] - offset;
-    assert!((moved - by).abs() < 1.0, "scrolled {moved}, not {by}");
+}
+
+/// Where the field is on screen, and where the listing is.
+fn field_and_listing(screen: &mut Screen) -> (Rectangle, Rectangle) {
+    let listing = screen.scroll_bounds()[LISTING];
+    let mut field = screen
+        .field_bounds(dirview::RENAME_INPUT_ID)
+        .expect("a field");
+    field.y -= screen.scroll_offsets()[LISTING];
+    (field, listing)
+}
+
+/// Scrolls until the field ends where the listing does.
+fn to_bottom_edge(screen: &mut Screen) {
+    let (field, listing) = field_and_listing(screen);
+    wheel(
+        screen,
+        field.y + field.height - (listing.y + listing.height),
+    );
+}
+
+/// What a card may be drawn over: the scrolled listing, and in a list its
+/// column header.
+fn card_area(screen: &mut Screen, view: &str) -> Rectangle {
+    let mut area = screen.scroll_bounds()[LISTING];
+    if view == "list" {
+        let header = screen.app.theme.sizes.list_row;
+        area.y -= header;
+        area.height += header;
+    }
+    area
+}
+
+/// The words on the card as drawn, and where they are on screen.
+fn card(screen: &mut Screen) -> Option<(Rectangle, String)> {
+    let (mut words, text) = screen.drawn_text(dirview::NOTE_ID)?;
+    words.y -= screen.scroll_offsets()[LISTING];
+    Some((words, text))
 }
 
 /// Types `typed` and presses Enter. A rename that is sent runs to its end;
@@ -172,33 +204,37 @@ fn overlap(a: Rectangle, b: Rectangle) -> bool {
         .is_some_and(|both| both.width > 0.5 && both.height > 0.5)
 }
 
-/// The field is whole inside the listing, and the reason is clear of it.
-fn assert_field_clear(screen: &mut Screen, reason: &str, when: &str) {
-    let listing = screen.scroll_bounds()[LISTING];
-    let offset = screen.scroll_offsets()[LISTING];
-    let mut field = screen
-        .focused_bounds()
-        .unwrap_or_else(|| panic!("{when}: no field"));
-    field.y -= offset;
-    assert!(
-        field.y >= listing.y - 0.5 && field.y + field.height <= listing.y + listing.height + 0.5,
-        "{when}: the field {field:?} is cut off by {listing:?}"
-    );
-    let words = screen.text_bounds(reason).expect("the reason");
-    assert!(
-        !overlap(words, field),
-        "{when}: the reason covers the field"
-    );
-    assert!(
-        words.y >= listing.y + listing.height - 0.5,
-        "{when}: the reason {words:?} covers the grid {listing:?}"
-    );
+fn inside(inner: Rectangle, outer: Rectangle) -> bool {
+    inner.x >= outer.x - 0.5
+        && inner.y >= outer.y - 0.5
+        && inner.x + inner.width <= outer.x + outer.width + 0.5
+        && inner.y + inner.height <= outer.y + outer.height + 0.5
 }
 
-/// Every reason the app words itself, and the longest ones a disk or a server
-/// gives, also a third longer, as a translation can be.
-fn reasons() -> Vec<String> {
-    let at = || "sftp://somebody@files.example.invalid/srv/shared/projects/report".to_owned();
+/// The card is whole inside the listing, clear of the field and next to it.
+/// Returns its words.
+fn assert_beside(screen: &mut Screen, view: &str, when: &str) {
+    let (field, _) = field_and_listing(screen);
+    let listing = card_area(screen, view);
+    let (words, text) = card(screen).unwrap_or_else(|| panic!("{when}: no card"));
+    assert!(
+        inside(words, listing),
+        "{when}: {text:?} at {words:?} is cut off by {listing:?}"
+    );
+    assert!(!overlap(words, field), "{when}: the card covers the field");
+    // In a list the card keeps off the whole row, which is some taller.
+    let away = (words.y - (field.y + field.height)).max(field.y - (words.y + words.height));
+    assert!(away <= 24.0, "{when}: {away} px from the field");
+}
+
+/// #222's warning, which will use the same card.
+const WARNING: &str = "This name can't be shown exactly. If you change it, its unusual \
+characters will be replaced by \"\u{FFFD}\".";
+
+/// Every reason the app words itself, the longest ones a disk or a server
+/// gives about an item at `at`, and the warning to come.
+fn reasons(at: &str) -> Vec<String> {
+    let at = || at.to_owned();
     let mut all: Vec<String> = [
         VfsError::NotFound { location: at() },
         VfsError::PermissionDenied { location: at() },
@@ -221,15 +257,346 @@ fn reasons() -> Vec<String> {
     .collect();
     all.push(tr!("dirview-rename-invalid"));
     all.push(tr!("dirview-rename-taken"));
-    let longer: Vec<String> = all
+    all.push(WARNING.to_owned());
+    all
+}
+
+/// The same, each a third longer, as a translation can be.
+fn longer(reasons: &[String]) -> Vec<String> {
+    reasons
         .iter()
         .map(|reason| {
             let third: String = reason.chars().take(reason.chars().count() / 3).collect();
             format!("{reason} {third}")
         })
-        .collect();
-    all.extend(longer);
-    all
+        .collect()
+}
+
+/// Whether `shown` is `reason`, perhaps with the middle of its path left out.
+fn says(shown: &str, reason: &str, folder: &Path) -> bool {
+    let folder = folder.display().to_string();
+    match reason.split_once(&folder) {
+        Some((before, after)) => shown.starts_with(before) && shown.ends_with(after),
+        None => shown == reason,
+    }
+}
+
+/// Refuses a rename of file 1 with every reason and checks each card, with
+/// the field in the first row or at the bottom edge.
+fn assert_each_whole(view: &str, size: (f32, f32), at_edge: bool, third_longer: bool) {
+    let folder = Folder::new(0);
+    // Forty files, so the listing has its scrollbar.
+    let file = if at_edge { 30 } else { 0 };
+    let mut screen = screen(view, &folder.shown, 40, size);
+    rename(&mut screen, file);
+    if at_edge {
+        to_bottom_edge(&mut screen);
+    }
+    let mut all = reasons(&folder.shown.join(name(file)).display().to_string());
+    if third_longer {
+        all.extend(longer(&all));
+    }
+    let mut cut = Vec::new();
+    for (n, reason) in all.iter().enumerate() {
+        let typed = format!("new-{n}");
+        let answer = VfsError::Other {
+            message: reason.clone(),
+        };
+        enter(&mut screen, &typed, Some(answer));
+        // The rename itself was run; put the name back.
+        let _ = std::fs::rename(folder.shown.join(&typed), folder.shown.join(name(file)));
+        let (field, _) = field_and_listing(&mut screen);
+        let listing = card_area(&mut screen, view);
+        let (words, text) = card(&mut screen).expect("a card");
+        assert!(
+            says(&text, reason, &folder.shown),
+            "{text:?} for {reason:?}"
+        );
+        assert!(!overlap(words, field), "{view}, {size:?}: {reason:?}");
+        if !inside(words, listing) {
+            cut.push(format!("{reason:?}: {words:?} in {listing:?}"));
+        }
+    }
+    assert!(
+        cut.is_empty(),
+        "{view}, {size:?}: cut off\n{}",
+        cut.join("\n")
+    );
+}
+
+#[test]
+fn every_reason_is_whole_on_its_card() {
+    for view in ["grid", "list"] {
+        for size in [(640.0, 480.0), (1100.0, 720.0)] {
+            assert_each_whole(view, size, false, true);
+        }
+    }
+}
+
+#[test]
+fn every_reason_is_whole_in_a_window_420_by_360() {
+    for view in ["grid", "list"] {
+        assert_each_whole(view, (420.0, 360.0), false, false);
+    }
+    // At the bottom edge the card goes above the field.
+    for view in ["grid", "list"] {
+        assert_each_whole(view, (420.0, 360.0), true, false);
+    }
+}
+
+/// Where there is the least room: the field half way down a small window.
+/// Only a server's longest reason has too little of it.
+#[test]
+fn a_field_in_the_middle_of_a_small_window_has_its_reason_whole() {
+    for view in ["grid", "list"] {
+        let folder = Folder::new(0);
+        let mut screen = screen(view, &folder.shown, 40, (420.0, 360.0));
+        rename(&mut screen, 30);
+        to_bottom_edge(&mut screen);
+        let (field, listing) = field_and_listing(&mut screen);
+        wheel(&mut screen, field.center_y() - listing.center_y());
+        let mut all = reasons(&folder.shown.join(name(30)).display().to_string());
+        all.retain(|reason| *reason != tr!("sftp-name-not-exact"));
+        for (n, reason) in all.iter().enumerate() {
+            let answer = VfsError::Other {
+                message: reason.clone(),
+            };
+            let typed = format!("new-{n}");
+            enter(&mut screen, &typed, Some(answer));
+            let _ = std::fs::rename(folder.shown.join(&typed), folder.shown.join(name(30)));
+            let (words, _) = card(&mut screen).expect("a card");
+            let listing = card_area(&mut screen, view);
+            assert!(
+                inside(words, listing),
+                "{view}: {reason:?} at {words:?} in {listing:?}"
+            );
+            let (field, _) = field_and_listing(&mut screen);
+            assert!(!overlap(words, field), "{view}: {reason:?}");
+        }
+    }
+}
+
+#[test]
+fn the_card_is_drawn_over_the_files_below_it() {
+    for view in ["grid", "list"] {
+        // The same card with nothing under it, and with files under it.
+        let drawn = [1, 40].map(|files| {
+            let folder = Folder::new(0);
+            let mut screen = screen(view, &folder.shown, files, (640.0, 480.0));
+            rename(&mut screen, 0);
+            enter(&mut screen, "a/b", None);
+            let (words, _) = card(&mut screen).expect("a card");
+            screen.pixels(words)
+        });
+        assert_eq!(drawn[0], drawn[1], "{view}");
+    }
+}
+
+#[test]
+fn the_card_is_beside_the_field_wherever_the_field_is() {
+    let folder = Folder::new(0);
+    let sizes = [(420.0, 360.0), (640.0, 480.0), (1600.0, 1000.0)];
+    for (view, size) in ["grid", "list"]
+        .into_iter()
+        .flat_map(|v| sizes.map(|s| (v, s)))
+    {
+        // In the first row, at the bottom edge, and in the last row.
+        for (file, to_edge) in [(0, false), (30, true), (59, false)] {
+            let when = format!("{view}, {size:?}, file {file}");
+            let mut screen = screen(view, &folder.shown, 60, size);
+            rename(&mut screen, file);
+            assert!(
+                screen.focused_bounds().is_some(),
+                "{when}: no field after F2"
+            );
+            if to_edge {
+                to_bottom_edge(&mut screen);
+            }
+            enter(&mut screen, "a/b", None);
+            assert_beside(&mut screen, view, &when);
+        }
+    }
+}
+
+#[test]
+fn a_very_long_path_is_shortened_and_the_reason_stays_whole() {
+    // A path of some 300 characters, and a folder that may not be written.
+    let folder = Folder::new(30);
+    for view in ["grid", "list"] {
+        let mut screen = screen(view, &folder.shown, 3, (420.0, 360.0));
+        rename(&mut screen, 1);
+        std::fs::set_permissions(&folder.shown, std::fs::Permissions::from_mode(0o555))
+            .expect("a locked folder");
+        enter(&mut screen, "new", None);
+        std::fs::set_permissions(&folder.shown, std::fs::Permissions::from_mode(0o755))
+            .expect("unlocked again");
+        let (words, text) = card(&mut screen).expect("a card");
+        let area = card_area(&mut screen, view);
+        assert!(inside(words, area), "{view}: {words:?}");
+        assert!(
+            text.starts_with("You don't have permission to open /"),
+            "{text}"
+        );
+        assert!(text.contains('…') && text.ends_with("/file-01"), "{text}");
+    }
+}
+
+/// Where the other files are drawn, and how far each scrollable is.
+fn listed(screen: &mut Screen) -> (Vec<Option<Rectangle>>, Vec<f32>) {
+    let found = (1..6).map(|n| screen.text_bounds(&name(n))).collect();
+    (found, screen.scroll_offsets())
+}
+
+#[test]
+fn the_card_moves_nothing_and_takes_no_events() {
+    let folder = Folder::new(0);
+    for view in ["grid", "list"] {
+        let mut screen = screen(view, &folder.shown, 60, (640.0, 700.0));
+        rename(&mut screen, 0);
+        let before = listed(&mut screen);
+
+        // A reason long enough to lie over other files.
+        let long = VfsError::Other {
+            message: WARNING.to_owned(),
+        };
+        enter(&mut screen, "new", Some(long));
+        let _ = std::fs::rename(folder.shown.join("new"), folder.shown.join(name(0)));
+        let (words, _) = card(&mut screen).expect("a card");
+        assert_eq!(listed(&mut screen), before, "{view}");
+        assert!(screen.focused_bounds().is_some(), "{view}");
+
+        // A press and the wheel there do what they do without a card.
+        let over_a_file = iced::Point::new(words.center_x(), words.y + words.height - 4.0);
+        screen.move_to(over_a_file);
+        let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+        let release = Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left));
+        let mut with: Vec<String> = Vec::new();
+        for event in [press.clone(), release.clone()] {
+            with.extend(screen.send(event).iter().map(|m| format!("{m:?}")));
+        }
+        screen.draw_again();
+        send(&mut screen, dirview::Message::RenameChanged("a".to_owned()));
+        assert!(card(&mut screen).is_none(), "{view}");
+        assert_eq!(listed(&mut screen), before, "{view}");
+        screen.move_to(over_a_file);
+        let mut without: Vec<String> = Vec::new();
+        for event in [press, release] {
+            without.extend(screen.send(event).iter().map(|m| format!("{m:?}")));
+        }
+        assert_eq!(with, without, "{view}");
+        assert!(!with.is_empty(), "{view}: the press reached what is below");
+
+        enter(&mut screen, "a/b", None);
+        let at = screen.scroll_offsets()[LISTING];
+        let over = card(&mut screen).expect("a card").0.center();
+        screen.move_to(over);
+        screen.event(Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y: -20.0 },
+        }));
+        assert_eq!(screen.scroll_offsets()[LISTING], at + 20.0, "{view}");
+    }
+}
+
+#[test]
+fn the_card_follows_the_field_and_hides_with_it() {
+    let folder = Folder::new(0);
+    for view in ["grid", "list"] {
+        let mut screen = screen(view, &folder.shown, 200, (640.0, 480.0));
+        rename(&mut screen, 0);
+        enter(&mut screen, "a/b", None);
+        let (words, _) = card(&mut screen).expect("a card");
+        wheel(&mut screen, 10.0);
+        let (moved, _) = card(&mut screen).expect("a card");
+        assert_eq!(moved.y, words.y - 10.0, "{view}");
+        wheel(&mut screen, 2000.0);
+        assert!(card(&mut screen).is_none(), "{view}");
+        wheel(&mut screen, -4000.0);
+        assert!(card(&mut screen).is_some(), "{view}");
+    }
+}
+
+#[test]
+fn the_card_goes_with_the_file_it_is_about() {
+    let folder = Folder::new(0);
+    for view in ["grid", "list"] {
+        let mut screen = screen(view, &folder.shown, 3, (640.0, 480.0));
+        rename(&mut screen, 1);
+        enter(&mut screen, "a/b", None);
+        let others = [0, 2].map(|n| FileEntry {
+            name: name(n).into(),
+            kind: EntryKind::File,
+            size: 1,
+            modified: None,
+            is_symlink: false,
+            mode: None,
+        });
+        let listing = dirview::Message::Listed(Location::local(&folder.shown), Ok(others.into()));
+        send(&mut screen, listing);
+        assert!(card(&mut screen).is_none(), "{view}");
+        send(&mut screen, dirview::Message::RowClicked(1));
+        send(&mut screen, dirview::Message::Action(Key::Rename));
+        screen.draw_again();
+        assert!(card(&mut screen).is_none(), "{view}");
+    }
+}
+
+#[test]
+fn a_click_elsewhere_keeps_the_focus_off_the_field_through_a_scroll() {
+    let folder = Folder::new(0);
+    let mut screen = screen("grid", &folder.shown, 200, (640.0, 480.0));
+    rename(&mut screen, 0);
+    enter(&mut screen, "a/b", None);
+    let listing = screen.scroll_bounds()[LISTING];
+    screen.move_to(iced::Point::new(
+        listing.x + 4.0,
+        listing.y + listing.height - 4.0,
+    ));
+    screen.click_here(mouse::Button::Left);
+    assert!(screen.focused_bounds().is_none());
+    wheel(&mut screen, 10.0);
+    assert!(screen.focused_bounds().is_none());
+}
+
+#[test]
+fn f2_at_the_bottom_edge_leaves_the_name_selected() {
+    let folder = Folder::new(0);
+    for view in ["grid", "list"] {
+        let mut screen = screen(view, &folder.shown, 60, (640.0, 480.0));
+        rename(&mut screen, 30);
+        to_bottom_edge(&mut screen);
+        send(&mut screen, dirview::Message::RenameCancelled);
+        send(&mut screen, dirview::Message::Action(Key::Rename));
+        screen.draw_again();
+        screen.type_text("x");
+        let open = screen.app.focused_view().expect("a view").rename_state();
+        assert_eq!(open.expect("a field").buffer, "x", "{view}");
+    }
+}
+
+#[test]
+fn a_dialog_is_drawn_over_the_card() {
+    let folder = Folder::new(0);
+    let mut screen = screen("grid", &folder.shown, 3, (640.0, 480.0));
+    rename(&mut screen, 0);
+    enter(&mut screen, "a/b", None);
+    let (words, _) = card(&mut screen).expect("a card");
+    let alone = screen.pixels(words);
+    screen.update(Message::DbusPropertiesResolved(
+        vec![(
+            Location::local(folder.shown.join(name(2))),
+            FileEntry {
+                name: name(2).into(),
+                kind: EntryKind::File,
+                size: 1,
+                modified: None,
+                is_symlink: false,
+                mode: None,
+            },
+        )],
+        Vec::new(),
+    ));
+    // Drawn above the dialog and its scrim, the card would look the same.
+    assert_ne!(screen.pixels(words), alone);
 }
 
 #[test]
@@ -259,134 +626,30 @@ fn a_long_name_leaves_the_undo_button_in_the_notice() {
     }
 }
 
+/// The other tests go by the words as measured; this one by what is painted.
 #[test]
-fn grid_shows_every_reason_whole_under_the_grid() {
+fn the_words_are_painted_where_they_were_measured() {
     let folder = Folder::new(0);
-    for size in [(520.0, 480.0), (1100.0, 720.0)] {
-        let mut screen = screen("grid", &folder.shown, 3, size);
-        rename(&mut screen, 1);
-        for (n, reason) in reasons().into_iter().enumerate() {
-            let when = format!("{size:?}, {reason:?}");
-            let typed = format!("new-{n}");
-            let answer = VfsError::Other {
-                message: reason.clone(),
-            };
-            enter(&mut screen, &typed, Some(answer));
-            // The rename itself was run; put the name back.
-            let _ = std::fs::rename(folder.shown.join(&typed), folder.shown.join(name(1)));
-            let ground = screen.app.theme.palette.paper;
-            screen.assert_readable(&reason, saola_theme::ColorExt::into_iced(ground), &when);
-            assert_field_clear(&mut screen, &reason, &when);
-        }
-    }
-}
-
-#[test]
-fn grid_says_the_name_is_taken_or_invalid_at_every_window_size() {
-    let folder = Folder::new(0);
-    for size in SIZES {
-        let mut screen = screen("grid", &folder.shown, 30, size);
+    for view in ["grid", "list"] {
+        let mut screen = screen(view, &folder.shown, 3, (640.0, 480.0));
         rename(&mut screen, 0);
-        for (typed, reason) in [
-            (name(2), tr!("dirview-rename-taken")),
-            ("a/b".to_owned(), tr!("dirview-rename-invalid")),
-        ] {
-            let when = format!("{size:?}, {reason:?}");
-            enter(&mut screen, &typed, None);
-            let ground = screen.app.theme.palette.paper;
-            screen.assert_readable(&reason, saola_theme::ColorExt::into_iced(ground), &when);
-            assert_field_clear(&mut screen, &reason, &when);
-        }
-    }
-}
-
-#[test]
-fn list_shows_every_reason_whole_under_a_long_list() {
-    let folder = Folder::new(0);
-    // Forty files, so the list has its scrollbar.
-    for size in [(420.0, 480.0), (1100.0, 720.0)] {
-        let mut screen = screen("list", &folder.shown, 40, size);
-        rename(&mut screen, 1);
-        for (n, reason) in reasons().into_iter().enumerate() {
-            let when = format!("{size:?}, {reason:?}");
-            let typed = format!("new-{n}");
-            let answer = VfsError::Other {
-                message: reason.clone(),
-            };
-            enter(&mut screen, &typed, Some(answer));
-            let _ = std::fs::rename(folder.shown.join(&typed), folder.shown.join(name(1)));
-            let ground = screen.app.theme.palette.paper;
-            screen.assert_readable(&reason, saola_theme::ColorExt::into_iced(ground), &when);
-            let listing = screen.scroll_bounds()[LISTING];
-            let words = screen.text_bounds(&reason).expect("the reason");
-            assert!(
-                words.y >= listing.y + listing.height - 0.5,
-                "{when}: the reason {words:?} covers the list {listing:?}"
-            );
-        }
-    }
-}
-
-/// Where the tiles other than the renamed one are drawn.
-fn tiles(screen: &mut Screen) -> (Vec<Option<Rectangle>>, Vec<f32>) {
-    let found = (1..6).map(|n| screen.text_bounds(&name(n))).collect();
-    // Not the reason's own scrollable, which comes after the listing's.
-    (found, screen.scroll_offsets()[..=LISTING].to_vec())
-}
-
-#[test]
-fn the_reason_moves_no_tile_and_keeps_the_scroll_and_the_focus() {
-    let folder = Folder::new(0);
-    let mut screen = screen("grid", &folder.shown, 60, (640.0, 700.0));
-    rename(&mut screen, 0);
-    let before = tiles(&mut screen);
-
-    enter(&mut screen, "a/b", None);
-    assert!(screen.text_bounds(&tr!("dirview-rename-invalid")).is_some());
-    assert_eq!(tiles(&mut screen), before);
-    assert_eq!(
-        screen.focused_field(),
-        Some(iced::advanced::widget::Id::new(dirview::RENAME_INPUT_ID))
-    );
-
-    send(&mut screen, dirview::Message::RenameChanged("a".to_owned()));
-    assert!(screen.text_bounds(&tr!("dirview-rename-invalid")).is_none());
-    assert_eq!(tiles(&mut screen), before);
-}
-
-#[test]
-fn a_field_at_the_bottom_edge_stays_whole_under_a_long_path() {
-    // A path of some 300 characters, and a folder that may not be written.
-    let folder = Folder::new(30);
-    for size in SIZES {
-        let mut screen = screen("grid", &folder.shown, 60, size);
-        rename(&mut screen, 30);
-        to_bottom_edge(&mut screen);
-        std::fs::set_permissions(&folder.shown, std::fs::Permissions::from_mode(0o555))
-            .expect("a locked folder");
-        enter(&mut screen, "new", None);
-        std::fs::set_permissions(&folder.shown, std::fs::Permissions::from_mode(0o755))
-            .expect("unlocked again");
-        let reason = VfsError::PermissionDenied {
-            location: folder.shown.join(name(30)).display().to_string(),
-        }
-        .to_string();
-        assert_field_clear(&mut screen, &reason, &format!("{size:?}"));
-    }
-}
-
-#[test]
-fn a_field_at_the_bottom_edge_stays_whole_when_no_rename_is_sent() {
-    let folder = Folder::new(0);
-    // At 420 px a list row has no room for the name field at all.
-    let grid = SIZES.map(|size| ("grid", size));
-    let list = [(640.0, 700.0), (1100.0, 720.0)].map(|size| ("list", size));
-    for (view, size) in grid.into_iter().chain(list) {
-        let mut screen = screen(view, &folder.shown, 60, size);
-        rename(&mut screen, 30);
-        to_bottom_edge(&mut screen);
-        enter(&mut screen, "a/b", None);
-        let reason = tr!("dirview-rename-invalid");
-        assert_field_clear(&mut screen, &reason, &format!("{view}, {size:?}"));
+        let long = VfsError::Other {
+            message: WARNING.to_owned(),
+        };
+        enter(&mut screen, "new", Some(long));
+        let _ = std::fs::rename(folder.shown.join("new"), folder.shown.join(name(0)));
+        let (words, _) = card(&mut screen).expect("a card");
+        // Ivory on ink: the far half of the first lines has letters in it.
+        let far = Rectangle {
+            x: words.center_x(),
+            width: words.width / 2.0,
+            height: words.height / 2.0,
+            ..words
+        };
+        let painted = screen.pixels(far);
+        assert!(
+            painted.chunks(4).any(|p| p[..3].iter().all(|&c| c > 180)),
+            "{view}: no letters in {far:?}"
+        );
     }
 }

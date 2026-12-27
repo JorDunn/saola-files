@@ -450,7 +450,7 @@ impl DirectoryView {
     }
 
     /// The row `name` is on, `None` when it is hidden or not listed.
-    pub(super) fn row_of(&self, name: &OsStr) -> Option<usize> {
+    fn row_of(&self, name: &OsStr) -> Option<usize> {
         (0..self.visible.len())
             .find(|&row| self.entry_at(row).is_some_and(|entry| entry.name == name))
     }

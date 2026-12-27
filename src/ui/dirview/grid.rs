@@ -36,7 +36,7 @@ use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::tr_static;
 
-use super::note::note_line;
+use super::note::NoteBeside;
 use super::rename::RENAME_INPUT_ID;
 use super::rows::drawn_rows;
 use super::{DirectoryView, Message, row_icon, thumbnail_for};
@@ -264,17 +264,9 @@ pub(super) fn view<'a>(
             .width(Fill)
             .height(Fill);
 
-        let listing = sensor(body)
+        sensor(body)
             .on_show(Message::ListingShown)
-            .on_resize(Message::ListingResized);
-
-        // Always a column, so the listing keeps its state (how far it is
-        // scrolled, which field has the focus) when the line comes and goes.
-        column![listing]
-            .extend(state.rename_note().map(|note| {
-                let tile = t.sizes.grid_tile + t.sizes.grid_tile_label;
-                note_line(t, s, note, size.height, tile)
-            }))
+            .on_resize(Message::ListingResized)
             .into()
     })
     .into()
@@ -403,8 +395,8 @@ fn tile<'a>(
 }
 
 /// The inline-rename presentation of one tile: same glyph, a `text_input`
-/// in place of the name label below it. Why a name was refused is said under
-/// the grid (`note.rs`).
+/// in place of the name label below it. Why a name was refused is said on a
+/// card beside the field (`note.rs`).
 fn renaming_tile<'a>(
     t: &'a Theme,
     s: Surface,
@@ -433,7 +425,7 @@ fn renaming_tile<'a>(
             .height(Length::Fixed(t.sizes.grid_tile))
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(Center),
-        field,
+        NoteBeside::new(field, state.rename_note(), t),
     ]
     .width(Length::Fixed(t.sizes.grid_tile))
     .align_x(Center);

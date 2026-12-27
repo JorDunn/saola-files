@@ -325,6 +325,54 @@ impl Screen {
         self.redraw();
     }
 
+    /// Types `typed`, one key at a time.
+    pub(super) fn type_text(&mut self, typed: &str) {
+        for c in typed.chars() {
+            let key = keyboard::Key::Character(c.to_string().into());
+            self.event(Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::default(),
+                text: Some(c.to_string().into()),
+                repeat: false,
+            }));
+        }
+    }
+
+    /// The words reported under `id` in the frame as drawn now, and where
+    /// they are, in layout coordinates.
+    pub(super) fn drawn_text(&mut self, id: &'static str) -> Option<(Rectangle, String)> {
+        struct Of(Id, Option<(Rectangle, String)>);
+        impl Operation for Of {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+                if id == Some(&self.0) {
+                    self.1 = Some((bounds, text.to_owned()));
+                }
+            }
+        }
+        self.picture();
+        let mut of = Of(Id::new(id), None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut of));
+        of.1
+    }
+
+    /// The pixels drawn in `area`.
+    pub(super) fn pixels(&mut self, area: Rectangle) -> Vec<u8> {
+        let picture = self.picture();
+        let row = picture.size.width as usize * 4;
+        let (left, right) = (area.x.ceil() as usize, (area.x + area.width) as usize);
+        (area.y.ceil() as usize..(area.y + area.height) as usize)
+            .flat_map(|y| picture.pixels[y * row + left * 4..y * row + right * 4].to_vec())
+            .collect()
+    }
+
     /// The id of the text field that would take the next key.
     pub(super) fn focused_field(&mut self) -> Option<Id> {
         let mut find = iced::advanced::widget::operation::focusable::find_focused();
@@ -333,6 +381,25 @@ impl Screen {
             Outcome::Some(id) => Some(id),
             _ => None,
         }
+    }
+
+    /// Where the text field with `id` is, in layout coordinates, focused or
+    /// not.
+    pub(super) fn field_bounds(&mut self, id: &'static str) -> Option<Rectangle> {
+        struct Of(Id, Option<Rectangle>);
+        impl Operation for Of {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+                if id == Some(&self.0) {
+                    self.1 = Some(bounds);
+                }
+            }
+        }
+        let mut of = Of(Id::new(id), None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut of));
+        of.1
     }
 
     /// Where the text field with the focus is, in layout coordinates.
