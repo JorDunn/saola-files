@@ -396,19 +396,12 @@ pub fn sweep_stale(root: &Path, now: SystemTime, max_age: Duration, uid: u32) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use std::os::unix::ffi::OsStringExt;
 
-    /// A fresh scratch directory under the system temp dir (tests never set
-    /// env; this only reads it through `std::env::temp_dir`).
-    fn scratch(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "skidbladnir-open-copy-{tag}-{}-{}",
-            std::process::id(),
-            SLOT_COUNTER.fetch_add(1, Ordering::Relaxed)
-        ));
-        let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir).expect("scratch dir");
-        dir
+    /// A fresh scratch directory, removed when the test ends.
+    fn scratch(tag: &str) -> TestDir {
+        TestDir::new(tag)
     }
 
     fn remote(path: &str) -> Location {
@@ -541,7 +534,6 @@ mod tests {
             assert_eq!(mode(dir), 0o700, "{dir:?}");
         }
         assert!(is_slot_name(a.file_name().expect("name")));
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -556,7 +548,6 @@ mod tests {
             assert_eq!(mode(dir), 0o700, "{dir:?}");
         }
         assert_eq!(mode(&shared), 0o755, "another app's folder is left alone");
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -572,7 +563,6 @@ mod tests {
                 matches!(create_slot(&root), Err(SlotError::NotPrivate)),
                 "{loose:o} must be refused"
             );
-            let _ = fs::remove_dir_all(&base);
         }
     }
 
@@ -590,7 +580,6 @@ mod tests {
             &fs::metadata(&base).expect("meta"),
             current_uid()
         ));
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -603,7 +592,6 @@ mod tests {
         fs::set_permissions(&ours, fs::Permissions::from_mode(0o700)).expect("chmod");
         std::os::unix::fs::symlink(&target, ours.join("open")).expect("symlink");
         assert!(create_slot(&ours.join("open")).is_err());
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -633,7 +621,6 @@ mod tests {
         assert!(fs::write(slot.join("note.txt.new"), b"x").is_err() || current_uid() == 0);
         remove_slot(&slot);
         assert!(!slot.exists(), "a sealed slot is still removable");
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -646,7 +633,6 @@ mod tests {
         assert_eq!(mode(&slot), 0o700, "an unsealed slot stays removable");
         // Unknown size (a symlink, say) skips the check.
         assert!(seal(&slot, &[OsString::from("big")], &[None]).is_ok());
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -654,7 +640,6 @@ mod tests {
         let base = scratch("seal-missing");
         let slot = create_slot(&private_root(&base)).expect("slot");
         assert!(seal(&slot, &[OsString::from("never-downloaded")], &[None]).is_err());
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -664,7 +649,6 @@ mod tests {
         fs::write(slot.join("empty"), b"").expect("write");
         let sealed = seal(&slot, &[OsString::from("empty")], &[Some(0)]).expect("seal");
         assert_eq!(sealed[0].head, None);
-        let _ = fs::remove_dir_all(&base);
     }
 
     // --- the startup sweep ---
@@ -685,7 +669,6 @@ mod tests {
         assert_eq!(sweep_stale(&root, now, STALE_AFTER, uid), 2);
         assert!(!old.exists() && !fresh.exists());
         assert_eq!(sweep_stale(&base.join("none"), now, STALE_AFTER, uid), 0);
-        let _ = fs::remove_dir_all(&base);
     }
 
     /// A victim directory with a file in it, mode 0755, to be targeted by
@@ -724,7 +707,6 @@ mod tests {
         assert_eq!(removed, 0);
         assert!(target.join("1-2-3").exists());
         assert_untouched(&target);
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -742,7 +724,6 @@ mod tests {
         );
         assert!(target.join("open").join("1-2-3").exists());
         assert_untouched(&target);
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -759,7 +740,6 @@ mod tests {
         fs::set_permissions(&root, fs::Permissions::from_mode(0o755)).expect("chmod");
         assert_eq!(sweep_stale(&root, now, STALE_AFTER, current_uid()), 0);
         assert!(slot.exists());
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -774,7 +754,6 @@ mod tests {
         );
         assert!(root.join("1-2-3").symlink_metadata().is_ok(), "link left");
         assert_untouched(&target);
-        let _ = fs::remove_dir_all(&base);
     }
 
     #[test]
@@ -789,6 +768,5 @@ mod tests {
             0
         );
         assert_eq!(fs::read_dir(&root).expect("read").count(), 6);
-        let _ = fs::remove_dir_all(&base);
     }
 }

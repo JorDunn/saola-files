@@ -223,27 +223,12 @@ fn walk<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use std::path::PathBuf;
 
-    fn tempdir() -> PathBuf {
-        let mut dir = std::env::temp_dir();
-        let unique = format!(
-            "skidbladnir-size-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        dir.push(unique);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn tempdir() -> TestDir {
+        TestDir::new("size")
     }
-
-    fn cleanup(dir: PathBuf) {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     async fn drain(mut stream: BoxStream<'static, SizeEvent>) -> Vec<SizeEvent> {
         let mut seen = Vec::new();
         while let Some(event) = stream.next().await {
@@ -295,8 +280,6 @@ mod tests {
             events.last(),
             Some(SizeEvent::Finished { files: 1, bytes: 5 })
         ));
-
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -324,8 +307,6 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, SizeEvent::Progress { .. }))
         );
-
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -351,8 +332,6 @@ mod tests {
                 bytes: 15
             })
         ));
-
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -390,8 +369,6 @@ mod tests {
             }
         }
         assert!(saw_cancelled, "expected the walk to report Cancelled");
-
-        cleanup(root);
     }
 
     #[tokio::test]

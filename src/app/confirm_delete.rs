@@ -116,6 +116,7 @@ mod tests {
     use iced::keyboard::{self, Modifiers, key::Named};
 
     use super::*;
+    use crate::test_dir::TestDir;
     use crate::app::failures::refusal_checks;
     use crate::app::{KeyRoute, KeyboardTarget, directory_message};
     use skidbladnir::core::failure::Operation;
@@ -522,30 +523,6 @@ mod tests {
         assert_eq!(app.keyboard_target(), KeyboardTarget::Nobody);
     }
 
-    /// A temp folder removed when the test ends, pass or fail.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let dir = std::env::temp_dir().join(format!(
-                "skidbladnir-confirm-delete-{}-{nanos}",
-                std::process::id()
-            ));
-            std::fs::create_dir(&dir).unwrap();
-            Scratch(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// Runs whatever op the app started, as its subscription would.
     async fn run_started_op(app: &mut App) {
         if let Some(request) = app.active_op.clone() {
@@ -560,13 +537,13 @@ mod tests {
     /// keeps everything, and confirming takes the named items and no others.
     #[tokio::test]
     async fn real_files_go_only_after_the_answer_and_only_the_named_ones() {
-        let scratch = Scratch::new();
-        let path = |name: &str| -> PathBuf { Path::new(&scratch.0).join(name) };
+        let scratch = TestDir::new("confirm-delete");
+        let path = |name: &str| -> PathBuf { Path::new(&scratch).join(name) };
         std::fs::write(path("keep.txt"), b"k").unwrap();
         std::fs::write(path("a.txt"), b"a").unwrap();
         std::fs::create_dir(path("tree")).unwrap();
         std::fs::write(path("tree/inner.txt"), b"i").unwrap();
-        let dir = Location::local(&scratch.0);
+        let dir = Location::local(&scratch);
 
         let mut app = app();
         show_selected(&mut app, &dir, &["a.txt", "tree"]);

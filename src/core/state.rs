@@ -546,31 +546,7 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    /// A scratch directory under the system temp dir, removed on drop.
-    /// (No `tempfile` dependency for this one use; `set_var` is never
-    /// needed because every path is passed in.)
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            static NEXT: AtomicU32 = AtomicU32::new(0);
-            let dir = std::env::temp_dir().join(format!(
-                "skidbladnir-state-test-{}-{}",
-                std::process::id(),
-                NEXT.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&dir).expect("create scratch dir");
-            Scratch(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    use crate::test_dir::TestDir;
 
     fn prefs(view: View, sort: SortKey, descending: bool) -> FolderPrefs {
         FolderPrefs {
@@ -806,8 +782,8 @@ mod tests {
 
     #[test]
     fn save_then_load_restores_and_leaves_no_temp_file() {
-        let scratch = Scratch::new();
-        let path = scratch.0.join("saola/files/state.toml");
+        let scratch = TestDir::new("state");
+        let path = scratch.join("saola/files/state.toml");
         let mut store = Store::load(Some(path.clone()));
         store.state.window = Some(WindowSize {
             width: 1234,
@@ -832,17 +808,16 @@ mod tests {
         use std::os::unix::fs::PermissionsExt;
         let mode = |p: &Path| std::fs::metadata(p).expect("stat").permissions().mode() & 0o777;
 
-        let scratch = Scratch::new();
+        let scratch = TestDir::new("state");
         // The scratch dir already exists; make it recognisably non-0700.
-        std::fs::set_permissions(&scratch.0, std::fs::Permissions::from_mode(0o755))
-            .expect("chmod");
-        let path = scratch.0.join("saola/files/state.toml");
+        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        let path = scratch.join("saola/files/state.toml");
         let store = Store::load(Some(path.clone()));
         store.save().expect("saves");
         assert_eq!(mode(&path), 0o600);
-        assert_eq!(mode(&scratch.0.join("saola/files")), 0o700);
-        assert_eq!(mode(&scratch.0.join("saola")), 0o700);
-        assert_eq!(mode(&scratch.0), 0o755, "existing directory untouched");
+        assert_eq!(mode(&scratch.join("saola/files")), 0o700);
+        assert_eq!(mode(&scratch.join("saola")), 0o700);
+        assert_eq!(mode(&scratch), 0o755, "existing directory untouched");
 
         // A rewrite keeps the file private too.
         store.save().expect("saves again");
@@ -851,8 +826,8 @@ mod tests {
 
     #[test]
     fn missing_file_is_defaults_and_a_deleted_file_is_harmless() {
-        let scratch = Scratch::new();
-        let path = scratch.0.join("state.toml");
+        let scratch = TestDir::new("state");
+        let path = scratch.join("state.toml");
         let mut store = Store::load(Some(path.clone()));
         assert_eq!(store.state, State::default());
         store.state.last_location = Some("file:///x".to_owned());
@@ -863,8 +838,8 @@ mod tests {
 
     #[test]
     fn corrupt_and_non_utf8_files_fall_back_to_defaults_and_are_repaired_by_a_save() {
-        let scratch = Scratch::new();
-        let path = scratch.0.join("state.toml");
+        let scratch = TestDir::new("state");
+        let path = scratch.join("state.toml");
 
         std::fs::write(&path, "this is = = not toml").expect("write");
         let mut store = Store::load(Some(path.clone()));
@@ -883,10 +858,13 @@ mod tests {
 
     #[test]
     fn an_unreadable_path_such_as_a_directory_degrades_to_defaults() {
-        let scratch = Scratch::new();
+        let scratch = TestDir::new("state");
         // A directory where the file should be: read fails with something
         // other than NotFound.
-        assert_eq!(Store::load(Some(scratch.0.clone())).state, State::default());
+        assert_eq!(
+            Store::load(Some(scratch.to_path_buf())).state,
+            State::default()
+        );
     }
 
     #[test]

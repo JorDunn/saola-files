@@ -134,6 +134,7 @@ async fn list_for_reveal(
 
 #[cfg(test)]
 mod tests {
+    use crate::test_dir::TestDir;
     use futures::StreamExt;
     use iced_test::runtime::{Action, task};
     use integration::dbus::Event;
@@ -156,11 +157,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_newer_request_stops_the_listing_an_older_one_waits_for() {
-        let dir = std::env::temp_dir().join(format!("skid-dbus-listing-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let dir = TestDir::new("dbus-listing");
         let file = Location::local(dir.join("a.txt"));
         std::fs::write(&file.path, "a").expect("a scratch file");
-        let folder = Location::local(dir.clone());
+        let folder = Location::local(&dir);
         let args = skidbladnir::cli::Cli {
             target: Some(dir.as_os_str().to_owned()),
             ..Default::default()
@@ -175,6 +175,5 @@ mod tests {
 
         let last = app.handle_dbus_event(Event::Reveal(file));
         assert_eq!(listings(last).await, 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 }

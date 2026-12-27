@@ -348,6 +348,7 @@ mod tests {
     use super::*;
     use crate::core::fs::entry::EntryKind;
     use crate::keymap::Action;
+    use crate::test_dir::TestDir;
     use iced::keyboard;
 
     fn entry(name: &str) -> FileEntry {
@@ -681,17 +682,8 @@ mod tests {
     }
 
     /// A fresh folder on disk for one test.
-    fn scratch(label: &str) -> std::path::PathBuf {
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
-        root
+    fn scratch(label: &str) -> TestDir {
+        TestDir::new(label)
     }
 
     /// Every message `task` produces, waiting for real disk work.
@@ -754,7 +746,6 @@ mod tests {
         assert!(view.selection.is_selected(OsStr::new("New File (2)")));
         let rename = view.rename_state().expect("renaming starts");
         assert_eq!(rename.original, OsString::from("New File (2)"));
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -770,20 +761,11 @@ mod tests {
         assert!(root.join("New Folder/kept").exists());
         let rename = view.rename_state().expect("renaming starts");
         assert_eq!(rename.original, OsString::from("New Folder (2)"));
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
     async fn renaming_onto_a_taken_name_keeps_both_files_and_says_so() {
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-inline-rename-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = TestDir::new("inline-rename");
         std::fs::write(root.join("a"), b"contents of a").unwrap();
         std::fs::write(root.join("b"), b"contents of b").unwrap();
 
@@ -806,6 +788,5 @@ mod tests {
         let state = view.rename_state().expect("the field stays open");
         assert_eq!(state.buffer, "b", "the typed name is kept");
         assert_eq!(state.error.as_deref(), Some("That name is taken"));
-        let _ = std::fs::remove_dir_all(root);
     }
 }

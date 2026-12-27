@@ -858,6 +858,7 @@ fn trash_task(task: Task<ui::trashview::Message>) -> Task<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     fn app() -> App {
         App::new(
@@ -1327,15 +1328,7 @@ mod tests {
     async fn trashed_events_become_undo_entries_that_restore_their_item() {
         use iced::futures::StreamExt;
 
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-app-trash-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = TestDir::new("app-trash");
         let sources = [root.join("a.txt"), root.join("b.txt")];
         std::fs::write(&sources[0], b"first").unwrap();
         std::fs::write(&sources[1], b"second").unwrap();
@@ -1376,21 +1369,12 @@ mod tests {
             assert_eq!(std::fs::read_to_string(path).unwrap(), content);
         }
         assert!(app.undo_stack.is_empty());
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// New File found "New File" taken on disk and made "New File (2)".
     #[tokio::test]
     async fn undoing_a_new_file_removes_the_one_created_not_the_one_in_the_way() {
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-undo-new-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = TestDir::new("undo-new");
         std::fs::write(root.join("New File"), b"precious").unwrap();
         std::fs::write(root.join("New File (2)"), b"").unwrap();
 
@@ -1412,7 +1396,6 @@ mod tests {
         assert_eq!(undone, Ok(undo::Undone::Reverted));
         assert!(!root.join("New File (2)").exists());
         assert_eq!(std::fs::read(root.join("New File")).unwrap(), b"precious");
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

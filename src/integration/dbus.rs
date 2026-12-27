@@ -594,6 +594,7 @@ fn absolute(path: &Path) -> PathBuf {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
 
     impl EventSink for Vec<Event> {
         fn emit(&mut self, event: Event) {
@@ -786,16 +787,17 @@ mod tests {
     struct PrivateBus {
         daemon: std::process::Child,
         address: String,
-        dir: PathBuf,
+        // Dropped, and so removed, after `drop` has stopped the daemon.
+        _dir: TestDir,
     }
 
     impl PrivateBus {
         /// `test` names the scratch directory. `None` where `dbus-daemon`
         /// is not installed.
-        fn start(test: &str) -> Option<Self> {
+        fn start() -> Option<Self> {
             use std::io::BufRead;
-            let dir = std::env::temp_dir().join(format!("skid-{test}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("a scratch directory");
+            // A short tag: a socket's path may be only 108 bytes long.
+            let dir = TestDir::new("bus");
             let config = dir.join("bus.conf");
             let text = format!(
                 "<busconfig><type>session</type><listen>unix:dir={}</listen>\
@@ -810,7 +812,6 @@ mod tests {
                 .arg(format!("--config-file={}", config.display()))
                 .stdout(std::process::Stdio::piped())
                 .spawn()
-                .inspect_err(|_| drop(std::fs::remove_dir_all(&dir)))
                 .ok()?;
             let mut address = String::new();
             let stdout = daemon.stdout.take().expect("stdout is piped");
@@ -820,7 +821,7 @@ mod tests {
             Some(PrivateBus {
                 daemon,
                 address: address.trim().to_owned(),
-                dir,
+                _dir: dir,
             })
         }
 
@@ -833,13 +834,12 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.daemon.kill();
             let _ = self.daemon.wait();
-            let _ = std::fs::remove_dir_all(&self.dir);
         }
     }
 
     #[tokio::test]
     async fn the_running_app_answers_once_another_file_manager_quits() {
-        let Some(bus) = PrivateBus::start("queue") else {
+        let Some(bus) = PrivateBus::start() else {
             eprintln!("skipped: dbus-daemon is not installed");
             return;
         };
@@ -878,7 +878,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_instance_finds_the_app_name_taken() {
-        let Some(bus) = PrivateBus::start("second") else {
+        let Some(bus) = PrivateBus::start() else {
             eprintln!("skipped: dbus-daemon is not installed");
             return;
         };

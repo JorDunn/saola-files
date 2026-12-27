@@ -998,31 +998,16 @@ pub async fn thumbnail_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use std::ffi::OsString;
 
     fn os(s: &str) -> Option<OsString> {
         Some(OsString::from(s))
     }
 
-    fn tempdir() -> PathBuf {
-        let mut dir = std::env::temp_dir();
-        let unique = format!(
-            "skidbladnir-thumbs-test-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos()
-        );
-        dir.push(unique);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn tempdir() -> TestDir {
+        TestDir::new("thumbs")
     }
-
-    fn cleanup(dir: PathBuf) {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     fn solid_image(width: u32, height: u32) -> image::RgbaImage {
         image::RgbaImage::from_pixel(width, height, image::Rgba([200, 100, 50, 255]))
     }
@@ -1110,15 +1095,12 @@ mod tests {
         // The pixels themselves also round-trip, not just the metadata.
         let decoded = image::open(&path).unwrap().to_rgba8();
         assert_eq!(decoded, image);
-
-        cleanup(dir);
     }
 
     #[test]
     fn read_cache_metadata_is_none_for_a_missing_file() {
         let dir = tempdir();
         assert!(read_cache_metadata(&dir.join("nope.png")).is_none());
-        cleanup(dir);
     }
 
     #[test]
@@ -1129,7 +1111,6 @@ mod tests {
         image.save(&path).unwrap();
 
         assert!(read_cache_metadata(&path).is_none());
-        cleanup(dir);
     }
 
     #[test]
@@ -1155,8 +1136,6 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty());
-
-        cleanup(dir);
     }
 
     // ── generate_blocking: disk-cache hit vs. miss ──────────────────────
@@ -1185,8 +1164,6 @@ mod tests {
         std::fs::remove_file(&source_path).unwrap();
         let second = generate_blocking(&registry, Some(&cache_root), &request);
         assert!(second.is_some());
-
-        cleanup(dir);
     }
 
     #[test]
@@ -1215,8 +1192,6 @@ mod tests {
         let (_, cached_mtime) =
             read_cache_metadata(&cache_path(&cache_root, &uri, ThumbSize::Normal)).unwrap();
         assert_eq!(cached_mtime, "2");
-
-        cleanup(dir);
     }
 
     #[test]
@@ -1233,8 +1208,6 @@ mod tests {
         };
         let registry = Registry::with_defaults();
         assert!(generate_blocking(&registry, Some(&dir), &request).is_none());
-
-        cleanup(dir);
     }
 
     #[test]
@@ -1267,8 +1240,6 @@ mod tests {
         };
         let registry = Registry::with_defaults();
         assert!(generate_blocking(&registry, None, &request).is_some());
-
-        cleanup(dir);
     }
 
     // ── registry dispatch by mimetype ───────────────────────────────────
@@ -1407,7 +1378,6 @@ mod tests {
 
         std::fs::remove_file(&source).unwrap();
         assert!(generate_blocking(&registry, Some(&cache_root), &request).is_some());
-        cleanup(dir);
     }
 
     // ── EXIF orientation ────────────────────────────────────────────────
@@ -1498,7 +1468,6 @@ mod tests {
                 assert_upright(&thumb, expected, &format!("orientation {orientation}"));
             }
         }
-        cleanup(dir);
     }
 
     fn write_webp_with_exif(path: &Path, pixels: &image::RgbImage, exif: Vec<u8>) {
@@ -1532,7 +1501,6 @@ mod tests {
         write_webp_with_exif(&path, &stored_pixels(1, 64, 32), exif);
         let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
         assert_upright(&thumb, (64, 32), "oversized EXIF");
-        cleanup(dir);
     }
 
     #[test]
@@ -1547,7 +1515,6 @@ mod tests {
         assert!(why.contains("limit"), "refused for its size: {why}");
         let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
         assert_upright(&thumb, (64, 32), "huge claim");
-        cleanup(dir);
     }
 
     #[test]
@@ -1570,7 +1537,6 @@ mod tests {
             let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
             assert_upright(&thumb, (64, 32), &path.display().to_string());
         }
-        cleanup(dir);
     }
 
     #[test]
@@ -1601,7 +1567,6 @@ mod tests {
         assert!(webp_orientation(&path).is_err());
         let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
         assert_upright(&thumb, (64, 32), "WebP cut short");
-        cleanup(dir);
     }
 
     #[test]
@@ -1624,7 +1589,6 @@ mod tests {
                 result.map(|thumb| thumb.dimensions())
             );
         }
-        cleanup(dir);
     }
 
     #[test]
@@ -1634,7 +1598,6 @@ mod tests {
         solid_image(16, 8).save(&source).unwrap();
         let out = ImageThumbnailer.generate(&source, 512).unwrap();
         assert_eq!((out.width(), out.height()), (16, 8));
-        cleanup(dir);
     }
 
     #[test]
@@ -1661,7 +1624,6 @@ mod tests {
         // A changed mtime invalidates the marker and the file is retried.
         let newer = request_for(&source, 2000, ThumbSize::Normal, "image/png");
         assert!(generate_blocking(&registry, Some(&cache_root), &newer).is_some());
-        cleanup(dir);
     }
 
     #[test]
@@ -1675,7 +1637,6 @@ mod tests {
             generate_blocking(&Registry::with_defaults(), Some(&cache_root), &request).is_none()
         );
         assert!(!cache_root.join("fail").exists());
-        cleanup(dir);
     }
 
     #[test]
@@ -1693,7 +1654,6 @@ mod tests {
         let as_text = request_for(&source, 1, ThumbSize::Normal, "text/plain");
         assert!(generate_blocking(&registry, None, &as_text).is_none());
         assert!(registry.handles("image/webp") && !registry.handles("text/plain"));
-        cleanup(dir);
     }
 
     // ── review follow-ups: URI encoding, 0700, limits, error split ──────
@@ -1751,7 +1711,6 @@ mod tests {
         assert_eq!(mode(root.join("fail")), 0o700);
         assert_eq!(mode(root.join("fail/midgard-files")), 0o700);
         assert_eq!(mode(root.join("large")), 0o700);
-        cleanup(dir);
     }
 
     /// CRC-32 (IEEE), only to forge a PNG header in the limits test below.
@@ -1801,7 +1760,6 @@ mod tests {
             generate_blocking(&Registry::with_defaults(), Some(&cache_root), &request).is_none()
         );
         assert!(fail_path(&cache_root, &canonical_uri(&source)).exists());
-        cleanup(dir);
     }
 
     #[test]
@@ -1818,7 +1776,6 @@ mod tests {
             generate_blocking(&Registry::with_defaults(), Some(&cache_root), &request).is_none()
         );
         assert!(!cache_root.join("fail").exists());
-        cleanup(dir);
     }
 
     // ── LRU eviction behavior ────────────────────────────────────────────

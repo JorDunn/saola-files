@@ -80,19 +80,11 @@ async fn create_exclusively(
 mod tests {
     use super::*;
     use crate::modules::local::LocalBackend;
+    use crate::test_dir::TestDir;
     use std::path::PathBuf;
 
-    fn tempdir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "skidbladnir-create-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        dir
+    fn tempdir(label: &str) -> TestDir {
+        TestDir::new(label)
     }
 
     fn names(names: &[&str]) -> Vec<OsString> {
@@ -131,7 +123,6 @@ mod tests {
             }
             assert!(!root.join("nowhere").exists());
             assert!(!root.join("unused").exists());
-            let _ = std::fs::remove_dir_all(root);
         }
     }
 
@@ -153,7 +144,6 @@ mod tests {
         assert!(matches!(result, Err(VfsError::AlreadyExists { .. })));
         assert!(!root.join(format!("n{MAX_ATTEMPTS}")).exists());
         assert_eq!(std::fs::read(root.join("n0")).unwrap(), b"precious");
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -166,6 +156,5 @@ mod tests {
             assert_eq!(name, "a");
             assert!(matches!(result, Err(VfsError::NotFound { .. })));
         }
-        let _ = std::fs::remove_dir_all(root);
     }
 }

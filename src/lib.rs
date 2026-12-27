@@ -22,6 +22,8 @@ pub mod icons;
 pub mod integration;
 pub mod keymap;
 pub mod modules;
+#[cfg(test)]
+mod test_dir;
 pub mod ui;
 #[cfg(test)]
 mod wording_tests;

@@ -12,6 +12,9 @@
 //! (`src/lib.rs`) — see that file's docs for why the split exists.
 
 mod app;
+// The library's test helper, compiled into the binary's tests as well.
+#[cfg(test)]
+mod test_dir;
 
 use iced::{Size, window};
 use saola_theme::{Theme, convert};

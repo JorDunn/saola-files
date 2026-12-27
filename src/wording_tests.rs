@@ -3,6 +3,7 @@
 //! Sentences that only a private function can produce are pinned next to
 //! that function or in `i18n`'s catalogue tests.
 
+use crate::test_dir::TestDir;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -188,9 +189,6 @@ fn a_trash_record_that_cannot_be_read() {
 }
 
 /// An empty temporary directory, removed by the test that asked for it.
-fn scratch(tag: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("skidbladnir-wording-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    dir
+fn scratch(tag: &str) -> TestDir {
+    TestDir::new(tag)
 }
