@@ -340,6 +340,8 @@ failure-open-with = Couldn't open “{ $name }” with { $destination }: { $reas
 failure-open-terminal = Couldn't open a terminal in “{ $name }”: { $reason }.
 failure-run-action = Couldn't run “{ $name }”: { $reason }.
 failure-undo = Couldn't undo that: { $reason }.
+# A file name inside a reason, such as “a.txt” already exists.
+failure-quoted-name = “{ $name }”
 failure-restore = Couldn't restore “{ $name }” from the trash: { $reason }.
 failure-restore-unnamed = Couldn't restore an item from the trash: { $reason }.
 failure-empty-trash = Couldn't empty the trash: { $reason }.

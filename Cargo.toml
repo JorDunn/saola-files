@@ -376,6 +376,15 @@ toml = "0.9"
 # No `macros` feature: the proc-macro `langid!` is not needed for one parse.
 unic-langid = "0.9"
 
+# Graphemes (what a reader sees as one character), so shortening a file name
+# never splits an accent from its letter or a joined emoji
+# (`ui/display_name.rs`). Surveyed 2026-12-27: `unicode-segmentation` is the
+# Unicode rules (UAX #29) in pure Rust and is already in the build through
+# iced's text stack (`cosmic-text`). Hand-written rules would be large and go
+# stale; `icu_segmenter` does the same with much more data and is not already
+# built; `saola_theme::overflow` cuts between `char`s by design.
+unicode-segmentation = "1.12"
+
 # `core::clipboard_interop` (Stage 10) — writing `text/uri-list` +
 # `x-special/gnome-copied-files` on copy/cut, and a best-effort read on
 # paste, so a plain Ctrl+C in this app pastes into Nautilus/Dolphin/etc.

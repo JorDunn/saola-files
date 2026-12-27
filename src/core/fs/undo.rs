@@ -52,6 +52,7 @@ use std::path::Path;
 
 use futures::StreamExt;
 
+use crate::core::failure::{name_in_a_reason, naming_only_the_file};
 use crate::core::fs::bulk_rename;
 use crate::core::fs::create::NewKind;
 use crate::core::fs::entry::EntryKind;
@@ -281,7 +282,7 @@ pub async fn apply_in(entry: UndoEntry, trash_root: Option<&Path>) -> Result<Und
             .await
             {
                 Ok(Ok(_path)) => Ok(()),
-                Ok(Err(err)) => Err(err.to_string()),
+                Ok(Err(err)) => Err(naming_only_the_file(err)),
                 Err(join_err) => Err(tr!("undo-delete-internal", detail = join_err.to_string())),
             }
         }
@@ -345,12 +346,18 @@ async fn rename_back(from: &Location, to: &Location) -> Result<(), String> {
     backend
         .rename_noreplace(from, to)
         .await
-        .map_err(|err| err.to_string())
+        .map_err(naming_only_the_file)
 }
 
 fn resolve(location: &Location) -> Result<Box<dyn Backend>, String> {
     crate::modules::resolve(location)
         .ok_or_else(|| tr!("error-no-backend", scheme = location.scheme.as_str()))
+}
+
+/// The name of `location` for a reason; the log gets the whole path.
+fn named(location: &Location) -> String {
+    eprintln!("skidbladnir: couldn't undo: {location}");
+    name_in_a_reason(&display_name(location))
 }
 
 /// Undoes New File: takes the file at `created` away without ever deleting
@@ -376,18 +383,18 @@ async fn take_back_new_file(
     created: &Location,
     trash_root: Option<&Path>,
 ) -> Result<Undone, String> {
-    let words = |err: VfsError| err.to_string();
+    let words = naming_only_the_file;
     let entry = backend.metadata(created).await.map_err(words)?;
     if entry.kind != EntryKind::File {
-        return Err(tr!("undo-new-replaced", name = display_name(created)));
+        return Err(tr!("undo-new-replaced", name = named(created)));
     }
 
     if created.is_local() && backend.caps().contains(Caps::TRASH) {
         let id = move_to_trash(created, trash_root).await.map_err(|err| {
             tr!(
                 "undo-new-file-not-trashed",
-                name = display_name(created),
-                reason = err.to_string()
+                name = named(created),
+                reason = naming_only_the_file(err)
             )
         })?;
         // Only the wording depends on this look, so it can't lose anything.
@@ -399,7 +406,7 @@ async fn take_back_new_file(
     }
 
     if !reads_as_empty(backend, created).await.map_err(words)? {
-        return Err(tr!("undo-new-file-changed", name = display_name(created)));
+        return Err(tr!("undo-new-file-changed", name = named(created)));
     }
     backend.remove(created).await.map_err(words)?;
     Ok(Undone::Reverted)
@@ -443,10 +450,10 @@ async fn remove_new_folder(backend: &dyn Backend, created: &Location) -> Result<
     let entry = backend
         .metadata(created)
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(naming_only_the_file)?;
     // `remove` would delete a file or a symlink that took the name.
     if entry.kind != EntryKind::Directory {
-        return Err(tr!("undo-new-replaced", name = display_name(created)));
+        return Err(tr!("undo-new-replaced", name = named(created)));
     }
     let Err(err) = backend.remove(created).await else {
         return Ok(());
@@ -459,12 +466,9 @@ async fn remove_new_folder(backend: &dyn Backend, created: &Location) -> Result<
             .await
             .is_ok_and(|items| !items.is_empty())
     {
-        return Err(tr!(
-            "undo-new-folder-not-empty",
-            name = display_name(created)
-        ));
+        return Err(tr!("undo-new-folder-not-empty", name = named(created)));
     }
-    Err(err.to_string())
+    Err(naming_only_the_file(err))
 }
 
 #[cfg(test)]
@@ -1027,7 +1031,7 @@ mod tests {
                 ..Disk::default()
             };
             let undone = take_back(&backend, &path, &dir).await;
-            assert_eq!(undone, Err(denied.to_string()));
+            assert_eq!(undone, Err(naming_only_the_file(denied.clone())));
             assert!(path.exists(), "no_trash: {no_trash}");
         }
         let backend = Disk {
@@ -1035,7 +1039,7 @@ mod tests {
             ..without_trash()
         };
         let undone = take_back(&backend, &path, &dir).await;
-        assert_eq!(undone, Err(denied.to_string()));
+        assert_eq!(undone, Err(naming_only_the_file(denied.clone())));
         assert!(path.exists());
         cleanup(dir);
     }
@@ -1082,7 +1086,7 @@ mod tests {
         for kind in [NewKind::File, NewKind::Folder] {
             let entry = UndoEntry::created(kind, Location::local(&path));
             let undone = apply_in(entry, Some(&dir.join("Trash"))).await;
-            assert_eq!(undone, Err(format!("{} doesn't exist", path.display())));
+            assert_eq!(undone, Err("“gone” doesn't exist".to_owned()));
         }
         cleanup(dir);
     }
@@ -1155,7 +1159,7 @@ mod tests {
             };
             assert_eq!(
                 remove_new_folder(&backend, &Location::local(&path)).await,
-                Err(error.to_string())
+                Err(naming_only_the_file(error))
             );
         }
         cleanup(dir);

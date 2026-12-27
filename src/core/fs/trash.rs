@@ -264,7 +264,7 @@ enum Refusal {
 impl Refusal {
     fn words(&self, id: &TrashId) -> String {
         let name = |path: &Path| match path.file_name() {
-            Some(name) => name.to_string_lossy().into_owned(),
+            Some(name) => failure::name_in_a_reason(&name.to_string_lossy()),
             None => path.display().to_string(),
         };
         let reason = match self {
