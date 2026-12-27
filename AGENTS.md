@@ -173,7 +173,8 @@ documented exception).
   `tr!("id", name = value)` (owned `String`) or `tr_static!("id")`
   (`&'static str`, for `saola-theme` widgets that borrow their label).
   Plurals are Fluent selectors in the catalogue, never `if n == 1` in code.
-  Filenames and paths are arguments (`name.to_string_lossy()` at the call site), never part of a message.
+  Filenames and paths are arguments (`name.to_string_lossy()` at the call
+  site), never part of a message.
   Code never depends on the wording of a message; `core::failure` reads only
   a trailing `(os error N)`, so a message with a `{ $detail }` keeps it at
   the end. `eprintln!` log text stays literal. A test fails on a stray
