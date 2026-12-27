@@ -1,6 +1,6 @@
 # skidbladnir — English (en-US) message catalogue.
 #
-# One message per user-visible string in src/ui/ and src/app/. Looked up with
+# One message per user-visible string in src/. Looked up with
 # `tr!("id")` / `tr!("id", name = value)` (see src/i18n.rs). Rules:
 #
 # - Ids are kebab-case, prefixed by the surface that owns them. Strings that
@@ -39,6 +39,7 @@ dirview-column-modified = Date modified
 dirview-rename-placeholder = Name
 dirview-rename-invalid = Enter a valid name
 dirview-rename-taken = That name is taken
+dirview-rename-inexact = This name can’t be shown exactly. If you change it, its unusual characters will be replaced by “�”.
 
 # The names a new folder / file is created with, before the user renames it.
 dirview-new-folder-name = New Folder
@@ -50,10 +51,9 @@ dirview-name-with-counter = { $base } ({ $n })
 ## Errors that surface in the UI
 
 error-no-backend = no backend for scheme "{ $scheme }"
-error-create-failed = creating { $location } failed
+error-create-left = { $reason }, and a file may be left under that name
 error-trash-internal = internal error talking to the trash: { $detail }
 error-op-busy = another file operation is still running
-error-too-deep = this folder is nested too deeply to delete safely, so it was left alone
 error-unsafe-entry-name = a folder entry has a name that cannot be used safely, so it was skipped
 error-unsupported-trash = moving items to the trash
 
@@ -116,6 +116,7 @@ confirm-delete-title =
     }
 confirm-delete-body = This cannot be undone. A folder is deleted with everything in it.
 confirm-delete-button = Delete permanently
+confirm-delete-files-changed = files changed in the meantime; try again
 
 ## Copy and move progress
 
@@ -127,6 +128,11 @@ progress-trashing = Moving to Trash… { $done } of { $total }
 progress-trashing-named = Moving { $name } to Trash… { $done } of { $total }
 progress-deleting = Deleting… { $done } of { $total }
 progress-deleting-named = Deleting { $name }… { $done } of { $total }
+# Finishes "Couldn't copy “x”: ...", and the same for moving.
+cancel-partial-left = it was cancelled, and the partial copy “{ $name }” couldn't be removed
+# A move to another disk, after the copy: the folder's originals are removed.
+progress-removing-originals = Removing the copied originals… { $done } of { $total }. Cancel won't stop this, only later items.
+progress-removing-originals-last = Removing the copied originals… { $done } of { $total }. This can't be cancelled.
 progress-downloading = Downloading… { $done } of { $total }
 progress-downloading-named = Downloading { $name }… { $done } of { $total }
 
@@ -137,6 +143,11 @@ copy-replace-stranded = the new copy couldn't be put in place; it is saved as �
 # A Move that can't tell whether the source is the destination file itself
 # (src/core/fs/ops.rs); `$reason` is why the check failed.
 copy-identity-unknown = it couldn't be checked whether this is the same file as the one already there, so it was left where it is ({ $reason })
+# Copy, move, trash or delete died without saying how it went
+# (src/core/fs/ops.rs, `run`).
+op-stopped = the operation stopped unexpectedly, so check whether it was done
+# A file in a folder being moved to another disk (src/core/fs/ops.rs).
+move-source-changed = it was changed while it was being moved, so the original was kept
 # A folder pasted into itself or into a folder inside it (src/core/fs/ops.rs).
 copy-into-itself = a folder can't be copied into itself
 move-into-itself = a folder can't be moved into itself
@@ -177,6 +188,7 @@ properties-size-and-count =
         [one] { $count } item
        *[other] { $count } items
     }
+properties-size-partial = { $size } (some items could not be read)
 properties-items-selected = { $count } items selected
 properties-location = Location
 properties-kind = Kind
@@ -201,6 +213,8 @@ undo-bulk-rename-skipped =
        *[other] { $count } items have changed since they were renamed, so they were left as they are (starting with “{ $name }”)
     }
 
+undo-item-replaced = “{ $name }” has been replaced since then, so it was left alone
+undo-item-unsure = “{ $name }” may be a different item by now, so it was left alone
 undo-new-file-changed = “{ $name }” is no longer empty and there is no trash here, so it was left alone
 undo-new-file-not-trashed = “{ $name }” couldn't be moved to the trash, so it was left where it is ({ $reason })
 undo-new-folder-not-empty = the folder “{ $name }” isn't empty, so it was left alone
@@ -276,6 +290,9 @@ bulk-rename-regex-hint = In the replacement, ${"{"}name{"}"} or $1 inserts a mat
 bulk-rename-parked = it is now stored as “{ $temp }”, a hidden file in the same folder
 undo-bulk-rename-stuck = { $reason }; for “{ $name }”, { $parked }
 bulk-rename-busy = another operation is still running; try again when it has finished
+# Shown in the dialog itself when Apply did not start.
+bulk-rename-refused-busy = Nothing was renamed, because another file operation is still running. Try again when it has finished.
+bulk-rename-refused-files-changed = Nothing was renamed, because files were changed while this window was open. Press Cancel, then select the items and open it again.
 bulk-rename-operation = renaming items
 bulk-rename-no-backend = nothing is connected for “{ $scheme }” locations
 
@@ -285,7 +302,10 @@ trash-title = Trash
 trash-empty-state = Trash is empty
 trash-empty-button = Empty Trash
 trash-confirm-empty = Permanently delete everything in the trash?
+trash-files-changed = files changed in the meantime; check the list and try again
 trash-restore = Restore
+# Finishes "Couldn't delete “x”: ..." after Empty Trash.
+trash-item-too-deep = its folders are nested too deeply, so it can be restored but not emptied from this app
 
 ## Failures
 ##
@@ -298,6 +318,7 @@ failure-copy = Couldn't copy “{ $name }”: { $reason }.
 failure-move-to = Couldn't move “{ $name }” to “{ $destination }”: { $reason }.
 failure-move = Couldn't move “{ $name }”: { $reason }.
 failure-rename-to = Couldn't rename “{ $name }” to “{ $destination }”: { $reason }.
+failure-rename-in = Couldn't rename “{ $name }” to “{ $destination }” in “{ $folder }”: { $reason }.
 failure-rename = Couldn't rename “{ $name }”: { $reason }.
 failure-trash = Couldn't move “{ $name }” to the trash: { $reason }.
 failure-delete = Couldn't delete “{ $name }”: { $reason }.
@@ -308,10 +329,20 @@ failure-open-with = Couldn't open “{ $name }” with { $destination }: { $reas
 failure-open-terminal = Couldn't open a terminal in “{ $name }”: { $reason }.
 failure-run-action = Couldn't run “{ $name }”: { $reason }.
 failure-undo = Couldn't undo that: { $reason }.
+# A file name inside a reason, such as “a.txt” already exists.
+failure-quoted-name = “{ $name }”
 failure-restore = Couldn't restore “{ $name }” from the trash: { $reason }.
 failure-restore-unnamed = Couldn't restore an item from the trash: { $reason }.
 failure-empty-trash = Couldn't empty the trash: { $reason }.
 failure-clipboard = Couldn't share the copied items with other apps: { $reason }.
+# Under the errors of an operation that was also cancelled. `{ $name }` is
+# the folder things were going to.
+notice-cancelled-copy = You cancelled the copy. What it had copied by then is in “{ $name }”, and the rest was not copied.
+notice-cancelled-move = You cancelled the move. What it had moved or copied by then is in “{ $name }”, and the rest is where it was.
+notice-cancelled-delete = You cancelled the delete. What it had not reached is still there.
+notice-cancelled-trash = You cancelled moving to the trash. What it had not reached is where it was.
+failure-show = Couldn't show “{ $name }”: { $reason }.
+failure-show-unnamed = Couldn't show what was asked for: { $reason }.
 
 failure-reason-permission-denied = permission denied
 failure-reason-not-found = it no longer exists
@@ -328,6 +359,17 @@ failure-reason-program-missing = the app couldn't be found
 failure-reason-other = { $message }
 failure-reason-unknown = something went wrong
 failure-reason-unsupported = this location doesn't support { $operation }
+
+## Why another program's "show in folder" request wasn't carried out. Each
+## completes a failure-show sentence.
+
+show-reason-connecting = the connection dialog is open. Finish or cancel it, then ask again
+show-reason-left = you went elsewhere before it was listed
+show-reason-missing = there is no item with that name in the folder
+show-reason-not-connected = that server isn't connected
+show-reason-one-folder = only one folder can be shown at a time
+show-reason-typing = a name or an address is being typed. Finish or cancel it, then ask again
+show-reason-unreadable = the address can't be read
 
 failure-summary-copy =
     { $count ->
@@ -368,6 +410,11 @@ failure-summary-restore =
     { $count ->
         [one] { $count } item couldn't be restored
        *[other] { $count } items couldn't be restored
+    }
+failure-summary-show =
+    { $count ->
+        [one] { $count } item couldn't be shown
+       *[other] { $count } items couldn't be shown
     }
 failure-summary-other =
     { $count ->
@@ -417,6 +464,110 @@ statusbar-trash-items =
        *[other] { $count } items in the trash
     }
 statusbar-trash-unavailable = Couldn't read the trash
+
+## Sidebar places
+##
+## Built in `src/core/places.rs`. Bookmarks and saved servers keep the names
+## the person gave them.
+
+place-home = Home
+place-desktop = Desktop
+place-downloads = Downloads
+place-documents = Documents
+place-music = Music
+place-pictures = Pictures
+place-videos = Videos
+place-trash = Trash
+
+## What the undo toast says was done
+
+undo-label-nothing = Nothing to undo
+undo-label-moved = Moved "{ $name }"
+undo-label-moved-many =
+    { $count ->
+        [one] Moved { $count } item
+       *[other] Moved { $count } items
+    }
+undo-label-renamed = Renamed "{ $name }"
+undo-label-deleted = Deleted "{ $name }"
+undo-label-created = Created "{ $name }"
+undo-delete-internal = internal error undoing a delete: { $detail }
+
+## File sizes
+##
+## `{ $size }` is already formatted: whole bytes below 1024, one decimal
+## place above (src/core/fs/format.rs).
+
+size-bytes = { $size } B
+size-kilobytes = { $size } KB
+size-megabytes = { $size } MB
+size-gigabytes = { $size } GB
+size-terabytes = { $size } TB
+
+## Errors from a backend (src/core/vfs.rs, src/modules/)
+##
+## `{ $location }` is a path or address and `{ $detail }` is what the system
+## or the server said; neither is translated. `{ $detail }` stays at the end:
+## src/core/failure.rs reads the OS error number there.
+
+vfs-not-found = { $location } doesn't exist
+vfs-permission-denied = You don't have permission to open { $location }
+vfs-already-exists = { $location } already exists
+vfs-not-a-folder = { $location } isn't a folder
+vfs-is-a-folder = { $location } is a folder
+# These two finish "Couldn't copy “x”: ...", and the same for moving, deleting
+# and emptying the trash.
+vfs-too-deep = its folders are nested too deeply
+vfs-path-too-long = a name in it, or a path, is too long
+vfs-unsupported = This location doesn't support { $operation }
+
+# The `{ $operation }` of the two "doesn't support" sentences.
+vfs-operation-links = creating links
+vfs-operation-permissions = changing permissions
+vfs-operation-free-space = reporting free space
+vfs-operation-other = that operation
+
+vfs-internal-working = internal error working on { $location }: { $detail }
+vfs-internal-writing = internal error writing { $location }: { $detail }
+vfs-write-channel-closed = write channel to { $location } closed
+vfs-write-failed = writing { $location } failed
+
+## Connecting to a server (src/core/remote.rs, src/modules/sftp.rs)
+
+remote-cancelled = connection cancelled
+remote-not-compiled = no backend for scheme "{ $scheme }" (this build was compiled without it)
+sftp-connection-lost = { $location }: the connection to the server was lost
+# Finishes "Couldn't copy “x”: ...", and stands alone when a folder can't open.
+# At most 115 characters, so that it is whole in a small window.
+sftp-name-not-exact = a name isn’t UTF-8 or has “�”, so it can’t be matched. Rename it there with another program, or here to upload
+sftp-unreachable = could not reach { $host }:{ $port }: { $detail }
+sftp-timed-out = timed out connecting to { $host }:{ $port }
+sftp-subsystem-failed = sftp subsystem on { $host } failed to start: { $detail }
+sftp-known-hosts-failed = known_hosts check failed: { $detail }
+sftp-known-hosts-internal = internal error checking known_hosts: { $detail }
+sftp-no-host-key-listener = nobody was listening for the host-key prompt
+sftp-host-key-rejected = the host key was not trusted
+sftp-host-key-timed-out = timed out waiting for host-key confirmation
+sftp-no-password-listener = nobody was listening for the password prompt
+
+## The local trash (src/core/fs/trash.rs)
+
+trash-no-home = no $HOME to resolve a trash directory from
+trash-bad-record = { $path } isn't a valid .trashinfo file
+trash-no-file-name = { $path } has no file name to trash
+trash-no-directory = couldn't create a trash directory on { $path } ({ $reason }) — delete permanently instead
+trash-not-a-directory = { $path } exists and isn't a directory
+trash-no-free-slot = couldn't find a free trash slot for { $name }
+trash-status-unreadable = couldn't read /proc/self/status: { $detail }
+trash-no-user-id = couldn't parse the current user id from /proc/self/status
+
+## Other errors and names from the file engine
+
+# The name of the second file when a person keeps both. `{ $extension }`
+# includes its dot and is empty when the file has none.
+copy-name = { $stem } (copy){ $extension }
+copy-name-numbered = { $stem } (copy { $n }){ $extension }
+clipboard-internal = internal error talking to the Wayland clipboard: { $detail }
 
 ## Keyboard shortcuts
 ##

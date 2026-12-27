@@ -67,7 +67,8 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::{
-    Backend, Caps, DirEvent, FsStats, Location, ReadStream, VfsError, WriteOptions, WriteSink,
+    Backend, Caps, DirEvent, FileId, FsStats, Location, ReadStream, VfsError, WriteOptions,
+    WriteSink,
 };
 
 /// Bytes read/written per chunk on `read`/`write` — big enough that a
@@ -137,6 +138,7 @@ fn io_error(location: &Location, err: io::Error) -> VfsError {
         io::ErrorKind::CrossesDevices => VfsError::CrossDevice {
             message: format!("{location}: {err}"),
         },
+        io::ErrorKind::InvalidFilename => VfsError::PathTooLong,
         _ => VfsError::Other {
             message: format!("{location}: {err}"),
         },
@@ -182,14 +184,20 @@ where
     match tokio::task::spawn_blocking(f).await {
         Ok(result) => result,
         Err(join_err) => Err(VfsError::Other {
-            message: format!("internal error working on {location}: {join_err}"),
+            message: crate::tr!(
+                "vfs-internal-working",
+                location = location.to_string(),
+                detail = join_err.to_string()
+            ),
         }),
     }
 }
 
-fn list_blocking(location: &Location) -> Result<Vec<FileEntry>, VfsError> {
+/// The entries, and whether one of them had to be left out.
+fn list_blocking(location: &Location) -> Result<(Vec<FileEntry>, bool), VfsError> {
     let read_dir = fs::read_dir(&location.path).map_err(|err| io_error(location, err))?;
     let mut entries = Vec::new();
+    let mut left_out = false;
     for item in read_dir {
         let item = match item {
             Ok(item) => item,
@@ -197,6 +205,7 @@ fn list_blocking(location: &Location) -> Result<Vec<FileEntry>, VfsError> {
                 // One unreadable entry (e.g. a race with a concurrent
                 // delete) doesn't sink the whole listing.
                 eprintln!("skidbladnir: skipping an entry in {location}: {err}");
+                left_out = true;
                 continue;
             }
         };
@@ -210,12 +219,13 @@ fn list_blocking(location: &Location) -> Result<Vec<FileEntry>, VfsError> {
                     "skidbladnir: skipping {:?} in {location}: {err}",
                     item.file_name()
                 );
+                left_out = true;
                 continue;
             }
         };
         entries.push(entry_from_metadata(item.file_name(), &meta));
     }
-    Ok(entries)
+    Ok((entries, left_out))
 }
 
 fn metadata_blocking(location: &Location) -> Result<FileEntry, VfsError> {
@@ -516,6 +526,18 @@ fn same_inode(a: &Location, b: &Location) -> Result<bool, VfsError> {
     }
 }
 
+/// [`LocalBackend::identity`]'s look, at the entry itself
+/// (`symlink_metadata`).
+fn identity_blocking(location: &Location) -> Result<FileId, VfsError> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = fs::symlink_metadata(&location.path).map_err(|err| io_error(location, err))?;
+    Ok(FileId {
+        device: meta.dev(),
+        inode: meta.ino(),
+        created: meta.created().ok(),
+    })
+}
+
 /// [`LocalBackend::is_inside`]'s check: resolves `location` to its real path
 /// and compares each folder on the way up with `folder` by device and inode.
 /// The real path sees through symlinks. The inodes see through what it keeps:
@@ -524,12 +546,24 @@ fn same_inode(a: &Location, b: &Location) -> Result<bool, VfsError> {
 /// mount point its path has nothing to do with `folder`.)
 fn is_inside_blocking(location: &Location, folder: &Location) -> Result<bool, VfsError> {
     use std::os::unix::fs::MetadataExt;
+    is_inside_with(location, folder, |path| {
+        fs::metadata(path).map(|meta| (meta.dev(), meta.ino()))
+    })
+}
+
+/// [`is_inside_blocking`]'s decision. `identity` gives a path's device and
+/// inode; as a parameter, a test can play a bind mount, which takes root.
+fn is_inside_with(
+    location: &Location,
+    folder: &Location,
+    identity: impl Fn(&Path) -> io::Result<(u64, u64)>,
+) -> Result<bool, VfsError> {
     let or_missing = |at: &Location, err: io::Error| match err.kind() {
         io::ErrorKind::NotFound => Ok(false),
         _ => Err(io_error(at, err)),
     };
-    let wanted = match fs::metadata(&folder.path) {
-        Ok(meta) => (meta.dev(), meta.ino()),
+    let wanted = match identity(&folder.path) {
+        Ok(wanted) => wanted,
         Err(err) => return or_missing(folder, err),
     };
     let real = match fs::canonicalize(&location.path) {
@@ -537,8 +571,7 @@ fn is_inside_blocking(location: &Location, folder: &Location) -> Result<bool, Vf
         Err(err) => return or_missing(location, err),
     };
     for ancestor in real.ancestors() {
-        let meta = fs::metadata(ancestor).map_err(|err| io_error(location, err))?;
-        if (meta.dev(), meta.ino()) == wanted {
+        if identity(ancestor).map_err(|err| io_error(location, err))? == wanted {
             return Ok(true);
         }
     }
@@ -592,7 +625,10 @@ impl Sink<Vec<u8>> for WriterSink {
         Pin::new(&mut self.tx)
             .poll_ready(cx)
             .map_err(|_| VfsError::Other {
-                message: format!("write channel to {} closed", self.location),
+                message: crate::tr!(
+                    "vfs-write-channel-closed",
+                    location = self.location.to_string()
+                ),
             })
     }
 
@@ -600,7 +636,10 @@ impl Sink<Vec<u8>> for WriterSink {
         Pin::new(&mut self.tx)
             .start_send(item)
             .map_err(|_| VfsError::Other {
-                message: format!("write channel to {} closed", self.location),
+                message: crate::tr!(
+                    "vfs-write-channel-closed",
+                    location = self.location.to_string()
+                ),
             })
     }
 
@@ -608,7 +647,10 @@ impl Sink<Vec<u8>> for WriterSink {
         Pin::new(&mut self.tx)
             .poll_flush(cx)
             .map_err(|_| VfsError::Other {
-                message: format!("write channel to {} closed", self.location),
+                message: crate::tr!(
+                    "vfs-write-channel-closed",
+                    location = self.location.to_string()
+                ),
             })
     }
 
@@ -632,7 +674,11 @@ impl Sink<Vec<u8>> for WriterSink {
                     // extends to background work (see `run_blocking`'s
                     // identical posture for the read/list/mkdir side).
                     Err(err) => Poll::Ready(Err(VfsError::Other {
-                        message: format!("internal error writing {}: {err}", self.location),
+                        message: crate::tr!(
+                            "vfs-internal-writing",
+                            location = self.location.to_string(),
+                            detail = err.to_string()
+                        ),
                     })),
                     // The writer hit an I/O error: durable-on-close means
                     // the caller must hear about it.
@@ -675,6 +721,13 @@ impl Backend for LocalBackend {
     }
 
     async fn list(&self, location: &Location) -> Result<Vec<FileEntry>, VfsError> {
+        Ok(self.list_reporting_gaps(location).await?.0)
+    }
+
+    async fn list_reporting_gaps(
+        &self,
+        location: &Location,
+    ) -> Result<(Vec<FileEntry>, bool), VfsError> {
         let loc = location.clone();
         run_blocking(location, move || list_blocking(&loc)).await
     }
@@ -759,6 +812,11 @@ impl Backend for LocalBackend {
     async fn is_inside(&self, location: &Location, folder: &Location) -> Result<bool, VfsError> {
         let (inner, outer) = (location.clone(), folder.clone());
         run_blocking(location, move || is_inside_blocking(&inner, &outer)).await
+    }
+
+    async fn identity(&self, location: &Location) -> Result<Option<FileId>, VfsError> {
+        let loc = location.clone();
+        run_blocking(location, move || identity_blocking(&loc).map(Some)).await
     }
 
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError> {
@@ -1831,6 +1889,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_item_keeps_its_identity_through_a_rename_and_no_other_has_it() {
+        let dir = tempdir();
+        let at = |name: &str| Location::local(dir.join(name));
+        let b = LocalBackend::new();
+        std::fs::write(dir.join("a"), b"").unwrap();
+        std::os::unix::fs::symlink("a", dir.join("link")).unwrap();
+        let first = b.identity(&at("a")).await.unwrap();
+        assert!(first.is_some());
+        assert_ne!(b.identity(&at("link")).await.unwrap(), first);
+
+        std::fs::rename(dir.join("a"), dir.join("b")).unwrap();
+        std::fs::write(dir.join("a"), b"").unwrap();
+        assert_eq!(b.identity(&at("b")).await, Ok(first));
+        assert_ne!(b.identity(&at("a")).await.unwrap(), first);
+        assert!(matches!(
+            b.identity(&at("gone")).await,
+            Err(VfsError::NotFound { .. })
+        ));
+        cleanup(dir);
+    }
+
+    #[tokio::test]
     async fn is_inside_goes_by_where_a_folder_really_is() {
         let dir = tempdir();
         std::fs::create_dir_all(dir.join("foo/sub/deep")).unwrap();
@@ -1864,6 +1944,48 @@ mod tests {
         assert!(b.is_inside(&at("loop"), &at("foo")).await.is_err());
         assert!(b.is_inside(&at("foo"), &at("loop")).await.is_err());
         cleanup(dir);
+    }
+
+    #[test]
+    fn is_inside_goes_by_device_and_inode_and_not_by_the_path() {
+        let dir = tempdir();
+        std::fs::create_dir_all(dir.join("mount/sub")).unwrap();
+        std::fs::create_dir(dir.join("folder")).unwrap();
+        let ask = |mount: (u64, u64)| {
+            is_inside_with(
+                &Location::local(dir.join("mount/sub")),
+                &Location::local(dir.join("folder")),
+                |path| {
+                    Ok(match path.file_name().and_then(|name| name.to_str()) {
+                        Some("folder") => (1, 7),
+                        Some("mount") => mount,
+                        _ => (1, 1),
+                    })
+                },
+            )
+        };
+        // `folder` bind-mounted at `mount`: other paths, one folder.
+        assert_eq!(ask((1, 7)), Ok(true));
+        // The same inode number on another disk is another folder.
+        assert_eq!(ask((2, 7)), Ok(false));
+        cleanup(dir);
+    }
+
+    /// The same with the system's own answer: the top folders of virtual
+    /// filesystems often have the same inode number.
+    #[tokio::test]
+    async fn is_inside_tells_two_disks_with_one_inode_number_apart() {
+        use std::os::unix::fs::MetadataExt;
+        let inode = |path: &str| std::fs::metadata(path).map(|meta| meta.ino()).ok();
+        let (a, b) = ("/proc", "/sys");
+        if inode(a).is_none() || inode(a) != inode(b) {
+            eprintln!("skipped: {a} and {b} have no inode number in common");
+            return;
+        }
+        let answer = backend()
+            .is_inside(&Location::local(a), &Location::local(b))
+            .await;
+        assert_eq!(answer, Ok(false));
     }
 
     #[tokio::test]

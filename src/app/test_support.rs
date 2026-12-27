@@ -10,15 +10,22 @@
 use iced::advanced::clipboard;
 use iced::advanced::renderer::Headless;
 use iced::advanced::widget::Id;
-use iced::advanced::widget::operation::{Operation, Outcome, Scrollable, black_box};
+use iced::advanced::widget::operation::{Focusable, Operation, Outcome, Scrollable, black_box};
 use iced::futures::{FutureExt, StreamExt};
 use iced::{Event, Pixels, Point, Rectangle, Size, Task, Vector, keyboard, mouse, window};
 use iced_test::Selector;
-use iced_test::runtime::user_interface::{Cache, UserInterface};
+use iced_test::runtime::user_interface::{Cache, State, UserInterface};
 use iced_test::runtime::{Action, task};
-use iced_test::selector::Candidate;
+use iced_test::selector::{Bounded, Candidate};
 
 use super::{App, Message};
+
+/// Makes `app` believe other file work (an undo, a rename, ...) is running,
+/// for as long as the returned task is kept. Nothing runs it.
+#[must_use = "dropping the task ends the work"]
+pub(super) fn other_work(app: &mut App) -> Task<Message> {
+    app.hold(Task::done(Message::Noop))
+}
 
 type Ui<'a> = UserInterface<'a, Message, iced::Theme, iced::Renderer>;
 
@@ -59,7 +66,8 @@ impl Screen {
         result
     }
 
-    fn send(&mut self, event: Event) -> Vec<Message> {
+    /// One event, and what it sends, without carrying any of it out.
+    pub(super) fn send(&mut self, event: Event) -> Vec<Message> {
         let cursor = self.cursor;
         let mut messages = Vec::new();
         let status = self.with_ui(|ui, renderer| {
@@ -72,11 +80,9 @@ impl Screen {
             )
             .1
         });
-        // Keys no widget took go to `keyboard::listen`, as in the real loop.
-        if let Event::Keyboard(key) = event
-            && status == [iced::event::Status::Ignored]
-        {
-            messages.push(Message::Keyboard(key));
+        // The app hears of keys as in the real loop.
+        if let [status] = status[..] {
+            messages.extend(super::escape::heard(event, status, window::Id::unique()));
         }
         messages
     }
@@ -137,6 +143,48 @@ impl Screen {
         self.event(Event::Mouse(mouse::Event::CursorMoved { position }));
     }
 
+    /// A finger's event, with the pointer where the finger is.
+    pub(super) fn touch(&mut self, event: iced::touch::Event) {
+        let (iced::touch::Event::FingerPressed { position, .. }
+        | iced::touch::Event::FingerMoved { position, .. }
+        | iced::touch::Event::FingerLifted { position, .. }
+        | iced::touch::Event::FingerLost { position, .. }) = event;
+        self.cursor = mouse::Cursor::Available(position);
+        self.event(Event::Touch(event));
+    }
+
+    /// Takes the pointer out of the window.
+    pub(super) fn leave(&mut self) {
+        self.cursor = mouse::Cursor::Unavailable;
+        self.event(Event::Mouse(mouse::Event::CursorLeft));
+    }
+
+    /// The shape of the pointer where it is now.
+    pub(super) fn shape_under_pointer(&mut self) -> mouse::Interaction {
+        let cursor = self.cursor;
+        let event = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+        self.with_ui(|ui, renderer| {
+            let (state, _) = ui.update(
+                std::slice::from_ref(&event),
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            match state {
+                State::Updated {
+                    mouse_interaction, ..
+                } => mouse_interaction,
+                State::Outdated => mouse::Interaction::None,
+            }
+        })
+    }
+
+    /// The window as drawn, for comparing one moment with another.
+    pub(super) fn drawn(&mut self) -> Vec<u8> {
+        self.picture().pixels
+    }
+
     /// Press and release without moving the pointer first.
     pub(super) fn click_here(&mut self, button: mouse::Button) {
         self.event(Event::Mouse(mouse::Event::ButtonPressed(button)));
@@ -164,6 +212,47 @@ impl Screen {
             text: None,
             repeat: false,
         }));
+    }
+
+    /// Every text laid out that starts with `prefix`, with where it is,
+    /// seen or scrolled away, in drawing order.
+    pub(super) fn texts_starting(&mut self, prefix: &str) -> Vec<(Rectangle, String)> {
+        struct Texts<'a>(&'a str, Vec<(Rectangle, String)>);
+        impl Operation for Texts<'_> {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+                if text.starts_with(self.0) {
+                    self.1.push((bounds, text.to_owned()));
+                }
+            }
+        }
+        let mut texts = Texts(prefix, Vec::new());
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut texts));
+        texts.1
+    }
+
+    /// The smallest box as wide as a strip, and at least `height` tall, that
+    /// holds all of `inner`.
+    pub(super) fn strip_around(&mut self, inner: Rectangle, height: f32) -> Option<Rectangle> {
+        struct Boxes(Vec<Rectangle>);
+        impl Operation for Boxes {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn container(&mut self, _id: Option<&Id>, bounds: Rectangle) {
+                self.0.push(bounds);
+            }
+        }
+        let mut boxes = Boxes(Vec::new());
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut boxes));
+        let half = self.size.width / 2.0;
+        boxes
+            .0
+            .into_iter()
+            .filter(|b| b.width > half && b.height >= height && inner.is_within(b))
+            .min_by(|a, b| a.height.total_cmp(&b.height))
     }
 
     /// Where `text` is drawn, whole or in part inside the window.
@@ -231,6 +320,59 @@ impl Screen {
         self.redraw();
     }
 
+    /// Draws again, so that what the last change of layout asks for happens.
+    pub(super) fn draw_again(&mut self) {
+        self.redraw();
+    }
+
+    /// Types `typed`, one key at a time.
+    pub(super) fn type_text(&mut self, typed: &str) {
+        for c in typed.chars() {
+            let key = keyboard::Key::Character(c.to_string().into());
+            self.event(Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::default(),
+                text: Some(c.to_string().into()),
+                repeat: false,
+            }));
+        }
+    }
+
+    /// The words reported under `id` in the frame as drawn now, and where
+    /// they are, in layout coordinates.
+    pub(super) fn drawn_text(&mut self, id: &'static str) -> Option<(Rectangle, String)> {
+        struct Of(Id, Option<(Rectangle, String)>);
+        impl Operation for Of {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+                if id == Some(&self.0) {
+                    self.1 = Some((bounds, text.to_owned()));
+                }
+            }
+        }
+        self.picture();
+        let mut of = Of(Id::new(id), None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut of));
+        of.1
+    }
+
+    /// The pixels drawn in `area`.
+    pub(super) fn pixels(&mut self, area: Rectangle) -> Vec<u8> {
+        let picture = self.picture();
+        let row = picture.size.width as usize * 4;
+        let (left, right) = (area.x.ceil() as usize, (area.x + area.width) as usize);
+        (area.y.ceil() as usize..(area.y + area.height) as usize)
+            .flat_map(|y| picture.pixels[y * row + left * 4..y * row + right * 4].to_vec())
+            .collect()
+    }
+
     /// The id of the text field that would take the next key.
     pub(super) fn focused_field(&mut self) -> Option<Id> {
         let mut find = iced::advanced::widget::operation::focusable::find_focused();
@@ -239,6 +381,48 @@ impl Screen {
             Outcome::Some(id) => Some(id),
             _ => None,
         }
+    }
+
+    /// Where the text field with `id` is, in layout coordinates, focused or
+    /// not.
+    pub(super) fn field_bounds(&mut self, id: &'static str) -> Option<Rectangle> {
+        struct Of(Id, Option<Rectangle>);
+        impl Operation for Of {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+                if id == Some(&self.0) {
+                    self.1 = Some(bounds);
+                }
+            }
+        }
+        let mut of = Of(Id::new(id), None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut of));
+        of.1
+    }
+
+    /// Where the text field with the focus is, in layout coordinates.
+    pub(super) fn focused_bounds(&mut self) -> Option<Rectangle> {
+        struct Focused(Option<Rectangle>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                _id: Option<&Id>,
+                bounds: Rectangle,
+                state: &mut dyn Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
+        let mut focused = Focused(None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut focused));
+        focused.0
     }
 
     /// How far down each scrollable is, in drawing order.
@@ -304,5 +488,101 @@ impl Screen {
         let mut found = Scrollables(Vec::new());
         self.with_ui(|ui, renderer| ui.operate(renderer, &mut found));
         found.0
+    }
+
+    /// Where the text `text` is laid out, visible or not. The lowest one, if
+    /// there are more: a dialog's button can repeat its title.
+    pub(super) fn text_bounds(&mut self, text: &str) -> Option<Rectangle> {
+        let mut find = Selector::find_all(text);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut black_box(&mut find)));
+        match find.finish() {
+            Outcome::Some(found) => found
+                .iter()
+                .map(Bounded::bounds)
+                .max_by(|a, b| a.y.total_cmp(&b.y)),
+            _ => None,
+        }
+    }
+
+    /// The window as drawn: rows of red, green, blue, alpha.
+    fn picture(&mut self) -> Picture {
+        let theme = self.app.theme();
+        let style = iced::advanced::renderer::Style {
+            text_color: iced::Color::BLACK,
+        };
+        let cursor = self.cursor;
+        let size = Size::new(self.size.width as u32, self.size.height as u32);
+        let pixels = self.with_ui(|ui, renderer| {
+            ui.draw(renderer, &theme, &style, cursor);
+            renderer.screenshot(size, 1.0, iced::Color::BLACK)
+        });
+        Picture { size, pixels }
+    }
+
+    /// Panics unless a person can read `text` whole: every line of it is
+    /// inside the window, drawn, over a ground that is not dimmed, with
+    /// nothing on top. `ground` is about the colour behind it.
+    pub(super) fn assert_readable(&mut self, text: &str, ground: iced::Color, when: &str) {
+        let bounds = self
+            .text_bounds(text)
+            .unwrap_or_else(|| panic!("{when}: {text:?} is not there"));
+        let window = Rectangle::with_size(self.size);
+        assert!(bounds.is_within(&window), "{when}: {bounds:?} is cut off");
+        // Squeezed text is laid out in less height than it needs. A window
+        // of the same width and plenty of height says how much that is.
+        let size = self.size;
+        self.resize(size.width, 2000.0);
+        let needed = self.text_bounds(text).map(|bounds| bounds.height);
+        self.resize(size.width, size.height);
+        assert_eq!(needed, Some(bounds.height), "{when}: lines are missing");
+
+        let picture = self.picture();
+        // On a machine without fonts most text is laid out but comes out
+        // blank, the window's title included. Then only the rest is checked.
+        let title = self.find("Files").expect("the window's title");
+        let (darkest, lightest) = picture.extremes(title);
+        let draws_text = darkest < lightest / 3;
+        let line = 16.0_f32.min(bounds.height);
+        let last_line = Rectangle {
+            y: bounds.y + bounds.height - line,
+            height: line,
+            ..bounds
+        };
+        for (part, area) in [("text", bounds), ("last line", last_line)] {
+            let (darkest, lightest) = picture.extremes(area);
+            let [r, g, b, _] = ground.into_rgba8();
+            let ground = u32::from(r) + u32::from(g) + u32::from(b);
+            // A strip may tint its ground a little; the scrim behind a dialog
+            // takes more than half of the light.
+            assert!(
+                lightest * 10 >= ground * 9,
+                "{when}: the {part} is dimmed or covered"
+            );
+            assert!(
+                !draws_text || darkest < ground / 3,
+                "{when}: the {part} is not drawn"
+            );
+        }
+    }
+}
+
+pub(super) struct Picture {
+    size: Size<u32>,
+    pixels: Vec<u8>,
+}
+
+impl Picture {
+    /// The darkest and the lightest pixel in `area`, as red + green + blue.
+    fn extremes(&self, area: Rectangle) -> (u32, u32) {
+        let (mut darkest, mut lightest) = (u32::MAX, 0);
+        for y in area.y.ceil() as u32..(area.y + area.height) as u32 {
+            for x in area.x.ceil() as u32..(area.x + area.width) as u32 {
+                let at = ((y * self.size.width + x) * 4) as usize;
+                let light = self.pixels[at..at + 3].iter().map(|c| u32::from(*c)).sum();
+                darkest = darkest.min(light);
+                lightest = lightest.max(light);
+            }
+        }
+        (darkest, lightest)
     }
 }

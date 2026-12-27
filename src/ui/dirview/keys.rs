@@ -29,6 +29,22 @@ impl DirectoryView {
         self.menu_open || self.open_with_open || self.rename.is_some() || self.path_edit.is_some()
     }
 
+    /// Gives an open rename field or path editor the focus back, with the
+    /// cursor after what was typed. Opening a menu over it took the focus.
+    pub(super) fn refocus_field(&self) -> Task<Message> {
+        let id = if self.rename.is_some() {
+            super::rename::RENAME_INPUT_ID
+        } else if self.path_edit.is_some() {
+            breadcrumbs::PATH_INPUT_ID
+        } else {
+            return Task::none();
+        };
+        Task::batch([
+            iced::widget::operation::focus(id),
+            iced::widget::operation::move_cursor_to_end(id),
+        ])
+    }
+
     // ── keyboard/action handling ────────────────────────────────────────
 
     pub(super) fn handle_keyboard(
@@ -36,7 +52,12 @@ impl DirectoryView {
         event: keyboard::Event,
     ) -> (Task<Message>, Option<Event>) {
         match event {
-            keyboard::Event::KeyPressed { key, modifiers, .. } => {
+            keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat,
+                ..
+            } => {
                 // While the context menu/Open-with popover is open, the
                 // global keyboard subscription must not also drive row
                 // cursor/selection actions underneath it — same posture as
@@ -51,6 +72,7 @@ impl DirectoryView {
                     {
                         self.menu_open = false;
                         self.open_with_open = false;
+                        return (self.refocus_field(), None);
                     }
                     return (Task::none(), None);
                 }
@@ -89,6 +111,9 @@ impl DirectoryView {
                     return (Task::none(), None);
                 }
                 match self.keymap.resolve(&key, modifiers) {
+                    // A held shortcut asks for one new folder, not one for
+                    // every repeat.
+                    Some(Action::NewFolder) if repeat => (Task::none(), None),
                     Some(action) => self.apply_action(action),
                     None => (self.try_type_ahead(&key, modifiers), None),
                 }
@@ -258,6 +283,8 @@ impl DirectoryView {
             }
             Action::EditPath => {
                 self.path_edit = Some(self.location.to_string());
+                // See `start_rename_named`.
+                self.rename = None;
                 self.type_ahead.clear();
                 (
                     Task::batch([
@@ -298,7 +325,7 @@ impl DirectoryView {
                     (Task::none(), self.bulk_rename_event())
                 }
             }
-            Action::NewFolder => (self.create_new(NewKind::Folder), None),
+            Action::NewFolder => (Task::none(), Some(Event::CreateRequested(NewKind::Folder))),
 
             // ── Stage 9: trash / permanent delete ─────────────────────────
             Action::Delete => {

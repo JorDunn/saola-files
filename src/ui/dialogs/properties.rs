@@ -76,6 +76,8 @@ pub struct Properties {
     /// doc comment for why this, not `size_files == 0`, is what
     /// distinguishes "still calculating" from "genuinely empty".
     pub size_done: bool,
+    /// The count ended without reading every item, so the totals are too low.
+    pub size_incomplete: bool,
 }
 
 impl Properties {
@@ -86,6 +88,7 @@ impl Properties {
             size_files: 0,
             size_bytes: 0,
             size_done: false,
+            size_incomplete: false,
         }
     }
 
@@ -100,11 +103,16 @@ impl Properties {
             return tr!("properties-calculating");
         }
         // The singular/plural "item(s)" choice lives in the catalogue.
-        tr!(
+        let counted = tr!(
             "properties-size-and-count",
             size = human_size(self.size_bytes),
             count = self.size_files
-        )
+        );
+        if self.size_incomplete {
+            tr!("properties-size-partial", size = counted)
+        } else {
+            counted
+        }
     }
 }
 
@@ -395,5 +403,17 @@ mod tests {
         );
         properties.size_done = true;
         assert_eq!(properties.size_text(), "0 B — 0 items");
+    }
+
+    #[test]
+    fn size_text_says_that_items_were_left_out() {
+        let mut properties = Properties::new(Vec::new(), Caps::empty());
+        properties.size_done = true;
+        let complete = properties.size_text();
+        properties.size_incomplete = true;
+        assert_eq!(
+            properties.size_text(),
+            tr!("properties-size-partial", size = complete)
+        );
     }
 }

@@ -17,24 +17,32 @@ use jiff::Timestamp;
 use jiff::civil::DateTime;
 use jiff::tz::TimeZone;
 
+use crate::tr;
+
 /// `bytes` -> a human-scaled string ("512 B", "3.0 MB", …), one decimal
 /// place from KB up, whole bytes below 1024 — not locale-aware, not
 /// configurable (binary MiB/KiB-style 1024 steps, labeled with the
 /// familiar "KB"/"MB" the style guide's mockups use, not the pedantically
 /// correct "KiB"/"MiB").
 pub fn human_size(bytes: u64) -> String {
-    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
     if bytes < 1024 {
-        return format!("{bytes} B");
+        return tr!("size-bytes", size = bytes.to_string());
     }
-    let mut size = bytes as f64;
+    let mut size = bytes as f64 / 1024.0;
     let mut unit = 0usize;
-    while size >= 1024.0 && unit + 1 < UNITS.len() {
+    // Kilobytes, megabytes, gigabytes, terabytes: nothing above the last.
+    while size >= 1024.0 && unit < 3 {
         size /= 1024.0;
         unit += 1;
     }
-    let label = UNITS.get(unit).copied().unwrap_or("TB");
-    format!("{size:.1} {label}")
+    // The number goes in as text, so Fluent does not reformat it.
+    let size = format!("{size:.1}");
+    match unit {
+        0 => tr!("size-kilobytes", size = size),
+        1 => tr!("size-megabytes", size = size),
+        2 => tr!("size-gigabytes", size = size),
+        _ => tr!("size-terabytes", size = size),
+    }
 }
 
 /// The system's time zone, read on first use and kept for the life of the

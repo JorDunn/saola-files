@@ -113,7 +113,7 @@ impl DirectoryView {
 /// checks a name's bytes directly rather than going through
 /// `display_name`, since a leading-dot check doesn't need a valid string
 /// (a non-UTF-8 name can still start with an ASCII `.`).
-fn is_hidden(entry: &FileEntry) -> bool {
+pub(super) fn is_hidden(entry: &FileEntry) -> bool {
     use std::os::unix::ffi::OsStrExt;
     entry.name.as_bytes().first() == Some(&b'.')
 }

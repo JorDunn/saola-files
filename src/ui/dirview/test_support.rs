@@ -11,7 +11,7 @@ use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::Location;
 use crate::keymap::Action;
 
-use super::{DirectoryView, Event, Message};
+use super::{DirectoryView, Event, Message, SentRename};
 
 pub(super) fn config() -> Config {
     Config::default()
@@ -68,6 +68,15 @@ pub(super) fn listed_view(entries: Vec<FileEntry>) -> DirectoryView {
     let (_, event) = view.update(Message::Listed(Location::local("/home"), Ok(entries)));
     assert!(event.is_none());
     view
+}
+
+/// Types `to` into the open rename field and sends it. Nothing runs: the
+/// test says how it ended with `Message::RenameResult`.
+pub(super) fn send_rename(view: &mut DirectoryView, to: &str) -> SentRename {
+    let _ = view.update(Message::RenameChanged(to.to_owned()));
+    let _ = view.submit_rename();
+    let sent = view.rename_state().and_then(|state| state.sent.clone());
+    sent.expect("a rename was sent")
 }
 
 impl DirectoryView {

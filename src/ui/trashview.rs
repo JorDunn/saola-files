@@ -38,7 +38,7 @@ use iced::{Center, Element, Fill, Length, Task};
 use saola_theme::icon::{self, Icon};
 use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style};
 
-use crate::core::failure::Incident;
+use crate::core::failure::{Incident, Operation};
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::format::format_record_date;
 use crate::core::fs::trash::{self, TrashedItem, Undeleted};
@@ -200,6 +200,25 @@ impl TrashView {
             .map(|n| n.to_owned())
     }
 
+    /// What `message` would do to files, and to which item (no name for the
+    /// whole trash); `None` when it changes nothing. The owner asks before
+    /// passing the message on, so it can refuse while other file work runs.
+    pub fn file_work(&self, message: &Message) -> Option<(Operation, OsString)> {
+        match message {
+            Message::RestoreRequested(index) => {
+                self.items.get(*index)?;
+                let name = self.original_name(*index).unwrap_or_default();
+                Some((Operation::Restore, name))
+            }
+            // A second press while the trash is being emptied is ignored by
+            // `start_empty`; it needs no notice.
+            Message::EmptyRequested | Message::EmptyConfirmClicked if !self.emptying => {
+                Some((Operation::EmptyTrash, OsString::new()))
+            }
+            _ => None,
+        }
+    }
+
     /// Fetches the trash's current contents — the owner calls this once
     /// when switching into Trash view; `update` calls it again itself
     /// after every restore/empty so the list is always what's actually on
@@ -346,6 +365,12 @@ impl TrashView {
             })
             .into()
         };
+
+        // While "Empty the trash?" is asked, the list it is about takes no
+        // pointer. The stack is there either way, so that asking doesn't
+        // change the tree's shape and lose how far the list is scrolled.
+        let shield = self.confirming_empty.then(crate::ui::shield::clear);
+        let body = iced::widget::Stack::with_children(std::iter::once(body).chain(shield));
 
         // `sizes.island_gap` between the toolbar island and the listing
         // below it — the identical seam `ui::explorer::view` puts between

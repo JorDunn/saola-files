@@ -10,7 +10,7 @@ use crate::config::View;
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
-use crate::core::vfs::Caps;
+use crate::core::vfs::{Caps, Location};
 
 use super::{DirectoryView, Event, Message, ThumbCandidate, grid, list};
 
@@ -21,7 +21,7 @@ impl DirectoryView {
         viewport: scrollable::Viewport,
     ) -> (Task<Message>, Option<Event>) {
         self.scroll = Some(viewport);
-        (Task::none(), self.thumbnail_event())
+        (self.refocus_after_scroll(), self.thumbnail_event())
     }
 
     /// `update`'s `Message::ListingResized` arm.
@@ -83,7 +83,7 @@ impl DirectoryView {
     /// might bubble `Event::ThumbnailsNeeded`. Directories/symlinks/
     /// entries with no `modified` (nothing to validate a cache entry
     /// against) are skipped, not just deprioritized.
-    fn thumbnail_candidates(&self) -> Vec<ThumbCandidate> {
+    pub fn thumbnail_candidates(&self) -> Vec<ThumbCandidate> {
         if !self.caps().contains(Caps::THUMBNAILS) {
             return Vec::new();
         }
@@ -124,7 +124,7 @@ impl DirectoryView {
 /// the background sniff has already cached one for `dir` (see
 /// `core::mime`'s module docs) — a per-frame lookup, never I/O.
 pub(in crate::ui) fn row_icon(
-    dir: &crate::core::vfs::Location,
+    dir: &Location,
     entry: &FileEntry,
     mime_db: &MimeDb,
 ) -> saola_theme::icon::Icon {
@@ -141,30 +141,71 @@ pub(in crate::ui) fn row_icon(
 /// when a thumbnail replaces the glyph. `None` for anything
 /// `DirectoryView::thumbnail_candidates` would never have requested in the
 /// first place (directories, symlinks, no known `modified`) as well as for
-/// an ordinary cache miss/in-flight request — this never triggers
+/// a file that has no picture yet. A file that changed keeps its old
+/// picture until the new one is made. This never triggers
 /// generation itself (that only ever happens via `Event::ThumbnailsNeeded`,
 /// see this module's docs), it only ever reads what's already decoded.
 pub(in crate::ui) fn thumbnail_for(
-    state: &DirectoryView,
+    dir: &Location,
     thumb_cache: &ThumbCache,
     entry: &FileEntry,
 ) -> Option<crate::core::thumbs::ThumbHandle> {
     if entry.kind != EntryKind::File || entry.is_symlink {
         return None;
     }
-    let modified = entry.modified?;
-    let location = state.location.join(&entry.name);
-    thumb_cache.get_for(&location, modified)
+    entry.modified?;
+    thumb_cache.latest(&dir.join(&entry.name))
 }
 
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
     use super::*;
-    use crate::core::vfs::Location;
     use std::path::PathBuf;
 
     // ── Stage 11: viewport-driven thumbnail requests ────────────────────
+
+    /// Both views draw through `thumbnail_for`: a changed file keeps its
+    /// old picture until the new one is made.
+    #[tokio::test]
+    async fn a_changed_file_is_still_drawn_with_its_old_picture() {
+        use crate::core::thumbs::{FileStamp, Registry, ThumbRequest, ThumbSize, Thumbnail};
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!("skidbladnir-drawn-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a.png");
+        image::RgbaImage::new(2, 2).save(&path).unwrap();
+        let metadata = std::fs::metadata(&path).unwrap();
+        let stamp = FileStamp {
+            modified: metadata.modified().unwrap(),
+            bytes: metadata.len(),
+        };
+        let request = ThumbRequest {
+            location: Location::local(&path),
+            mimetype: "image/png".to_owned(),
+            stamp,
+            size: ThumbSize::Normal,
+        };
+        let made = crate::core::thumbs::thumbnail_for(
+            Arc::new(Registry::with_defaults()),
+            Arc::new(tokio::sync::Semaphore::new(1)),
+            None,
+            request,
+        )
+        .await;
+        let _ = std::fs::remove_dir_all(&dir);
+        let Thumbnail::Ready(handle) = made else {
+            panic!("expected a picture, got {made:?}");
+        };
+        let cache = ThumbCache::new(4);
+        cache.insert(Location::local(&path), stamp, handle);
+
+        let mut changed = thumbnailable_file("a.png");
+        changed.modified = Some(stamp.modified + std::time::Duration::from_secs(1));
+
+        assert!(thumbnail_for(&Location::local(&dir), &cache, &changed).is_some());
+    }
 
     #[test]
     fn listed_with_no_thumbnailable_entries_bubbles_no_thumbnail_event() {

@@ -25,6 +25,21 @@ pub struct Selection {
     /// (the status bar's size total, `summary.rs`) can tell it is stale
     /// without comparing the set itself.
     revision: u64,
+    /// What [`Self::hold`] took out, until the person selects something
+    /// else.
+    held: Option<Held>,
+}
+
+/// An item that has lost its name for a moment: a rename of it is running,
+/// and the rows no longer say which file has the old name. While it is held
+/// nothing can act on that name.
+#[derive(Debug, Clone)]
+pub struct Held {
+    name: OsString,
+    selected: bool,
+    /// Whether the cursor and the anchor were on it.
+    pub cursor: bool,
+    pub anchor: bool,
 }
 
 impl Selection {
@@ -65,12 +80,49 @@ impl Selection {
         self.selected.is_empty()
     }
 
+    /// Takes `name` out of the selection until it is known which file it
+    /// was. `cursor` and `anchor` say whether those were on it.
+    pub fn hold(&mut self, name: &OsStr, cursor: bool, anchor: bool) {
+        let selected = self.is_selected(name);
+        self.forget(name);
+        if anchor {
+            self.anchor = None;
+        }
+        self.held = (selected || cursor || anchor).then(|| Held {
+            name: name.to_owned(),
+            selected,
+            cursor,
+            anchor,
+        });
+    }
+
+    /// What was held for `name`; `None` once the person has selected
+    /// something else.
+    pub fn release(&mut self, name: &OsStr) -> Option<Held> {
+        self.held.take_if(|held| held.name == name)
+    }
+
+    /// Selects a held item again, now called `name`. The owner moves the
+    /// cursor and the anchor, because it knows the rows.
+    pub fn put_back(&mut self, held: &Held, name: OsString) {
+        if held.selected {
+            self.touch();
+            self.selected.insert(name);
+        }
+    }
+
+    /// Moves the anchor alone, for when rows shift under it.
+    pub fn set_anchor(&mut self, anchor: Option<usize>) {
+        self.anchor = anchor;
+    }
+
     /// Clears the selection but leaves the cursor where it is — used when
     /// hidden files toggle or a resort changes `visible` under an
     /// unrelated cursor move, never for a fresh navigation (see
     /// `DirectoryView::navigate`, which resets the whole `Selection`).
     pub fn clear(&mut self) {
         self.touch();
+        self.held = None;
         self.selected.clear();
         self.anchor = None;
     }
@@ -79,6 +131,7 @@ impl Selection {
     /// select only that row, move the cursor and anchor there.
     pub fn click(&mut self, index: usize, name: OsString) {
         self.touch();
+        self.held = None;
         self.selected.clear();
         self.selected.insert(name);
         self.cursor = Some(index);
@@ -91,6 +144,7 @@ impl Selection {
     /// most recent Ctrl+click, not some earlier plain click).
     pub fn toggle_click(&mut self, index: usize, name: OsString) {
         self.touch();
+        self.held = None;
         if !self.selected.remove(&name) {
             self.selected.insert(name);
         }
@@ -105,6 +159,7 @@ impl Selection {
     /// than the last endpoint.
     pub fn range_select(&mut self, index: usize, names: impl IntoIterator<Item = OsString>) {
         self.touch();
+        self.held = None;
         self.selected.clear();
         self.selected.extend(names);
         self.cursor = Some(index);
@@ -115,6 +170,7 @@ impl Selection {
 
     pub fn select_all(&mut self, names: impl IntoIterator<Item = OsString>) {
         self.touch();
+        self.held = None;
         self.selected.clear();
         self.selected.extend(names);
     }
@@ -124,11 +180,6 @@ impl Selection {
     /// of range; ordinary cursor movement goes through [`Self::click`].
     pub fn set_cursor(&mut self, cursor: Option<usize>) {
         self.cursor = cursor;
-    }
-
-    /// Moves the Shift-range anchor alone, for when rows shift under it.
-    pub fn set_anchor(&mut self, anchor: Option<usize>) {
-        self.anchor = anchor;
     }
 
     /// Drops every selected name that `keep` rejects.
