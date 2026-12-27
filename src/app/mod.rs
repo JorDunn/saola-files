@@ -601,7 +601,12 @@ impl App {
                 ui::window::update(event)
             }
             Message::Explorer(ui::explorer::Message::Sidebar(inner)) => {
+                let new_mounts = matches!(inner, ui::sidebar::Message::MountsUpdated(_));
                 match self.sidebar.update(inner) {
+                    None if new_mounts => trash_task(
+                        self.trash_view
+                            .set_disks(self.sidebar.mounts(), self.trash_active),
+                    ),
                     Some(ui::sidebar::Event::OpenDirectory(location)) => {
                         self.navigate_active(location)
                     }

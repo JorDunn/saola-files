@@ -210,7 +210,8 @@ mod tests {
     use skidbladnir::keymap::Action;
     use skidbladnir::ui::dialogs::{bulk_rename, confirm_delete, undo_toast};
     use skidbladnir::ui::dirview::{self, BulkRenameRequest, DeleteMode, Event, menu};
-    use skidbladnir::ui::trashview::Message as Trash;
+    use skidbladnir::ui::trashview::{Message as Trash, TrashView};
+    use skidbladnir::ui::{explorer, sidebar};
     use skidbladnir::{cli, config, core};
 
     /// How a change on [`SlowServer`] ends once it is let through.
@@ -1097,5 +1098,142 @@ mod tests {
             .app
             .update(Message::Trash(Trash::EmptyConfirmClicked));
         assert!(screen.app.file_work_busy());
+    }
+
+    // --- the trash of other disks ---
+
+    /// Deletes a file from a "disk", a folder of the bench's own, whose trash
+    /// the Trash view then reads instead of any real one.
+    fn delete_on_a_disk(bench: &mut Bench) -> (PathBuf, trash::TrashId) {
+        use std::os::unix::fs::MetadataExt;
+        let disk = bench.scratch.join("disk");
+        std::fs::create_dir_all(&disk).expect("a disk");
+        let uid = std::fs::metadata(&disk).expect("the disk").uid();
+        let trash = disk.join(format!(".Trash-{uid}"));
+        for folder in ["files", "info"] {
+            std::fs::create_dir_all(trash.join(folder)).expect("a folder");
+        }
+        std::fs::write(trash.join("files/on disk"), b"old").expect("an item");
+        let record = "[Trash Info]\nPath=on%20disk\nDeletionDate=2026-01-01T00:00:00\n";
+        std::fs::write(trash.join("info/on disk.trashinfo"), record).expect("a record");
+        bench.app.trash_view = TrashView::new(true).with_home_trash(bench.scratch.join("Trash"));
+        let listed = trash::list_disk(&disk).expect("the trash of the disk");
+        (disk, listed[0].id.clone())
+    }
+
+    /// The sidebar's report of the mounted disks.
+    fn mounted(app: &mut App, disk: PathBuf, label: &str) -> Task<Message> {
+        app.update(Message::Explorer(explorer::Message::Sidebar(
+            sidebar::Message::MountsUpdated(vec![core::udisks::Mount {
+                label: label.to_owned(),
+                mount_point: disk,
+                removable: true,
+            }]),
+        )))
+    }
+
+    /// Runs `task` and what comes of it until the Trash view has its list.
+    async fn until_listed(app: &mut App, task: Task<Message>) {
+        let mut stream = task::into_stream(task).expect("a task");
+        while app.trash_view.is_loading() {
+            if let Some(Work::Output(message)) = stream.next().await {
+                let _ = app.update(message);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn the_question_names_the_disk_and_its_buttons_stay_in_the_window() {
+        for label in ["USB", &"A very long disk name ".repeat(9)] {
+            for size in [(1100.0, 720.0), (700.0, 420.0), (560.0, 420.0)] {
+                let mut bench = Bench::new(Ending::Success);
+                let (disk, _) = delete_on_a_disk(&mut bench);
+                let _ = mounted(&mut bench.app, disk, label);
+                let list = bench.app.navigate_active(core::places::trash_location());
+                until_listed(&mut bench.app, list).await;
+                assert_eq!(bench.app.trash_view.item_count(), 2);
+
+                let when = format!("{label:.10}, {size:?}");
+                let mut screen = screen(&mut bench, size);
+                screen.click("Empty Trash");
+                let question = screen
+                    .find_starting(
+                        "Permanently delete 2 items in the trash? This includes the disk",
+                    )
+                    .unwrap_or_else(|| panic!("{when}: the question"));
+                let window = Rectangle::with_size(iced::Size::new(size.0, size.1));
+                for button in ["Cancel", "Empty Trash"] {
+                    let bounds = screen.text_bounds(button).expect("a button");
+                    assert!(bounds.is_within(&window), "{when}: {button} {bounds:?}");
+                    assert!(question.intersection(&bounds).is_none(), "{when}");
+                }
+                // The strip is `sizes.window_header` high; nothing is cut off.
+                assert!(
+                    question.height <= screen.app.theme.sizes.window_header,
+                    "{when}: {question:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn a_mounted_disk_is_read_at_once_only_while_the_trash_is_showing() {
+        for showing in [false, true] {
+            let mut bench = Bench::new(Ending::Success);
+            bench.app.trash_active = showing;
+            let (disk, _) = delete_on_a_disk(&mut bench);
+            let _ = mounted(&mut bench.app, disk, "USB");
+            assert_eq!(bench.app.trash_view.is_loading(), showing);
+        }
+    }
+
+    /// Nothing but the delete itself tells the Trash view about this disk.
+    #[tokio::test]
+    async fn after_a_refused_undo_the_item_can_be_restored_from_the_trash_view() {
+        let mut bench = Bench::new(Ending::Success);
+        let (disk, id) = delete_on_a_disk(&mut bench);
+        let path = disk.join("on disk");
+        let _ = bench.app.handle_op_event(ops::OpEvent::Trashed {
+            original: Location::local(&path),
+            id,
+        });
+        std::fs::write(&path, b"new").expect("a new file with the old name");
+
+        let undone = result(UNDO(&mut bench)).await.expect("a result");
+        let _ = bench.app.update(undone);
+        let notice = bench.app.error_notice.notice().expect("a notice");
+        assert_eq!(
+            notice.summary().headline,
+            "Couldn't undo that: the item is still in the trash, because another “on disk” \
+             is in its old folder now."
+        );
+
+        std::fs::remove_file(&path).expect("the name is free again");
+        let list = bench.app.navigate_active(core::places::trash_location());
+        until_listed(&mut bench.app, list).await;
+        // The bench's own item in the home trash comes first.
+        assert_eq!(bench.app.trash_view.item_count(), 2);
+        let restore = Message::Trash(Trash::RestoreRequested(1));
+        let restored = result(bench.app.update(restore)).await.expect("a result");
+        let _ = bench.app.update(restored);
+        assert_eq!(std::fs::read(&path).expect("it is back"), b"old");
+    }
+
+    #[test]
+    fn the_empty_button_is_disabled_while_the_trash_is_being_emptied() {
+        let mut bench = Bench::with_config(Ending::Success, "confirm-empty-trash = false");
+        bench.app.trash_active = true;
+        let _work = bench.app.update(Message::Trash(Trash::EmptyRequested));
+        let before = bench.app.file_work.started();
+        let mut screen = screen(&mut bench, (1100.0, 720.0));
+        let button = screen.text_bounds("Empty Trash").expect("the button");
+        screen.move_to(button.center());
+        assert_eq!(screen.messages_of_a_click(), 0);
+        assert_eq!(screen.app.file_work.started(), before);
+
+        // Done, and the item could not be deleted: it can be tried again.
+        let ended = Trash::EmptyResult(core::failure::Incident::mint(), Ok(Vec::new()));
+        let _ = screen.app.update(Message::Trash(ended));
+        assert_ne!(screen.messages_of_a_click(), 0);
     }
 }

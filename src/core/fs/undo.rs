@@ -275,7 +275,11 @@ pub async fn apply_in(entry: UndoEntry, trash_root: Option<&Path>) -> Result<Und
             // blocking-pool thread rather than the async task calling this,
             // the same `spawn_blocking` + `JoinError`-mapping shape
             // `ui::trashview`'s own `run_blocking` helper uses.
-            match tokio::task::spawn_blocking(move || crate::core::fs::trash::restore(&id)).await {
+            match tokio::task::spawn_blocking(move || {
+                crate::core::fs::trash::restore_or_explain(&id)
+            })
+            .await
+            {
                 Ok(Ok(_path)) => Ok(()),
                 Ok(Err(err)) => Err(err.to_string()),
                 Err(join_err) => Err(tr!("undo-delete-internal", detail = join_err.to_string())),
@@ -704,6 +708,32 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_undo_of_a_delete_never_restores_a_newer_item() {
+        let dir = tempdir();
+        let path = dir.join("name");
+        let throw_away = |contents: &str| {
+            std::fs::write(&path, contents).unwrap();
+            UndoEntry::Trash {
+                id: trash::trash_into(&path, &dir.join("Trash")).unwrap(),
+                original: Location::local(&path),
+            }
+        };
+        let old = throw_away("old");
+        let listed = trash::list_from(&dir.join("Trash")).unwrap();
+        // Keeps the old inode from being used again at once.
+        std::fs::hard_link(listed[0].id.files_path(), dir.join("other link")).unwrap();
+        trash::empty(None, listed);
+        let new = throw_away("new");
+
+        let refused = apply(old).await.expect_err("the old item is gone");
+        assert!(refused.contains("another item"), "{refused}");
+        assert!(!path.exists());
+        assert_eq!(apply(new).await, Ok(Undone::Reverted));
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        cleanup(dir);
+    }
+
+    #[tokio::test]
     async fn apply_rename_reports_an_error_without_panicking_when_the_source_is_gone() {
         let dir = tempdir();
         // `to` doesn't exist — the rename-back has nothing to move.
@@ -805,7 +835,9 @@ mod tests {
             .await;
             assert_eq!(entry_at(&path), new, "{what}");
             assert_eq!(entry_at(&in_trash), old, "{what}");
-            let taken = format!("{} already exists", path.display());
+            let taken = "the item is still in the trash, because another “name” \
+                         is in its old folder now"
+                .to_owned();
             assert_eq!(result, Err(taken), "{what}");
             // Its record is intact too: it restores once the name is free.
             std::fs::rename(&path, dir.join("moved away")).unwrap();

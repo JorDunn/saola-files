@@ -71,6 +71,7 @@ impl App {
             ops::OpEvent::Trashed { original, id } => {
                 // The same entry (and toast) the pre-engine trash path
                 // pushed per item; see `core::fs::undo`.
+                self.trash_view.note_trashed(&id);
                 self.push_undo(undo::UndoEntry::Trash { id, original });
             }
             ops::OpEvent::Conflict { conflict, reply } => {

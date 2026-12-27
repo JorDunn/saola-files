@@ -320,6 +320,12 @@ fn reason_text(reason: &Reason) -> String {
     }
 }
 
+/// [`reason_text`] for a part of the core that words a reason of its own
+/// around it.
+pub(crate) fn reason_words(err: &VfsError) -> String {
+    reason_text(&reason(&Cause::from(err.clone())))
+}
+
 /// One failure as one sentence ending in a full stop.
 pub fn describe(operation: Operation, failure: &Failure) -> String {
     let name = failure.target.to_string_lossy();

@@ -931,7 +931,7 @@ mod tests {
             "src/core/fs/trash.rs",
             "the .trashinfo format, /proc and trash directory names",
             &[
-                "[Trash Info]\\nPath={encoded_path}\\nDeletionDate={}\\n",
+                "[Trash Info]\\nPath={encoded_path}\\nDeletionDate={deletion_date}\\n",
                 ".Trash",
                 ".Trash-{uid}",
                 "Uid:",
