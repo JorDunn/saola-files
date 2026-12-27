@@ -509,8 +509,9 @@ fn entry_row<'a>(
 /// `text_input` in place of the name label. Size/date columns stay put so
 /// the row's width/height don't jump while editing; the date column shows
 /// [`DirectoryView::rename_warning`] for a name that can't be shown exactly,
-/// and `rename.error` instead of either when a previous submit failed (CLAUDE.md's capability-honest wording — a rejected rename is
-/// worded inline, never a color change or a modal).
+/// and `rename.error` instead of either when a previous submit failed
+/// (CLAUDE.md's capability-honest wording — a rejected rename is worded
+/// inline, never a color change or a modal).
 fn renaming_row<'a>(
     t: &'a Theme,
     s: Surface,

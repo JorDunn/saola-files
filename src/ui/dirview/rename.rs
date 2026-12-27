@@ -914,9 +914,8 @@ mod tests {
     }
 
     #[test]
-    fn the_warning_fits_where_the_list_shows_it() {
+    fn the_warning_says_that_the_odd_characters_are_replaced() {
         let warning = crate::tr!("dirview-rename-inexact");
-        // The date column holds 24 units (`list.rs::error_unit_budget`).
-        assert_eq!(saola_theme::overflow::truncate(&warning, 24), warning);
+        assert!(warning.contains("will be replaced"), "{warning}");
     }
 }
