@@ -30,14 +30,25 @@ impl DirectoryView {
         self.loading = false;
         self.old_rows = None;
         self.rows_ready = result.is_ok();
+        let to_top = std::mem::take(&mut self.start_at_top);
         match result {
             Ok(entries) => {
                 self.listed = true;
                 self.error = None;
                 self.entries = entries;
                 self.recompute_visible();
+                // Only if the list was left scrolled: most folder changes
+                // then start no task.
+                let scrolled = self
+                    .scroll
+                    .is_some_and(|viewport| viewport.absolute_offset().y > 0.0);
+                let top = if to_top && scrolled {
+                    self.scroll_to_top()
+                } else {
+                    Task::none()
+                };
                 let task = self.apply_pending_select();
-                (task, self.thumbnail_event())
+                (Task::batch([top, task]), self.thumbnail_event())
             }
             Err(err) => {
                 self.entries.clear();
@@ -63,6 +74,7 @@ impl DirectoryView {
             // (selection, rename, menus). The task would fetch the listing
             // that is already here, so it is dropped, which never starts it.
             let _ = self.enter(location.clone());
+            self.start_at_top = true;
         }
         self.pending_select = select;
         self.update(Message::Listed(location, result))
@@ -182,6 +194,9 @@ impl DirectoryView {
     /// `location`, clear per-directory state, and kick off the listing.
     /// Never called from within `update()` itself — see the module docs.
     pub fn navigate(&mut self, location: Location) -> Task<Message> {
+        // The scrollable outlives the folder when the listing comes while
+        // the old rows are still up, and would keep their offset.
+        self.start_at_top = location != self.location;
         let expire = self.set_rows_aside();
         self.history.push(self.location.clone());
         // Visiting anywhere new invalidates the redo stack — same as a
@@ -229,6 +244,8 @@ impl DirectoryView {
     /// already did that) — unlike `navigate`, which is the "went somewhere
     /// new" path and always clears `forward`.
     fn enter(&mut self, target: Location) -> Task<Message> {
+        // Back and forward don't ask for the top.
+        self.start_at_top = false;
         let expire = self.set_rows_aside();
         self.location = target;
         self.selection.clear();
@@ -241,6 +258,15 @@ impl DirectoryView {
         self.rename = None;
         self.pending_rename = false;
         Task::batch([expire, self.load()])
+    }
+
+    fn scroll_to_top(&mut self) -> Task<Message> {
+        // What the old folder's scrolling reported no longer holds.
+        self.scroll = None;
+        iced::widget::operation::scroll_to(
+            self.scroll_id.clone(),
+            iced::widget::scrollable::AbsoluteOffset { x: 0.0, y: 0.0 },
+        )
     }
 
     /// Fetch `self.location`'s listing.

@@ -265,6 +265,17 @@ mod tests {
         scrolled_to(grid, folder(), EntryKind::File)
     }
 
+    /// The same, of folders, on this machine: opening a folder on a server
+    /// would ask to connect first. Opening one starts a real listing of a
+    /// path that does not exist, so the caller needs a runtime.
+    fn scrolled_folders(grid: bool) -> Screen {
+        scrolled_to(grid, local_folder(), EntryKind::Directory)
+    }
+
+    fn local_folder() -> Location {
+        Location::local("/nonexistent/srv")
+    }
+
     fn entries(kind: EntryKind) -> Vec<FileEntry> {
         (0..200)
             .map(|n| FileEntry {
@@ -272,6 +283,12 @@ mod tests {
                 ..entry(format!("file-{n:03}"))
             })
             .collect()
+    }
+
+    /// Delivers `location`'s listing, as the backend would.
+    fn list(screen: &mut Screen, location: Location) {
+        let listed = dirview::Message::Listed(location, Ok(entries(EntryKind::Directory)));
+        in_view(screen, listed);
     }
 
     fn scrolled_to(grid: bool, location: Location, kind: EntryKind) -> Screen {
@@ -646,6 +663,43 @@ mod tests {
                 assert_eq!(after != typed, has_the_keys, "{name}: {after:?}");
             }
         }
+    }
+
+    #[tokio::test]
+    async fn opening_a_folder_shows_it_from_the_top() {
+        for grid in [false, true] {
+            for by_menu in [false, true] {
+                let name = format!("grid: {grid}, by menu: {by_menu}");
+                let mut screen = scrolled_folders(grid);
+                // A folder that is on screen where the list is now.
+                screen.click_here(mouse::Button::Left);
+                if by_menu {
+                    screen.click_here(mouse::Button::Right);
+                    in_view(
+                        &mut screen,
+                        dirview::Message::Menu(menu::Message::OpenSelected),
+                    );
+                } else {
+                    screen.press(Named::Enter, Modifiers::empty());
+                }
+                let target = view_of(&screen).location().clone();
+                assert_ne!(target, local_folder(), "{name}: opened");
+                // Listed while the old rows are still up.
+                draw(&mut screen);
+                list(&mut screen, target);
+                draw(&mut screen);
+                assert_eq!(offset(&mut screen), 0.0, "{name}");
+            }
+        }
+    }
+
+    #[test]
+    fn listing_the_same_folder_again_keeps_the_place() {
+        let mut screen = scrolled(false);
+        let before = offset(&mut screen);
+        list(&mut screen, folder());
+        draw(&mut screen);
+        assert_eq!(offset(&mut screen), before);
     }
 
     #[test]
