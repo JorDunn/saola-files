@@ -114,7 +114,8 @@ pub enum Operation {
     /// cause is unused.
     OpenedCopy,
     /// Not a failure either: undoing New File found contents in the file,
-    /// so it went to the trash instead of just disappearing. The target is
+    /// so it went to the trash instead of just disappearing. Its notices
+    /// stack like failures, so no file goes unmentioned. The target is
     /// the file's name; the cause is unused.
     UndoKeptInTrash,
     /// Another program asked for an item to be shown and it can't be. The

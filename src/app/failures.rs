@@ -351,7 +351,7 @@ mod tests {
     fn a_refused_undo_never_hides_a_failure() {
         assert_refusal_never_hides_a_failure(
             |app| {
-                app.push_undo(undo::UndoEntry::New {
+                let _ = app.push_undo(undo::UndoEntry::New {
                     created: Location::local("/nonexistent/x"),
                 });
             },

@@ -182,13 +182,10 @@ pub(crate) enum Message {
     /// it is now.
     ThumbnailHoldOver(Location, u64, Option<core::fs::entry::FileEntry>),
     /// An undo finished (`start_undo`): the incident minted when it
-    /// started, its result, and, for a bulk-rename undo that could not
-    /// finish, an entry to push back so a later Ctrl+Z can retry.
-    UndoFinished(
-        core::failure::Incident,
-        Result<undo::Undone, String>,
-        Option<undo::UndoEntry>,
-    ),
+    /// started, and what came of it.
+    UndoFinished(core::failure::Incident, undo::Applied),
+    /// Which items a pushed undo entry is about (`push_undo`).
+    UndoIdentified(undo::StepId, undo::Identities),
 }
 
 /// Where a raw key event should go; see [`App::keyboard_target`].
@@ -762,8 +759,12 @@ impl App {
             Message::ThumbnailHoldOver(location, serial, entry) => {
                 self.handle_thumbnail_hold_over(location, serial, entry)
             }
-            Message::UndoFinished(incident, result, retry) => {
-                self.handle_undo_finished(incident, result, retry)
+            Message::UndoFinished(incident, applied) => {
+                self.handle_undo_finished(incident, applied)
+            }
+            Message::UndoIdentified(id, identities) => {
+                self.undo_stack.record(id, identities);
+                Task::none()
             }
         }
     }
@@ -1115,7 +1116,12 @@ mod tests {
             "Couldn't restore “a.txt” from the trash: something with that name already exists."
         );
         let incident = core::failure::Incident::mint();
-        let _ = app.handle_undo_finished(incident, Err(taken.to_string()), None);
+        let applied = undo::Applied {
+            result: Err(taken.to_string()),
+            retry: None,
+            unsettled: Vec::new(),
+        };
+        let _ = app.handle_undo_finished(incident, applied);
         assert_eq!(
             app.error_notice
                 .notice()
@@ -1488,7 +1494,7 @@ mod tests {
         ];
         for (name, ask) in asks {
             let mut app = app();
-            app.push_undo(entry.clone());
+            let _ = app.push_undo(entry.clone());
             running_delete(&mut app);
             ask(&mut app);
             let notice = app.error_notice.notice().expect("a busy notice");
@@ -1603,6 +1609,108 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// Runs `task` to its end and hands every message it causes to the app.
+    /// (`Screen::run` drops whatever has to wait, such as disk work.)
+    async fn settle(app: &mut App, task: Task<Message>) {
+        use iced::futures::StreamExt;
+        use iced_test::runtime::{Action, task};
+
+        let mut waiting = vec![task];
+        while let Some(task) = waiting.pop() {
+            let Some(mut actions) = task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = actions.next().await {
+                if let Action::Output(message) = action {
+                    waiting.push(app.update(message));
+                }
+            }
+        }
+    }
+
+    /// New Folder, renamed; then another folder takes the first name. The
+    /// undo of the rename is refused, and the next undo must not remove the
+    /// other folder. `known` is false where the location can't tell one
+    /// item from another (SFTP).
+    #[tokio::test]
+    async fn after_a_refused_undo_the_next_one_leaves_another_item_of_that_name_alone() {
+        for known in [true, false] {
+            let root = std::env::temp_dir().join(format!(
+                "skidbladnir-undo-refused-{known}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir(&root).unwrap();
+            let (first, renamed) = (root.join("New Folder"), root.join("photos"));
+            let mut app = app();
+            let view = app.focused;
+
+            std::fs::create_dir(&first).unwrap();
+            let created = ui::dirview::Event::Created(
+                Location::local(&first),
+                core::fs::create::NewKind::Folder,
+            );
+            let task = app.handle_directory_event(view, created);
+            if known {
+                settle(&mut app, task).await;
+            }
+            std::fs::rename(&first, &renamed).unwrap();
+            let event =
+                ui::dirview::Event::Renamed(Location::local(&first), Location::local(&renamed));
+            let task = app.handle_directory_event(view, event);
+            if known {
+                settle(&mut app, task).await;
+            }
+            std::fs::create_dir(&first).unwrap(); // somebody else's
+
+            for undos in 1..=2 {
+                let task = app.start_undo();
+                settle(&mut app, task).await;
+                assert!(first.is_dir(), "known: {known}, undo {undos}");
+                assert!(renamed.is_dir(), "known: {known}, undo {undos}");
+                assert_eq!(app.error_notice.notices().count(), undos);
+            }
+            let told = &app
+                .error_notice
+                .notice()
+                .expect("a notice")
+                .summary()
+                .headline;
+            let why = if known {
+                "“New Folder” has been replaced since then"
+            } else {
+                "“New Folder” may be a different item by now"
+            };
+            assert!(told.contains(why), "{told}");
+            assert!(app.undo_stack.is_empty());
+            let _ = std::fs::remove_dir_all(root);
+        }
+    }
+
+    #[test]
+    fn a_move_that_failed_in_part_still_offers_to_undo_the_rest() {
+        let (a, b) = (
+            Location::local("/nonexistent/a"),
+            Location::local("/nonexistent/b"),
+        );
+        let to = Location::local("/nonexistent/to");
+        let mut app = app();
+        let _ = app.submit_paste_op(ops::OpKind::Move, vec![a.clone(), b.clone()], to.clone());
+        let err = core::vfs::VfsError::PermissionDenied {
+            location: a.to_string(),
+        };
+        let _ = app.handle_op_event(ops::OpEvent::Finished {
+            errors: vec![(a, err)],
+            omitted: 0,
+        });
+        assert!(app.error_notice.is_showing());
+        let pairs = vec![(b, to.join("b"))];
+        assert_eq!(app.undo_stack.pop(), Some(undo::UndoEntry::Move { pairs }));
+    }
+
     #[test]
     fn undo_waits_for_a_running_bulk_rename_and_keeps_its_entry() {
         let mut app = app();
@@ -1622,11 +1730,16 @@ mod tests {
     fn an_undo_that_kept_a_file_in_the_trash_says_so_and_a_plain_one_is_silent() {
         let mut app = app();
         let incident = core::failure::Incident::mint;
-        let _ = app.handle_undo_finished(incident(), Ok(undo::Undone::Reverted), None);
+        let applied = |undone| undo::Applied {
+            result: Ok(undone),
+            retry: None,
+            unsettled: Vec::new(),
+        };
+        let _ = app.handle_undo_finished(incident(), applied(undo::Undone::Reverted));
         assert!(!app.error_notice.is_showing());
 
         let kept = undo::Undone::KeptInTrash("notes.txt".into());
-        let _ = app.handle_undo_finished(incident(), Ok(kept), None);
+        let _ = app.handle_undo_finished(incident(), applied(kept));
         assert_eq!(
             app.error_notice
                 .notice()
@@ -1646,8 +1759,11 @@ mod tests {
         };
         let _ = app.handle_undo_finished(
             core::failure::Incident::mint(),
-            Err("stuck".to_owned()),
-            Some(retry.clone()),
+            undo::Applied {
+                result: Err("stuck".to_owned()),
+                retry: Some(retry.clone().into()),
+                unsettled: Vec::new(),
+            },
         );
         assert!(app.error_notice.is_showing());
         assert_eq!(app.undo_stack.pop(), Some(retry));
