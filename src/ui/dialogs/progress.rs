@@ -52,7 +52,7 @@ impl Progress {
         }
     }
 
-    /// `0.0..=100.0`, clamped. `core::fs::ops::count_totals`'s pre-scan is
+    /// `0.0..=100.0`, clamped. `core::fs::ops::count_tree`'s pre-scan is
     /// documented best-effort (it can undercount on a permission-denied
     /// subtree), so `bytes_done` can end up slightly past `bytes_total`
     /// near the end of such an op — this must still read as "done", never

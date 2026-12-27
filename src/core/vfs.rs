@@ -194,6 +194,12 @@ pub enum VfsError {
     CrossDevice {
         message: String,
     },
+    /// Folders nested deeper than this app works with
+    /// (`core::fs::MAX_WALK_DEPTH`).
+    TooDeep,
+    /// A file name, or the whole path to something, is longer than the
+    /// system accepts. Without the location, which would be a page of text.
+    PathTooLong,
     /// Catch-all for I/O errors that don't map onto a more specific
     /// variant above; still human-worded, never a raw `io::Error` dump.
     Other {
@@ -225,6 +231,8 @@ impl fmt::Display for VfsError {
             VfsError::Unsupported { operation } => {
                 tr!("vfs-unsupported", operation = operation.as_str())
             }
+            VfsError::TooDeep => tr!("vfs-too-deep"),
+            VfsError::PathTooLong => tr!("vfs-path-too-long"),
             // Worded by whoever made the error.
             VfsError::Unavailable { message }
             | VfsError::CrossDevice { message }
@@ -1000,6 +1008,8 @@ mod tests {
             VfsError::CrossDevice {
                 message: "that is on another disk".to_owned(),
             },
+            VfsError::TooDeep,
+            VfsError::PathTooLong,
             VfsError::Other {
                 message: "something else went wrong".to_owned(),
             },
