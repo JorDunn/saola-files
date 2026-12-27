@@ -118,6 +118,10 @@ pub enum Operation {
     /// stack like failures, so no file goes unmentioned. The target is
     /// the file's name; the cause is unused.
     UndoKeptInTrash,
+    /// Opening a server address. The target is the server (`host[:port]`)
+    /// and the destination the user; both are listed on lines of their own,
+    /// drawn whole, so a long name can't hide which server it is.
+    OpenAddress,
     /// Another program asked for an item to be shown and it can't be. The
     /// target is the item's name, or the address as it came.
     Show,
@@ -546,6 +550,7 @@ pub fn describe_with(
         (Operation::Clipboard, _) => tr!("failure-clipboard", reason = reason),
         (Operation::OpenedCopy, _) => tr!("notice-opened-copy", name = name),
         (Operation::UndoKeptInTrash, _) => tr!("notice-undo-kept-in-trash", name = name),
+        (Operation::OpenAddress, _) => tr!("failure-address-reason", reason = reason),
         (Operation::Show, _) if name.is_empty() => tr!("failure-show-unnamed", reason = reason),
         (Operation::Show, _) => tr!("failure-show", name = name, reason = reason),
         (Operation::Cancelled(OpKind::Copy), _) => tr!("notice-cancelled-copy", name = name),
@@ -555,6 +560,21 @@ pub fn describe_with(
     }
 }
 
+/// An address failure's lines: the server first, then the user, then why.
+fn address_lines(failure: &Failure) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !failure.target.is_empty() {
+        lines.push(tr!("connect-server-label"));
+        lines.push(failure.target.to_string_lossy().into_owned());
+    }
+    if let Some(user) = &failure.destination {
+        lines.push(tr!("connect-user-label"));
+        lines.push(user.to_string_lossy().into_owned());
+    }
+    lines.push(describe(Operation::OpenAddress, failure));
+    lines
+}
+
 /// How an operation's failures read as a group: the line in the notice's
 /// strip, and the lines behind its Details button.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -562,7 +582,8 @@ pub struct Summary {
     pub headline: String,
     /// One [`describe`] line per failure, in order. Empty for a single
     /// failure, whose headline already is that sentence — so "has details"
-    /// is exactly "more than one thing failed".
+    /// is exactly "more than one thing failed". The exception is
+    /// [`Operation::OpenAddress`], which always lists its server here.
     pub details: Vec<String>,
 }
 
@@ -575,6 +596,16 @@ pub struct Summary {
 /// failure as detail lines. Only what is shown is formatted.
 pub fn summarize(operation: Operation, shown: &[Failure], total: usize) -> Option<Summary> {
     let (first, _) = shown.split_first()?;
+    if operation == Operation::OpenAddress {
+        // The headline never names a server: it is one cut-off line.
+        let headline = if total <= 1 {
+            tr!("failure-address")
+        } else {
+            group_headline(operation, total)
+        };
+        let details = shown.iter().flat_map(address_lines).collect();
+        return Some(Summary { headline, details });
+    }
     if total <= 1 {
         return Some(Summary {
             headline: describe(operation, first),
@@ -610,6 +641,7 @@ fn group_headline(operation: Operation, count: usize) -> String {
         | Operation::Cancelled(_) => tr!("failure-summary-other", count = count),
         Operation::OpenedCopy => tr!("notice-opened-copy-many", count = count),
         Operation::UndoKeptInTrash => tr!("notice-undo-kept-in-trash-many", count = count),
+        Operation::OpenAddress => tr!("failure-summary-address", count = count),
     }
 }
 

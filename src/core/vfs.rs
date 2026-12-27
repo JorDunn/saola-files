@@ -8,8 +8,9 @@
 //! implementations (`local.rs` this stage, `sftp.rs` later).
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::SystemTime;
@@ -44,6 +45,43 @@ impl Location {
         }
     }
 
+    /// `arg` (a command-line argument) as a server address, or `None` when
+    /// it is an ordinary path.
+    pub fn from_address(arg: &OsStr) -> Option<Location> {
+        let bytes = arg.as_bytes();
+        let separator = bytes.windows(3).position(|window| window == b"://")?;
+        let (scheme, rest) = bytes.split_at(separator);
+        let scheme = std::str::from_utf8(scheme).ok()?;
+        // RFC 3986's scheme characters, so `./x://y` stays a path.
+        let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+        if !valid || scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        let rest = rest.get(3..)?;
+        let path_start = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+        let (head, path) = bytes.split_at(separator + 3 + path_start);
+        // The text rules (password dropping included) live in `parse`; only
+        // the path is taken from the raw bytes.
+        let mut location = Location::parse(&String::from_utf8_lossy(head));
+        if !path.is_empty() {
+            // A mangled password (see `parse`) leaves no server name; its
+            // tail must not survive in the path either.
+            let text = Location::parse(&String::from_utf8_lossy(bytes));
+            location = Location {
+                path: match text.authority {
+                    Some(_) => PathBuf::from(OsStr::from_bytes(path)),
+                    None => text.path,
+                },
+                authority: text.authority,
+                ..location
+            };
+        }
+        Some(location)
+    }
+
     pub fn is_local(&self) -> bool {
         self.scheme == "file"
     }
@@ -72,7 +110,8 @@ impl Location {
     /// still parses fine here — it surfaces as an ordinary "no backend"
     /// [`VfsError`] at load time via `modules::resolve`, not a parse error.
     /// Mirrors this type's own `Display` impl, so round-tripping "format,
-    /// then parse" reproduces the same `Location`.
+    /// then parse" reproduces the same `Location`. A password in the
+    /// authority is dropped.
     ///
     /// Shared by the breadcrumb path/URI editor (`ui::dirview`) and the
     /// places sidebar's saved-`[[server]]` entries (`core::places`) — one
@@ -84,24 +123,67 @@ impl Location {
         if scheme.is_empty() {
             return Location::local(PathBuf::from(input));
         }
-        match rest.find('/') {
-            Some(path_start) => {
-                let authority = &rest[..path_start];
-                let path = &rest[path_start..];
-                Location {
-                    scheme: scheme.to_owned(),
-                    authority: (!authority.is_empty()).then(|| authority.to_owned()),
-                    path: PathBuf::from(path),
-                }
-            }
-            // No `/` at all after the scheme — the whole remainder is the
-            // authority, with an implied root path.
-            None => Location {
-                scheme: scheme.to_owned(),
-                authority: (!rest.is_empty()).then(|| rest.to_owned()),
+        let scheme = scheme.to_ascii_lowercase();
+        // No `/` at all after the scheme: the whole remainder is the
+        // authority, with an implied root path.
+        let (authority, path) = match rest.find('/') {
+            Some(path_start) => rest.split_at(path_start),
+            None => (rest, "/"),
+        };
+        // A password holding an unencoded `/` splits in the wrong place:
+        // `user:pa/ss@host`. Keep none of it. (The colons of a bracketed
+        // IPv6 host are not a password's.)
+        let mangled = !authority.starts_with('[')
+            && !authority.contains('@')
+            && path.contains('@')
+            && authority
+                .split_once(':')
+                .is_some_and(|(_, port)| port.chars().any(|c| !c.is_ascii_digit()));
+        if mangled {
+            return Location {
+                scheme,
+                authority: None,
                 path: PathBuf::from("/"),
-            },
+            };
         }
+        Location {
+            scheme,
+            authority: (!authority.is_empty()).then(|| without_password(authority)),
+            path: PathBuf::from(path),
+        }
+    }
+}
+
+/// `user:password@host` as `user@host`. A password in an address is never
+/// kept, so it can't be shown, logged, saved or sent; signing in asks for
+/// it as usual.
+fn without_password(authority: &str) -> String {
+    match authority.rsplit_once('@') {
+        Some((userinfo, host)) => {
+            let user = userinfo.split_once(':').map_or(userinfo, |(user, _)| user);
+            format!("{user}@{host}")
+        }
+        None => authority.to_owned(),
+    }
+}
+
+/// The port an `sftp://` address means when it names none.
+pub const SSH_PORT: u16 = 22;
+
+/// `[user@]host[:port]` as `(user, host, port)`. The user ends at the
+/// *last* `@`, so what is shown as the server is what gets connected to.
+/// A port that is not a number is left as part of the host.
+pub fn split_authority(authority: &str) -> (Option<&str>, &str, Option<u16>) {
+    let (user, rest) = match authority.rsplit_once('@') {
+        Some((user, rest)) => ((!user.is_empty()).then_some(user), rest),
+        None => (None, authority),
+    };
+    match rest.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => match port.parse() {
+            Ok(port) => (user, host, Some(port)),
+            Err(_) => (user, rest, None),
+        },
+        _ => (user, rest, None),
     }
 }
 
@@ -978,6 +1060,73 @@ mod tests {
     use super::*;
     use crate::core::fs::entry::EntryKind;
     use futures::SinkExt;
+
+    #[test]
+    fn a_password_in_an_address_is_dropped() {
+        for address in [
+            "sftp://bob:hunter2@host:22/srv",
+            "sftp://bob:hun@ter2@host:22/srv",
+        ] {
+            for location in [
+                Location::parse(address),
+                Location::from_address(OsStr::new(address)).expect("an address"),
+            ] {
+                assert_eq!(location.to_string(), "sftp://bob@host:22/srv");
+            }
+        }
+    }
+
+    #[test]
+    fn a_password_holding_a_slash_leaves_nothing_of_itself() {
+        let location = Location::parse("sftp://bob:hun/ter2@host/srv");
+        assert!(!format!("{location:?}").contains("hun"), "{location:?}");
+        assert!(!format!("{location:?}").contains("ter2"), "{location:?}");
+        // An `@` in the path of an ordinary address is just a name.
+        assert_eq!(
+            Location::parse("sftp://host:22/a@b").to_string(),
+            "sftp://host:22/a@b"
+        );
+    }
+
+    #[test]
+    fn a_bracketed_host_is_not_taken_for_a_mangled_password() {
+        let location = Location::parse("sftp://[::1]/a@b");
+        assert_eq!(location.authority.as_deref(), Some("[::1]"));
+        assert_eq!(location.path, PathBuf::from("/a@b"));
+    }
+
+    #[test]
+    fn the_server_is_what_follows_the_last_at_sign() {
+        for (authority, expected) in [
+            ("host", (None, "host", None)),
+            ("u@host:2222", (Some("u"), "host", Some(2222))),
+            (
+                "me@mail.example@evil.example",
+                (Some("me@mail.example"), "evil.example", None),
+            ),
+            ("@host", (None, "host", None)),
+            ("u@host:x", (Some("u"), "host:x", None)),
+        ] {
+            assert_eq!(split_authority(authority), expected, "{authority}");
+        }
+    }
+
+    #[test]
+    fn only_a_server_address_is_read_as_one() {
+        for path in ["/srv", "a.txt", "./x://y", "file:///tmp", "://x", "1x://y"] {
+            assert_eq!(Location::from_address(OsStr::new(path)), None, "{path}");
+        }
+        let upper = Location::from_address(OsStr::new("SFTP://host")).expect("an address");
+        assert_eq!(upper.to_string(), "sftp://host/");
+    }
+
+    #[test]
+    fn an_address_path_keeps_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let location =
+            Location::from_address(OsStr::from_bytes(b"sftp://h/a\xff")).expect("an address");
+        assert_eq!(location.path.as_os_str().as_bytes(), b"/a\xff");
+    }
 
     fn entry(name: &str, kind: EntryKind) -> FileEntry {
         FileEntry {
