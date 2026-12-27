@@ -958,6 +958,7 @@ mod tests {
         let loc = Location::local(PathBuf::from("/nonexistent"));
         let _ = app.handle_op_event(ops::OpEvent::Conflict {
             conflict: ops::Conflict {
+                folder_over_link: false,
                 source: loc.clone(),
                 dest: loc,
             },

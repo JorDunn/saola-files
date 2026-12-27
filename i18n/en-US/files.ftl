@@ -79,6 +79,8 @@ menu-no-known-app = No known app for this file type
 
 conflict-title = "{ $name }" already exists
 conflict-body = { $dest } is already there. What should happen to { $source }?
+# The same for a folder, when what is there is a link.
+conflict-body-link = { $dest } is already there. It is a link, and a folder never replaces a link: Overwrite would leave both as they are. To put { $source } there, delete or rename the link first, or choose Keep both.
 conflict-keep-both = Keep both
 conflict-overwrite = Overwrite
 conflict-skip = Skip
@@ -158,11 +160,13 @@ copy-into-itself-unknown = it couldn't be checked whether the destination is ins
 copy-link-unsupported = this is a link, and links can't be saved there
 # A server answered that it made a link, but nothing is there.
 copy-link-missing = the link was reported as made, but it isn't there
-# A folder replaces a link (src/core/fs/ops.rs). `$old` is the temporary name
-# the link has meanwhile, inside the same folder.
-replace-link-stranded = the folder couldn't be put in place; the link that was there is saved as “{ $old }”
-replace-link-kept = the link it replaced couldn't be removed and is still there as “{ $old }”
-replace-link-on-the-way = the link it would replace is part of the path to this folder, so nothing was changed
+# The same, when it is there for all we know but can't be looked at; `$name` is
+# the link that was made.
+copy-link-unchecked = the link “{ $name }” was made, but it couldn't be checked afterwards ({ $reason })
+# Overwrite was the answer when a folder met a link of the same name.
+folder-over-link = there is a link named “{ $name }” there, and a folder never replaces a link; delete or rename the link first, or choose Keep both or Skip
+# Keep both, but every "(copy)" name up to 999 is in use.
+copy-names-taken = no free name for a second “{ $name }” was found
 # A rename that only changes upper and lower case on a case-insensitive folder
 # goes through a temporary name (src/modules/local.rs) and got stuck there.
 rename-stranded = the new name couldn't be set, and neither could the old one; the item is saved as “{ $temp }”

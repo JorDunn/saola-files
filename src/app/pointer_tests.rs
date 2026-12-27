@@ -123,6 +123,7 @@ fn open(screen: &mut Screen, modal: Modal) {
         }
         Modal::Conflict => screen.update(Message::OpEvent(ops::OpEvent::Conflict {
             conflict: ops::Conflict {
+                folder_over_link: false,
                 source: file("a".into()).0,
                 dest: file("b".into()).0,
             },

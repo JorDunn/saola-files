@@ -1140,6 +1140,7 @@ mod tests {
         let source = remote("/srv/note.txt");
         let handled = app.remote_open_event(&ops::OpEvent::Conflict {
             conflict: ops::Conflict {
+                folder_over_link: false,
                 source: source.clone(),
                 dest: Location::local("/x"),
             },
