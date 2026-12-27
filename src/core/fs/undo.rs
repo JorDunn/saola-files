@@ -14,7 +14,8 @@
 //! single correct definition of "undo a copy" once conflicts are in play,
 //! so this crate doesn't try. `Move`/`Rename`/`Trash`/`New` don't have
 //! that problem the same way (see each variant's own doc comment for the
-//! precise invertibility argument), which is why they get pushed here and
+//! precise invertibility argument; an undone New File goes to the trash
+//! rather than being deleted), which is why they get pushed here and
 //! Copy never does — `main.rs` simply never constructs an `UndoEntry` for
 //! an `ops::OpKind::Copy` paste.
 //!
@@ -47,10 +48,15 @@
 //! reconstruct which items are safe.
 
 use std::ffi::OsString;
+use std::path::Path;
+
+use futures::StreamExt;
 
 use crate::core::fs::bulk_rename;
-use crate::core::fs::trash::TrashId;
-use crate::core::vfs::{Caps, Location};
+use crate::core::fs::create::NewKind;
+use crate::core::fs::entry::EntryKind;
+use crate::core::fs::trash::{self, TrashId};
+use crate::core::vfs::{Backend, Caps, Location, VfsError};
 use crate::tr;
 
 /// One undo-able action, pushed by `main.rs` the moment the corresponding
@@ -100,14 +106,33 @@ pub enum UndoEntry {
     /// something has taken the old name since, the undo fails with "already
     /// exists" and the item stays in the trash.
     Trash { id: TrashId, original: Location },
-    /// A freshly created folder/file (Ctrl+Shift+N / the context menu's
-    /// New Folder/New File): undoing is `Backend::remove` on exactly where
-    /// it landed. Always safe to invert — nothing else in the directory
-    /// depends on a brand new, still-empty entry existing.
+    /// A folder made with New Folder. Undoing removes it only while it is
+    /// empty; see [`remove_new_folder`].
     New { created: Location },
+    /// A file made with New File. It may have been written to since, so
+    /// undoing never deletes contents; see [`take_back_new_file`].
+    NewFile { created: Location },
+}
+
+/// What a successful undo did, where the person has to be told.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Undone {
+    /// Everything is back as it was; there is nothing to add.
+    Reverted,
+    /// The file New File made was no longer empty, so it is in the trash.
+    /// Carries its name.
+    KeptInTrash(OsString),
 }
 
 impl UndoEntry {
+    /// The entry for a new, empty `kind` at `location`.
+    pub fn created(kind: NewKind, location: Location) -> Self {
+        match kind {
+            NewKind::Folder => UndoEntry::New { created: location },
+            NewKind::File => UndoEntry::NewFile { created: location },
+        }
+    }
+
     /// Short, human-facing wording for the undo toast — built from the
     /// entry's own data rather than anything re-derived at render time, so
     /// `ui::dialogs::undo_toast` never needs to pattern-match the variant
@@ -124,7 +149,9 @@ impl UndoEntry {
             UndoEntry::Rename { from, .. } => format!("Renamed \"{}\"", display_name(from)),
             UndoEntry::BulkRename { moves, .. } => tr!("undo-bulk-rename", count = moves.len()),
             UndoEntry::Trash { original, .. } => format!("Deleted \"{}\"", display_name(original)),
-            UndoEntry::New { created } => format!("Created \"{}\"", display_name(created)),
+            UndoEntry::New { created } | UndoEntry::NewFile { created } => {
+                format!("Created \"{}\"", display_name(created))
+            }
         }
     }
 }
@@ -205,8 +232,18 @@ impl UndoStack {
 /// runs this via `Task::perform` and words a failure to stderr, the same
 /// "no error-dialog surface yet" posture every other backend failure in
 /// that file already takes.
-pub async fn apply(entry: UndoEntry) -> Result<(), String> {
+pub async fn apply(entry: UndoEntry) -> Result<Undone, String> {
+    apply_in(entry, None).await
+}
+
+/// [`apply`] with the trash directory as a parameter: `None` is the real
+/// one, a test passes its own.
+pub async fn apply_in(entry: UndoEntry, trash_root: Option<&Path>) -> Result<Undone, String> {
     match entry {
+        UndoEntry::NewFile { created } => {
+            let backend = resolve(&created)?;
+            return take_back_new_file(backend.as_ref(), &created, trash_root).await;
+        }
         UndoEntry::Move { pairs } => {
             // Best-effort per pair: one failed rename-back (a permission
             // change, or something else claimed the original name in the
@@ -224,6 +261,10 @@ pub async fn apply(entry: UndoEntry) -> Result<(), String> {
                 None => Ok(()),
             }
         }
+        UndoEntry::New { created } => {
+            let backend = resolve(&created)?;
+            remove_new_folder(backend.as_ref(), &created).await
+        }
         UndoEntry::Rename { from, to } => rename_back(&to, &from).await,
         UndoEntry::BulkRename { dir, moves } => undo_bulk_rename(&dir, &moves).await.0,
         UndoEntry::Trash { id, .. } => {
@@ -238,17 +279,20 @@ pub async fn apply(entry: UndoEntry) -> Result<(), String> {
                 Err(join_err) => Err(format!("internal error undoing a delete: {join_err}")),
             }
         }
-        UndoEntry::New { created } => remove_one(&created).await,
     }
+    .map(|()| Undone::Reverted)
 }
 
 /// [`apply`], but also hands back an entry to push onto the stack again
 /// when an undo of a bulk rename could not finish, covering exactly the
 /// items still away from their original names, so a later Ctrl+Z can retry.
 /// Every other kind of entry returns `None`.
-pub async fn apply_with_retry(entry: UndoEntry) -> (Result<(), String>, Option<UndoEntry>) {
+pub async fn apply_with_retry(entry: UndoEntry) -> (Result<Undone, String>, Option<UndoEntry>) {
     match entry {
-        UndoEntry::BulkRename { dir, moves } => undo_bulk_rename(&dir, &moves).await,
+        UndoEntry::BulkRename { dir, moves } => {
+            let (result, retry) = undo_bulk_rename(&dir, &moves).await;
+            (result.map(|()| Undone::Reverted), retry)
+        }
         other => (apply(other).await, None),
     }
 }
@@ -277,11 +321,10 @@ async fn undo_bulk_rename(
     }
 }
 
-/// Puts `from` back at `to`, worded as a plain `String` error — every
-/// `UndoEntry` variant's inversion bottoms out in either this or
-/// [`remove_one`], both of which resolve a fresh backend per call
-/// (backends are cheap to construct — `modules::resolve`'s own doc
-/// comment) rather than threading one through from the push site.
+/// Puts `from` back at `to`, worded as a plain `String` error. Resolves a
+/// fresh backend per call (backends are cheap to construct —
+/// `modules::resolve`'s own doc comment) rather than threading one through
+/// from the push site.
 ///
 /// Never replaces: if something has taken the old name since, the undo
 /// fails with "already exists" and both files stay where they are. Equal
@@ -299,20 +342,134 @@ async fn rename_back(from: &Location, to: &Location) -> Result<(), String> {
         .map_err(|err| err.to_string())
 }
 
-async fn remove_one(location: &Location) -> Result<(), String> {
-    let Some(backend) = crate::modules::resolve(location) else {
-        return Err(format!("no backend for scheme \"{}\"", location.scheme));
-    };
-    backend
-        .remove(location)
+fn resolve(location: &Location) -> Result<Box<dyn Backend>, String> {
+    crate::modules::resolve(location)
+        .ok_or_else(|| tr!("error-no-backend", scheme = location.scheme.as_str()))
+}
+
+/// Undoes New File: takes the file at `created` away without ever deleting
+/// something written into it.
+///
+/// Where there is a trash the file always goes there, even when it looks
+/// empty. Looking first and deleting an empty one would leave a gap: another
+/// program can write between the two, or later through a handle it already
+/// has open. Moving the file loses nothing whenever that happens. The cost
+/// is an empty file in the trash. A trash that fails is reported and the
+/// file stays; nothing falls back to deleting.
+///
+/// Without a trash an empty file is removed and any other is left alone.
+/// **That is not atomic**: something written between the last look and the
+/// remove (two round trips on SFTP, which has no "remove if empty") is lost.
+///
+/// If the name now holds something other than a regular file (a symlink
+/// isn't followed), or can't be looked at, nothing is touched. Another
+/// regular file under the name can't be told apart, and is treated the same
+/// careful way as the one New File made.
+async fn take_back_new_file(
+    backend: &dyn Backend,
+    created: &Location,
+    trash_root: Option<&Path>,
+) -> Result<Undone, String> {
+    let words = |err: VfsError| err.to_string();
+    let entry = backend.metadata(created).await.map_err(words)?;
+    if entry.kind != EntryKind::File {
+        return Err(tr!("undo-new-replaced", name = display_name(created)));
+    }
+
+    if created.is_local() && backend.caps().contains(Caps::TRASH) {
+        let id = move_to_trash(created, trash_root).await.map_err(|err| {
+            tr!(
+                "undo-new-file-not-trashed",
+                name = display_name(created),
+                reason = err.to_string()
+            )
+        })?;
+        // Only the wording depends on this look, so it can't lose anything.
+        let in_trash = Location::local(id.files_path());
+        return Ok(match backend.metadata(&in_trash).await {
+            Ok(entry) if entry.size == 0 => Undone::Reverted,
+            _ => Undone::KeptInTrash(created.path.file_name().unwrap_or_default().to_owned()),
+        });
+    }
+
+    if !reads_as_empty(backend, created).await.map_err(words)? {
+        return Err(tr!("undo-new-file-changed", name = display_name(created)));
+    }
+    backend.remove(created).await.map_err(words)?;
+    Ok(Undone::Reverted)
+}
+
+/// Whether reading `location` finds no contents. The size isn't enough: a
+/// server may leave it out, and that arrives here as 0.
+async fn reads_as_empty(backend: &dyn Backend, location: &Location) -> Result<bool, VfsError> {
+    match backend.read(location).await?.next().await {
+        None => Ok(true),
+        Some(Ok(_)) => Ok(false),
+        Some(Err(err)) => Err(err),
+    }
+}
+
+/// `core::fs::trash` on tokio's blocking pool, because it is plain blocking
+/// filesystem work. The closure must own its data (`'static`), hence the
+/// clones.
+async fn move_to_trash(
+    location: &Location,
+    trash_root: Option<&Path>,
+) -> Result<TrashId, VfsError> {
+    let (path, root) = (location.path.clone(), trash_root.map(Path::to_path_buf));
+    tokio::task::spawn_blocking(move || match root {
+        Some(root) => trash::trash_into(&path, &root),
+        None => trash::trash(&path),
+    })
+    .await
+    .unwrap_or_else(|join_err| {
+        Err(VfsError::Other {
+            message: tr!("error-trash-internal", detail = join_err.to_string()),
+        })
+    })
+}
+
+/// Undoes New Folder. `Backend::remove` refuses a folder with anything in
+/// it, in one step, so nothing has to be checked beforehand; but its reason
+/// is the system's raw text (and just "Failure" on SFTP), so a refusal
+/// without a clear reason of its own is explained by looking inside.
+async fn remove_new_folder(backend: &dyn Backend, created: &Location) -> Result<(), String> {
+    let entry = backend
+        .metadata(created)
         .await
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    // `remove` would delete a file or a symlink that took the name.
+    if entry.kind != EntryKind::Directory {
+        return Err(tr!("undo-new-replaced", name = display_name(created)));
+    }
+    let Err(err) = backend.remove(created).await else {
+        return Ok(());
+    };
+    // "Already exists" is how some filesystems say "not empty".
+    let unclear = matches!(err, VfsError::Other { .. } | VfsError::AlreadyExists { .. });
+    if unclear
+        && backend
+            .list(created)
+            .await
+            .is_ok_and(|items| !items.is_empty())
+    {
+        return Err(tr!(
+            "undo-new-folder-not-empty",
+            name = display_name(created)
+        ));
+    }
+    Err(err.to_string())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::core::fs::entry::FileEntry;
+    use crate::core::vfs::{DirEvent, ReadStream, WriteSink};
+    use crate::modules::local::LocalBackend;
+    use futures::stream::BoxStream;
     use std::path::PathBuf;
+    use std::time::SystemTime;
 
     // ── tiny temp-dir helpers, matching every other `core::fs::` test
     // module's own copies (see e.g. `core::fs::ops`'s tests for why each
@@ -593,7 +750,7 @@ mod tests {
         let entry = UndoEntry::Move {
             pairs: vec![(here.clone(), here)],
         };
-        assert_eq!(apply(entry).await, Ok(()));
+        assert_eq!(apply(entry).await, Ok(Undone::Reverted));
         assert_eq!(std::fs::read(&file).unwrap(), b"contents");
         cleanup(dir);
     }
@@ -658,5 +815,356 @@ mod tests {
             assert_eq!(entry_at(&path), old, "{what}");
             cleanup(dir);
         }
+    }
+
+    // ── undoing New File and New Folder never loses contents (#141) ─────
+
+    /// The local disk, with the ways a remote server differs from it.
+    #[derive(Default)]
+    struct Disk {
+        no_trash: bool,
+        metadata_fails: Option<VfsError>,
+        /// Every size is reported as 0: a server may leave it out.
+        hides_sizes: bool,
+        read_fails: Option<VfsError>,
+        remove_fails: Option<VfsError>,
+    }
+
+    #[async_trait::async_trait]
+    impl Backend for Disk {
+        fn scheme(&self) -> &'static str {
+            "file"
+        }
+        fn caps(&self) -> Caps {
+            if self.no_trash {
+                Caps::RENAME_IN_PLACE
+            } else {
+                LocalBackend::new().caps()
+            }
+        }
+        async fn list(&self, at: &Location) -> Result<Vec<FileEntry>, VfsError> {
+            LocalBackend::new().list(at).await
+        }
+        async fn metadata(&self, at: &Location) -> Result<FileEntry, VfsError> {
+            if let Some(err) = &self.metadata_fails {
+                return Err(err.clone());
+            }
+            let mut entry = LocalBackend::new().metadata(at).await?;
+            if self.hides_sizes {
+                entry.size = 0;
+            }
+            Ok(entry)
+        }
+        async fn read(&self, at: &Location) -> Result<ReadStream, VfsError> {
+            match self.read_fails.clone() {
+                Some(err) => Ok(futures::stream::iter([Err(err)]).boxed()),
+                None => LocalBackend::new().read(at).await,
+            }
+        }
+        async fn write(&self, at: &Location) -> Result<WriteSink, VfsError> {
+            LocalBackend::new().write(at).await
+        }
+        async fn mkdir(&self, at: &Location) -> Result<(), VfsError> {
+            LocalBackend::new().mkdir(at).await
+        }
+        async fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+            LocalBackend::new().rename(from, to).await
+        }
+        async fn remove(&self, at: &Location) -> Result<(), VfsError> {
+            match &self.remove_fails {
+                Some(err) => Err(err.clone()),
+                None => LocalBackend::new().remove(at).await,
+            }
+        }
+        async fn set_times(
+            &self,
+            at: &Location,
+            accessed: Option<SystemTime>,
+            modified: Option<SystemTime>,
+        ) -> Result<(), VfsError> {
+            LocalBackend::new().set_times(at, accessed, modified).await
+        }
+        fn watch(&self, _: &Location) -> Option<BoxStream<'static, DirEvent>> {
+            None
+        }
+    }
+
+    fn without_trash() -> Disk {
+        Disk {
+            no_trash: true,
+            ..Disk::default()
+        }
+    }
+
+    /// Takes back the new file at `path`, with the trash in `dir/Trash`.
+    async fn take_back(backend: &dyn Backend, path: &Path, dir: &Path) -> Result<Undone, String> {
+        let trash = dir.join("Trash");
+        take_back_new_file(backend, &Location::local(path), Some(&trash)).await
+    }
+
+    fn trashed(dir: &Path) -> PathBuf {
+        dir.join("Trash/files")
+    }
+
+    #[tokio::test]
+    async fn undoing_an_untouched_new_file_takes_it_away() {
+        let dir = tempdir();
+        let path = dir.join("New File");
+
+        // With a trash it goes there even when empty, so nothing is lost if
+        // a program that still has it open writes to it afterwards.
+        let mut still_open = std::fs::File::create(&path).unwrap();
+        let undone = take_back(&LocalBackend::new(), &path, &dir).await;
+        assert_eq!(undone, Ok(Undone::Reverted));
+        assert!(!path.exists());
+        std::io::Write::write_all(&mut still_open, b"late").unwrap();
+        assert_eq!(
+            std::fs::read(trashed(&dir).join("New File")).unwrap(),
+            b"late"
+        );
+
+        // Without one it is removed.
+        std::fs::write(&path, b"").unwrap();
+        let undone = take_back(&without_trash(), &path, &dir).await;
+        assert_eq!(undone, Ok(Undone::Reverted));
+        assert!(!path.exists());
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn undoing_a_new_file_that_was_written_to_keeps_it_in_the_trash() {
+        use std::os::unix::ffi::OsStringExt;
+        let dir = tempdir();
+        // Not UTF-8: the name must survive byte for byte.
+        let name = OsString::from_vec(b"notes-\xff".to_vec());
+        let path = dir.join(&name);
+        std::fs::write(&path, b"precious").unwrap();
+
+        let entry = UndoEntry::created(NewKind::File, Location::local(&path));
+        let undone = apply_in(entry, Some(&dir.join("Trash"))).await;
+
+        assert_eq!(
+            std::fs::read(trashed(&dir).join(&name)).ok().as_deref(),
+            Some(&b"precious"[..])
+        );
+        assert_eq!(undone, Ok(Undone::KeptInTrash(name)));
+        assert!(!path.exists());
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn without_a_trash_a_new_file_that_was_written_to_is_left_alone() {
+        let dir = tempdir();
+        let path = dir.join("New File");
+        for hides_sizes in [false, true] {
+            std::fs::write(&path, b"precious").unwrap();
+            let backend = Disk {
+                hides_sizes,
+                ..without_trash()
+            };
+            let undone = take_back(&backend, &path, &dir).await;
+            assert_eq!(
+                std::fs::read(&path).ok().as_deref(),
+                Some(&b"precious"[..]),
+                "hides_sizes: {hides_sizes}"
+            );
+            assert_eq!(
+                undone,
+                Err("“New File” is no longer empty and there is no trash here, \
+                     so it was left alone"
+                    .to_owned())
+            );
+        }
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn a_new_file_that_cannot_be_checked_is_left_alone() {
+        let dir = tempdir();
+        let path = dir.join("New File");
+        std::fs::write(&path, b"").unwrap();
+        let denied = VfsError::PermissionDenied {
+            location: path.display().to_string(),
+        };
+        for no_trash in [false, true] {
+            let backend = Disk {
+                no_trash,
+                metadata_fails: Some(denied.clone()),
+                ..Disk::default()
+            };
+            let undone = take_back(&backend, &path, &dir).await;
+            assert_eq!(undone, Err(denied.to_string()));
+            assert!(path.exists(), "no_trash: {no_trash}");
+        }
+        let backend = Disk {
+            read_fails: Some(denied.clone()),
+            ..without_trash()
+        };
+        let undone = take_back(&backend, &path, &dir).await;
+        assert_eq!(undone, Err(denied.to_string()));
+        assert!(path.exists());
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn something_else_under_the_new_files_name_is_left_alone() {
+        use std::os::unix::fs::symlink;
+        type Make = fn(&Path);
+        let makes: [(&str, Make); 4] = [
+            ("empty folder", |p| std::fs::create_dir(p).unwrap()),
+            ("folder", |p| std::fs::create_dir_all(p.join("in")).unwrap()),
+            ("symlink", |p| symlink("/", p).unwrap()),
+            ("dangling symlink", |p| symlink("nowhere", p).unwrap()),
+        ];
+        for (what, make) in makes {
+            for no_trash in [false, true] {
+                let dir = tempdir();
+                let path = dir.join("New File");
+                make(&path);
+                let backend = Disk {
+                    no_trash,
+                    ..Disk::default()
+                };
+                let undone = take_back(&backend, &path, &dir).await;
+                assert!(
+                    std::fs::symlink_metadata(&path).is_ok(),
+                    "{what}, no_trash: {no_trash}"
+                );
+                assert_eq!(
+                    undone,
+                    Err(
+                        "“New File” is no longer what was created, so it was left alone".to_owned()
+                    )
+                );
+                cleanup(dir);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_new_item_that_is_already_gone_is_reported() {
+        let dir = tempdir();
+        let path = dir.join("gone");
+        for kind in [NewKind::File, NewKind::Folder] {
+            let entry = UndoEntry::created(kind, Location::local(&path));
+            let undone = apply_in(entry, Some(&dir.join("Trash"))).await;
+            assert_eq!(undone, Err(format!("{} doesn't exist", path.display())));
+        }
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn a_new_file_that_cannot_be_trashed_is_never_deleted_instead() {
+        let dir = tempdir();
+        let path = dir.join("New File");
+        // A file where the trash folder should be.
+        std::fs::write(dir.join("Trash"), b"").unwrap();
+        for contents in ["", "precious"] {
+            std::fs::write(&path, contents).unwrap();
+            let undone = take_back(&LocalBackend::new(), &path, &dir).await;
+            assert_eq!(
+                std::fs::read_to_string(&path).ok().as_deref(),
+                Some(contents)
+            );
+            let error = undone.expect_err("the problem is reported");
+            assert!(
+                error.starts_with("“New File” couldn't be moved to the trash, so it was left"),
+                "{error}"
+            );
+        }
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn undoing_a_new_folder_says_when_it_is_not_empty() {
+        let dir = tempdir();
+        let path = dir.join("New Folder");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join(".hidden"), b"precious").unwrap();
+        // The local wording, and SFTP's catch-all.
+        let failure = VfsError::Other {
+            message: "sftp://host/New Folder: Failure".to_owned(),
+        };
+        for remove_fails in [None, Some(failure)] {
+            let backend = Disk {
+                remove_fails,
+                ..Disk::default()
+            };
+            assert_eq!(
+                remove_new_folder(&backend, &Location::local(&path)).await,
+                Err("the folder “New Folder” isn't empty, so it was left alone".to_owned())
+            );
+            assert_eq!(std::fs::read(path.join(".hidden")).unwrap(), b"precious");
+        }
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn another_reason_a_new_folder_stays_is_reported_as_it_is() {
+        let dir = tempdir();
+        let path = dir.join("New Folder");
+        std::fs::create_dir(&path).unwrap();
+        let other = VfsError::Other {
+            message: "busy".to_owned(),
+        };
+        let denied = VfsError::PermissionDenied {
+            location: "here".to_owned(),
+        };
+        // Empty and refused; then not empty, but refused for a clear reason.
+        for (error, fill) in [(other, false), (denied, true)] {
+            if fill {
+                std::fs::write(path.join("kept"), b"precious").unwrap();
+            }
+            let backend = Disk {
+                remove_fails: Some(error.clone()),
+                ..Disk::default()
+            };
+            assert_eq!(
+                remove_new_folder(&backend, &Location::local(&path)).await,
+                Err(error.to_string())
+            );
+        }
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn a_file_under_the_new_folders_name_is_left_alone() {
+        let dir = tempdir();
+        let path = dir.join("New Folder");
+        std::fs::write(&path, b"precious").unwrap();
+        let undone = remove_new_folder(&LocalBackend::new(), &Location::local(&path)).await;
+        assert_eq!(std::fs::read(&path).ok().as_deref(), Some(&b"precious"[..]));
+        assert_eq!(
+            undone,
+            Err("“New Folder” is no longer what was created, so it was left alone".to_owned())
+        );
+        cleanup(dir);
+    }
+
+    /// New File, the inline rename that follows it, then some writing.
+    #[tokio::test]
+    async fn undoing_the_rename_and_then_the_new_file_keeps_what_was_written() {
+        let dir = tempdir();
+        let (first, renamed) = (dir.join("New File"), dir.join("notes.txt"));
+        std::fs::write(&renamed, b"precious").unwrap();
+        let mut stack = UndoStack::new();
+        stack.push(UndoEntry::created(NewKind::File, Location::local(&first)));
+        stack.push(UndoEntry::Rename {
+            from: Location::local(&first),
+            to: Location::local(&renamed),
+        });
+        let trash = dir.join("Trash");
+
+        let undone = apply_in(stack.pop().unwrap(), Some(&trash)).await;
+        assert_eq!(undone, Ok(Undone::Reverted));
+        assert_eq!(std::fs::read(&first).unwrap(), b"precious");
+
+        let undone = apply_in(stack.pop().unwrap(), Some(&trash)).await;
+        assert_eq!(undone, Ok(Undone::KeptInTrash("New File".into())));
+        assert_eq!(
+            std::fs::read(trashed(&dir).join("New File")).unwrap(),
+            b"precious"
+        );
+        cleanup(dir);
     }
 }

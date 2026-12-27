@@ -181,6 +181,7 @@ impl DirectoryView {
         &mut self,
         incident: Incident,
         dir_location: Location,
+        kind: NewKind,
         name: OsString,
         result: Result<(), VfsError>,
     ) -> (Task<Message>, Option<Event>) {
@@ -195,7 +196,7 @@ impl DirectoryView {
                 let created = dir_location.join(&name);
                 self.pending_select = Some(name);
                 self.pending_rename = true;
-                (self.load(), Some(Event::Created(created)))
+                (self.load(), Some(Event::Created(created, kind)))
             }
             Err(err) => {
                 eprintln!("skidbladnir: could not create {name:?} in {dir_location}: {err}");
@@ -322,7 +323,7 @@ impl DirectoryView {
                 }
             },
             move |(name, result)| {
-                Message::CreateResult(incident, dir_for_message.clone(), name, result)
+                Message::CreateResult(incident, dir_for_message.clone(), kind, name, result)
             },
         )
     }
@@ -546,14 +547,16 @@ mod tests {
         let (_, event) = view.update(Message::CreateResult(
             Incident::mint(),
             Location::local("/home"),
+            NewKind::Folder,
             OsString::from("New Folder"),
             Ok(()),
         ));
         // Stage 10: a successful create bubbles `Event::Created` so `App`
         // can push it onto the undo stack.
         match event {
-            Some(Event::Created(created)) => {
+            Some(Event::Created(created, kind)) => {
                 assert_eq!(created, Location::local("/home/New Folder"));
+                assert_eq!(kind, NewKind::Folder);
             }
             other => panic!("expected Created, got {other:?}"),
         }
@@ -577,6 +580,7 @@ mod tests {
         let (_, event) = view.update(Message::CreateResult(
             Incident::mint(),
             Location::local("/home"),
+            NewKind::Folder,
             OsString::from("New Folder"),
             Err(VfsError::PermissionDenied {
                 location: "/home".to_owned(),
@@ -604,6 +608,7 @@ mod tests {
         let (_, event) = view.update(Message::CreateResult(
             started,
             Location::local("/home"),
+            NewKind::Folder,
             OsString::from("New Folder"),
             Err(VfsError::PermissionDenied {
                 location: "/home".to_owned(),
@@ -623,6 +628,7 @@ mod tests {
         let (_, event) = view.update(Message::CreateResult(
             started,
             Location::local("/home"),
+            NewKind::Folder,
             OsString::from("New Folder"),
             Err(VfsError::PermissionDenied {
                 location: "/home".to_owned(),
@@ -652,6 +658,7 @@ mod tests {
         let (_, event) = view.update(Message::CreateResult(
             Incident::mint(),
             Location::local("/home"),
+            NewKind::Folder,
             OsString::from("New Folder"),
             Ok(()),
         ));
@@ -707,7 +714,10 @@ mod tests {
         while let Some(message) = waiting.pop() {
             let (task, event) = view.update(message);
             match event {
-                Some(Event::Created(location)) => created = Some(location),
+                Some(Event::Created(location, made)) => {
+                    assert_eq!(made, kind);
+                    created = Some(location);
+                }
                 Some(Event::Failed(_, _, failures)) => panic!("not created: {failures:?}"),
                 _ => {}
             }

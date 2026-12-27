@@ -173,7 +173,7 @@ pub(crate) enum Message {
     /// finish, an entry to push back so a later Ctrl+Z can retry.
     UndoFinished(
         core::failure::Incident,
-        Result<(), String>,
+        Result<undo::Undone, String>,
         Option<undo::UndoEntry>,
     ),
 }
@@ -1343,6 +1343,7 @@ mod tests {
         let created = ui::dirview::Message::CreateResult(
             core::failure::Incident::mint(),
             Location::local(&root),
+            core::fs::create::NewKind::File,
             "New File (2)".into(),
             Ok(()),
         );
@@ -1352,7 +1353,8 @@ mod tests {
         let _ = app.handle_directory_event(app.focused, event.expect("a Created event"));
 
         let entry = app.undo_stack.pop().expect("an undo entry");
-        assert_eq!(undo::apply(entry).await, Ok(()));
+        let undone = undo::apply_in(entry, Some(&root.join("Trash"))).await;
+        assert_eq!(undone, Ok(undo::Undone::Reverted));
         assert!(!root.join("New File (2)").exists());
         assert_eq!(std::fs::read(root.join("New File")).unwrap(), b"precious");
         let _ = std::fs::remove_dir_all(root);
@@ -1371,6 +1373,25 @@ mod tests {
             "the entry must stay on the stack"
         );
         assert!(app.error_notice.is_showing());
+    }
+
+    #[test]
+    fn an_undo_that_kept_a_file_in_the_trash_says_so_and_a_plain_one_is_silent() {
+        let mut app = app();
+        let incident = core::failure::Incident::mint;
+        let _ = app.handle_undo_finished(incident(), Ok(undo::Undone::Reverted), None);
+        assert!(!app.error_notice.is_showing());
+
+        let kept = undo::Undone::KeptInTrash("notes.txt".into());
+        let _ = app.handle_undo_finished(incident(), Ok(kept), None);
+        assert_eq!(
+            app.error_notice
+                .notice()
+                .expect("a notice")
+                .summary()
+                .headline,
+            "“notes.txt” was moved to the trash because it was no longer empty."
+        );
     }
 
     #[test]
