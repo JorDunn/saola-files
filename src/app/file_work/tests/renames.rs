@@ -244,7 +244,7 @@ async fn a_folder_that_is_loading_when_a_rename_ends_is_listed_again() {
     let mut listed = false;
     while let Some(action) = again.next().await {
         if let Work::Output(Message::Explorer(explorer::Message::Directory(_, message))) = action {
-            listed |= matches!(message, dirview::Message::Listed(dir, _) if dir == bench.dir);
+            listed |= matches!(message, dirview::Message::Read(_, dir, _) if dir == bench.dir);
         }
     }
     assert!(listed, "not listed again");

@@ -180,9 +180,8 @@ pub(crate) enum Message {
     /// (`app::sniff`).
     SniffReady(Vec<sniff::SniffOutcome>),
     /// A file held back after a discarded thumbnail may be tried again
-    /// (`app/thumbs.rs`): its location, the timer's serial, and its row as
-    /// it is now.
-    ThumbnailHoldOver(Location, u64, Option<core::fs::entry::FileEntry>),
+    /// (`app/thumbs.rs`): its location and the timer's serial.
+    ThumbnailHoldOver(Location, u64),
     /// An undo finished (`start_undo`): the incident minted when it
     /// started, and what came of it.
     UndoFinished(core::failure::Incident, undo::Applied),
@@ -636,6 +635,7 @@ impl App {
         // The one place every change of folder passes, however it was asked
         // for and whether or not the new folder has anything to thumbnail.
         self.forget_left_folder();
+        self.forget_idle_holds();
         match self.report_unshown() {
             Some(scroll) => Task::batch([task, scroll]),
             None => task,
@@ -758,8 +758,8 @@ impl App {
             Message::ServiceRequestOverdue => Task::none(),
             Message::Session(inner) => self.handle_session_message(inner),
             Message::SniffReady(outcomes) => self.handle_sniff_ready(outcomes),
-            Message::ThumbnailHoldOver(location, serial, entry) => {
-                self.handle_thumbnail_hold_over(location, serial, entry)
+            Message::ThumbnailHoldOver(location, serial) => {
+                self.handle_thumbnail_hold_over(location, serial)
             }
             Message::UndoFinished(incident, applied) => {
                 self.handle_undo_finished(incident, applied)
