@@ -61,6 +61,9 @@ impl App {
         if !parent.is_local() && self.remote.pooled(&parent).is_none() {
             return self.navigate_active(parent);
         }
+        if let Some(view) = ui::explorer::find_mut(&mut self.views, self.focused) {
+            view.expect_target();
+        }
         directory_task(
             self.focused,
             Task::perform(

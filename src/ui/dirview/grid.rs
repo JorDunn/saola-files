@@ -179,7 +179,8 @@ pub(super) fn view<'a>(
     if let Some(err) = &state.error {
         return empty_state_owned(t, s, err.to_string());
     }
-    if state.entries.is_empty() {
+    let drawn = state.drawn();
+    if drawn.entries.is_empty() {
         let message = if state.loading {
             tr_static!("status-loading")
         } else {
@@ -206,7 +207,7 @@ pub(super) fn view<'a>(
         // grid than the one being drawn — see the module docs.
         let columns = column_count(size.width, t.sizes.grid_tile, t.sizes.grid_tile_gap);
 
-        let total = state.visible.len();
+        let total = drawn.visible.len();
         let first_top = tile_row_top(0, &t.sizes);
         let tile_row_height = tile_row_top(1, &t.sizes) - first_top;
         let total_rows = total.div_ceil(columns);
@@ -223,14 +224,14 @@ pub(super) fn view<'a>(
         let rows = (first_row..last_row).map(move |row_index| {
             let start = row_index.saturating_mul(columns);
             let end = start.saturating_add(columns).min(total);
-            let tiles = state
+            let tiles = drawn
                 .visible
                 .get(start..end)
                 .unwrap_or(&[])
                 .iter()
                 .enumerate()
                 .filter_map(|(offset, &entry_index)| {
-                    state
+                    drawn
                         .entries
                         .get(entry_index)
                         .map(|entry| tile(state, t, s, mime_db, thumb_cache, start + offset, entry))
@@ -303,18 +304,19 @@ fn tile<'a>(
     } else {
         t.on(s).primary
     };
-    let glyph: Element<'a, Message> = match thumbnail_for(state, thumb_cache, entry) {
-        Some(handle) => iced::widget::image(handle.handle())
-            .width(t.sizes.grid_tile)
-            .height(t.sizes.grid_tile)
+    let glyph: Element<'a, Message> =
+        match thumbnail_for(state.drawn().location, thumb_cache, entry) {
+            Some(handle) => iced::widget::image(handle.handle())
+                .width(t.sizes.grid_tile)
+                .height(t.sizes.grid_tile)
+                .into(),
+            None => icon::icon(
+                row_icon(state.drawn().location, entry, mime_db),
+                t.sizes.icon_bare,
+                icon_color.into_iced(),
+            )
             .into(),
-        None => icon::icon(
-            row_icon(state.location(), entry, mime_db),
-            t.sizes.icon_bare,
-            icon_color.into_iced(),
-        )
-        .into(),
-    };
+        };
 
     // Two belts for one job, because each covers what the other can't.
     // `truncate` is the *style guide's* answer to a name that doesn't fit
@@ -381,11 +383,13 @@ fn tile<'a>(
             .width(Length::Fixed(t.sizes.grid_tile))
             .height(Length::Fixed(t.sizes.grid_tile + t.sizes.grid_tile_label))
             .padding(t.sizes.pill_gap / 2.0)
-            .on_press(Message::RowClicked(visible_index)),
+            .on_press(state.row_press(Message::RowClicked(visible_index))),
     )
-    .on_right_press(Message::Context(super::context::Message::RowPressed(
-        visible_index,
-    )))
+    .on_right_press(
+        state.row_press(Message::Context(super::context::Message::RowPressed(
+            visible_index,
+        ))),
+    )
     .into()
 }
 

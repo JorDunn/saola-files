@@ -13,6 +13,7 @@ use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::{Location, VfsError};
 use crate::tr;
 
+use super::old_rows::AwaitedTarget;
 use super::{DirectoryView, Event, Message};
 
 impl DirectoryView {
@@ -27,9 +28,12 @@ impl DirectoryView {
             return (Task::none(), None);
         }
         self.loading = false;
+        self.old_rows = None;
+        self.rows_ready = result.is_ok();
         match result {
             Ok(entries) => {
                 self.listed = true;
+                self.error = None;
                 self.entries = entries;
                 self.recompute_visible();
                 let task = self.apply_pending_select();
@@ -51,7 +55,15 @@ impl DirectoryView {
         select: Option<OsString>,
         result: Result<Vec<FileEntry>, VfsError>,
     ) -> (Task<Message>, Option<Event>) {
-        self.location = location.clone();
+        if std::mem::take(&mut self.awaited_target) == AwaitedTarget::Overtaken {
+            return (Task::none(), None);
+        }
+        if location != self.location {
+            // Leaves the old folder behind like any other change of folder
+            // (selection, rename, menus). The task would fetch the listing
+            // that is already here, so it is dropped, which never starts it.
+            let _ = self.enter(location.clone());
+        }
         self.pending_select = select;
         self.update(Message::Listed(location, result))
     }
@@ -112,7 +124,9 @@ impl DirectoryView {
         config: &Config,
     ) -> (Self, Task<Message>) {
         let probed = Location::local(PathBuf::from(&target));
-        let view = Self::new(probed.clone(), config);
+        let mut view = Self::new(probed.clone(), config);
+        view.loading = true;
+        view.expect_target();
 
         let task = Task::perform(
             async move {
@@ -168,6 +182,7 @@ impl DirectoryView {
     /// `location`, clear per-directory state, and kick off the listing.
     /// Never called from within `update()` itself — see the module docs.
     pub fn navigate(&mut self, location: Location) -> Task<Message> {
+        let expire = self.set_rows_aside();
         self.history.push(self.location.clone());
         // Visiting anywhere new invalidates the redo stack — same as a
         // browser: you can't "forward" into a page you reached by
@@ -183,7 +198,7 @@ impl DirectoryView {
         self.open_with_open = false;
         self.rename = None;
         self.pending_rename = false;
-        self.load()
+        Task::batch([expire, self.load()])
     }
 
     /// `Action::HistoryBack`: pop the most recent `back` entry, push the
@@ -214,6 +229,7 @@ impl DirectoryView {
     /// already did that) — unlike `navigate`, which is the "went somewhere
     /// new" path and always clears `forward`.
     fn enter(&mut self, target: Location) -> Task<Message> {
+        let expire = self.set_rows_aside();
         self.location = target;
         self.selection.clear();
         self.pending_select = None;
@@ -224,7 +240,7 @@ impl DirectoryView {
         self.open_with_open = false;
         self.rename = None;
         self.pending_rename = false;
-        self.load()
+        Task::batch([expire, self.load()])
     }
 
     /// Fetch `self.location`'s listing.
@@ -326,7 +342,8 @@ mod tests {
             Ok(vec![file("stale")]),
         ));
         assert!(event.is_none());
-        assert_eq!(view.entries, vec![file("a")]); // untouched by the stale response
+        assert!(view.entries.is_empty()); // not the stale response's rows
+        assert!(view.is_loading());
     }
 
     #[test]

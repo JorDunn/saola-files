@@ -10,7 +10,7 @@ use crate::config::View;
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
-use crate::core::vfs::Caps;
+use crate::core::vfs::{Caps, Location};
 
 use super::{DirectoryView, Event, Message, ThumbCandidate, grid, list};
 
@@ -124,7 +124,7 @@ impl DirectoryView {
 /// the background sniff has already cached one for `dir` (see
 /// `core::mime`'s module docs) — a per-frame lookup, never I/O.
 pub(in crate::ui) fn row_icon(
-    dir: &crate::core::vfs::Location,
+    dir: &Location,
     entry: &FileEntry,
     mime_db: &MimeDb,
 ) -> saola_theme::icon::Icon {
@@ -145,7 +145,7 @@ pub(in crate::ui) fn row_icon(
 /// generation itself (that only ever happens via `Event::ThumbnailsNeeded`,
 /// see this module's docs), it only ever reads what's already decoded.
 pub(in crate::ui) fn thumbnail_for(
-    state: &DirectoryView,
+    dir: &Location,
     thumb_cache: &ThumbCache,
     entry: &FileEntry,
 ) -> Option<crate::core::thumbs::ThumbHandle> {
@@ -153,7 +153,7 @@ pub(in crate::ui) fn thumbnail_for(
         return None;
     }
     let modified = entry.modified?;
-    let location = state.location.join(&entry.name);
+    let location = dir.join(&entry.name);
     thumb_cache.get_for(&location, modified)
 }
 
@@ -161,7 +161,6 @@ pub(in crate::ui) fn thumbnail_for(
 mod tests {
     use super::super::test_support::*;
     use super::*;
-    use crate::core::vfs::Location;
     use std::path::PathBuf;
 
     // ── Stage 11: viewport-driven thumbnail requests ────────────────────
