@@ -70,22 +70,44 @@ impl App {
     /// config-derived fields survive past startup), and `core::thumbs` has
     /// no opinion on a UI-facing size cap of its own (see that module's
     /// doc comment) — so this is the one place both gates actually apply.
-    /// Every dispatched location is tracked in `thumb_inflight` until its
+    /// Every started location is tracked in `thumb_inflight` until its
     /// `Message::ThumbnailReady` lands, so a second viewport batch
-    /// covering the same rows before the first finishes doesn't queue a
+    /// covering the same rows before the first finishes doesn't start a
     /// duplicate generation for it.
+    ///
+    /// `candidates` is what is on screen now, so it replaces whatever was
+    /// still waiting to start.
     pub(super) fn request_thumbnails(
         &mut self,
         candidates: Vec<ui::dirview::ThumbCandidate>,
     ) -> Task<Message> {
+        // First, so the end of this `update` doesn't take what is queued
+        // here for the old folder's.
+        self.forget_left_folder();
+        self.thumb_queue.clear();
+        self.queue_thumbnails(candidates)
+    }
+
+    /// Drops everything still waiting for a folder the view has left.
+    pub(super) fn forget_left_folder(&mut self) {
+        let folder = self.focused_view().map(|view| view.location().clone());
+        if folder != self.thumb_folder {
+            self.thumb_queue.clear();
+            self.thumb_awaiting_sniff.clear();
+            self.thumb_folder = folder;
+        }
+    }
+
+    /// Adds `candidates` to the back of the queue and starts what fits.
+    fn queue_thumbnails(&mut self, candidates: Vec<ui::dirview::ThumbCandidate>) -> Task<Message> {
         if !self.thumbnails_enabled {
             return Task::none();
         }
         let max_mb = self.thumbnail_max_mb;
         // Two passes, deliberately: every `filter`/`filter_map` closure
         // below only ever reads `self` (`thumb_cache`/`thumb_failed`/
-        // `thumb_inflight`/`mime_db`), but the dispatch loop after it needs
-        // to *mutate* `thumb_inflight` — one chained iterator expression
+        // `thumb_inflight`/`mime_db`), but the loop after it needs to
+        // *mutate* `thumb_queue` — one chained iterator expression
         // can't hold both an immutable borrow (for the filters) and a
         // mutable one (for the final step) live at the same time, since
         // every closure in a single chain is constructed before any of
@@ -115,14 +137,13 @@ impl App {
             })
             .collect();
 
-        // Dispatch only types some thumbnailer claims. A type nobody claims
+        // Queue only types some thumbnailer claims. A type nobody claims
         // is not a failure (no fail marker, no session-failed entry); if the
         // name was untyped and a sniff may still sharpen it, park the
         // candidate until `SniffReady`.
-        let mut dispatchable: Vec<(ui::dirview::ThumbCandidate, String)> = Vec::new();
         for (candidate, mimetype) in filtered {
             if self.thumb_registry.handles(&mimetype) {
-                dispatchable.push((candidate, mimetype));
+                self.thumb_queue.push_back((candidate, mimetype));
             } else if should_park(
                 &self.mime_db,
                 &candidate,
@@ -133,29 +154,36 @@ impl App {
                     .insert(candidate.location.clone(), candidate);
             }
         }
-        let filtered = dispatchable;
+        self.start_thumbnails()
+    }
 
-        let tasks: Vec<Task<Message>> = filtered
-            .into_iter()
-            .map(|(candidate, mimetype)| {
-                self.thumb_inflight.insert(candidate.location.clone());
-                let request = core::thumbs::ThumbRequest {
-                    location: candidate.location.clone(),
-                    mimetype,
-                    modified: candidate.modified,
-                    size: core::thumbs::ThumbSize::for_pixels(THUMB_REQUEST_PIXELS),
-                };
-                let registry = self.thumb_registry.clone();
-                let semaphore = self.thumb_semaphore.clone();
-                let cache_root = self.thumb_cache_root.clone();
-                let location = candidate.location.clone();
-                let modified = candidate.modified;
-                Task::perform(
-                    core::thumbs::thumbnail_for(registry, semaphore, cache_root, request),
-                    move |handle| Message::ThumbnailReady(location.clone(), modified, handle),
-                )
-            })
-            .collect();
+    /// Starts queued generations until `THUMB_MAX_CONCURRENT` are running.
+    fn start_thumbnails(&mut self) -> Task<Message> {
+        let mut tasks = Vec::new();
+        while self.thumb_inflight.len() < THUMB_MAX_CONCURRENT {
+            let Some((candidate, mimetype)) = self.thumb_queue.pop_front() else {
+                break;
+            };
+            // Queued twice (a view batch and a finished sniff).
+            if !self.thumb_inflight.insert(candidate.location.clone()) {
+                continue;
+            }
+            let request = core::thumbs::ThumbRequest {
+                location: candidate.location.clone(),
+                mimetype,
+                modified: candidate.modified,
+                size: core::thumbs::ThumbSize::for_pixels(THUMB_REQUEST_PIXELS),
+            };
+            let registry = self.thumb_registry.clone();
+            let semaphore = self.thumb_semaphore.clone();
+            let cache_root = self.thumb_cache_root.clone();
+            let location = candidate.location;
+            let modified = candidate.modified;
+            tasks.push(Task::perform(
+                core::thumbs::thumbnail_for(registry, semaphore, cache_root, request),
+                move |handle| Message::ThumbnailReady(location.clone(), modified, handle),
+            ));
+        }
         Task::batch(tasks)
     }
 
@@ -170,7 +198,7 @@ impl App {
         if ready.is_empty() {
             return Task::none();
         }
-        self.request_thumbnails(ready)
+        self.queue_thumbnails(ready)
     }
 
     /// `Message::ThumbnailReady`'s handling (Stage 11) — see that
@@ -191,7 +219,7 @@ impl App {
                 self.thumb_failed.insert(location, modified);
             }
         }
-        Task::none()
+        self.start_thumbnails()
     }
 }
 
@@ -256,5 +284,321 @@ mod tests {
         let dir = Location::local("/d");
         db.record_unsniffable(&dir, std::ffi::OsStr::new("picture"), c.modified);
         assert!(!should_park(&db, &c, |_| true, 0));
+    }
+}
+
+/// Which files the running window asks thumbnails for, checked against what
+/// it actually draws. The files are listed but never created, and the
+/// thumbnail cache is a temporary directory.
+#[cfg(test)]
+mod on_screen_tests {
+    use std::collections::BTreeSet;
+    use std::path::PathBuf;
+    use std::time::Duration;
+
+    use iced::keyboard::{Modifiers, key::Named};
+    use iced::{Event, Point, mouse};
+    use skidbladnir::config::SortKey;
+    use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
+    use skidbladnir::core::vfs::{DirEvent, Location};
+    use skidbladnir::keymap::Action;
+    use skidbladnir::ui::dirview;
+    use skidbladnir::{cli, config, core};
+
+    use super::{App, SystemTime};
+    use crate::app::directory_message;
+    use crate::app::test_support::Screen;
+
+    const NONE: Modifiers = Modifiers::empty();
+
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(label: &str) -> Self {
+            let path = std::env::temp_dir().join(format!(
+                "skidbladnir-onscreen-{}-{label}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("a temporary directory");
+            Scratch(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn name(n: usize) -> String {
+        format!("p{n:04}.png")
+    }
+
+    /// A window on a local folder of `count` images, `p0000.png` onwards.
+    fn screen(scratch: &Scratch, count: usize, grid: bool, height: f32) -> Screen {
+        let contents = if grid { "view = \"grid\"" } else { "" };
+        let mut app = App::new(
+            config::Config::parse(contents).expect("valid TOML"),
+            cli::Cli::default(),
+            core::state::Store::default(),
+        )
+        .0;
+        app.thumb_cache_root = Some(scratch.0.join("cache"));
+        let entries = (0..count)
+            .map(|n| FileEntry {
+                name: name(n).into(),
+                kind: EntryKind::File,
+                size: 1,
+                modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+                is_symlink: false,
+                mode: None,
+            })
+            .collect();
+        let dir = Location::local(scratch.0.join("pictures"));
+        let mut screen = Screen::new(app, 1100.0, height);
+        let id = screen.app.focused;
+        screen.update(directory_message((
+            id,
+            dirview::Message::TargetResolved(dir, None, Ok(entries)),
+        )));
+        // Draws the new listing.
+        screen.resize(1100.0, height);
+        screen
+    }
+
+    fn send(screen: &mut Screen, message: dirview::Message) {
+        let id = screen.app.focused;
+        screen.update(directory_message((id, message)));
+        screen.event(Event::Mouse(mouse::Event::CursorLeft));
+    }
+
+    /// Every file a thumbnail is being made for or is waiting for one.
+    fn requested(app: &App) -> BTreeSet<String> {
+        app.thumb_inflight
+            .iter()
+            .chain(app.thumb_queue.iter().map(|(c, _)| &c.location))
+            .filter_map(|l| l.path.file_name())
+            .map(|n| n.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    #[track_caller]
+    fn assert_on_screen_requested(screen: &mut Screen, what: &str) -> Vec<String> {
+        let shown = screen.texts_on_screen("p");
+        assert!(!shown.is_empty(), "{what}: nothing drawn");
+        let asked = requested(&screen.app);
+        let missing: Vec<&String> = shown.iter().filter(|n| !asked.contains(*n)).collect();
+        assert!(missing.is_empty(), "{what}: not asked for {missing:?}");
+        shown
+    }
+
+    fn wheel(screen: &mut Screen, y: f32) {
+        screen.move_to(Point::new(600.0, 400.0));
+        screen.event(Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y },
+        }));
+        screen.resize(1100.0, 720.0);
+    }
+
+    #[tokio::test]
+    async fn end_page_keys_and_the_wheel_ask_for_the_tiles_on_screen() {
+        for grid in [true, false] {
+            let scratch = Scratch::new(&format!("keys-{grid}"));
+            let mut screen = screen(&scratch, 1000, grid, 720.0);
+            assert_on_screen_requested(&mut screen, "at the top");
+            assert!(requested(&screen.app).len() < 100, "bounded at the top");
+
+            screen.press(Named::End, NONE);
+            screen.resize(1100.0, 720.0);
+            let shown = assert_on_screen_requested(&mut screen, "End");
+            assert!(shown.contains(&name(999)), "grid {grid}: {shown:?}");
+
+            for _ in 0..3 {
+                screen.press(Named::PageUp, NONE);
+                screen.resize(1100.0, 720.0);
+            }
+            assert_on_screen_requested(&mut screen, "Page Up");
+            screen.press(Named::Home, NONE);
+            for _ in 0..4 {
+                screen.press(Named::PageDown, NONE);
+                screen.resize(1100.0, 720.0);
+            }
+            assert_on_screen_requested(&mut screen, "Page Down");
+
+            wheel(&mut screen, -9000.0);
+            assert_on_screen_requested(&mut screen, "wheel");
+            assert!(requested(&screen.app).len() < 500, "bounded, grid {grid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn resizing_a_window_asks_for_the_newly_drawn_tiles() {
+        let scratch = Scratch::new("resize");
+        let mut screen = screen(&scratch, 60, true, 500.0);
+        // Tall enough that everything fits and nothing scrolls.
+        screen.resize(1100.0, 3000.0);
+        let shown = assert_on_screen_requested(&mut screen, "enlarged");
+        assert_eq!(shown.len(), 60);
+    }
+
+    #[tokio::test]
+    async fn a_tall_window_is_filled_from_the_first_frame() {
+        let scratch = Scratch::new("tall");
+        let mut screen = screen(&scratch, 60, true, 3000.0);
+        let shown = assert_on_screen_requested(&mut screen, "first frame");
+        assert_eq!(shown.len(), 60);
+    }
+
+    /// How far down the folder listing is (the sidebar is drawn first).
+    fn offset(screen: &mut Screen) -> f32 {
+        *screen.scroll_offsets().last().expect("a listing")
+    }
+
+    /// Empties what has been asked for, so that what follows shows only
+    /// what was asked for since.
+    fn forget_requests(screen: &mut Screen) {
+        screen.app.thumb_inflight.clear();
+        screen.app.thumb_queue.clear();
+    }
+
+    fn entry(name: &str) -> FileEntry {
+        FileEntry {
+            name: name.into(),
+            kind: EntryKind::File,
+            size: 1,
+            modified: Some(SystemTime::UNIX_EPOCH + Duration::from_secs(1)),
+            is_symlink: false,
+            mode: None,
+        }
+    }
+
+    fn folder(screen: &Screen) -> Location {
+        let view = screen.app.focused_view().expect("a view");
+        view.location().clone()
+    }
+
+    #[tokio::test]
+    async fn switching_view_asks_for_what_the_new_view_draws() {
+        let scratch = Scratch::new("fits");
+        // 60 files overflow this window as a list and fit it as a grid.
+        let mut screen = screen(&scratch, 60, false, 1500.0);
+        screen.press(Named::End, NONE);
+        screen.resize(1100.0, 1500.0);
+        forget_requests(&mut screen);
+        send(&mut screen, dirview::Message::Action(Action::SetViewGrid));
+        // Nothing to scroll, so the new view reports no position of its own.
+        assert_eq!(offset(&mut screen), 0.0);
+        let shown = assert_on_screen_requested(&mut screen, "grid");
+        assert_eq!(shown.len(), 60);
+    }
+
+    #[tokio::test]
+    async fn files_scrolled_away_give_up_their_place_in_the_queue() {
+        let scratch = Scratch::new("queue");
+        let mut screen = screen(&scratch, 1000, true, 720.0);
+        assert_eq!(screen.app.thumb_inflight.len(), super::THUMB_MAX_CONCURRENT);
+        screen.press(Named::End, NONE);
+        screen.resize(1100.0, 720.0);
+        // Whatever finishes next makes room for a file on screen.
+        let done = screen.app.thumb_inflight.iter().next().cloned();
+        let done = done.expect("a generation running");
+        let next = screen
+            .app
+            .thumb_queue
+            .front()
+            .map(|(c, _)| c.location.clone());
+        let next = next.expect("something waiting");
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(1);
+        let _ = screen.app.handle_thumbnail_ready(done, modified, None);
+        assert!(screen.app.thumb_inflight.contains(&next));
+        assert!(next.path.file_name().is_some_and(|n| n >= "p0900.png"));
+    }
+
+    #[tokio::test]
+    async fn sorting_asks_for_what_moved_into_view() {
+        let scratch = Scratch::new("sort");
+        let mut screen = screen(&scratch, 1000, true, 720.0);
+        screen.press(Named::End, NONE);
+        screen.resize(1100.0, 720.0);
+        forget_requests(&mut screen);
+        send(&mut screen, dirview::Message::HeaderClicked(SortKey::Name));
+        assert_on_screen_requested(&mut screen, "sorted");
+    }
+
+    #[tokio::test]
+    async fn a_removed_file_asks_for_the_one_it_pulls_into_view() {
+        let scratch = Scratch::new("removed");
+        let mut screen = screen(&scratch, 1000, true, 720.0);
+        assert!(!requested(&screen.app).contains(&name(56)));
+        // The number of rows stays the same, so nothing scrolls or resizes.
+        let gone = vec![DirEvent::Removed(name(0).into())];
+        send(&mut screen, dirview::Message::Watch(gone));
+        assert!(requested(&screen.app).contains(&name(56)));
+    }
+
+    #[tokio::test]
+    async fn a_refreshed_listing_asks_for_what_it_draws() {
+        let scratch = Scratch::new("refresh");
+        let mut screen = screen(&scratch, 1000, true, 720.0);
+        screen.press(Named::End, NONE);
+        screen.resize(1100.0, 720.0);
+        forget_requests(&mut screen);
+        let dir = folder(&screen);
+        let entries = (0..1000).map(|n| entry(&name(n))).collect();
+        send(&mut screen, dirview::Message::Listed(dir, Ok(entries)));
+        assert_on_screen_requested(&mut screen, "refreshed");
+    }
+
+    #[tokio::test]
+    async fn a_file_added_by_the_watcher_is_asked_for() {
+        let scratch = Scratch::new("added");
+        let mut screen = screen(&scratch, 1000, true, 720.0);
+        screen.press(Named::End, NONE);
+        screen.resize(1100.0, 720.0);
+        forget_requests(&mut screen);
+        // One more file fits in the last tile row, so nothing scrolls.
+        let added = "p0999a.png";
+        let dir = folder(&screen);
+        let found = vec![(added.into(), Some(entry(added)))];
+        send(&mut screen, dirview::Message::WatchRefreshed(dir, found));
+        let shown = assert_on_screen_requested(&mut screen, "added");
+        assert!(shown.iter().any(|n| n == added), "{shown:?}");
+    }
+
+    #[tokio::test]
+    async fn leaving_a_folder_empties_the_queue() {
+        let scratch = Scratch::new("leave");
+        let mut screen = screen(&scratch, 1000, true, 720.0);
+        assert!(!screen.app.thumb_queue.is_empty());
+        // One more, waiting to hear what kind of file it is.
+        let parked = skidbladnir::ui::dirview::ThumbCandidate {
+            location: folder(&screen).join(std::ffi::OsStr::new("untyped")),
+            size_bytes: 1,
+            modified: SystemTime::UNIX_EPOCH,
+        };
+        screen
+            .app
+            .thumb_awaiting_sniff
+            .insert(parked.location.clone(), parked);
+        let next = Location::local(scratch.0.join("elsewhere"));
+        send(
+            &mut screen,
+            dirview::Message::BreadcrumbClicked(next.clone()),
+        );
+        assert_eq!(folder(&screen), next);
+        assert!(screen.app.thumb_queue.is_empty(), "on leaving");
+        assert!(screen.app.thumb_awaiting_sniff.is_empty());
+
+        // A folder with nothing to thumbnail sends no batch of its own.
+        let subfolder = FileEntry {
+            kind: EntryKind::Directory,
+            ..entry("sub")
+        };
+        send(
+            &mut screen,
+            dirview::Message::Listed(next, Ok(vec![subfolder])),
+        );
+        assert!(screen.app.thumb_queue.is_empty(), "once listed");
     }
 }

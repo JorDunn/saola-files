@@ -13,16 +13,16 @@ impl DirectoryView {
     /// name alphabetically", regardless of presentation. Left/Right
     /// (grid-only) always step by exactly one, independent of this.
     ///
-    /// The grid arm asks `grid::columns_for_scroll` rather than reading a
+    /// The grid arm asks `grid::columns_for_width` rather than reading a
     /// constant, so a resized window moves the cursor by however many tiles
     /// are *actually* on a row now. `update()` can't see the `responsive`
     /// closure's measured `Size` that `grid::view` uses, so that helper
-    /// takes the width from `self.scroll` instead — see its doc comment for
+    /// takes the last reported listing width instead — see its doc comment for
     /// the one-frame staleness that buys and why it's harmless.
     pub(super) fn row_step(&self) -> isize {
         match self.view_mode {
             View::List => 1,
-            View::Grid => grid::columns_for_scroll(self.scroll) as isize,
+            View::Grid => grid::columns_for_width(self.listing_width()) as isize,
         }
     }
 
