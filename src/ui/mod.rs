@@ -18,6 +18,7 @@ pub mod menu_placement;
 pub mod menus;
 pub mod pinned_footer;
 pub mod right_click;
+pub mod shield;
 pub mod sidebar;
 pub mod statusbar;
 pub mod trashview;
