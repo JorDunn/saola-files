@@ -538,7 +538,8 @@ remote-cancelled = connection cancelled
 remote-not-compiled = no backend for scheme "{ $scheme }" (this build was compiled without it)
 sftp-connection-lost = { $location }: the connection to the server was lost
 # Finishes "Couldn't copy “x”: ...", and stands alone when a folder can't open.
-sftp-name-not-exact = a name in the path isn't valid UTF-8 text or contains “�”, so it can't be matched to exactly one item on the server. Rename it first: on the server with another program, or on this computer if you are uploading it
+# At most 115 characters, so that it is whole in a small window.
+sftp-name-not-exact = a name isn’t UTF-8 or has “�”, so it can’t be matched. Rename it there with another program, or here to upload
 sftp-unreachable = could not reach { $host }:{ $port }: { $detail }
 sftp-timed-out = timed out connecting to { $host }:{ $port }
 sftp-subsystem-failed = sftp subsystem on { $host } failed to start: { $detail }
