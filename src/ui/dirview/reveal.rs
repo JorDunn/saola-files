@@ -30,12 +30,9 @@ fn item_span(mode: View, index: usize, width: f32, sizes: &Sizes) -> (f32, f32) 
         View::List => (index as f32 * sizes.list_row, sizes.list_row),
         View::Grid => {
             let columns = grid::column_count(width, sizes.grid_tile, sizes.grid_tile_gap);
-            let row = (index / columns.max(1)) as f32;
+            let row = index / columns.max(1);
             let height = sizes.grid_tile + sizes.grid_tile_label;
-            // Two gaps above the first row: the column's padding, then its
-            // spacing after the leading spacer.
-            let top = 2.0 * sizes.grid_tile_gap + row * (height + sizes.grid_tile_gap);
-            (top, height)
+            (grid::tile_row_top(row, sizes), height)
         }
     }
 }

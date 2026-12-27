@@ -219,6 +219,36 @@ impl Screen {
             .collect()
     }
 
+    /// The box, of the given height, of the widget that shows `text`: a
+    /// list row or grid tile. Whole even when scrolled out of the window,
+    /// and in layout coordinates, so subtract the scroll offset to get
+    /// where it is drawn.
+    pub(super) fn item_bounds(&mut self, text: &str, height: f32) -> Option<Rectangle> {
+        #[derive(Default)]
+        struct Boxes {
+            containers: Vec<Rectangle>,
+            texts: Vec<(Rectangle, String)>,
+        }
+        impl Operation for Boxes {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn container(&mut self, _id: Option<&Id>, bounds: Rectangle) {
+                self.containers.push(bounds);
+            }
+            fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+                self.texts.push((bounds, text.to_owned()));
+            }
+        }
+        let mut boxes = Boxes::default();
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut boxes));
+        let label = boxes.texts.iter().find(|(_, content)| content == text)?.0;
+        boxes
+            .containers
+            .into_iter()
+            .find(|b| (b.height - height).abs() < 0.01 && b.contains(label.center()))
+    }
+
     fn scrollables(&mut self) -> Vec<(Rectangle, f32)> {
         struct Scrollables(Vec<(Rectangle, f32)>);
         impl Operation for Scrollables {

@@ -264,6 +264,8 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
+
     use iced::keyboard::{self, Modifiers, key::Named};
     use iced::{Event, Point, Rectangle, mouse};
     use saola_theme::tokens::Sizes;
@@ -286,6 +288,15 @@ mod tests {
     }
 
     fn screen_of(names: Vec<String>, grid: bool) -> Screen {
+        Screen::new(app_of(names, grid), 1100.0, 720.0)
+    }
+
+    fn screen_in(count: usize, grid: bool, width: f32, height: f32) -> Screen {
+        let names = (0..count).map(|n| format!("file-{n:03}")).collect();
+        Screen::new(app_of(names, grid), width, height)
+    }
+
+    fn app_of(names: Vec<String>, grid: bool) -> App {
         let contents = if grid { "view = \"grid\"" } else { "" };
         let mut app = App::new(
             config::Config::parse(contents).expect("valid TOML"),
@@ -310,7 +321,7 @@ mod tests {
             id,
             dirview::Message::TargetResolved(dir, None, Ok(entries)),
         )));
-        Screen::new(app, 1100.0, 720.0)
+        app
     }
 
     /// The offset of the folder listing (the sidebar is drawn first).
@@ -363,8 +374,6 @@ mod tests {
             assert!(shown(&mut screen, "file-119"), "grid {grid}");
             screen.press(Named::Home, NONE);
             assert!(shown(&mut screen, "file-000"), "grid {grid}");
-            // The grid keeps its top padding out of the way.
-            assert!(offset(&mut screen) <= 24.0, "grid {grid}");
         }
     }
 
@@ -444,7 +453,7 @@ mod tests {
         // How far to scroll so that only 8 px of one item show at the top.
         let cases = [
             (false, 6.0 * sizes.list_row - 8.0),
-            (true, 2.0 * gap + 2.0 * (tile + gap) + tile - 8.0),
+            (true, gap + 2.0 * (tile + gap) + tile - 8.0),
         ];
         for (grid, by) in cases {
             let mut screen = screen(120, grid);
@@ -462,6 +471,121 @@ mod tests {
             screen.click_here(mouse::Button::Left);
             assert!(selected(&screen).len() > 1, "shift, grid {grid}");
             assert_eq!(offset(&mut screen), by, "shift, grid {grid}");
+        }
+    }
+
+    /// Presses `key` and checks the whole box of the item it selects: in
+    /// view, with the list moved no further than needed, and at the same
+    /// place in the content as every time before.
+    fn press_and_check(
+        screen: &mut Screen,
+        key: Named,
+        height: f32,
+        tops: &mut HashMap<String, f32>,
+        context: &str,
+    ) -> String {
+        let before = offset(screen);
+        screen.press(key, NONE);
+        let after = offset(screen);
+        let name = selected(screen).pop().expect("a selection");
+        let context = format!("{key:?} to {name}, {context}");
+        let listing = *screen.scroll_bounds().last().expect("a listing");
+        let item = screen
+            .item_bounds(&name, height)
+            .unwrap_or_else(|| panic!("not drawn: {context}"));
+        let top = item.y - listing.y;
+        let first_seen = *tops.entry(name.clone()).or_insert(top);
+        assert_eq!(top, first_seen, "the item moved in the list: {context}");
+
+        let bottom = top + height - listing.height;
+        let expected = if top >= before && bottom <= before {
+            before
+        } else if top < before {
+            top
+        } else {
+            bottom.min(top)
+        };
+        assert!(
+            (after - expected).abs() < 0.01,
+            "{after} != {expected}: {context}"
+        );
+        // What that means on screen.
+        assert!(top - after >= -0.01, "cut off at the top: {context}");
+        if height <= listing.height {
+            assert!(bottom - after <= 0.01, "cut off below: {context}");
+        }
+        name
+    }
+
+    /// End, Home, then Arrow Down to the last item and Arrow Up to the first.
+    fn walk(grid: bool, width: f32, window_height: f32) {
+        // A prime count, so the last grid row is partly filled.
+        const COUNT: usize = 97;
+        let sizes = Sizes::default();
+        let height = if grid {
+            sizes.grid_tile + sizes.grid_tile_label
+        } else {
+            sizes.list_row
+        };
+        let mut screen = screen_in(COUNT, grid, width, window_height);
+        let context = format!("grid {grid}, {width}x{window_height}");
+        let tops = &mut HashMap::new();
+        let last = format!("file-{:03}", COUNT - 1);
+
+        let end = press_and_check(&mut screen, Named::End, height, tops, &context);
+        assert_eq!(end, last);
+        let home = press_and_check(&mut screen, Named::Home, height, tops, &context);
+        assert_eq!(home, "file-000");
+        for (key, goal) in [
+            (Named::ArrowDown, last.as_str()),
+            (Named::ArrowUp, "file-000"),
+        ] {
+            // Up stops in the first row, in whichever column it started.
+            let mut previous = String::new();
+            for _ in 0..=COUNT {
+                let name = press_and_check(&mut screen, key, height, tops, &context);
+                if name == previous {
+                    break;
+                }
+                previous = name;
+            }
+            if key == Named::ArrowDown {
+                assert_eq!(previous, goal, "{context}");
+            }
+        }
+        press_and_check(&mut screen, Named::Home, height, tops, &context);
+    }
+
+    #[test]
+    fn every_grid_row_is_shown_whole_at_several_widths() {
+        for width in [520.0, 700.0, 1100.0, 1500.0] {
+            walk(true, width, 720.0);
+        }
+    }
+
+    #[test]
+    fn every_list_row_is_shown_whole() {
+        walk(false, 1100.0, 720.0);
+        walk(false, 700.0, 431.0);
+    }
+
+    #[test]
+    fn a_window_shorter_than_one_item_shows_its_top() {
+        let sizes = Sizes::default();
+        let tile = sizes.grid_tile + sizes.grid_tile_label;
+        for (grid, item) in [(true, tile), (false, sizes.list_row)] {
+            // What the window spends around the listing.
+            let mut screen = screen_in(97, grid, 700.0, 720.0);
+            let chrome = 720.0 - screen.scroll_bounds().last().expect("a listing").height;
+            let window_height = chrome + item / 2.0;
+            let mut screen = screen_in(97, grid, 700.0, window_height);
+            let listing = *screen.scroll_bounds().last().expect("a listing");
+            assert!(
+                listing.height > 0.0 && listing.height < item,
+                "{}",
+                listing.height
+            );
+            walk(grid, 700.0, window_height);
         }
     }
 
