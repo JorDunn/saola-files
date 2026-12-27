@@ -40,7 +40,7 @@ use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style};
 
 use crate::core::failure::Incident;
 use crate::core::fs::entry::EntryKind;
-use crate::core::fs::trash::{self, TrashedItem};
+use crate::core::fs::trash::{self, TrashedItem, Undeleted};
 use crate::core::vfs::VfsError;
 use crate::{tr, tr_static};
 
@@ -137,8 +137,9 @@ pub enum Message {
     EmptyConfirmClicked,
     /// The inline confirm strip's "Cancel" button.
     EmptyCancelClicked,
-    /// The empty's outcome, with the incident minted when it was requested.
-    EmptyResult(Incident, Result<(), VfsError>),
+    /// The empty's outcome, with the incident minted when it was requested:
+    /// the items that couldn't be deleted, or why the trash couldn't be read.
+    EmptyResult(Incident, Result<Vec<Undeleted>, VfsError>),
 }
 
 pub struct TrashView {
@@ -154,6 +155,9 @@ pub struct TrashView {
     /// `confirm_empty_trash` is set; otherwise `EmptyRequested` empties
     /// immediately and this never becomes `true`.
     confirming_empty: bool,
+    /// An empty is running. A second one (a double click on the button)
+    /// would trip over the items the first is deleting and report them.
+    emptying: bool,
 }
 
 impl TrashView {
@@ -164,6 +168,7 @@ impl TrashView {
             error: None,
             confirm_empty_trash,
             confirming_empty: false,
+            emptying: false,
         }
     }
 
@@ -260,6 +265,7 @@ impl TrashView {
                 Task::none()
             }
             Message::EmptyResult(_incident, result) => {
+                self.emptying = false;
                 if let Err(err) = &result {
                     eprintln!("skidbladnir: couldn't empty the trash: {err}");
                 }
@@ -269,6 +275,10 @@ impl TrashView {
     }
 
     fn start_empty(&mut self) -> Task<Message> {
+        if self.emptying {
+            return Task::none();
+        }
+        self.emptying = true;
         let incident = Incident::mint();
         Task::perform(run_blocking(trash::empty), move |result| {
             Message::EmptyResult(incident, result)
@@ -721,6 +731,16 @@ mod tests {
         let _ = view.update(Message::EmptyRequested);
         let _ = view.update(Message::EmptyConfirmClicked);
         assert!(!view.confirming_empty);
+    }
+
+    #[test]
+    fn only_one_empty_runs_at_a_time() {
+        // `Task::units` counts the work a task holds; nothing runs here.
+        let mut view = TrashView::new(false);
+        assert_eq!(view.update(Message::EmptyRequested).units(), 1);
+        assert_eq!(view.update(Message::EmptyRequested).units(), 0);
+        let _ = view.update(Message::EmptyResult(Incident::mint(), Ok(Vec::new())));
+        assert_eq!(view.update(Message::EmptyRequested).units(), 1);
     }
 
     #[test]
