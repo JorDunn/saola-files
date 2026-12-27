@@ -148,17 +148,17 @@ impl Screen {
         self.event(Event::Mouse(mouse::Event::ButtonReleased(button)));
     }
 
-    /// How many messages a click where the pointer is would send. They are
-    /// not passed on.
-    pub(super) fn messages_of_a_click(&mut self) -> usize {
+    /// The messages a click where the pointer is sends. They are not passed
+    /// on.
+    pub(super) fn messages_of_a_click(&mut self) -> Vec<Message> {
         let button = mouse::Button::Left;
         [
             mouse::Event::ButtonPressed(button),
             mouse::Event::ButtonReleased(button),
         ]
-        .map(|event| self.send(Event::Mouse(event)).len())
-        .iter()
-        .sum()
+        .into_iter()
+        .flat_map(|event| self.send(Event::Mouse(event)))
+        .collect()
     }
 
     /// Moves to the middle of the widget showing exactly `text` and clicks.

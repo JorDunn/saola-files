@@ -334,6 +334,8 @@ mod tests {
         gate: Arc<tokio::sync::Semaphore>,
         /// Holds an injected trash; removed on drop.
         scratch: PathBuf,
+        /// The item in that trash.
+        thrown_away: trash::TrashId,
     }
 
     /// Moves `path` into the trash at `root` (never the real one).
@@ -410,6 +412,7 @@ mod tests {
                 dir,
                 gate,
                 scratch,
+                thrown_away: id.clone(),
             };
             let _ = bench.view(dirview::Message::TargetResolved(
                 bench.dir.clone(),
@@ -522,7 +525,12 @@ mod tests {
             .app
             .update(Message::BulkRename(bulk_rename::Message::ApplyRequested))
     };
-    const RESTORE: Start = |bench| bench.app.update(Message::Trash(Trash::RestoreRequested(0)));
+    const RESTORE: Start = |bench| {
+        let id = bench.thrown_away.clone();
+        bench
+            .app
+            .update(Message::Trash(Trash::RestoreRequested(id)))
+    };
     /// Only started, never run: it would empty the real trash.
     const EMPTY: Start = |bench| bench.app.update(Message::Trash(Trash::EmptyConfirmClicked));
     const DELETE: Start = |bench| {
@@ -1070,7 +1078,7 @@ mod tests {
     /// list behind the question does not show it.
     #[tokio::test]
     async fn emptying_the_trash_confirmed_after_files_changed_is_refused() {
-        let question = "Permanently delete everything in the trash?";
+        let question = "Permanently delete ";
         let mut bench = Bench::new(Ending::Success);
         bench.app.trash_active = true;
         let _ = bench.app.update(Message::Trash(Trash::EmptyRequested));
@@ -1085,7 +1093,11 @@ mod tests {
         assert!(list.units() > 0 && bench.app.trash_view.is_loading());
 
         let mut screen = screen(&mut bench, (1100.0, 720.0));
-        assert_eq!(screen.find(question), None, "it has to be asked again");
+        assert_eq!(
+            screen.find_starting(question),
+            None,
+            "it has to be asked again"
+        );
         let reason = "Couldn't empty the trash: files changed in the meantime; \
                       check the list and try again.";
         let ground = paper(&screen);
@@ -1093,7 +1105,7 @@ mod tests {
 
         // Asked again, it is about the trash as it is now.
         screen.click("Empty Trash");
-        assert!(screen.find(question).is_some());
+        assert!(screen.find_starting(question).is_some());
         let _work = screen
             .app
             .update(Message::Trash(Trash::EmptyConfirmClicked));
@@ -1118,7 +1130,7 @@ mod tests {
         std::fs::write(trash.join("info/on disk.trashinfo"), record).expect("a record");
         bench.app.trash_view = TrashView::new(true).with_home_trash(bench.scratch.join("Trash"));
         let listed = trash::list_disk(&disk).expect("the trash of the disk");
-        (disk, listed[0].id.clone())
+        (disk, listed.items[0].id.clone())
     }
 
     /// The sidebar's report of the mounted disks.
@@ -1176,6 +1188,51 @@ mod tests {
         }
     }
 
+    /// Another program throws something away while the question is open, and
+    /// the list shows it before the answer.
+    #[tokio::test]
+    async fn the_answer_deletes_only_what_was_listed_when_the_button_was_pressed() {
+        let mut bench = Bench::new(Ending::Success);
+        let (disk, id) = delete_on_a_disk(&mut bench);
+        let home = bench.thrown_away.clone();
+        let _ = mounted(&mut bench.app, disk, "USB");
+        let list = bench.app.navigate_active(core::places::trash_location());
+        until_listed(&mut bench.app, list).await;
+        let (late, root) = (bench.scratch.join("late"), bench.scratch.join("Trash"));
+
+        let mut screen = screen(&mut bench, (1100.0, 720.0));
+        screen.click("Empty Trash");
+        let question = "Permanently delete 2 items in the trash?";
+        assert!(screen.find_starting(question).is_some());
+        std::fs::write(&late, b"late").expect("a file");
+        let late = throw_away(&late, &root);
+        let list = super::trash_task(screen.app.trash_view.load());
+        until_listed(&mut screen.app, list).await;
+        assert_eq!(screen.app.trash_view.item_count(), 3);
+        assert!(screen.find_starting(question).is_some());
+
+        let button = screen.text_bounds("Empty Trash").expect("the button");
+        screen.move_to(button.center());
+        let pressed = screen.messages_of_a_click();
+        assert_eq!(pressed.len(), 1);
+        for message in pressed {
+            let emptied = result(screen.app.update(message)).await.expect("a result");
+            let Message::FileWorkEnded(_, ended) = &emptied else {
+                panic!("{emptied:?}");
+            };
+            let all_deleted = matches!(
+                ended.as_ref(),
+                Message::Trash(Trash::EmptyResult(_, Ok(undeleted))) if undeleted.is_empty()
+            );
+            assert!(all_deleted, "{emptied:?}");
+        }
+        assert!(!id.files_path().exists() && !home.files_path().exists());
+        assert!(
+            late.files_path().exists(),
+            "nobody was asked about this one"
+        );
+    }
+
     #[test]
     fn a_mounted_disk_is_read_at_once_only_while_the_trash_is_showing() {
         for showing in [false, true] {
@@ -1195,7 +1252,7 @@ mod tests {
         let path = disk.join("on disk");
         let _ = bench.app.handle_op_event(ops::OpEvent::Trashed {
             original: Location::local(&path),
-            id,
+            id: id.clone(),
         });
         std::fs::write(&path, b"new").expect("a new file with the old name");
 
@@ -1211,9 +1268,8 @@ mod tests {
         std::fs::remove_file(&path).expect("the name is free again");
         let list = bench.app.navigate_active(core::places::trash_location());
         until_listed(&mut bench.app, list).await;
-        // The bench's own item in the home trash comes first.
-        assert_eq!(bench.app.trash_view.item_count(), 2);
-        let restore = Message::Trash(Trash::RestoreRequested(1));
+        assert_eq!(bench.app.trash_view.item_count(), 2, "with the bench's own");
+        let restore = Message::Trash(Trash::RestoreRequested(id));
         let restored = result(bench.app.update(restore)).await.expect("a result");
         let _ = bench.app.update(restored);
         assert_eq!(std::fs::read(&path).expect("it is back"), b"old");
@@ -1228,12 +1284,12 @@ mod tests {
         let mut screen = screen(&mut bench, (1100.0, 720.0));
         let button = screen.text_bounds("Empty Trash").expect("the button");
         screen.move_to(button.center());
-        assert_eq!(screen.messages_of_a_click(), 0);
+        assert!(screen.messages_of_a_click().is_empty());
         assert_eq!(screen.app.file_work.started(), before);
 
         // Done, and the item could not be deleted: it can be tried again.
         let ended = Trash::EmptyResult(core::failure::Incident::mint(), Ok(Vec::new()));
         let _ = screen.app.update(Message::Trash(ended));
-        assert_ne!(screen.messages_of_a_click(), 0);
+        assert!(!screen.messages_of_a_click().is_empty());
     }
 }

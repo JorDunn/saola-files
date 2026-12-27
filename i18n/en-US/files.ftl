@@ -300,7 +300,8 @@ trash-confirm-empty-disks =
         [one] Permanently delete { $count } item in the trash? This includes { $disks }.
        *[other] Permanently delete { $count } items in the trash? This includes { $disks }.
     }
-# Asked when every disk that was included has been unplugged since.
+# Asked when something may be in the trash that is not listed: a disk is still
+# being read or can't be, or one that was included has been unplugged since.
 trash-confirm-empty-listed =
     { $count ->
         [one] Permanently delete the { $count } item that was listed?
@@ -315,6 +316,7 @@ trash-disks-many =
     }
 trash-disk-silent = The trash of “{ $name }” is not shown, because the disk doesn't answer.
 trash-disk-unreadable = The trash of “{ $name }” is not shown: { $reason }.
+trash-disk-partly-unreadable = Part of the trash of “{ $name }” is not shown: { $reason }.
 trash-home-unreadable = The trash in your home folder is not shown: { $reason }.
 trash-files-changed = files changed in the meantime; check the list and try again
 trash-restore = Restore
@@ -550,6 +552,9 @@ trash-kept-name-taken = another “{ $name }” is in its old folder now
 trash-kept-no-record = nothing says which folder it came from
 trash-item-gone = the item is no longer in the trash
 trash-item-replaced = another item has its place in the trash now, so nothing was restored
+trash-item-unsure = it could not be confirmed that the item in the trash is still the same one; you can restore it from the Trash view
+# Why an item was not deleted. Follows "Couldn't delete “a.txt”: ".
+trash-changed-since-listed = it may have changed since it was listed, so it was left in the trash
 trash-disk-away = the disk with its trash is not connected
 trash-no-free-slot = couldn't find a free trash slot for { $name }
 trash-status-unreadable = couldn't read /proc/self/status: { $detail }

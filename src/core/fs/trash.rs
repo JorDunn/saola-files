@@ -43,7 +43,7 @@ mod disks;
 
 use std::ffi::{OsStr, OsString};
 use std::fs;
-use std::io;
+use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Component, Path, PathBuf};
@@ -52,7 +52,7 @@ use std::time::{Duration, SystemTime};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
-pub use disks::list_disk;
+pub use disks::{DiskTrash, list_disk};
 
 use crate::core::failure;
 use crate::core::fs::MAX_WALK_DEPTH;
@@ -97,11 +97,17 @@ pub struct TrashId {
     /// Which item it was, so that another one that has the same place by now
     /// is never taken for it. `None` if it couldn't be looked at.
     item: Option<Identity>,
+    /// What is still the same after its disk was unplugged and plugged in
+    /// again, when `item` need not be.
+    lasting: Option<Lasting>,
+    /// The `Path=` of its record; `None` without a usable record.
+    record_path: Option<PathBuf>,
     /// The `DeletionDate=` of its record ([`date_of`]), for the same
     /// purpose: it differs even when the item is the same one, trashed again.
     deletion_date: Option<String>,
     /// Device and inode of the trash folder it is in; see [`Self::slot`].
     folder: Option<(u64, u64)>,
+    halves: Halves,
 }
 
 /// Tells one item from any other. Inode numbers are used again after a
@@ -127,6 +133,43 @@ impl From<&fs::Metadata> for Identity {
             device: meta.dev(),
             inode: meta.ino(),
             created: meta.created().ok(),
+        }
+    }
+}
+
+/// What an item keeps when its disk is mounted again. FAT and exFAT hand out
+/// new inode numbers then, and any disk can get another device number.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Lasting {
+    kind: fs::FileType,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+impl From<&fs::Metadata> for Lasting {
+    fn from(meta: &fs::Metadata) -> Self {
+        Lasting {
+            kind: meta.file_type(),
+            size: meta.len(),
+            modified: meta.modified().ok(),
+        }
+    }
+}
+
+/// Which folders `files` and `info` of a trash are; `None` for one that is a
+/// link or missing. Records are only removed from the same real folders that
+/// were listed, because a link can lead to files that are no trash at all.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Halves {
+    files: Option<(u64, u64)>,
+    info: Option<(u64, u64)>,
+}
+
+impl Halves {
+    fn of(trash: &Path) -> Self {
+        Halves {
+            files: real_folder(&trash.join(FILES)),
+            info: real_folder(&trash.join(INFO)),
         }
     }
 }
@@ -215,7 +258,8 @@ pub fn trash(path: &Path) -> Result<TrashId, VfsError> {
 ///   conflicts);
 /// - the original folder is now on another filesystem than the trash
 ///   ([`VfsError::CrossDevice`]);
-/// - the trash holds another item in its place by now.
+/// - what is at its place in the trash is another item by now, or can't be
+///   told from another one.
 ///
 /// The sidecar goes last, so a failure between the two steps leaves a
 /// restored item and a stale record, never an item without a record.
@@ -252,8 +296,10 @@ enum Refusal {
     Gone,
     /// The trash folder itself is not there: its disk was unplugged.
     DiskAway,
-    /// Another item is in its place.
+    /// Another item is certainly in its place.
     Replaced,
+    /// Something is in its place, and nothing proves which item it is.
+    Unsure,
     /// No usable record says where it came from.
     NoRecord,
     /// The folder it came from does not exist any more.
@@ -271,6 +317,7 @@ impl Refusal {
             Refusal::Gone => return tr!("trash-item-gone"),
             Refusal::DiskAway => return tr!("trash-disk-away"),
             Refusal::Replaced => return tr!("trash-item-replaced"),
+            Refusal::Unsure => return tr!("trash-item-unsure"),
             Refusal::NoRecord => tr!("trash-kept-no-record"),
             Refusal::FolderGone(folder) => tr!("trash-kept-folder-gone", folder = name(folder)),
             Refusal::Failed(VfsError::AlreadyExists { location }) => {
@@ -279,20 +326,24 @@ impl Refusal {
             Refusal::Failed(err) => failure::reason_words(err),
         };
         // Only claimed when it is so.
-        match check_unchanged(id) {
-            Ok(()) => tr!("trash-kept", reason = reason),
-            Err(_) => reason,
+        if look(id).is_ok_and(|found| found.is_the_item(id)) {
+            tr!("trash-kept", reason = reason)
+        } else {
+            reason
         }
     }
 }
 
-/// Whether the item `id` stands for is still at its place in the trash.
-/// Another item there has another identity or, if it is the same one trashed
-/// a second time, another date.
-fn check_unchanged(id: &TrashId) -> Result<(), Refusal> {
-    match Identity::of(&id.files_path) {
-        Ok(now) if id.item.is_some_and(|item| item != now) => return Err(Refusal::Replaced),
-        Ok(_) => {}
+/// What is at an item's place in the trash now.
+struct Found {
+    identity: Identity,
+    lasting: Lasting,
+    record: Result<TrashInfo, VfsError>,
+}
+
+fn look(id: &TrashId) -> Result<Found, Refusal> {
+    let meta = match fs::symlink_metadata(&id.files_path) {
+        Ok(meta) => meta,
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(if is_absent(id.trash_folder()) {
                 Refusal::DiskAway
@@ -301,24 +352,89 @@ fn check_unchanged(id: &TrashId) -> Result<(), Refusal> {
             });
         }
         Err(err) => return Err(Refusal::Failed(path_err(&id.files_path, err))),
+    };
+    if id.topdir.is_some() {
+        // As for the listing: nothing on another disk may point elsewhere.
+        let trash = id.trash_folder();
+        for folder in [trash.to_path_buf(), trash.join(FILES), trash.join(INFO)] {
+            if !is_absent(&folder) && real_folder(&folder).is_none() {
+                return Err(Refusal::Failed(not_a_folder(&folder)));
+            }
+        }
     }
-    let record = read_record(&id.info_path);
-    if date_of(&record) == id.deletion_date {
-        return Ok(());
+    Ok(Found {
+        identity: Identity::from(&meta),
+        lasting: Lasting::from(&meta),
+        record: read_record(&id.info_path),
+    })
+}
+
+impl Found {
+    fn is_identical(&self, id: &TrashId) -> bool {
+        id.item == Some(self.identity)
     }
-    Err(match record {
-        Ok(_) => Refusal::Replaced,
+
+    fn has_same_date(&self, id: &TrashId) -> bool {
+        date_of(&self.record) == id.deletion_date
+    }
+
+    /// Whether there is a usable record, and it says what the old one said.
+    fn has_same_record(&self, id: &TrashId) -> bool {
+        let path = self.record.as_ref().ok().map(|record| &record.path);
+        path.is_some() && path == id.record_path.as_ref() && self.has_same_date(id)
+    }
+
+    /// Whether this is certainly the item `id` stands for, whatever its
+    /// record says now: the very same file or, after the disk was mounted
+    /// again, one that agrees in everything that lasts.
+    fn is_the_item(&self, id: &TrashId) -> bool {
+        self.is_identical(id)
+            || (id.lasting == Some(self.lasting)
+                && self.lasting.modified.is_some()
+                && self.has_same_record(id))
+    }
+
+    /// Whether this is certainly another item. An item never becomes another
+    /// kind of thing. A new creation time alone proves little (a disk
+    /// restored from a backup has them), and so does a new record alone (the
+    /// same item, trashed again).
+    fn is_another_item(&self, id: &TrashId) -> bool {
+        let created = |item: Identity| item.created;
+        let new_file = match (id.item.and_then(created), self.identity.created) {
+            (Some(then), Some(now)) => then != now,
+            _ => false,
+        };
+        !self.is_identical(id)
+            && (id
+                .lasting
+                .is_some_and(|then| then.kind != self.lasting.kind)
+                || (new_file && self.record.is_ok() && !self.has_same_record(id)))
+    }
+}
+
+/// The record of the item `id` stands for, if that is what is at its place.
+fn find_item(id: &TrashId) -> Result<TrashInfo, Refusal> {
+    let found = look(id)?;
+    if found.has_same_date(id) && found.is_the_item(id) {
+        return found.record.map_err(|_| Refusal::NoRecord);
+    }
+    if found.is_another_item(id) {
+        return Err(Refusal::Replaced);
+    }
+    Err(match found.record {
+        Ok(_) => Refusal::Unsure,
         Err(VfsError::NotFound { .. }) => Refusal::NoRecord,
         Err(err) => Refusal::Failed(err),
     })
 }
 
 fn try_restore(id: &TrashId) -> Result<PathBuf, Refusal> {
-    check_unchanged(id)?;
-    let original = read_record(&id.info_path)
-        .ok()
-        .and_then(|info| original_location(info.path, id.topdir.as_deref()))
-        .ok_or(Refusal::NoRecord)?;
+    // Looked at before the record is read, so that the record is removed from
+    // the folder it was read in. The one from the listing would be out of
+    // date after a remount.
+    let info_folder = Halves::of(id.trash_folder()).info;
+    let record = find_item(id)?;
+    let original = original_location(record.path, id.topdir.as_deref()).ok_or(Refusal::NoRecord)?;
     if let Some(parent) = original.parent()
         && let Err(err) = fs::metadata(parent)
     {
@@ -329,15 +445,9 @@ fn try_restore(id: &TrashId) -> Result<PathBuf, Refusal> {
     }
 
     move_noreplace(&id.files_path, &original).map_err(Refusal::Failed)?;
-    if let Err(err) = fs::remove_file(&id.info_path) {
-        // The item is safely back — an orphaned `.trashinfo` is cosmetic
-        // clutter, not a lost file, so this doesn't fail the restore.
-        eprintln!(
-            "skidbladnir: restored {} but couldn't remove its trash record {}: {err}",
-            original.display(),
-            id.info_path.display()
-        );
-    }
+    // The item is safely back: an orphaned `.trashinfo` is cosmetic clutter,
+    // not a lost file, so a failure here doesn't fail the restore.
+    remove_record(&id.info_path, info_folder);
     Ok(original)
 }
 
@@ -392,16 +502,24 @@ fn trash_to(path: &Path, target: TrashTarget, zone: &TimeZone) -> Result<TrashId
         move_into_slot(path, files_path, info_path, &contents)
     })?;
 
+    // Looked at in the trash, where nothing swaps it for another file.
+    let meta = fs::symlink_metadata(&files_path).ok();
     let mut id = TrashId {
-        // Looked at in the trash, where nothing swaps it for another file.
-        item: Identity::of(&files_path).ok(),
+        item: meta.as_ref().map(Identity::from),
+        lasting: meta.as_ref().map(Lasting::from),
+        record_path: Some(path_field_source.to_path_buf()),
         deletion_date: Some(deletion_date),
         folder: None,
+        halves: Halves {
+            files: None,
+            info: None,
+        },
         info_path,
         files_path,
         topdir: target.topdir,
     };
     id.folder = folder_identity(id.trash_folder());
+    id.halves = Halves::of(id.trash_folder());
     Ok(id)
 }
 
@@ -432,9 +550,13 @@ fn move_into_slot(
     info_path: &Path,
     contents: &str,
 ) -> Result<(), VfsError> {
-    write_new_file(info_path, contents.as_bytes()).map_err(|err| path_err(info_path, err))?;
+    let record = write_new_file(info_path, contents.as_bytes());
+    let record = record.map_err(|err| path_err(info_path, err))?;
     if let Err(err) = move_noreplace(path, files_path) {
-        let _ = fs::remove_file(info_path);
+        // Only the file just written, not what may have its name by now.
+        if Identity::of(info_path).is_ok_and(|now| now == record) {
+            let _ = fs::remove_file(info_path);
+        }
         return Err(err);
     }
     Ok(())
@@ -469,12 +591,20 @@ fn list_folder(trash: &Path, topdir: Option<&Path>) -> Result<Vec<TrashedItem>, 
     }
     names_in(&info_dir)?;
 
-    let folder = folder_identity(trash);
+    let (folder, halves) = (folder_identity(trash), Halves::of(trash));
     let mut items = Vec::new();
+    let mut unread = None;
     for name in names {
         let files_path = files_dir.join(&name);
-        let Ok(meta) = fs::symlink_metadata(&files_path) else {
-            continue; // restored or deleted since the names were read
+        let meta = match fs::symlink_metadata(&files_path) {
+            Ok(meta) => meta,
+            // Restored or deleted since the names were read.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                eprintln!("skidbladnir: {} in the trash: {err}", files_path.display());
+                unread = Some(path_err(&files_path, err));
+                continue;
+            }
         };
         let mut record = name.clone();
         record.push(".");
@@ -482,6 +612,7 @@ fn list_folder(trash: &Path, topdir: Option<&Path>) -> Result<Vec<TrashedItem>, 
         let info_path = info_dir.join(record);
         let record = read_record(&info_path);
         let deletion_date = date_of(&record);
+        let record_path = record.as_ref().ok().map(|info| info.path.clone());
         let original_path = record
             .ok()
             .and_then(|info| original_location(info.path, topdir))
@@ -503,32 +634,37 @@ fn list_folder(trash: &Path, topdir: Option<&Path>) -> Result<Vec<TrashedItem>, 
                 files_path,
                 topdir: topdir.map(Path::to_path_buf),
                 item: Some(Identity::from(&meta)),
+                lasting: Some(Lasting::from(&meta)),
+                record_path,
                 deletion_date,
                 folder,
+                halves,
             },
         });
     }
-    Ok(items)
+    match unread {
+        // Not the same as an empty trash.
+        Some(err) if items.is_empty() => Err(err),
+        _ => Ok(items),
+    }
 }
 
 /// Deletes exactly `items`, and returns the ones that couldn't be deleted.
-/// Each is looked at again first: one that was restored or replaced since it
-/// was listed is not ours to delete. One stubborn item doesn't stop the rest,
-/// and it keeps its record. Never follows a symlinked trash entry (see
+/// Each is looked at again first: one that may have been replaced since it was
+/// listed is not ours to delete, and is returned too. One that is gone needs
+/// no word. One stubborn item doesn't stop the rest, and it keeps its record.
+/// Never follows a symlinked trash entry (see
 /// [`remove_path_never_following_symlinks`]).
 ///
 /// Records left without an item are cleared from the same trash folders, and
 /// from the one at `home_trash` in any case.
 pub fn empty(home_trash: Option<&Path>, items: Vec<TrashedItem>) -> Vec<Undeleted> {
-    let mut folders: Vec<(PathBuf, Option<(u64, u64)>)> = home_trash
-        .map(|home| (home.to_path_buf(), folder_identity(home)))
-        .into_iter()
-        .collect();
+    let mut folders: Vec<(PathBuf, Halves)> = Vec::new();
     let mut undeleted = Vec::new();
     for item in items {
         let folder = item.id.trash_folder();
         if !folders.iter().any(|(known, _)| known == folder) {
-            folders.push((folder.to_path_buf(), item.id.folder));
+            folders.push((folder.to_path_buf(), item.id.halves));
         }
         if let Err(error) = delete_listed(&item.id) {
             eprintln!(
@@ -542,21 +678,30 @@ pub fn empty(home_trash: Option<&Path>, items: Vec<TrashedItem>) -> Vec<Undelete
             });
         }
     }
-    for (folder, identity) in folders {
-        // Another disk may be mounted there by now.
-        if identity.is_some() && folder_identity(&folder) == identity {
-            remove_leftover_records(&folder);
-        }
+    // Without an item there is no listing to compare the home trash with.
+    if let Some(home) = home_trash
+        && !folders.iter().any(|(known, _)| known == home)
+    {
+        folders.push((home.to_path_buf(), Halves::of(home)));
+    }
+    for (folder, halves) in folders {
+        remove_leftover_records(&folder, halves);
     }
     undeleted
 }
 
 /// Deletes one item, then its record: until the record is gone no other
 /// program can take the name, and a failure leaves the item listed.
+///
+/// Stricter than [`restore`]: a delete can't be taken back, so only the very
+/// same file will do, not one that agrees in everything that lasts.
 fn delete_listed(id: &TrashId) -> Result<(), VfsError> {
-    match check_unchanged(id) {
-        Ok(()) => {}
+    let refused = |message| Err(VfsError::Other { message });
+    match look(id) {
+        Ok(found) if found.is_identical(id) && found.has_same_date(id) => {}
+        Ok(_) => return refused(tr!("trash-changed-since-listed")),
         Err(Refusal::Failed(err)) => return Err(err),
+        Err(Refusal::DiskAway) => return refused(tr!("trash-disk-away")),
         Err(_) => return Ok(()),
     }
     if let Err(err) = remove_path_never_following_symlinks(&id.files_path) {
@@ -566,7 +711,7 @@ fn delete_listed(id: &TrashId) -> Result<(), VfsError> {
         return Err(err);
     }
     if id.deletion_date.is_some() {
-        remove_record(&id.info_path);
+        remove_record(&id.info_path, id.halves.info);
     }
     Ok(())
 }
@@ -591,6 +736,12 @@ fn folder_identity(trash: &Path) -> Option<(u64, u64)> {
     Some((meta.dev(), meta.ino()))
 }
 
+/// Device and inode of `path` if it is a folder itself, and not a link to one.
+fn real_folder(path: &Path) -> Option<(u64, u64)> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    meta.is_dir().then(|| (meta.dev(), meta.ino()))
+}
+
 /// How old a record without an item must be before [`empty`] removes it. A
 /// trashing program writes the record first and may then need a long
 /// time to copy the item in from another disk, so a younger one may belong
@@ -599,12 +750,13 @@ const STALE_RECORD_AGE: Duration = Duration::from_secs(24 * 60 * 60);
 
 /// Removes old records without an item from the trash folder `trash`.
 ///
-/// Only when `files` is a real folder. A link can lead to a disk that isn't
+/// Only when `files` and `info` are still the real folders `listed`: another
+/// disk may be mounted there by now. A link can lead to a disk that isn't
 /// mounted, and then every item seems to be missing while its record is all
 /// that says where it came from.
-fn remove_leftover_records(trash: &Path) {
+fn remove_leftover_records(trash: &Path, listed: Halves) {
     let files_dir = trash.join(FILES);
-    let has_files = || fs::symlink_metadata(&files_dir).is_ok_and(|meta| meta.is_dir());
+    let has_files = || listed.files.is_some() && real_folder(&files_dir) == listed.files;
     if !has_files() || fs::read_dir(&files_dir).is_err() {
         return;
     }
@@ -614,15 +766,23 @@ fn remove_leftover_records(trash: &Path) {
         let item = files_dir.join(Path::new(&record).file_stem().unwrap_or(&record));
         // Looked at last: the whole disk can go away at any moment.
         if is_stale(&info_path) && is_absent(&item) && has_files() {
-            remove_record(&info_path);
+            remove_record(&info_path, listed.info);
         }
     }
 }
 
-/// Removes something from `info/`. Its item is already gone, so a failure
-/// is only clutter and is logged, not reported.
-fn remove_record(info_path: &Path) {
-    if let Err(err) = remove_path_never_following_symlinks(info_path) {
+/// Removes the record at `info_path`, if the folder it is in is still the
+/// real folder `info`; `None` is a link, and nothing behind one is removed.
+/// Nothing but a file named like a record is touched. The item is already
+/// gone, so a failure is only clutter and is logged, not reported.
+fn remove_record(info_path: &Path, info: Option<(u64, u64)>) {
+    let is_record = info_path.extension() == Some(OsStr::new(TRASHINFO_SUFFIX));
+    let folder_now = info_path.parent().and_then(real_folder);
+    if !is_record || info.is_none() || folder_now != info {
+        eprintln!("skidbladnir: left {} alone", info_path.display());
+        return;
+    }
+    if let Err(err) = fs::remove_file(info_path) {
         eprintln!(
             "skidbladnir: couldn't remove the trash record {}: {err}",
             info_path.display()
@@ -645,8 +805,13 @@ fn is_stale(info_path: &Path) -> bool {
         .is_some_and(|age| age > STALE_RECORD_AGE)
 }
 
+/// The longest record that is read. A path has at most 4096 bytes, which is
+/// three times as many characters when all of them are escaped.
+const MAX_RECORD: u64 = 64 * 1024;
+
 /// Reads the record at `info_path`. Only a regular file is opened: opening a
-/// named pipe would wait for ever.
+/// named pipe would wait for ever. One longer than [`MAX_RECORD`] can't be
+/// used, and is not read to its end.
 fn read_record(info_path: &Path) -> Result<TrashInfo, VfsError> {
     let failed = |err| path_err(info_path, err);
     let bad = || VfsError::Other {
@@ -655,7 +820,15 @@ fn read_record(info_path: &Path) -> Result<TrashInfo, VfsError> {
     if !fs::symlink_metadata(info_path).map_err(failed)?.is_file() {
         return Err(bad());
     }
-    let contents = fs::read_to_string(info_path).map_err(failed)?;
+    let mut contents = Vec::new();
+    let file = fs::File::open(info_path).map_err(failed)?;
+    file.take(MAX_RECORD + 1)
+        .read_to_end(&mut contents)
+        .map_err(failed)?;
+    if contents.len() as u64 > MAX_RECORD {
+        return Err(bad());
+    }
+    let contents = String::from_utf8(contents).map_err(|_| bad())?;
     TrashInfo::parse(&contents).ok_or_else(bad)
 }
 
@@ -707,8 +880,7 @@ fn resolve_trash_target(path: &Path, home_trash: &Path) -> Result<TrashTarget, V
     }
 
     let topdir = find_topdir(path);
-    let uid = current_uid()?;
-    resolve_topdir_trash(&topdir, uid)
+    resolve_topdir_trash(&topdir, &Account::current()?)
 }
 
 /// The cross-device half of [`resolve_trash_target`], factored out purely
@@ -719,38 +891,34 @@ fn resolve_trash_target(path: &Path, home_trash: &Path) -> Result<TrashTarget, V
 /// falling back to `.Trash-$uid`) is our own logic over an ordinary
 /// directory and is exactly what the stage's "topdir fallback" test
 /// exercises.
-fn resolve_topdir_trash(topdir: &Path, uid: u32) -> Result<TrashTarget, VfsError> {
+fn resolve_topdir_trash(topdir: &Path, account: &Account) -> Result<TrashTarget, VfsError> {
+    let ready = |trash: &Path| -> Result<TrashTarget, VfsError> {
+        let owner = account.make_or_accept(trash)?;
+        let (files_dir, info_dir) = (trash.join(FILES), trash.join(INFO));
+        for half in [&files_dir, &info_dir] {
+            make_private_folder(half)?;
+            account.check_half(half, owner)?;
+        }
+        Ok(TrashTarget {
+            files_dir,
+            info_dir,
+            topdir: Some(topdir.to_path_buf()),
+        })
+    };
     let shared = topdir.join(SHARED);
     if is_valid_shared_trash(&shared) {
-        let uid_dir = shared.join(uid.to_string());
-        if ensure_uid_owned_dir(&uid_dir, uid).is_ok() {
-            let files_dir = uid_dir.join(FILES);
-            let info_dir = uid_dir.join(INFO);
-            if create_trash_subdirs(&files_dir, &info_dir).is_ok() {
-                return Ok(TrashTarget {
-                    files_dir,
-                    info_dir,
-                    topdir: Some(topdir.to_path_buf()),
-                });
-            }
+        let trash = shared.join(account.uid.to_string());
+        match ready(&trash) {
+            Ok(target) => return Ok(target),
+            Err(err) => eprintln!("skidbladnir: {} is not used: {err}", trash.display()),
         }
     }
-
-    let fallback = topdir.join(own_name(uid));
-    ensure_uid_owned_dir(&fallback, uid).map_err(|err| VfsError::Other {
+    ready(&topdir.join(own_name(account.uid))).map_err(|err| VfsError::Other {
         message: tr!(
             "trash-no-directory",
             path = topdir.display().to_string(),
             reason = err.to_string()
         ),
-    })?;
-    let files_dir = fallback.join(FILES);
-    let info_dir = fallback.join(INFO);
-    create_trash_subdirs(&files_dir, &info_dir)?;
-    Ok(TrashTarget {
-        files_dir,
-        info_dir,
-        topdir: Some(topdir.to_path_buf()),
     })
 }
 
@@ -766,37 +934,101 @@ fn is_valid_shared_trash(shared: &Path) -> bool {
     meta.is_dir() && (meta.mode() & STICKY_BIT != 0)
 }
 
-/// Creates `dir` (mode `0700`) if it doesn't exist; if it does, only
-/// accepts it when it's a real directory, never a symlink — the same
-/// "don't trust a symlinked trash directory" posture [`is_valid_shared_trash`]
-/// takes for the shared `.Trash` case — and belongs to `uid`. The listing
-/// ([`list_disk`]) asks the same, so nothing is put where it isn't shown.
-fn ensure_uid_owned_dir(dir: &Path, uid: u32) -> io::Result<()> {
-    let created = match fs::symlink_metadata(dir) {
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            fs::DirBuilder::new().mode(0o700).create(dir)?;
-            true
-        }
-        _ => false,
-    };
-    let meta = fs::symlink_metadata(dir)?;
-    if !meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::AlreadyExists,
-            tr!("trash-not-a-directory", path = dir.display().to_string()),
-        ));
+/// Whose trash is looked for on another disk.
+///
+/// A trash folder there has to belong to this account: on a shared disk
+/// anybody can make a folder with its name and read what is put into it. But
+/// some disks give every file the same owner (FAT, exFAT, some network
+/// folders), and then the owner says nothing. What tells the two apart is a
+/// file this app makes in the folder: if it gets the folder's owner too, the
+/// folder is accepted. The listing and the trashing ask the same, so nothing
+/// is put where it isn't shown.
+struct Account {
+    uid: u32,
+    /// [`owner_of_a_new_file`], which a test replaces: it can't make files
+    /// that belong to somebody else.
+    owner_of_new: fn(&Path) -> io::Result<u32>,
+}
+
+impl Account {
+    fn current() -> Result<Self, VfsError> {
+        Ok(Account {
+            uid: current_uid()?,
+            owner_of_new: owner_of_a_new_file,
+        })
     }
-    if meta.uid() != uid {
-        if created {
-            // A disk that gives every file to somebody else.
-            let _ = fs::remove_dir(dir);
+
+    /// The owner of the trash folder `trash`, if it can be used: a real
+    /// folder, never a link, that is this account's as described above.
+    fn accept(&self, trash: &Path) -> Result<u32, VfsError> {
+        let meta = fs::symlink_metadata(trash).map_err(|err| path_err(trash, err))?;
+        if !meta.is_dir() {
+            return Err(not_a_folder(trash));
         }
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            tr!("trash-not-yours", path = dir.display().to_string()),
-        ));
+        let owner = meta.uid();
+        if owner == self.uid || (self.owner_of_new)(trash).is_ok_and(|new| new == owner) {
+            return Ok(owner);
+        }
+        Err(VfsError::Other {
+            message: tr!("trash-not-yours", path = trash.display().to_string()),
+        })
     }
-    Ok(())
+
+    /// [`Self::accept`], after making `trash` if it isn't there. One just
+    /// made is taken back if it can't be used: it wouldn't be listed either.
+    fn make_or_accept(&self, trash: &Path) -> Result<u32, VfsError> {
+        let made = make_private_folder(trash)?;
+        let accepted = self.accept(trash);
+        if made && accepted.is_err() {
+            let _ = fs::remove_dir(trash);
+        }
+        accepted
+    }
+
+    /// Whether `half`, the `files` or `info` of a trash folder accepted with
+    /// `owner`, can be used too.
+    fn check_half(&self, half: &Path, owner: u32) -> Result<(), VfsError> {
+        let meta = fs::symlink_metadata(half).map_err(|err| path_err(half, err))?;
+        if !meta.is_dir() {
+            return Err(not_a_folder(half));
+        }
+        if meta.uid() != self.uid && meta.uid() != owner {
+            return Err(VfsError::Other {
+                message: tr!("trash-not-yours", path = half.display().to_string()),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Which owner the disk gives to a file made in `dir`. The file is removed
+/// again at once.
+fn owner_of_a_new_file(dir: &Path) -> io::Result<u32> {
+    let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
+    let path = dir.join(format!(
+        ".skidbladnir-{}-{}",
+        std::process::id(),
+        now.unwrap_or_default().as_nanos()
+    ));
+    write_new_file(&path, b"")?;
+    let owner = fs::symlink_metadata(&path).map(|meta| meta.uid());
+    fs::remove_file(&path)?;
+    owner
+}
+
+/// Makes `dir` for this account alone; `false` if there is something already.
+fn make_private_folder(dir: &Path) -> Result<bool, VfsError> {
+    match fs::DirBuilder::new().mode(0o700).create(dir) {
+        Ok(()) => Ok(true),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+        Err(err) => Err(path_err(dir, err)),
+    }
+}
+
+fn not_a_folder(path: &Path) -> VfsError {
+    VfsError::Other {
+        message: tr!("trash-not-a-directory", path = path.display().to_string()),
+    }
 }
 
 fn create_trash_subdirs(files_dir: &Path, info_dir: &Path) -> Result<(), VfsError> {
@@ -843,13 +1075,15 @@ fn pick_unique_slot(
     })
 }
 
-fn write_new_file(path: &Path, contents: &[u8]) -> io::Result<()> {
+/// Writes a file that must not exist yet, and returns which one it is.
+fn write_new_file(path: &Path, contents: &[u8]) -> io::Result<Identity> {
     use std::io::Write;
     let mut file = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)?;
-    file.write_all(contents)
+    file.write_all(contents)?;
+    file.metadata().map(|meta| Identity::from(&meta))
 }
 
 /// Removes `path`: with everything in it, if it's a real directory (never a
@@ -1081,6 +1315,21 @@ mod tests {
     // ── tiny temp-dir helpers, matching `modules::local`'s/`core::fs::ops`'s
     // own copies (each test module keeps its own — see those files' docs) ──
 
+    /// An account that owns nothing here: files made in a folder of this
+    /// process would belong to it, and the folder doesn't.
+    pub(super) fn somebody_else() -> Account {
+        Account {
+            uid: current_uid().unwrap() + 1,
+            owner_of_new: |_| Ok(current_uid().unwrap() + 1),
+        }
+    }
+
+    /// Gives `path` the modification time `age` ago.
+    pub(super) fn set_age(path: &Path, age: Duration) {
+        let file = std::fs::File::open(path).unwrap();
+        file.set_modified(SystemTime::now() - age).unwrap();
+    }
+
     pub(super) fn tempdir() -> PathBuf {
         let mut dir = std::env::temp_dir();
         let unique = format!(
@@ -1301,7 +1550,7 @@ mod tests {
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o1777);
         std::fs::set_permissions(&shared, perms).unwrap();
 
-        let target = resolve_topdir_trash(&topdir, current_uid().unwrap()).unwrap();
+        let target = resolve_topdir_trash(&topdir, &Account::current().unwrap()).unwrap();
         assert_eq!(
             target.files_dir,
             shared.join(current_uid().unwrap().to_string()).join(FILES)
@@ -1320,7 +1569,7 @@ mod tests {
     fn resolve_topdir_trash_falls_back_when_shared_trash_is_missing() {
         let topdir = tempdir();
         // No `.Trash` at all.
-        let target = resolve_topdir_trash(&topdir, current_uid().unwrap()).unwrap();
+        let target = resolve_topdir_trash(&topdir, &Account::current().unwrap()).unwrap();
         assert_eq!(
             target.files_dir,
             topdir
@@ -1336,7 +1585,7 @@ mod tests {
         let topdir = tempdir();
         std::fs::create_dir(topdir.join(".Trash")).unwrap();
         // Default temp-dir permissions have no sticky bit.
-        let target = resolve_topdir_trash(&topdir, current_uid().unwrap()).unwrap();
+        let target = resolve_topdir_trash(&topdir, &Account::current().unwrap()).unwrap();
         assert_eq!(
             target.files_dir,
             topdir
@@ -1347,18 +1596,68 @@ mod tests {
     }
 
     #[test]
-    fn a_trash_folder_of_somebody_else_is_not_used() {
+    fn a_trash_folder_that_another_user_planted_is_not_used() {
         let topdir = tempdir();
-        let other = current_uid().unwrap() + 1;
-        // Neither one that is there nor one just made: this account can only
-        // make folders of its own, so asking as `other` plays both.
-        assert!(resolve_topdir_trash(&topdir, other).is_err());
-        let own = topdir.join(format!(".Trash-{other}"));
-        assert!(!own.exists(), "the one just made is taken back");
+        let account = somebody_else();
+        let own = topdir.join(own_name(account.uid));
+        // One that is made and then turns out to be somebody else's.
+        assert!(resolve_topdir_trash(&topdir, &account).is_err());
+        assert!(!own.exists(), "it is taken back");
         std::fs::create_dir(&own).unwrap();
-        assert!(resolve_topdir_trash(&topdir, other).is_err());
+        let refused = resolve_topdir_trash(&topdir, &account).err().unwrap();
+        assert!(
+            refused.to_string().contains("belongs to another user"),
+            "{refused}"
+        );
         assert_eq!(std::fs::read_dir(&own).unwrap().count(), 0);
+        // Nor when it can't be told, because nothing can be made in it.
+        let account = Account {
+            owner_of_new: |_| Err(io::ErrorKind::ReadOnlyFilesystem.into()),
+            ..account
+        };
+        assert!(resolve_topdir_trash(&topdir, &account).is_err());
+
+        // `files` and `info` must be this account's, or its trash folder's.
+        let mine = current_uid().unwrap();
+        assert!(account.check_half(&own, account.uid).is_err());
+        assert_eq!(account.check_half(&own, mine), Ok(()));
         cleanup(topdir);
+    }
+
+    #[test]
+    fn a_disk_that_gives_every_file_one_owner_can_be_used() {
+        // This account's files belong to somebody else in the eyes of
+        // `account`, which is how it is on such a disk.
+        let account = Account {
+            uid: current_uid().unwrap() + 1,
+            owner_of_new: owner_of_a_new_file,
+        };
+        for already_there in [false, true] {
+            let topdir = tempdir();
+            let own = topdir.join(own_name(account.uid));
+            if already_there {
+                std::fs::create_dir(&own).unwrap();
+            }
+            let target = resolve_topdir_trash(&topdir, &account).unwrap();
+            assert_eq!(target.files_dir, own.join(FILES));
+            let names = names_in(&own).unwrap();
+            assert_eq!(names.len(), 2, "nothing is left behind: {names:?}");
+            cleanup(topdir);
+        }
+    }
+
+    #[test]
+    fn a_trash_on_another_disk_with_a_link_in_it_is_not_used() {
+        for half in [FILES, INFO] {
+            let (topdir, elsewhere) = (tempdir(), tempdir());
+            let trash = topdir.join(own_name(current_uid().unwrap()));
+            std::fs::create_dir(&trash).unwrap();
+            std::os::unix::fs::symlink(&elsewhere, trash.join(half)).unwrap();
+            let account = Account::current().unwrap();
+            assert!(resolve_topdir_trash(&topdir, &account).is_err(), "{half}");
+            cleanup(topdir);
+            cleanup(elsewhere);
+        }
     }
 
     // ── trash_into / restore round trip ─────────────────────────────────
@@ -1587,7 +1886,7 @@ mod tests {
         let topdir = tempdir();
         let path = topdir.join("name");
         std::fs::write(&path, b"old").unwrap();
-        let target = resolve_topdir_trash(&topdir, current_uid().unwrap()).unwrap();
+        let target = resolve_topdir_trash(&topdir, &Account::current().unwrap()).unwrap();
         let id = trash_to(&path, target, &TimeZone::UTC).unwrap();
         let record = std::fs::read_to_string(&id.info_path).unwrap();
         assert!(record.contains("Path=name\n"), "{record}");
@@ -1794,9 +2093,18 @@ mod tests {
             // of the clock, it would leave nothing to tell the two apart.
             std::fs::hard_link(old.files_path(), root.join("other link")).unwrap();
             empty_from(&home_trash).unwrap();
-            make(&path, newer, "new");
+            make(&path, newer, "newer");
             let item = snapshot(&path);
             let new = trash_into(&path, &home_trash).unwrap();
+            // Deleted later than within the same second.
+            let record = std::fs::read_to_string(&new.info_path).unwrap();
+            let date = new.deletion_date.clone().unwrap();
+            let later = "2100-01-01T00:00:00";
+            std::fs::write(&new.info_path, record.replace(&date, later)).unwrap();
+            let new = TrashId {
+                deletion_date: Some(later.to_owned()),
+                ..new
+            };
             assert_eq!(old.slot(), new.slot(), "the same place in the trash");
 
             let refused = restore_or_explain(&old).unwrap_err().to_string();
@@ -1822,8 +2130,132 @@ mod tests {
         let record = std::fs::read_to_string(&old.info_path).unwrap();
         let date = old.deletion_date.as_deref().unwrap();
         std::fs::write(&old.info_path, record.replace(date, "2100-01-01T00:00:00")).unwrap();
-        assert!(restore(&old).is_err());
+        // It is no other item, so that is not said.
+        let refused = restore_or_explain(&old).unwrap_err().to_string();
+        assert!(
+            refused.starts_with("it could not be confirmed"),
+            "{refused}"
+        );
         assert!(old.files_path().exists());
+        cleanup(root);
+    }
+
+    /// `id` as it would be if its disk had been mounted again since: FAT and
+    /// exFAT count their inodes anew, and any disk can get another device
+    /// number.
+    fn from_before_a_remount(id: &TrashId, new_inodes: bool) -> TrashId {
+        let was = |n: u64, changed| if changed { n + 1 } else { n };
+        let folder = |(device, inode)| (was(device, true), was(inode, new_inodes));
+        TrashId {
+            item: id.item.map(|item| Identity {
+                device: was(item.device, true),
+                inode: was(item.inode, new_inodes),
+                ..item
+            }),
+            folder: id.folder.map(folder),
+            halves: Halves {
+                files: id.halves.files.map(folder),
+                info: id.halves.info.map(folder),
+            },
+            ..id.clone()
+        }
+    }
+
+    #[test]
+    fn an_item_is_restored_after_its_disk_was_mounted_again() {
+        for kind in KINDS {
+            for new_inodes in [false, true] {
+                let topdir = tempdir();
+                let path = topdir.join("name");
+                make(&path, kind, "old");
+                let item = snapshot(&path);
+                let account = Account::current().unwrap();
+                let target = resolve_topdir_trash(&topdir, &account).unwrap();
+                let id = trash_to(&path, target, &TimeZone::UTC).unwrap();
+                let id = from_before_a_remount(&id, new_inodes);
+                assert_eq!(restore_or_explain(&id).as_ref(), Ok(&path), "{kind}");
+                assert_eq!(snapshot(&path), item, "{kind}");
+                assert!(!id.info_path.exists(), "{kind}: its record goes too");
+                cleanup(topdir);
+            }
+        }
+    }
+
+    #[test]
+    fn after_a_remount_an_item_that_differs_in_anything_is_not_taken_for_the_old_one() {
+        type Spoil = fn(&TrashId);
+        let edit = |id: &TrashId, from: &str, to: &str| {
+            let record = std::fs::read_to_string(&id.info_path).unwrap();
+            assert!(record.contains(from));
+            std::fs::write(&id.info_path, record.replace(from, to)).unwrap();
+        };
+        let unsure = "it could not be confirmed that the item in the trash is still the same \
+                      one; you can restore it from the Trash view";
+        let cases: [(&str, &str, Spoil); 6] = [
+            ("size", unsure, |id| {
+                let modified = std::fs::metadata(&id.files_path).unwrap().modified();
+                std::fs::write(&id.files_path, b"longer").unwrap();
+                let file = std::fs::File::open(&id.files_path).unwrap();
+                file.set_modified(modified.unwrap()).unwrap();
+            }),
+            ("time", unsure, |id| {
+                set_age(&id.files_path, Duration::from_secs(60))
+            }),
+            ("date", unsure, |_| {}),
+            ("path", unsure, |_| {}),
+            ("record", "nothing says which folder it came from", |id| {
+                std::fs::remove_file(&id.info_path).unwrap()
+            }),
+            (
+                "kind",
+                "another item has its place in the trash now, so nothing was restored",
+                |id| {
+                    std::fs::remove_file(&id.files_path).unwrap();
+                    std::fs::create_dir(&id.files_path).unwrap();
+                },
+            ),
+        ];
+        for (case, words, spoil) in cases {
+            let root = tempdir();
+            let path = root.join("name");
+            std::fs::write(&path, b"old").unwrap();
+            let id = trash_into(&path, &root.join("Trash")).unwrap();
+            spoil(&id);
+            match case {
+                "date" => edit(
+                    &id,
+                    id.deletion_date.as_deref().unwrap(),
+                    "2100-01-01T00:00:00",
+                ),
+                "path" => edit(&id, "/name", "/other"),
+                _ => {}
+            }
+            let refused = restore_or_explain(&from_before_a_remount(&id, true)).unwrap_err();
+            assert_eq!(refused.to_string(), words, "{case}");
+            assert!(id.files_path.exists() && !path.exists(), "{case}");
+            cleanup(root);
+        }
+    }
+
+    #[test]
+    fn emptying_leaves_a_look_alike_and_says_so() {
+        // The same size, time and record, but another file: enough to restore
+        // it, not to delete it for good.
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let path = root.join("name");
+        std::fs::write(&path, b"old").unwrap();
+        trash_into(&path, &home_trash).unwrap();
+        let mut items = list_from(&home_trash).unwrap();
+        items[0].id = from_before_a_remount(&items[0].id, true);
+        let undeleted = empty(Some(&home_trash), items);
+        assert_eq!(undeleted.len(), 1);
+        assert_eq!(undeleted[0].name, "name");
+        assert_eq!(
+            undeleted[0].error.to_string(),
+            "it may have changed since it was listed, so it was left in the trash"
+        );
+        assert_eq!(list_from(&home_trash).unwrap().len(), 1);
         cleanup(root);
     }
 
@@ -1841,9 +2273,10 @@ mod tests {
                 "the item is still in the trash, because its old folder “docs” no longer exists",
                 |root, _| std::fs::remove_dir(root.join("docs")).unwrap(),
             ),
-            ("nothing says which folder it came from", |_, id| {
-                std::fs::remove_file(&id.info_path).unwrap()
-            }),
+            (
+                "the item is still in the trash, because nothing says which folder it came from",
+                |_, id| std::fs::remove_file(&id.info_path).unwrap(),
+            ),
             ("the item is no longer in the trash", |_, id| {
                 std::fs::remove_file(&id.files_path).unwrap()
             }),
@@ -1852,10 +2285,9 @@ mod tests {
             }),
             (
                 "another item has its place in the trash now, so nothing was restored",
-                |root, id| {
-                    // Made while the old one exists, so the inode differs.
-                    std::fs::write(root.join("other"), b"x").unwrap();
-                    std::fs::rename(root.join("other"), &id.files_path).unwrap();
+                |_, id| {
+                    std::fs::remove_file(&id.files_path).unwrap();
+                    std::fs::create_dir(&id.files_path).unwrap();
                 },
             ),
         ];
@@ -2148,7 +2580,9 @@ mod tests {
         std::fs::write(&path, b"second").unwrap();
         let second = trash_into(&path, &home_trash).unwrap();
         assert_eq!(first.slot(), second.slot(), "the same place in the trash");
-        assert_eq!(empty(Some(&home_trash), listing), Vec::new());
+        let undeleted = empty(Some(&home_trash), listing);
+        assert_eq!(undeleted.len(), 1, "and that is said");
+        assert_eq!(undeleted[0].name, "name");
 
         assert_eq!(restore(&second).as_ref(), Ok(&path));
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
@@ -2181,6 +2615,131 @@ mod tests {
         assert_eq!(empty_from(&home_trash), Ok(Vec::new()));
         assert!(new.exists());
         assert!(!old.exists());
+        cleanup(root);
+    }
+
+    /// A trash with one item, listed, and in its `info` an old record without
+    /// an item.
+    fn listed_with_a_leftover(home_trash: &Path) -> (Vec<TrashedItem>, PathBuf) {
+        let path = home_trash.with_file_name("name");
+        std::fs::write(&path, b"x").unwrap();
+        trash_into(&path, home_trash).unwrap();
+        let leftover = home_trash.join(INFO).join("precious.trashinfo");
+        std::fs::write(&leftover, b"[Trash Info]\nPath=/x\n").unwrap();
+        set_age(&leftover, 2 * STALE_RECORD_AGE);
+        (list_from(home_trash).unwrap(), leftover)
+    }
+
+    #[test]
+    fn nothing_is_removed_through_an_info_folder_that_is_a_link() {
+        // Swapped after the listing, or a link all along.
+        for swapped in [true, false] {
+            let root = tempdir();
+            let home_trash = root.join("Trash");
+            let (mut items, leftover) = listed_with_a_leftover(&home_trash);
+            let (info, away) = (home_trash.join(INFO), root.join("away"));
+            std::fs::write(info.join("precious.txt"), b"x").unwrap();
+            set_age(&info.join("precious.txt"), 2 * STALE_RECORD_AGE);
+            std::fs::rename(&info, &away).unwrap();
+            std::os::unix::fs::symlink(&away, &info).unwrap();
+            if !swapped {
+                items = list_from(&home_trash).unwrap();
+            }
+            let count = std::fs::read_dir(&away).unwrap().count();
+
+            assert_eq!(empty(Some(&home_trash), items), Vec::new());
+            assert_eq!(empty(Some(&home_trash), Vec::new()), Vec::new());
+            assert!(list_from(&home_trash).unwrap().is_empty());
+            assert_eq!(std::fs::read_dir(&away).unwrap().count(), count);
+            assert!(leftover.exists());
+
+            // A restore moves the item, and leaves its record there too.
+            let path = root.join("again");
+            std::fs::write(&path, b"x").unwrap();
+            let id = trash_into(&path, &home_trash).unwrap();
+            assert_eq!(restore(&id).as_ref(), Ok(&path));
+            assert_eq!(std::fs::read_dir(&away).unwrap().count(), count + 1);
+            cleanup(root);
+        }
+    }
+
+    #[test]
+    fn records_of_another_trash_at_the_same_place_are_left_alone() {
+        // Another disk was plugged in since the listing, or only one of the
+        // two folders is another one.
+        for swapped in [&[FILES, INFO][..], &[FILES], &[INFO]] {
+            let root = tempdir();
+            let home_trash = root.join("Trash");
+            let (items, leftover) = listed_with_a_leftover(&home_trash);
+            for half in swapped {
+                // Kept aside, so the new folder can't get its inode.
+                std::fs::rename(home_trash.join(half), root.join(half)).unwrap();
+                std::fs::create_dir(home_trash.join(half)).unwrap();
+            }
+            std::fs::write(&leftover, b"[Trash Info]\nPath=/x\n").unwrap();
+            set_age(&leftover, 2 * STALE_RECORD_AGE);
+            empty(Some(&home_trash), items);
+            assert!(leftover.exists(), "{swapped:?}");
+            cleanup(root);
+        }
+    }
+
+    #[test]
+    fn only_files_named_like_a_record_are_cleared() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let (items, leftover) = listed_with_a_leftover(&home_trash);
+        let info = home_trash.join(INFO);
+        let folder = info.join("folder.trashinfo");
+        std::fs::create_dir(&folder).unwrap();
+        for other in [info.join("notes.txt"), folder.join("inner")] {
+            std::fs::write(&other, b"x").unwrap();
+            set_age(&other, 2 * STALE_RECORD_AGE);
+        }
+        set_age(&folder, 2 * STALE_RECORD_AGE);
+        assert_eq!(empty(Some(&home_trash), items), Vec::new());
+        assert!(!leftover.exists());
+        assert!(info.join("notes.txt").exists());
+        assert!(folder.join("inner").exists());
+        cleanup(root);
+    }
+
+    #[test]
+    fn a_record_that_is_too_long_is_no_record() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let path = root.join("name");
+        std::fs::write(&path, b"x").unwrap();
+        let id = trash_into(&path, &home_trash).unwrap();
+        let mut record = std::fs::read(&id.info_path).unwrap();
+        for (length, usable) in [(MAX_RECORD, true), (MAX_RECORD + 1, false)] {
+            record.resize(length as usize, b'\n');
+            std::fs::write(&id.info_path, &record).unwrap();
+            assert_eq!(read_record(&id.info_path).is_ok(), usable, "{length}");
+            let listed = list_from(&home_trash).unwrap();
+            assert_eq!(listed[0].original_path == path, usable, "{length}");
+        }
+        cleanup(root);
+    }
+
+    #[test]
+    fn a_trash_whose_items_cannot_be_looked_at_is_not_shown_empty() {
+        use std::os::unix::fs::PermissionsExt;
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let path = root.join("name");
+        std::fs::write(&path, b"x").unwrap();
+        let id = trash_into(&path, &home_trash).unwrap();
+        let mode = |bits| {
+            let mode = std::fs::Permissions::from_mode(bits);
+            std::fs::set_permissions(home_trash.join(FILES), mode).unwrap();
+        };
+        // The names can be read, and nothing else.
+        mode(0o400);
+        let as_root = std::fs::symlink_metadata(id.files_path()).is_ok();
+        let listed = list_from(&home_trash);
+        mode(0o700);
+        assert!(as_root || listed.is_err());
         cleanup(root);
     }
 

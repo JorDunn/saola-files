@@ -727,13 +727,18 @@ mod tests {
         // Keeps the old inode from being used again at once.
         std::fs::hard_link(listed[0].id.files_path(), dir.join("other link")).unwrap();
         trash::empty(None, listed);
-        let new = throw_away("new");
+        let new = throw_away("newer");
 
+        // Which of the two is said depends on whether the clock moved on to
+        // the next second in between.
         let refused = apply(old).await.expect_err("the old item is gone");
-        assert!(refused.contains("another item"), "{refused}");
+        assert!(
+            refused.contains("another item") || refused.contains("could not be confirmed"),
+            "{refused}"
+        );
         assert!(!path.exists());
         assert_eq!(apply(new).await, Ok(Undone::Reverted));
-        assert_eq!(std::fs::read(&path).unwrap(), b"new");
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
         cleanup(dir);
     }
 

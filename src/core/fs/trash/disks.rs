@@ -7,88 +7,98 @@
 //!
 //! A disk may have been written by anybody, so nothing on it is trusted to
 //! point away from it: a trash folder, `files` or `info` that is a link, or
-//! that belongs to someone else, is not used, and a record that names a path
-//! outside the disk counts as no record.
+//! that belongs to someone else ([`super::Account`]), is not used, and a
+//! record that names a path outside the disk counts as no record. Whatever is
+//! left out is said in [`DiskTrash::problems`].
 //!
 //! Nothing here looks for disks; the caller says which top folders to read.
 //! Any of these calls can hang for as long as the disk doesn't answer.
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use super::{
-    FILES, INFO, SHARED, TrashedItem, current_uid, dev_of, is_valid_shared_trash, list_folder,
+    Account, FILES, INFO, SHARED, TrashedItem, is_absent, is_valid_shared_trash, list_folder,
     own_name, path_err,
 };
 use crate::core::vfs::VfsError;
 
-/// What this person has in the trash of the disk mounted at `topdir`; empty
-/// when it has none. Creates nothing.
-pub fn list_disk(topdir: &Path) -> Result<Vec<TrashedItem>, VfsError> {
-    list_disk_for(topdir, current_uid()?)
+/// What this person has in the trash of one disk.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DiskTrash {
+    pub items: Vec<TrashedItem>,
+    /// Why a trash folder that is there is not shown, one for each.
+    pub problems: Vec<VfsError>,
+    /// Another trash folder of the disk is shown.
+    pub partly: bool,
 }
 
-/// [`list_disk`] for the user `uid`, so a test can be somebody else.
-fn list_disk_for(topdir: &Path, uid: u32) -> Result<Vec<TrashedItem>, VfsError> {
-    let mut items = Vec::new();
-    let mut failed = None;
-    for folder in existing_folders(topdir, uid)? {
-        match list_folder(&folder, Some(topdir)) {
-            Ok(found) => items.extend(found),
-            Err(err) => {
-                eprintln!("skidbladnir: couldn't read {}: {err}", folder.display());
-                failed = Some(err);
-            }
-        }
-    }
-    match failed {
-        // The readable half is worth more than the reason the other isn't.
-        Some(err) if items.is_empty() => Err(err),
-        _ => Ok(items),
-    }
+/// Reads the trash of the disk mounted at `topdir`; empty when there is none.
+/// Leaves nothing behind on the disk.
+pub fn list_disk(topdir: &Path) -> Result<DiskTrash, VfsError> {
+    Ok(list_disk_for(topdir, &Account::current()?))
 }
 
-/// The trash folders `uid` already has on the disk at `topdir`.
-fn existing_folders(topdir: &Path, uid: u32) -> Result<Vec<PathBuf>, VfsError> {
+/// [`list_disk`] for `account`, so a test can be somebody else.
+fn list_disk_for(topdir: &Path, account: &Account) -> DiskTrash {
     let mut candidates = Vec::new();
     let shared = topdir.join(SHARED);
     if is_valid_shared_trash(&shared) {
-        candidates.push(shared.join(uid.to_string()));
+        candidates.push(shared.join(account.uid.to_string()));
     }
-    candidates.push(topdir.join(own_name(uid)));
+    candidates.push(topdir.join(own_name(account.uid)));
 
-    let mut folders = Vec::new();
-    for dir in candidates {
-        let is_ours = |path: &Path| match fs::symlink_metadata(path) {
-            Ok(meta) => Ok(meta.is_dir() && meta.uid() == uid),
-            // Not there yet: nothing to distrust.
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(true),
-            Err(err) => Err(path_err(path, err)),
-        };
-        if dev_of(&dir).is_err_and(|err| err.kind() == io::ErrorKind::NotFound) {
-            continue;
-        }
-        if is_ours(&dir)? && is_ours(&dir.join(FILES))? && is_ours(&dir.join(INFO))? {
-            folders.push(dir);
-        } else {
-            eprintln!(
-                "skidbladnir: {} is a link or belongs to someone else, so it is not used",
-                dir.display()
-            );
+    let mut found = DiskTrash::default();
+    for trash in candidates {
+        // One that can't be read doesn't hide the other.
+        match list_trash(&trash, topdir, account) {
+            Ok(None) => {}
+            Ok(Some(items)) => {
+                found.items.extend(items);
+                found.partly = true;
+            }
+            Err(err) => {
+                eprintln!("skidbladnir: {} is not shown: {err}", trash.display());
+                found.problems.push(err);
+            }
         }
     }
-    Ok(folders)
+    found
+}
+
+/// What the trash folder `trash` holds; `None` when it doesn't exist.
+fn list_trash(
+    trash: &Path,
+    topdir: &Path,
+    account: &Account,
+) -> Result<Option<Vec<TrashedItem>>, VfsError> {
+    match fs::symlink_metadata(trash) {
+        Ok(_) => {}
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(path_err(trash, err)),
+    }
+    let owner = account.accept(trash)?;
+    for half in [trash.join(FILES), trash.join(INFO)] {
+        // Not there yet: nothing to distrust.
+        if !is_absent(&half) {
+            account.check_half(&half, owner)?;
+        }
+    }
+    list_folder(trash, Some(topdir)).map(Some)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{cleanup, tempdir};
-    use super::super::{TrashTarget, empty, restore, trash_to};
+    use super::super::tests::{cleanup, set_age, somebody_else, tempdir};
+    use super::super::{
+        STALE_RECORD_AGE, TrashTarget, current_uid, empty, owner_of_a_new_file, restore, trash_to,
+    };
     use super::*;
     use jiff::tz::TimeZone;
     use std::os::unix::fs::{PermissionsExt, symlink};
+    use std::path::PathBuf;
+    use std::time::Duration;
 
     /// Trashes a new file `name` on the "disk" `topdir` (a temp folder) into
     /// its trash folder `dir`.
@@ -111,6 +121,18 @@ mod tests {
         format!(".Trash-{}", current_uid().unwrap())
     }
 
+    /// What `list_disk` finds when nothing is wrong.
+    fn shown(disk: &Path) -> Vec<TrashedItem> {
+        let found = list_disk(disk).unwrap();
+        assert_eq!(found.problems, Vec::new());
+        found.items
+    }
+
+    /// What it says about the folders it doesn't show.
+    fn problems(found: &DiskTrash) -> Vec<String> {
+        found.problems.iter().map(VfsError::to_string).collect()
+    }
+
     fn originals(items: &[TrashedItem]) -> Vec<PathBuf> {
         let mut paths: Vec<_> = items.iter().map(|i| i.original_path.clone()).collect();
         paths.sort();
@@ -121,22 +143,22 @@ mod tests {
     fn an_item_on_another_disk_is_listed_and_restored() {
         let disk = tempdir();
         let path = throw_away(&disk, &own_folder(), "a");
-        let items = list_disk(&disk).unwrap();
+        let items = shown(&disk);
         assert_eq!(items[0].original_path, path);
         assert_eq!(items.len(), 1);
         assert_eq!(restore(&items[0].id).as_ref(), Ok(&path));
         assert_eq!(fs::read(&path).unwrap(), b"a");
-        assert!(list_disk(&disk).unwrap().is_empty());
+        assert!(shown(&disk).is_empty());
         cleanup(disk);
     }
 
     #[test]
     fn listing_a_disk_without_a_trash_creates_nothing() {
         let disk = tempdir();
-        assert_eq!(list_disk(&disk), Ok(Vec::new()));
+        assert_eq!(list_disk(&disk), Ok(DiskTrash::default()));
         assert_eq!(fs::read_dir(&disk).unwrap().count(), 0);
         // Unplugged: its top folder is gone.
-        assert_eq!(list_disk(&disk.join("gone")), Ok(Vec::new()));
+        assert_eq!(list_disk(&disk.join("gone")), Ok(DiskTrash::default()));
         cleanup(disk);
     }
 
@@ -150,16 +172,13 @@ mod tests {
             fs::set_permissions(disk.join(".Trash"), fs::Permissions::from_mode(bits)).unwrap();
         };
         sticky(0o755);
-        assert_eq!(
-            originals(&list_disk(&disk).unwrap()),
-            std::slice::from_ref(&own)
-        );
+        assert_eq!(originals(&shown(&disk)), std::slice::from_ref(&own));
         sticky(0o1777);
-        assert_eq!(originals(&list_disk(&disk).unwrap()), [own.clone(), shared]);
+        assert_eq!(originals(&shown(&disk)), [own.clone(), shared]);
 
         fs::rename(disk.join(".Trash"), disk.join("real")).unwrap();
         symlink("real", disk.join(".Trash")).unwrap();
-        assert_eq!(originals(&list_disk(&disk).unwrap()), [own]);
+        assert_eq!(originals(&shown(&disk)), [own]);
         cleanup(disk);
     }
 
@@ -174,18 +193,104 @@ mod tests {
             throw_away(&disk, &own, "a");
             fs::remove_dir_all(&link).unwrap();
             symlink(&elsewhere, &link).unwrap();
-            assert_eq!(list_disk(&disk), Ok(Vec::new()), "{}", link.display());
+            let found = list_disk(&disk).unwrap();
+            assert_eq!(found.items, Vec::new(), "{}", link.display());
+            let why = format!("{} exists and isn't a directory", link.display());
+            assert_eq!(problems(&found), [why], "and that is said");
+            assert!(!found.partly);
             if fs::remove_file(disk.join(&own)).is_err() {
                 fs::remove_dir_all(disk.join(&own)).unwrap();
             }
         }
-        // Somebody else's: this account asks as another one.
-        let other = current_uid().unwrap() + 1;
-        throw_away(&disk, &format!(".Trash-{other}"), "theirs");
-        assert_eq!(list_disk_for(&disk, other), Ok(Vec::new()));
+        // Somebody else's.
+        let account = somebody_else();
+        let theirs = disk.join(own_name(account.uid));
+        throw_away(&disk, &own_name(account.uid), "theirs");
+        let found = list_disk_for(&disk, &account);
+        assert_eq!(found.items, Vec::new());
+        let why = format!("{} belongs to another user", theirs.display());
+        assert_eq!(problems(&found), [why]);
         assert!(elsewhere.join("precious").exists());
         cleanup(disk);
         cleanup(elsewhere);
+    }
+
+    #[test]
+    fn a_disk_that_gives_every_file_one_owner_is_listed() {
+        let disk = tempdir();
+        // What this account makes belongs to somebody else for `account`.
+        let account = Account {
+            uid: current_uid().unwrap() + 1,
+            owner_of_new: owner_of_a_new_file,
+        };
+        let path = throw_away(&disk, &own_name(account.uid), "a");
+        let found = list_disk_for(&disk, &account);
+        assert_eq!(originals(&found.items), [path]);
+        assert_eq!(found.problems, Vec::new());
+        let trash = disk.join(own_name(account.uid));
+        assert_eq!(fs::read_dir(trash).unwrap().count(), 2, "nothing is left");
+        cleanup(disk);
+    }
+
+    #[test]
+    fn a_trash_folder_that_cannot_be_read_is_named_and_does_not_hide_the_other() {
+        let uid = current_uid().unwrap();
+        let shared = format!(".Trash/{uid}");
+        // Which folder gets which mode bits, and which one is then named.
+        for (closed, bits, named) in [
+            (".Trash", 0o1000, shared.clone()),
+            (&shared, 0o000, shared.clone()),
+            (&own_folder(), 0o000, own_folder()),
+        ] {
+            let disk = tempdir();
+            let in_shared = throw_away(&disk, &shared, "shared");
+            let in_own = throw_away(&disk, &own_folder(), "own");
+            let mode = |folder: &str, bits| {
+                fs::set_permissions(disk.join(folder), fs::Permissions::from_mode(bits)).unwrap();
+            };
+            mode(".Trash", 0o1777);
+            mode(closed, bits);
+            if fs::read_dir(disk.join(&named)).is_ok() {
+                cleanup(disk); // running as root, which ignores mode bits
+                return;
+            }
+            let found = list_disk(&disk).unwrap();
+            mode(closed, 0o1777);
+            let other = if named == shared { in_own } else { in_shared };
+            assert_eq!(originals(&found.items), [other], "{closed}");
+            assert!(found.partly, "{closed}");
+            let problems = problems(&found);
+            assert_eq!(problems.len(), 1, "{closed}");
+            assert!(
+                problems[0].contains(&disk.join(&named).display().to_string()),
+                "{problems:?}"
+            );
+            cleanup(disk);
+        }
+    }
+
+    #[test]
+    fn a_link_put_in_after_the_listing_is_not_followed() {
+        for half in [FILES, INFO] {
+            let (disk, elsewhere) = (tempdir(), tempdir());
+            let path = throw_away(&disk, &own_folder(), "a");
+            let items = shown(&disk);
+            // The very same files, but by way of a link.
+            let folder = disk.join(own_folder()).join(half);
+            let away = elsewhere.join(half);
+            fs::rename(&folder, &away).unwrap();
+            symlink(&away, &folder).unwrap();
+            for name in ["precious.txt", "precious.trashinfo"] {
+                fs::write(away.join(name), b"x").unwrap();
+                set_age(&away.join(name), 2 * STALE_RECORD_AGE);
+            }
+            assert!(restore(&items[0].id).is_err(), "{half}");
+            assert!(!path.exists(), "{half}");
+            assert_eq!(empty(None, items).len(), 1, "{half}: and that is said");
+            assert_eq!(fs::read_dir(&away).unwrap().count(), 3, "{half}");
+            cleanup(disk);
+            cleanup(elsewhere);
+        }
     }
 
     #[test]
@@ -195,7 +300,7 @@ mod tests {
             throw_away(&disk, &own_folder(), "a");
             let record = disk.join(own_folder()).join("info/a.trashinfo");
             fs::write(&record, format!("[Trash Info]\nPath={place}\n")).unwrap();
-            let items = list_disk(&disk).unwrap();
+            let items = shown(&disk);
             // Shown under its name in the trash, but it can't go anywhere.
             assert_eq!(originals(&items), [PathBuf::from("a")], "{place}");
             assert!(restore(&items[0].id).is_err(), "{place}");
@@ -210,19 +315,31 @@ mod tests {
         let disk = parent.join("disk");
         fs::create_dir(&disk).unwrap();
         throw_away(&disk, &own_folder(), "a");
-        let items = list_disk(&disk).unwrap();
+        let items = shown(&disk);
         fs::rename(&disk, parent.join("unplugged")).unwrap();
 
+        let words = |undeleted: Vec<super::super::Undeleted>| {
+            let words = undeleted.iter().map(|item| item.error.to_string());
+            words.collect::<Vec<_>>()
+        };
         assert!(restore(&items[0].id).is_err());
-        assert_eq!(empty(Some(&home.join("Trash")), items.clone()), Vec::new());
+        assert_eq!(
+            words(empty(Some(&home.join("Trash")), items.clone())),
+            ["the disk with its trash is not connected"]
+        );
         // Another disk is at the same place now, with an "a" of its own.
         fs::create_dir(&disk).unwrap();
-        throw_away(&disk, &own_folder(), "a");
+        let path = throw_away(&disk, &own_folder(), "a");
+        set_age(shown(&disk)[0].id.files_path(), Duration::from_secs(60));
         assert!(restore(&items[0].id).is_err());
-        assert_eq!(empty(Some(&home.join("Trash")), items), Vec::new());
+        assert!(!path.exists());
+        assert_eq!(
+            words(empty(Some(&home.join("Trash")), items)),
+            ["it may have changed since it was listed, so it was left in the trash"]
+        );
 
         for disk in [disk, parent.join("unplugged")] {
-            assert_eq!(list_disk(&disk).unwrap().len(), 1, "{}", disk.display());
+            assert_eq!(shown(&disk).len(), 1, "{}", disk.display());
         }
         cleanup(parent);
         cleanup(home);
@@ -238,7 +355,7 @@ mod tests {
         let again = parent.join("again");
         symlink(&disk, &again).unwrap();
 
-        let (one, two) = (list_disk(&disk).unwrap(), list_disk(&again).unwrap());
+        let (one, two) = (shown(&disk), shown(&again));
         assert_ne!(one[0].id, two[0].id);
         assert_eq!(one[0].id.slot(), two[0].id.slot());
         cleanup(parent);
@@ -260,14 +377,14 @@ mod tests {
             cleanup(home);
             return;
         }
-        let items = list_disk(&disk).unwrap();
+        let items = shown(&disk);
         let restored = restore(&items[0].id);
         let undeleted = empty(Some(&home.join("Trash")), items);
         mode(0o755);
         assert!(restored.is_err());
         assert_eq!(undeleted.len(), 1);
         assert_eq!(undeleted[0].name, "a");
-        assert_eq!(originals(&list_disk(&disk).unwrap()), [path]);
+        assert_eq!(originals(&shown(&disk)), [path]);
         cleanup(disk);
         cleanup(home);
     }
