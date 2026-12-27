@@ -68,6 +68,8 @@ impl DirectoryView {
         self.end_reveal(tr!("show-reason-left"));
         self.rows_ready = false;
         self.sent_renames.reports_lost();
+        // A new watch has no late reports about a batch that is done.
+        self.batches.retain(|_, batch| batch.is_active());
         self.summary.forget_listing();
         self.details.leave();
         let entries = std::mem::take(&mut self.entries);

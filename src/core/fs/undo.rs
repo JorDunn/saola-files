@@ -281,6 +281,15 @@ impl From<UndoEntry> for UndoStep {
 }
 
 impl UndoStep {
+    /// The folder and `(current, original)` names of a bulk rename, which
+    /// the views of the folder are told of before it is undone.
+    pub fn bulk_rename(&self) -> Option<(&Location, &[(OsString, OsString)])> {
+        match &self.entry {
+            UndoEntry::BulkRename { dir, moves } => Some((dir, moves)),
+            _ => None,
+        }
+    }
+
     pub fn label(&self) -> String {
         self.entry.label()
     }
@@ -423,6 +432,9 @@ pub struct Applied {
     /// The names of what was not put back and is not in `retry` either; for
     /// [`UndoStack::distrust`].
     pub unsettled: Vec<Location>,
+    /// The folder of a bulk rename that was undone, whose views have to hear
+    /// that it is over.
+    pub bulk_rename: Option<Location>,
 }
 
 /// [`apply`], but also says what the stack has to be told afterwards.
@@ -438,7 +450,11 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
     let result = match step.entry {
         UndoEntry::Move { pairs } => return undo_move(pairs, known).await,
         UndoEntry::BulkRename { dir, moves } => {
-            return undo_bulk_rename(&dir, &moves, known).await;
+            let applied = undo_bulk_rename(&dir, &moves, known).await;
+            return Applied {
+                bulk_rename: Some(dir),
+                ..applied
+            };
         }
         UndoEntry::Rename { from, to } => rename_back(&to, &from, known)
             .await
@@ -479,6 +495,7 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
         result,
         retry: None,
         unsettled,
+        bulk_rename: None,
     }
 }
 
@@ -500,6 +517,7 @@ async fn undo_move(pairs: Vec<(Location, Location)>, known: &HashMap<Location, K
         result,
         retry: None,
         unsettled,
+        bulk_rename: None,
     }
 }
 
@@ -534,6 +552,7 @@ async fn undo_bulk_rename(
             result: Err(tr!("error-no-backend", scheme = dir.scheme.as_str())),
             retry: None,
             unsettled: names_of(moves),
+            bulk_rename: None,
         };
     };
     // The step for `left`, `(name now, original name)`, keeping what is
@@ -580,6 +599,7 @@ async fn undo_bulk_rename(
                     result: Err(naming_only_the_file(err)),
                     retry: Some(retry_of(moves.to_vec())),
                     unsettled: Vec::new(),
+                    bulk_rename: None,
                 };
             }
         }
@@ -591,6 +611,7 @@ async fn undo_bulk_rename(
         result: outcome.error.map_or(Ok(Undone::Reverted), Err),
         retry,
         unsettled: names_of(&outcome.skipped),
+        bulk_rename: None,
     }
 }
 

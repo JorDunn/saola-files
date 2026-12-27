@@ -7,12 +7,12 @@
 //!    checks the backend can rename in place (`Caps::RENAME_IN_PLACE`) and
 //!    opens the dialog, or words a failure if it can't.
 //! 2. The dialog is pure state (`ui::dialogs::bulk_rename`); Apply hands back
-//!    the `(old, new)` pairs and [`App::handle_bulk_rename_message`] spawns
-//!    [`run`] as a task. One incident is minted here, when the action starts,
+//!    the `(old, new)` pairs and [`App::handle_bulk_rename_message`] tells
+//!    the views of the folder and spawns [`run`] as a task. One incident is minted here, when the action starts,
 //!    so everything that fails in the batch is one notice.
 //! 3. [`App::handle_bulk_rename_done`] reports failures, pushes ONE
-//!    `UndoEntry::BulkRename` for whatever changed, and refreshes views of
-//!    the folder (a backend without `Caps::WATCH` wouldn't tell them).
+//!    `UndoEntry::BulkRename` for whatever changed, tells the views of the
+//!    folder what was renamed and re-lists them.
 //!
 //! The dialog is a modal: it is listed in `App::keyboard_target`, so keys
 //! don't reach the directory behind it.
@@ -123,14 +123,26 @@ impl App {
                     return Task::none();
                 }
                 self.pending_bulk_rename = None;
-                // One incident for the whole batch, minted as it starts.
-                let incident = self.new_incident();
-                let batch = Task::perform(run(dir.clone(), moves), move |report| {
-                    Message::BulkRenameDone(incident, dir.clone(), report)
-                });
-                self.hold(batch)
+                self.start_bulk_rename(dir, moves)
             }
         }
+    }
+
+    /// Runs `moves` in `dir`.
+    fn start_bulk_rename(
+        &mut self,
+        dir: Location,
+        moves: Vec<(OsString, OsString)>,
+    ) -> Task<Message> {
+        // One incident for the whole batch, minted as it starts.
+        let incident = self.new_incident();
+        // Views of the folder stop trusting the names until it has ended.
+        let started = ui::dirview::Message::BulkRenameStarted(dir.clone(), moves.clone());
+        let told = self.tell_all_views(started);
+        let batch = Task::perform(run(dir.clone(), moves), move |report| {
+            Message::BulkRenameDone(incident, dir.clone(), report)
+        });
+        Task::batch([told, self.hold(batch)])
     }
 
     /// `Message::BulkRenameDone`: the batch finished (or stopped).
@@ -162,18 +174,43 @@ impl App {
 
         // Re-list every view of this folder: names changed, and a backend
         // without `Caps::WATCH` won't say so itself. (Local watching also
-        // reports it; a second listing is harmless.)
+        // reports it, but its watch may be off; a second look is harmless.)
+        let ended = self.bulk_rename_ended(dir);
+        Task::batch([ended, identify])
+    }
+
+    /// A bulk rename or its undo is over: tells every view, then lists the
+    /// folder again where it is shown.
+    pub(super) fn bulk_rename_ended(&mut self, dir: Location) -> Task<Message> {
+        let ended = ui::dirview::Message::BulkRenameEnded(dir.clone());
+        let ended = self.tell_all_views(ended);
+        let listed = self.tell_views_of(&dir, ui::dirview::Message::Action(Action::Refresh));
+        Task::batch([ended, listed])
+    }
+
+    /// Sends `message` to every view.
+    pub(super) fn tell_all_views(&mut self, message: ui::dirview::Message) -> Task<Message> {
+        let ids: Vec<_> = self.views.iter().map(|(id, _)| *id).collect();
+        let tasks: Vec<Task<Message>> = ids
+            .into_iter()
+            .map(|id| self.update_view(id, message.clone()))
+            .collect();
+        Task::batch(tasks)
+    }
+
+    /// Sends `message` to every view that shows `dir`.
+    fn tell_views_of(&mut self, dir: &Location, message: ui::dirview::Message) -> Task<Message> {
         let ids: Vec<_> = self
             .views
             .iter()
-            .filter(|(_, view)| *view.location() == dir)
+            .filter(|(_, view)| view.location() == dir)
             .map(|(id, _)| *id)
             .collect();
-        let refreshes: Vec<Task<Message>> = ids
+        let tasks: Vec<Task<Message>> = ids
             .into_iter()
-            .map(|id| self.update_view(id, ui::dirview::Message::Action(Action::Refresh)))
+            .map(|id| self.update_view(id, message.clone()))
             .collect();
-        Task::batch(refreshes.into_iter().chain([identify]))
+        Task::batch(tasks)
     }
 
     /// The modal layer for the bulk-rename dialog, stacked over `below`
@@ -270,6 +307,8 @@ async fn run(dir: Location, moves: Vec<(OsString, OsString)>) -> ApplyReport {
 mod tests {
     use super::*;
     use skidbladnir::core::fs::bulk_rename::StepFailure;
+    use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
+    use skidbladnir::ui::dirview;
 
     #[test]
     fn failures_name_the_item_and_its_target_and_include_rollback_trouble() {
@@ -314,5 +353,194 @@ mod tests {
             ..ApplyReport::default()
         };
         assert!(failures_of(&report).is_empty());
+    }
+
+    // ── what the views of the folder show after a batch ─────────────────
+
+    /// The app with one view on `dir` holding `a`, `b`, `c`, each with its
+    /// own size, which is how a test tells the files apart.
+    struct Batch {
+        app: App,
+        dir: Location,
+        readings: u64,
+    }
+
+    impl Batch {
+        fn on(dir: &str) -> Batch {
+            let app = App::new(
+                skidbladnir::config::Config::default(),
+                skidbladnir::cli::Cli::default(),
+                skidbladnir::core::state::Store::default(),
+            )
+            .0;
+            let dir = Location::parse(dir);
+            let mut batch = Batch {
+                app,
+                dir: dir.clone(),
+                readings: 1000,
+            };
+            let listing = entries(&[("a", 1), ("b", 2), ("c", 3)]);
+            batch.send(dirview::Message::TargetResolved(dir, None, Ok(listing)));
+            batch
+        }
+
+        fn send(&mut self, message: dirview::Message) {
+            let id = self.app.focused;
+            let _ = self
+                .app
+                .update(crate::app::directory_message((id, message)));
+        }
+
+        fn act(&mut self, action: Action) {
+            self.send(dirview::Message::Action(action));
+        }
+
+        fn start(&mut self, moves: &[(&str, &str)]) {
+            let moves = pairs(moves);
+            let _ = self.app.start_bulk_rename(self.dir.clone(), moves);
+        }
+
+        fn done(&mut self, moves: &[(&str, &str)]) {
+            let report = ApplyReport {
+                moved: pairs(moves)
+                    .into_iter()
+                    .map(|(from, to)| (to, from))
+                    .collect(),
+                ..ApplyReport::default()
+            };
+            let incident = self.app.new_incident();
+            let done = Message::BulkRenameDone(incident, self.dir.clone(), report);
+            let _ = self.app.update(done);
+        }
+
+        /// A listing asked for after everything sent so far lands.
+        fn list(&mut self, names: &[(&str, u64)]) {
+            self.readings += 1;
+            let number = std::sync::Arc::new(self.readings);
+            let read = dirview::Message::Read(number, self.dir.clone(), Ok(entries(names)));
+            self.send(read);
+        }
+
+        fn selected(&self) -> Vec<u64> {
+            let view = self.app.focused_view().expect("a view");
+            let mut sizes: Vec<u64> = view.selected_entries().iter().map(|e| e.size).collect();
+            sizes.sort();
+            sizes
+        }
+    }
+
+    fn pairs(moves: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        moves
+            .iter()
+            .map(|(from, to)| (from.into(), to.into()))
+            .collect()
+    }
+
+    fn entries(names: &[(&str, u64)]) -> Vec<FileEntry> {
+        names
+            .iter()
+            .map(|(name, size)| FileEntry {
+                name: (*name).into(),
+                kind: EntryKind::File,
+                size: *size,
+                modified: None,
+                is_symlink: false,
+                mode: None,
+            })
+            .collect()
+    }
+
+    const SWAP: [(&str, &str); 2] = [("a", "b"), ("b", "a")];
+
+    /// Watched, or not: the folder is listed again, and nothing that changed
+    /// its name is picked, not even when that listing has landed.
+    fn a_swap_picks_nothing(dir: &str) {
+        let mut batch = Batch::on(dir);
+        batch.act(Action::MoveCursorDown); // "a", file 1
+        batch.start(&SWAP);
+        assert!(batch.selected().is_empty(), "the names are changing");
+
+        batch.done(&SWAP);
+        assert!(batch.app.focused_view().expect("a view").is_loading());
+        batch.list(&[("a", 2), ("b", 1), ("c", 3)]);
+
+        assert!(batch.selected().is_empty());
+        batch.act(Action::MoveCursorDown);
+        assert_eq!(batch.selected(), [2], "picked afresh");
+    }
+
+    #[test]
+    fn a_swap_in_a_local_folder_picks_nothing() {
+        a_swap_picks_nothing("/nowhere-bulk-rename");
+    }
+
+    #[cfg(feature = "sftp")]
+    #[test]
+    fn a_swap_in_an_unwatched_folder_picks_nothing() {
+        a_swap_picks_nothing("sftp://nobody@nowhere.invalid/d");
+    }
+
+    /// The undo tells the views too: a name picked after the rename stands
+    /// for another file once it is undone.
+    fn an_undo_drops_a_pick_on_a_name_it_takes_away(dir: &str) {
+        let mut batch = Batch::on(dir);
+        batch.start(&SWAP);
+        batch.done(&SWAP);
+        batch.list(&[("a", 2), ("b", 1), ("c", 3)]);
+        batch.act(Action::MoveCursorDown); // "a", file 2
+
+        let _ = batch.app.start_undo();
+        assert!(batch.selected().is_empty(), "the names are changing");
+        let applied = undo::Applied {
+            result: Ok(undo::Undone::Reverted),
+            retry: None,
+            unsettled: Vec::new(),
+            bulk_rename: Some(batch.dir.clone()),
+        };
+        let incident = batch.app.new_incident();
+        let _ = batch.app.update(Message::UndoFinished(incident, applied));
+        assert!(batch.app.focused_view().expect("a view").is_loading());
+        batch.list(&[("a", 1), ("b", 2), ("c", 3)]);
+
+        assert!(batch.selected().is_empty());
+    }
+
+    #[test]
+    fn an_undo_in_a_local_folder_drops_the_pick() {
+        an_undo_drops_a_pick_on_a_name_it_takes_away("/nowhere-bulk-rename");
+    }
+
+    #[cfg(feature = "sftp")]
+    #[test]
+    fn an_undo_in_an_unwatched_folder_drops_the_pick() {
+        an_undo_drops_a_pick_on_a_name_it_takes_away("sftp://nobody@nowhere.invalid/d");
+    }
+
+    #[test]
+    fn a_menu_on_a_file_closes_when_a_bulk_rename_or_its_undo_starts() {
+        for undone in [false, true] {
+            let mut batch = Batch::on("/nowhere-bulk-rename");
+            if undone {
+                batch.start(&SWAP);
+                batch.done(&SWAP);
+                batch.list(&[("a", 2), ("b", 1), ("c", 3)]);
+            }
+            batch.act(Action::MoveCursorDown); // "a"
+            batch.act(Action::OpenContextMenu);
+            let open = |batch: &Batch| batch.app.focused_view().expect("a view").menu_open();
+            assert!(open(&batch), "undone: {undone}");
+
+            if undone {
+                let _ = batch.app.start_undo();
+            } else {
+                batch.start(&SWAP);
+            }
+            assert!(!open(&batch), "undone: {undone}");
+            // A click that was on its way to the menu.
+            batch.send(dirview::Message::Menu(
+                dirview::menu::Message::PropertiesRequested,
+            ));
+            assert!(batch.app.pending_properties.is_none(), "undone: {undone}");
+        }
     }
 }

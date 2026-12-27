@@ -52,6 +52,7 @@
 // its parent's private fields, so the struct's fields stay private here;
 // methods one file calls from another are `pub(super)` (visible inside
 // `dirview` only, never to `ui::explorer` or the app).
+mod batch;
 mod bulk_rename;
 pub mod context;
 mod cursor;
@@ -62,6 +63,7 @@ mod list;
 mod listing;
 pub mod menu;
 mod menu_items;
+mod name_index;
 mod navigation;
 mod note;
 mod old_rows;
@@ -81,6 +83,7 @@ mod thumbs;
 mod typeahead;
 mod watch;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::{Arc, Weak};
 use std::time::SystemTime;
@@ -201,6 +204,12 @@ pub enum Message {
     /// second F2.
     CreateResult(Incident, Location, NewKind, OsString, Result<(), VfsError>),
     // --- features (alphabetical) ---
+    /// A bulk rename, or its undo, ended in this folder. Sent to every view,
+    /// ahead of the listing that follows; see `batch.rs`.
+    BulkRenameEnded(Location),
+    /// A bulk rename, or its undo, of these `(from, to)` items in this
+    /// folder is starting. Sent to every view.
+    BulkRenameStarted(Location, Vec<(OsString, OsString)>),
     /// Right-click placement and selection for the context menu — see
     /// `context.rs`.
     Context(context::Message),
@@ -376,6 +385,9 @@ pub struct DirectoryView {
     /// of row order. Rebuilt by `recompute_visible` whenever `entries`,
     /// `sort`/`sort_descending`, or `show_hidden` changes.
     visible: Vec<usize>,
+    /// The names on those rows when `visible` was last built, so the
+    /// cursor and anchor can follow their files into the next build.
+    shown: Vec<OsString>,
     selection: selection::Selection,
     sort: SortKey,
     sort_descending: bool,
@@ -447,6 +459,8 @@ pub struct DirectoryView {
     /// then type its name".
     pending_rename: bool,
     // --- features (alphabetical) ---
+    /// What the view has heard of bulk renames, by folder (`batch.rs`).
+    batches: HashMap<Location, batch::Batch>,
     /// Whether something is in front of this view; see
     /// [`Self::set_covered`].
     covered: bool,
@@ -509,6 +523,7 @@ impl DirectoryView {
             location,
             entries: Vec::new(),
             visible: Vec::new(),
+            shown: Vec::new(),
             selection: selection::Selection::new(),
             sort: config.sort,
             sort_descending: config.sort_descending,
@@ -531,6 +546,7 @@ impl DirectoryView {
             rename: None,
             pending_rename: false,
             // --- features (alphabetical) ---
+            batches: HashMap::new(),
             covered: false,
             keymap: Arc::clone(&config.keys),
             listed: false,
@@ -692,7 +708,10 @@ impl DirectoryView {
         let refresh_signal = summary::is_refresh_signal(&message);
         self.note_replaced_menu_items(&message);
         let (task, event) = self.dispatch(message);
-        // The one place that closes a popover whose items have changed.
+        // A batch can leave names unsure; no message may leave one picked.
+        self.drop_unsure_picks();
+        // The one place that closes a popover whose items have changed. After
+        // everything that can change the selection.
         let refocus = self.close_outdated_menu();
         // The one place that notices a popover has closed, however it was
         // closed (about twenty sites clear the flags) — see `context.rs`.
@@ -739,6 +758,14 @@ impl DirectoryView {
                 self.on_create_result(incident, dir, kind, name, result)
             }
             // --- features (alphabetical) ---
+            Message::BulkRenameEnded(dir) => {
+                self.on_bulk_rename_ended(dir);
+                (Task::none(), None)
+            }
+            Message::BulkRenameStarted(dir, moves) => {
+                self.on_bulk_rename_started(dir, moves);
+                (Task::none(), None)
+            }
             Message::Context(inner) => self.on_context(inner),
             Message::DetailsRead(number, location, results) => {
                 self.on_details_read(number, location, results)

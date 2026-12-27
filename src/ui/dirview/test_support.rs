@@ -90,3 +90,49 @@ impl DirectoryView {
         self.apply_action(action)
     }
 }
+
+/// The selected names, sorted.
+pub(super) fn selected(view: &DirectoryView) -> Vec<String> {
+    let mut names: Vec<String> = view
+        .selection
+        .selected_names()
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The name on the cursor row.
+pub(super) fn cursor_name(view: &DirectoryView) -> Option<String> {
+    let row = view.selection.cursor()?;
+    view.entry_at(row)
+        .map(|entry| entry.display_name().into_owned())
+}
+
+/// The name on the Shift anchor row.
+pub(super) fn anchor_name(view: &DirectoryView) -> Option<String> {
+    let row = view.selection.anchor()?;
+    view.entry_at(row)
+        .map(|entry| entry.display_name().into_owned())
+}
+
+/// One action through `update`, as a key press delivers it.
+pub(super) fn act(view: &mut DirectoryView, action: Action) {
+    let _ = view.update(Message::Action(action));
+}
+
+/// The Menu key, then "Move to Trash": the names the app is asked to trash.
+pub(super) fn menu_trash(view: &mut DirectoryView) -> Vec<String> {
+    act(view, Action::OpenContextMenu);
+    let (_, event) = view.update(Message::Menu(super::menu::Message::DeleteRequested));
+    let Some(Event::DeleteRequested(targets, _)) = event else {
+        panic!("expected DeleteRequested, got {event:?}");
+    };
+    let mut names: Vec<String> = targets
+        .iter()
+        .filter_map(|target| target.path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}

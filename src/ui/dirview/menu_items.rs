@@ -23,13 +23,12 @@ use iced::Task;
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::{DirEvent, Location};
 
-use super::listing::is_hidden;
 use super::{DirectoryView, Message};
 
-/// What an item must keep for the popover to stay: its kind, whether it is a
-/// link, and whether its row is shown. Not its size or date, which change
-/// while a file is being written.
-type Traits = (EntryKind, bool, bool);
+/// What an item must keep for the popover to stay: its kind, and whether it
+/// is a link. Not its size or date, which change while a file is being
+/// written. Nor whether its row is shown: a hidden one is not selected.
+type Traits = (EntryKind, bool);
 
 /// What the last popover was opened for.
 pub(super) struct MenuItems {
@@ -45,7 +44,7 @@ impl DirectoryView {
     pub(super) fn remember_menu_items(&mut self) {
         let items = self
             .selected_rows()
-            .map(|entry| (entry.name.clone(), self.traits(entry)))
+            .map(|entry| (entry.name.clone(), traits(entry)))
             .collect();
         self.menu_items = Some(MenuItems {
             folder: self.location.clone(),
@@ -102,7 +101,7 @@ impl DirectoryView {
         // them known, are the same items.
         let mut count = 0;
         for entry in self.selected_rows() {
-            if menu.items.get(&entry.name) != Some(&self.traits(entry)) {
+            if menu.items.get(&entry.name) != Some(&traits(entry)) {
                 return true;
             }
             count += 1;
@@ -116,11 +115,10 @@ impl DirectoryView {
             .iter()
             .filter(|entry| self.selection.is_selected(&entry.name))
     }
+}
 
-    fn traits(&self, entry: &FileEntry) -> Traits {
-        let shown = self.show_hidden || !is_hidden(entry);
-        (entry.kind, entry.is_symlink, shown)
-    }
+fn traits(entry: &FileEntry) -> Traits {
+    (entry.kind, entry.is_symlink)
 }
 
 #[cfg(test)]
@@ -469,6 +467,44 @@ mod tests {
         assert!(!view.menu_open());
         let (_, event) = view.update(Message::Menu(menu::Message::DeleteRequested));
         assert!(event.is_none(), "{event:?}");
+    }
+
+    /// The two files `a` and `b` swap their names: a bulk rename, or its
+    /// undo, which a view hears of in the same way.
+    fn swap_starts(view: &mut DirectoryView) {
+        let moves = vec![("a".into(), "b".into()), ("b".into(), "a".into())];
+        let _ = view.update(Message::BulkRenameStarted(here(), moves));
+    }
+
+    #[test]
+    fn a_bulk_rename_closes_the_menu_of_its_files_only() {
+        for (how, mut view) in opened(ON_AN_ITEM) {
+            swap_starts(&mut view);
+            assert!(!view.menu_open(), "{how}");
+            let (_, event) = view.update(Message::Menu(menu::Message::DeleteRequested));
+            assert!(event.is_none(), "{how}: {event:?}");
+        }
+        let mut view = listed_view(rows());
+        let _ = view.update(Message::Context(context::Message::RowPressed(2)));
+        swap_starts(&mut view);
+        let _ = view.update(Message::BulkRenameEnded(here()));
+        assert!(view.menu_open(), "`c` keeps its name");
+    }
+
+    /// The pick is dropped in the same message that opened the menu, so the
+    /// menu has to be looked at after that.
+    #[test]
+    fn no_menu_opens_on_a_file_whose_name_is_unsure() {
+        for ended in [false, true] {
+            let mut view = listed_view(rows());
+            swap_starts(&mut view);
+            if ended {
+                let _ = view.update(Message::BulkRenameEnded(here()));
+            }
+            let _ = view.update(Message::Context(context::Message::RowPressed(0)));
+            assert_eq!(view.selected_count(), 0, "ended: {ended}");
+            assert!(!view.menu_open(), "ended: {ended}");
+        }
     }
 
     /// The next menu is for the next items.
