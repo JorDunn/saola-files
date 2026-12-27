@@ -99,6 +99,7 @@ use crate::ui::right_click::RightClick;
 pub(super) use thumbs::{row_icon, thumbnail_for};
 // The bulk-rename dialog is opened with this payload (`Event::BulkRenameRequested`).
 pub use bulk_rename::BulkRenameRequest;
+pub use rename::event_without_view;
 
 /// Messages this view's `update` consumes. `Listed`/`TargetResolved`
 /// arrive from the backend calls `load`/`open_target`/`open_select` kick
