@@ -52,6 +52,7 @@ use std::path::Path;
 
 use futures::StreamExt;
 
+use crate::core::failure::naming_only_the_file;
 use crate::core::fs::bulk_rename;
 use crate::core::fs::create::NewKind;
 use crate::core::fs::entry::EntryKind;
@@ -277,7 +278,7 @@ pub async fn apply_in(entry: UndoEntry, trash_root: Option<&Path>) -> Result<Und
             // `ui::trashview`'s own `run_blocking` helper uses.
             match tokio::task::spawn_blocking(move || crate::core::fs::trash::restore(&id)).await {
                 Ok(Ok(_path)) => Ok(()),
-                Ok(Err(err)) => Err(err.to_string()),
+                Ok(Err(err)) => Err(naming_only_the_file(err)),
                 Err(join_err) => Err(tr!("undo-delete-internal", detail = join_err.to_string())),
             }
         }
@@ -341,7 +342,7 @@ async fn rename_back(from: &Location, to: &Location) -> Result<(), String> {
     backend
         .rename_noreplace(from, to)
         .await
-        .map_err(|err| err.to_string())
+        .map_err(naming_only_the_file)
 }
 
 fn resolve(location: &Location) -> Result<Box<dyn Backend>, String> {
@@ -372,7 +373,7 @@ async fn take_back_new_file(
     created: &Location,
     trash_root: Option<&Path>,
 ) -> Result<Undone, String> {
-    let words = |err: VfsError| err.to_string();
+    let words = naming_only_the_file;
     let entry = backend.metadata(created).await.map_err(words)?;
     if entry.kind != EntryKind::File {
         return Err(tr!("undo-new-replaced", name = display_name(created)));
@@ -383,7 +384,7 @@ async fn take_back_new_file(
             tr!(
                 "undo-new-file-not-trashed",
                 name = display_name(created),
-                reason = err.to_string()
+                reason = naming_only_the_file(err)
             )
         })?;
         // Only the wording depends on this look, so it can't lose anything.
@@ -439,7 +440,7 @@ async fn remove_new_folder(backend: &dyn Backend, created: &Location) -> Result<
     let entry = backend
         .metadata(created)
         .await
-        .map_err(|err| err.to_string())?;
+        .map_err(naming_only_the_file)?;
     // `remove` would delete a file or a symlink that took the name.
     if entry.kind != EntryKind::Directory {
         return Err(tr!("undo-new-replaced", name = display_name(created)));
@@ -460,7 +461,7 @@ async fn remove_new_folder(backend: &dyn Backend, created: &Location) -> Result<
             name = display_name(created)
         ));
     }
-    Err(err.to_string())
+    Err(naming_only_the_file(err))
 }
 
 #[cfg(test)]
@@ -805,7 +806,7 @@ mod tests {
             .await;
             assert_eq!(entry_at(&path), new, "{what}");
             assert_eq!(entry_at(&in_trash), old, "{what}");
-            let taken = format!("{} already exists", path.display());
+            let taken = "“name” already exists".to_owned();
             assert_eq!(result, Err(taken), "{what}");
             // Its record is intact too: it restores once the name is free.
             std::fs::rename(&path, dir.join("moved away")).unwrap();
@@ -995,7 +996,7 @@ mod tests {
                 ..Disk::default()
             };
             let undone = take_back(&backend, &path, &dir).await;
-            assert_eq!(undone, Err(denied.to_string()));
+            assert_eq!(undone, Err(naming_only_the_file(denied.clone())));
             assert!(path.exists(), "no_trash: {no_trash}");
         }
         let backend = Disk {
@@ -1003,7 +1004,7 @@ mod tests {
             ..without_trash()
         };
         let undone = take_back(&backend, &path, &dir).await;
-        assert_eq!(undone, Err(denied.to_string()));
+        assert_eq!(undone, Err(naming_only_the_file(denied.clone())));
         assert!(path.exists());
         cleanup(dir);
     }
@@ -1050,7 +1051,7 @@ mod tests {
         for kind in [NewKind::File, NewKind::Folder] {
             let entry = UndoEntry::created(kind, Location::local(&path));
             let undone = apply_in(entry, Some(&dir.join("Trash"))).await;
-            assert_eq!(undone, Err(format!("{} doesn't exist", path.display())));
+            assert_eq!(undone, Err("“gone” doesn't exist".to_owned()));
         }
         cleanup(dir);
     }
@@ -1123,7 +1124,7 @@ mod tests {
             };
             assert_eq!(
                 remove_new_folder(&backend, &Location::local(&path)).await,
-                Err(error.to_string())
+                Err(naming_only_the_file(error))
             );
         }
         cleanup(dir);

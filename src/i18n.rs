@@ -925,7 +925,7 @@ mod tests {
         (
             "src/core/failure.rs",
             "the OS error suffix that is searched for",
-            &["(os error {errno})"],
+            &["(os error {errno})", "(os error "],
         ),
         (
             "src/core/fs/trash.rs",

@@ -41,6 +41,7 @@
 
 use std::ffi::OsString;
 use std::io;
+use std::path::Path;
 
 use crate::core::vfs::{Location, VfsError};
 use crate::tr;
@@ -305,6 +306,7 @@ fn reason_text(reason: &Reason) -> String {
         Reason::ProgramMissing => tr!("failure-reason-program-missing"),
         // The sentence supplies its own full stop.
         Reason::Other(message) => {
+            let message = without_folders(message);
             let words = message.trim().trim_end_matches('.').trim_end();
             if words.is_empty() {
                 tr!("failure-reason-unknown")
@@ -317,6 +319,58 @@ fn reason_text(reason: &Reason) -> String {
         }
         Reason::Unknown => tr!("failure-reason-unknown"),
     }
+}
+
+/// The name of the file at `location` (a path or a `scheme://` address), in
+/// quotes so the notice can tell it from the words around it and shorten it.
+fn quoted_name(location: &str) -> Option<String> {
+    let name = Path::new(location).file_name()?.to_string_lossy();
+    Some(tr!("failure-quoted-name", name = name.as_ref()))
+}
+
+/// An operating system error reads "<path>: <what is wrong> (os error N)".
+/// A long path would push what is wrong out of sight, so only the file is
+/// named. Any other message is kept as it is.
+fn without_folders(message: &str) -> String {
+    let is_path = message.starts_with('/') || message.contains("://");
+    if is_path
+        && message.trim_end().ends_with(')')
+        && message.contains("(os error ")
+        && let Some((location, words)) = message.rsplit_once(": ")
+        && let Some(name) = quoted_name(location)
+    {
+        return format!("{name}: {words}");
+    }
+    message.to_owned()
+}
+
+/// `err` in words that name only the file, not the folders above it. For the
+/// undo engine, which reports plain text: a full path in front of "already
+/// exists" left no room for those words.
+pub fn naming_only_the_file(err: VfsError) -> String {
+    let short = |location: String| quoted_name(&location).unwrap_or(location);
+    match err {
+        VfsError::NotFound { location } => VfsError::NotFound {
+            location: short(location),
+        },
+        VfsError::PermissionDenied { location } => VfsError::PermissionDenied {
+            location: short(location),
+        },
+        VfsError::AlreadyExists { location } => VfsError::AlreadyExists {
+            location: short(location),
+        },
+        VfsError::NotADirectory { location } => VfsError::NotADirectory {
+            location: short(location),
+        },
+        VfsError::IsADirectory { location } => VfsError::IsADirectory {
+            location: short(location),
+        },
+        VfsError::Other { message } => VfsError::Other {
+            message: without_folders(&message),
+        },
+        other => other,
+    }
+    .to_string()
 }
 
 /// One failure as one sentence ending in a full stop.

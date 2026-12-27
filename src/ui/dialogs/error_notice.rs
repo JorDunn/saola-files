@@ -69,6 +69,8 @@
 //! and the Esc routing. Like the other dialogs this module holds no clock
 //! and ticks nothing.
 
+use std::ffi::OsStr;
+
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, keyed_column, responsive, row, scrollable, text};
 use iced::{Center, Element, Fill, Shrink, Size};
@@ -77,6 +79,7 @@ use saola_theme::{ColorExt, Surface, Theme, convert, overflow, style, widget};
 
 use crate::core::failure::{self, Failure, Incident, Operation, Summary};
 use crate::tr;
+use crate::ui::display_name;
 use crate::ui::fresh_pointer::FreshPointer;
 
 /// Failures kept (and detail lines drawn) per notice; the rest are counted
@@ -416,14 +419,69 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
     .into()
 }
 
+/// Lines of a sentence before its names are cut, and before the sentence
+/// itself is: the strip's height holds three.
+const WANTED_LINES: usize = 2;
+const MOST_LINES: usize = 3;
+
+/// The fewest width units a cut name keeps.
+const LEAST_NAME: usize = 12;
+
+/// `sentence` made to fit a notice with lines of `line_units` (see
+/// `saola_theme::overflow`). What is wrong usually comes last, so it is the
+/// names that give way: each quoted name, and each path, is cut in the
+/// middle, no further than needed. Only a sentence still too long with its
+/// names at their shortest loses its end.
+fn fitted(sentence: &str, line_units: usize) -> String {
+    let fits = |text: &str, lines: usize| {
+        let units = line_units.saturating_mul(lines);
+        overflow::truncate(text, units) == text
+    };
+    let mut longest = sentence.chars().count().saturating_mul(2);
+    let mut out = sentence.to_owned();
+    while !fits(&out, WANTED_LINES) && longest > LEAST_NAME {
+        longest = (longest * 3 / 4).max(LEAST_NAME);
+        out = with_names_cut(sentence, longest);
+    }
+    let out = display_name::readable(OsStr::new(&out));
+    overflow::truncate(&out, line_units.saturating_mul(MOST_LINES))
+}
+
+/// `sentence` with every name in “quotes” and every word holding a `/` cut
+/// to `units`.
+fn with_names_cut(sentence: &str, units: usize) -> String {
+    let cut_paths = |text: &str| {
+        text.split(' ')
+            .map(|word| match word.contains('/') {
+                true => display_name::elide_middle(word, units),
+                false => word.to_owned(),
+            })
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    let mut out = String::new();
+    let mut rest = sentence;
+    while let Some((before, after)) = rest.split_once('“') {
+        let Some((name, after)) = after.split_once('”') else {
+            break;
+        };
+        out.push_str(&cut_paths(before));
+        out.push('“');
+        out.push_str(&display_name::elide_middle(name, units));
+        out.push('”');
+        rest = after;
+    }
+    out.push_str(&cut_paths(rest));
+    out
+}
+
 /// One notice: an optional Details card above a `footer_strip` holding the
 /// glyph, the headline, a Details toggle (only when more than one thing
 /// failed) and the close button. `below` is how many notices are drawn under
 /// it. `size` is the window's width and the most height the Details card may
 /// take; it scrolls when it needs more.
 ///
-/// Long names are cut with `overflow::truncate` (one `…`), budgeted from the
-/// width, the same technique as `ui::trashview`'s rows.
+/// A long sentence wraps, and its long names are cut ([`fitted`]).
 fn notice_view<'a>(
     t: &'a Theme,
     notice: &'a Notice,
@@ -448,10 +506,10 @@ fn notice_view<'a>(
         + if has_details { DETAILS_COLUMN } else { 0.0 };
     let headline_units = overflow::unit_budget(size.width - reserved, font_size);
 
-    let headline = text(overflow::truncate(&notice.summary.headline, headline_units))
+    let headline = text(fitted(&notice.summary.headline, headline_units))
         .size(font_size)
         .font(font)
-        .wrapping(Wrapping::None)
+        .wrapping(Wrapping::WordOrGlyph)
         .width(Fill);
 
     let mut strip = row![glyph, headline]
@@ -499,10 +557,10 @@ fn notice_view<'a>(
             .details
             .iter()
             .map(|line| {
-                text(overflow::truncate(line, line_units))
+                text(fitted(line, line_units))
                     .size(font_size)
                     .font(font)
-                    .wrapping(Wrapping::None)
+                    .wrapping(Wrapping::WordOrGlyph)
                     .into()
             })
             .collect();

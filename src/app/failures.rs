@@ -882,4 +882,94 @@ mod tests {
         }
         assert!(screen.find_starting("Couldn't copy “precious”").is_some());
     }
+
+    // --- what is wrong is never cut off ---
+
+    use iced::{Event, window};
+    use skidbladnir::core::failure::naming_only_the_file;
+
+    /// The sizes the notices were seen cut off at, and a narrow one.
+    const SIZES: [(f32, f32); 4] = [
+        (1100.0, 720.0),
+        (700.0, 420.0),
+        (480.0, 360.0),
+        (420.0, 360.0),
+    ];
+
+    fn long_name() -> String {
+        format!("{}.tar.gz", "quarterly-report-".repeat(3))
+    }
+
+    /// The headline drawn for the newest notice, whole and inside its strip.
+    fn headline(screen: &mut Screen, start: &str) -> String {
+        screen.event(Event::Window(window::Event::Focused));
+        let notice = screen.app.error_notice.notice().expect("a notice");
+        let sentence = &notice.summary().headline;
+        let end = sentence
+            .rsplit(['”', ':'])
+            .next()
+            .unwrap_or_default()
+            .to_owned();
+        let drawn = screen.text_starting(start).expect("the notice's text");
+        assert!(drawn.ends_with(&end), "{drawn:?} lost {end:?}");
+        let bounds = screen.text_bounds(&drawn).expect("laid out");
+        assert!(
+            bounds.height <= screen.app.theme.sizes.ops_strip,
+            "{bounds:?}"
+        );
+        screen.assert_readable(
+            &drawn,
+            saola_theme::ColorExt::into_iced(screen.app.theme.palette.paper),
+            "notice",
+        );
+        drawn
+    }
+
+    #[test]
+    fn a_notice_keeps_its_reason_whole_and_shortens_the_name() {
+        let long_path = format!("/home/someone/{}{}", "a-folder/".repeat(12), long_name());
+        for (width, height) in SIZES {
+            for operation in [OpKind::Trash, OpKind::Delete] {
+                let mut screen = Screen::new(app(), width, height);
+                let error = VfsError::PermissionDenied {
+                    location: long_path.clone(),
+                };
+                let (operation, failures) = op_failures(
+                    operation,
+                    &Location::local("/x"),
+                    &[(Location::local(&long_path), error)],
+                );
+                screen.app.report_new(operation, failures);
+                let drawn = headline(&mut screen, "Couldn't ");
+                assert!(drawn.contains(".tar.gz”"), "{width}: {drawn}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_failed_undo_shows_why_however_long_the_path() {
+        let folder = format!("/home/someone/{}", "a folder/".repeat(20));
+        let path = |name: &str| format!("{folder}{name}");
+        for name in ["a.txt".to_owned(), long_name(), "n".repeat(250)] {
+            for err in [
+                VfsError::AlreadyExists {
+                    location: path(&name),
+                },
+                VfsError::Other {
+                    message: format!("{}: Directory not empty (os error 39)", path(&name)),
+                },
+            ] {
+                for (width, height) in SIZES {
+                    let mut screen = Screen::new(app(), width, height);
+                    let words = naming_only_the_file(err.clone());
+                    assert!(!words.contains("a folder"), "{words}");
+                    let task = screen
+                        .app
+                        .handle_undo_finished(Incident::mint(), Err(words), None);
+                    screen.run(task);
+                    headline(&mut screen, "Couldn't undo that: “");
+                }
+            }
+        }
+    }
 }
