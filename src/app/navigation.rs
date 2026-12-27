@@ -261,3 +261,229 @@ impl App {
         self.report_new(Operation::Open, failures);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use iced::keyboard::{self, Modifiers, key::Named};
+    use iced::{Event, Point, Rectangle, mouse};
+    use saola_theme::tokens::Sizes;
+    use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
+    use skidbladnir::core::vfs::Location;
+    use skidbladnir::keymap::Action;
+    use skidbladnir::ui::dirview;
+    use skidbladnir::{cli, config, core};
+
+    use crate::app::test_support::Screen;
+    use crate::app::{App, directory_message};
+
+    const NONE: Modifiers = Modifiers::empty();
+
+    /// A window on a remote folder of `count` files, `file-000` onwards, so
+    /// nothing touches the disk or the network.
+    fn screen(count: usize, grid: bool) -> Screen {
+        let names = (0..count).map(|n| format!("file-{n:03}")).collect();
+        screen_of(names, grid)
+    }
+
+    fn screen_of(names: Vec<String>, grid: bool) -> Screen {
+        let contents = if grid { "view = \"grid\"" } else { "" };
+        let mut app = App::new(
+            config::Config::parse(contents).expect("valid TOML"),
+            cli::Cli::default(),
+            core::state::Store::default(),
+        )
+        .0;
+        let entries = names
+            .into_iter()
+            .map(|name| FileEntry {
+                name: name.into(),
+                kind: EntryKind::File,
+                size: 1,
+                modified: None,
+                is_symlink: false,
+                mode: None,
+            })
+            .collect();
+        let dir = Location::parse("sftp://nobody@nowhere.invalid/srv");
+        let id = app.focused;
+        let _ = app.update(directory_message((
+            id,
+            dirview::Message::TargetResolved(dir, None, Ok(entries)),
+        )));
+        Screen::new(app, 1100.0, 720.0)
+    }
+
+    /// The offset of the folder listing (the sidebar is drawn first).
+    fn offset(screen: &mut Screen) -> f32 {
+        *screen.scroll_offsets().last().expect("a listing")
+    }
+
+    /// Whether the whole of `name` is inside the listing, not only part.
+    fn shown(screen: &mut Screen, name: &str) -> bool {
+        let height = |bounds: Rectangle| bounds.height;
+        screen.find(name).map(height).is_some_and(|h| h > 14.0)
+    }
+
+    fn selected(screen: &Screen) -> Vec<String> {
+        let view = screen.app.focused_view().expect("a view");
+        view.selected_entries()
+            .iter()
+            .map(|entry| entry.name.to_string_lossy().into_owned())
+            .collect()
+    }
+
+    fn type_char(screen: &mut Screen, c: &str) {
+        let key = keyboard::Key::Character(c.into());
+        screen.event(Event::Keyboard(keyboard::Event::KeyPressed {
+            key: key.clone(),
+            modified_key: key,
+            physical_key: keyboard::key::Physical::Unidentified(
+                keyboard::key::NativeCode::Unidentified,
+            ),
+            location: keyboard::Location::Standard,
+            modifiers: NONE,
+            text: None,
+            repeat: false,
+        }));
+    }
+
+    fn wheel(screen: &mut Screen, y: f32) {
+        screen.move_to(Point::new(600.0, 400.0));
+        screen.event(Event::Mouse(mouse::Event::WheelScrolled {
+            delta: mouse::ScrollDelta::Pixels { x: 0.0, y },
+        }));
+    }
+
+    #[test]
+    fn end_and_home_show_the_last_and_first_item() {
+        for grid in [false, true] {
+            let mut screen = screen(120, grid);
+            screen.press(Named::End, NONE);
+            assert!(offset(&mut screen) > 0.0, "grid {grid}");
+            assert!(shown(&mut screen, "file-119"), "grid {grid}");
+            screen.press(Named::Home, NONE);
+            assert!(shown(&mut screen, "file-000"), "grid {grid}");
+            // The grid keeps its top padding out of the way.
+            assert!(offset(&mut screen) <= 24.0, "grid {grid}");
+        }
+    }
+
+    #[test]
+    fn arrows_scroll_only_once_the_item_leaves_the_window() {
+        for grid in [false, true] {
+            let mut screen = screen(120, grid);
+            screen.press(Named::ArrowDown, NONE);
+            screen.press(Named::ArrowDown, NONE);
+            assert_eq!(offset(&mut screen), 0.0, "still in view, grid {grid}");
+            for _ in 0..30 {
+                screen.press(Named::ArrowDown, NONE);
+                let name = selected(&screen).pop().expect("a selection");
+                assert!(shown(&mut screen, &name), "{name}, grid {grid}");
+            }
+            let down = offset(&mut screen);
+            assert!(down > 0.0, "grid {grid}");
+            // One step back up is already on screen.
+            screen.press(Named::ArrowUp, NONE);
+            assert_eq!(offset(&mut screen), down, "grid {grid}");
+            for _ in 0..30 {
+                screen.press(Named::ArrowUp, NONE);
+                let name = selected(&screen).pop().expect("a selection");
+                assert!(shown(&mut screen, &name), "{name}, grid {grid}");
+            }
+        }
+    }
+
+    #[test]
+    fn extending_and_paging_keep_the_cursor_in_view() {
+        for grid in [false, true] {
+            let mut screen = screen(120, grid);
+            // The first press lands on the first item, so four go three
+            // pages down: past the window in both views.
+            for key in [Named::PageDown; 4] {
+                screen.press(key, Modifiers::SHIFT);
+            }
+            assert!(offset(&mut screen) > 0.0, "grid {grid}");
+            for key in [Named::PageUp; 4] {
+                screen.press(key, NONE);
+            }
+            assert!(shown(&mut screen, "file-000"), "grid {grid}");
+            screen.press(Named::End, Modifiers::SHIFT);
+            assert!(shown(&mut screen, "file-119"), "grid {grid}");
+            screen.press(Named::Home, Modifiers::SHIFT);
+            assert!(shown(&mut screen, "file-000"), "grid {grid}");
+        }
+    }
+
+    #[test]
+    fn type_ahead_scrolls_to_its_match() {
+        for grid in [false, true] {
+            let mut names: Vec<String> = (0..119).map(|n| format!("file-{n:03}")).collect();
+            names.push("zebra".to_owned());
+            let mut screen = screen_of(names, grid);
+            type_char(&mut screen, "z");
+            assert_eq!(selected(&screen), ["zebra"]);
+            assert!(shown(&mut screen, "zebra"), "grid {grid}");
+        }
+    }
+
+    #[test]
+    fn a_key_brings_back_a_selection_the_wheel_left_behind() {
+        let mut screen = screen(120, false);
+        screen.press(Named::Home, NONE);
+        wheel(&mut screen, -600.0);
+        assert!(offset(&mut screen) > 0.0);
+        screen.press(Named::Home, NONE);
+        assert_eq!(offset(&mut screen), 0.0);
+    }
+
+    #[test]
+    fn clicking_a_partly_hidden_item_does_not_move_the_list() {
+        let sizes = Sizes::default();
+        let tile = sizes.grid_tile + sizes.grid_tile_label;
+        let gap = sizes.grid_tile_gap;
+        // How far to scroll so that only 8 px of one item show at the top.
+        let cases = [
+            (false, 6.0 * sizes.list_row - 8.0),
+            (true, 2.0 * gap + 2.0 * (tile + gap) + tile - 8.0),
+        ];
+        for (grid, by) in cases {
+            let mut screen = screen(120, grid);
+            wheel(&mut screen, -by);
+            assert_eq!(offset(&mut screen), by, "grid {grid}");
+            let listing = *screen.scroll_bounds().last().expect("a listing");
+            screen.move_to(Point::new(listing.x + gap + 10.0, listing.y + 3.0));
+            screen.click_here(mouse::Button::Left);
+            assert_eq!(selected(&screen).len(), 1, "grid {grid}");
+            assert_eq!(offset(&mut screen), by, "grid {grid}");
+            screen.event(Event::Keyboard(keyboard::Event::ModifiersChanged(
+                Modifiers::SHIFT,
+            )));
+            screen.move_to(Point::new(listing.x + gap + 10.0, listing.y + 80.0));
+            screen.click_here(mouse::Button::Left);
+            assert!(selected(&screen).len() > 1, "shift, grid {grid}");
+            assert_eq!(offset(&mut screen), by, "shift, grid {grid}");
+        }
+    }
+
+    #[test]
+    fn keys_in_an_empty_folder_do_nothing() {
+        let mut screen = screen(0, false);
+        screen.press(Named::End, NONE);
+        screen.press(Named::ArrowDown, NONE);
+        assert!(selected(&screen).is_empty());
+    }
+
+    #[test]
+    fn selecting_everything_does_not_scroll() {
+        let mut screen = screen(120, false);
+        screen.press(Named::End, NONE);
+        wheel(&mut screen, 600.0);
+        let before = offset(&mut screen);
+        let id = screen.app.focused;
+        screen.update(directory_message((
+            id,
+            dirview::Message::Action(Action::SelectAll),
+        )));
+        assert_eq!(offset(&mut screen), before);
+    }
+}

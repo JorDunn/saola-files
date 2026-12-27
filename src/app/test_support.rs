@@ -208,24 +208,36 @@ impl Screen {
 
     /// How far down each scrollable is, in drawing order.
     pub(super) fn scroll_offsets(&mut self) -> Vec<f32> {
-        struct Offsets(Vec<f32>);
-        impl Operation for Offsets {
+        self.scrollables().iter().map(|(_, y)| *y).collect()
+    }
+
+    /// Where each scrollable is in the window, in drawing order.
+    pub(super) fn scroll_bounds(&mut self) -> Vec<Rectangle> {
+        self.scrollables()
+            .iter()
+            .map(|(bounds, _)| *bounds)
+            .collect()
+    }
+
+    fn scrollables(&mut self) -> Vec<(Rectangle, f32)> {
+        struct Scrollables(Vec<(Rectangle, f32)>);
+        impl Operation for Scrollables {
             fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
                 operate(self);
             }
             fn scrollable(
                 &mut self,
                 _id: Option<&Id>,
-                _bounds: Rectangle,
+                bounds: Rectangle,
                 _content_bounds: Rectangle,
                 translation: Vector,
                 _state: &mut dyn Scrollable,
             ) {
-                self.0.push(translation.y);
+                self.0.push((bounds, translation.y));
             }
         }
-        let mut offsets = Offsets(Vec::new());
-        self.with_ui(|ui, renderer| ui.operate(renderer, &mut offsets));
-        offsets.0
+        let mut found = Scrollables(Vec::new());
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut found));
+        found.0
     }
 }
