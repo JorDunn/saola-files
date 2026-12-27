@@ -187,7 +187,7 @@ impl DirectoryView {
             .collect();
         self.rename_rows(&renames);
         self.recompute_visible();
-        (Task::none(), None)
+        (Task::none(), self.thumbnail_event())
     }
 
     /// `update`'s `Message::CreateResult` arm, moved here verbatim.

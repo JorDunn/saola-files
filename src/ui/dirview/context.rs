@@ -153,7 +153,7 @@ impl DirectoryView {
                 self.selection.cursor(),
                 self.scroll
                     .map_or(0.0, |viewport| viewport.absolute_offset().y.max(0.0)),
-                super::grid::columns_for_scroll(self.scroll),
+                super::grid::columns_for_width(self.listing_width()),
                 sizes,
             )),
         }
