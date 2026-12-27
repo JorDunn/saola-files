@@ -4,7 +4,7 @@
 //! `.trashinfo` sidecar; [`restore`] is its exact inverse — see
 //! [`TrashId`]'s doc comment, which is also precisely what a future undo
 //! stack's "undo a trash-delete" must call. [`list`]/[`empty`] serve
-//! `ui::trashview`; [`delete_permanently`] is the local-only recursive
+//! `ui::trashview`; [`delete_permanently`] is the local-only
 //! "skip the trash entirely" path Shift+Delete and TRASH-incapable
 //! backends fall back to.
 //!

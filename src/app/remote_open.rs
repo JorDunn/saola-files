@@ -274,6 +274,8 @@ impl App {
                 }
                 Some(Task::none())
             }
+            // The errors follow, and say it for a download.
+            ops::OpEvent::CancelledWithErrors => Some(Task::none()),
             ops::OpEvent::Finished { errors, .. } => {
                 let cancelled = self
                     .active_op
@@ -290,25 +292,34 @@ impl App {
                         .collect();
                     return Some(self.abandon(pending, failures));
                 }
-                if !errors.is_empty() {
-                    for (location, err) in errors {
-                        eprintln!("skidbladnir: downloading {location}: {err}");
-                    }
-                    let failures = errors
-                        .iter()
-                        .map(|(location, err)| Failure::at(location, err.clone()))
-                        .collect();
-                    return Some(self.abandon(pending, failures));
-                }
                 // The download may have ended before the Cancel was
                 // noticed. Opening is still to come, so it doesn't happen.
-                if cancelled {
+                if cancelled && errors.is_empty() {
                     let failures = pending
                         .request
                         .sources
                         .iter()
                         .map(|location| Failure::at(location, Cause::from(tr!("open-cancelled"))))
                         .collect();
+                    return Some(self.abandon(pending, failures));
+                }
+                if !errors.is_empty() {
+                    for (location, err) in errors {
+                        eprintln!("skidbladnir: downloading {location}: {err}");
+                    }
+                    let mut failures: Vec<Failure> = errors
+                        .iter()
+                        .map(|(location, err)| Failure::at(location, err.clone()))
+                        .collect();
+                    if cancelled {
+                        // The others didn't fail, but they don't open either.
+                        let others = pending.request.sources.iter().filter(|source| {
+                            !errors.iter().any(|(location, _)| location == *source)
+                        });
+                        failures.extend(others.map(|location| {
+                            Failure::at(location, Cause::from(tr!("open-cancelled")))
+                        }));
+                    }
                     return Some(self.abandon(pending, failures));
                 }
                 let names: Vec<OsString> = pending
@@ -1043,6 +1054,40 @@ mod tests {
         assert!(handled.is_some() && app.pending_open.is_none());
         let notice = app.error_notice.notice().expect("a notice");
         assert!(notice.summary().headline.contains("cancelled"));
+    }
+
+    #[test]
+    fn a_cancelled_download_with_errors_says_nothing_of_a_copy_of_its_own() {
+        let mut app = app();
+        let slot = std::env::temp_dir();
+        start_download(&mut app, &slot);
+        let handled = app.remote_open_event(&ops::OpEvent::CancelledWithErrors);
+        assert!(handled.is_some() && !app.error_notice.is_showing());
+        assert!(app.pending_open.is_some(), "the errors are still to come");
+    }
+
+    #[test]
+    fn a_cancelled_download_with_errors_also_names_the_files_that_will_not_open() {
+        let mut app = app();
+        let slot = std::env::temp_dir().join(format!(
+            "skidbladnir-remote-open-cancel-errors-{}",
+            std::process::id()
+        ));
+        start_download(&mut app, &slot);
+        if let Some(pending) = app.pending_open.as_mut() {
+            pending.request.sources.push(remote("/srv/other.txt"));
+        }
+        if let Some(request) = &app.active_op {
+            request.request_cancel();
+        }
+        let _ = app.remote_open_event(&ops::OpEvent::Finished {
+            errors: vec![(remote("/srv/note.txt"), VfsError::PathTooLong)],
+            omitted: 0,
+        });
+        let notice = app.error_notice.notice().expect("a notice");
+        assert_eq!(notice.total(), 2);
+        let other = &notice.summary().details[1];
+        assert!(other.contains("other.txt") && other.contains("cancelled"));
     }
 
     #[test]

@@ -8,10 +8,11 @@ use super::depth_tests::DeepDir;
 use super::*;
 use crate::core::vfs::{DirEvent, ReadStream, WriteSink};
 use crate::modules::local::LocalBackend;
+use std::sync::Mutex;
 use std::time::SystemTime;
 
-/// Called with what the backend just did ("read", "renamed", "removed",
-/// "mkdir", "caps") and to which path.
+/// Called with what the backend is about to do ("open", "remove") or just did
+/// ("read", "renamed", "removed", "mkdir", "caps"), and to which path.
 type Hook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 
 /// The local backend, telling a hook about each step.
@@ -21,6 +22,20 @@ struct Disk {
     /// Whether it can rename, so a Move is on one disk; without it a Move
     /// has to copy, as onto another disk.
     one_disk: bool,
+    /// Steps that fail: "read" or "remove", and the end of the path.
+    broken: Vec<(&'static str, String)>,
+}
+
+impl Disk {
+    fn check(&self, step: &str, at: &Path) -> Result<(), VfsError> {
+        let broken = |(did, path): &(&str, String)| *did == step && at.ends_with(path);
+        if self.broken.iter().any(broken) {
+            return Err(VfsError::PermissionDenied {
+                location: at.display().to_string(),
+            });
+        }
+        Ok(())
+    }
 }
 
 #[async_trait::async_trait]
@@ -46,6 +61,8 @@ impl Backend for Disk {
         LocalBackend::new().metadata(l).await
     }
     async fn read(&self, l: &Location) -> Result<ReadStream, VfsError> {
+        (self.hook)("open", &l.path);
+        self.check("read", &l.path)?;
         let data = LocalBackend::new().read(l).await?;
         let (hook, path) = (self.hook.clone(), l.path.clone());
         // Runs when all the data has been handed over.
@@ -87,6 +104,8 @@ impl Backend for Disk {
         done
     }
     async fn remove(&self, l: &Location) -> Result<(), VfsError> {
+        (self.hook)("remove", &l.path);
+        self.check("remove", &l.path)?;
         let done = LocalBackend::new().remove(l).await;
         (self.hook)("removed", &l.path);
         done
@@ -160,6 +179,7 @@ fn cancel_after(request: &OpRequest, one_disk: bool, step: &'static str, path: &
             }
         }),
         one_disk,
+        broken: Vec::new(),
     }
 }
 
@@ -296,6 +316,7 @@ async fn a_cancel_while_the_last_conflict_is_answered_with_skip_reports_finished
             Some(Box::new(Disk {
                 hook: Arc::new(|_, _| {}),
                 one_disk: false,
+                broken: Vec::new(),
             }))
         });
         let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
@@ -347,7 +368,7 @@ async fn removing_the_originals_is_reported_as_it_goes_and_then_ends() {
     let phase: Vec<_> = events
         .iter()
         .filter_map(|event| match event {
-            OpEvent::Removing { done, total } => Some(Some((*done, *total))),
+            OpEvent::Removing { done, total, .. } => Some(Some((*done, *total))),
             OpEvent::Progress { .. } => Some(None),
             _ => None,
         })
@@ -383,6 +404,7 @@ async fn what_appears_in_the_source_while_the_originals_are_removed_is_kept() {
             }
         }),
         one_disk: false,
+        broken: Vec::new(),
     };
     let request = request(&dir, OpKind::Move, &["t"]);
     let events = run_on(disk, request, ANY).await;
@@ -472,4 +494,184 @@ async fn a_permanent_delete_refuses_a_tree_with_a_too_long_file_path_and_keeps_i
     );
     assert_eq!(read(&dir, "src/t/first").as_deref(), Some("new"));
     assert_eq!(std::fs::read_dir(inner).unwrap().count(), 1);
+}
+
+/// The one `Finished`'s errors, by the end of each path.
+fn failed(events: &[OpEvent]) -> Vec<String> {
+    let Some(OpEvent::Finished { errors, .. }) = events.last() else {
+        panic!("expected Finished, got {:?}", events.last());
+    };
+    errors
+        .iter()
+        .map(|(location, _)| {
+            let folder = location.path.parent().and_then(Path::file_name);
+            let name = location.path.file_name().unwrap_or_default();
+            Path::new(folder.unwrap_or_default())
+                .join(name)
+                .display()
+                .to_string()
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn errors_of_a_removal_that_ran_on_are_reported_when_the_cancel_stops_a_later_source() {
+    let dir = fixture(&["t/a", "t/b", "u/c"]);
+    let request = request(&dir, OpKind::Move, &["t", "u"]);
+    let (cancel, b) = (request.clone(), dir.at("src/t/b"));
+    let disk = Disk {
+        hook: Arc::new(move |did, at| {
+            if did == "removed" && at.ends_with("t/a") {
+                cancel.request_cancel();
+                std::fs::write(&b, "changed").unwrap();
+            }
+        }),
+        one_disk: false,
+        broken: Vec::new(),
+    };
+    let events = run_on(disk, request, ANY).await;
+    // The changed file, and the folder that therefore couldn't go.
+    assert_eq!(failed(&events), ["t/b", "src/t"]);
+    assert!(said_cancelled(&events));
+    assert_eq!(read(&dir, "src/t/b").as_deref(), Some("changed"));
+    assert_eq!(read(&dir, "out/t/b").as_deref(), Some("new"));
+    assert!(!exists(&dir, "out/u"));
+}
+
+#[tokio::test]
+async fn an_error_before_a_cancel_is_reported_whichever_source_it_is_in() {
+    for kind in [OpKind::Copy, OpKind::Move, OpKind::Delete] {
+        for count in [2, 3] {
+            for bad in 0..count {
+                let what = format!("{kind:?}, source {bad} of {count}");
+                let names = ["s0", "s1", "s2"].get(..count).unwrap();
+                let files: Vec<String> = names
+                    .iter()
+                    .flat_map(|name| [format!("{name}/a"), format!("{name}/b")])
+                    .collect();
+                let dir = fixture(&files.iter().map(String::as_str).collect::<Vec<_>>());
+                let request = request(&dir, kind, names);
+                let failing = format!("s{bad}/a");
+                // The cancel lands as the file fails, so `b` is never begun.
+                let (hooked, step) = if kind == OpKind::Delete {
+                    ("remove", "remove")
+                } else {
+                    ("open", "read")
+                };
+                let mut disk = cancel_after(&request, false, hooked, &failing);
+                disk.broken = vec![(step, failing.clone())];
+                let events = run_on(disk, request, ANY).await;
+                assert_eq!(failed(&events), [failing], "{what}");
+                for (index, name) in names.iter().enumerate() {
+                    let done = index < bad;
+                    let second = format!("{name}/b");
+                    if kind == OpKind::Delete {
+                        assert_eq!(exists(&dir, &format!("src/{second}")), !done, "{what}");
+                    } else {
+                        assert_eq!(exists(&dir, &format!("out/{second}")), done, "{what}");
+                        let kept = kind == OpKind::Copy || !done;
+                        assert_eq!(exists(&dir, &format!("src/{second}")), kept, "{what}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_partial_copy_that_cannot_be_removed_after_a_cancel_is_reported() {
+    for names in [&["a"][..], &["a", "b"]] {
+        let dir = fixture(names);
+        let request = request(&dir, OpKind::Copy, names);
+        let mut disk = cancel_after(&request, false, "open", "src/a");
+        disk.broken = vec![("remove", "out/a".to_owned())];
+        let events = run_on(disk, request, ANY).await;
+        assert_eq!(failed(&events), ["src/a"], "{names:?}");
+        assert!(exists(&dir, "out/a") && !exists(&dir, "out/b"));
+    }
+}
+
+fn said_cancelled(events: &[OpEvent]) -> bool {
+    events
+        .iter()
+        .any(|event| matches!(event, OpEvent::CancelledWithErrors))
+}
+
+#[tokio::test]
+async fn a_cancel_is_said_beside_errors_only_when_it_left_something_undone() {
+    for kind in [OpKind::Copy, OpKind::Move, OpKind::Delete] {
+        for (cancel_at, undone) in [("s0", true), ("s1", false)] {
+            let dir = fixture(&["s0", "s1"]);
+            let request = request(&dir, kind, &["s0", "s1"]);
+            // The first source fails. The cancel lands as it does, before
+            // the second is begun, or after all of the second was done.
+            let (hooked, step) = match (kind, undone) {
+                (OpKind::Delete, true) => ("remove", "remove"),
+                (OpKind::Delete, false) => ("removed", "remove"),
+                (_, true) => ("open", "read"),
+                (_, false) => ("read", "read"),
+            };
+            let mut disk = cancel_after(&request, false, hooked, cancel_at);
+            disk.broken = vec![(step, "s0".to_owned())];
+            let events = run_on(disk, request, ANY).await;
+            assert_eq!(failed(&events), ["src/s0"], "{kind:?} {cancel_at}");
+            assert_eq!(said_cancelled(&events), undone, "{kind:?} {cancel_at}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn trashing_reports_a_failure_and_a_cancel_whichever_item_it_is_in() {
+    for count in [2, 3] {
+        for bad in 0..count {
+            let what = format!("item {bad} of {count}");
+            let names = ["s0", "s1", "s2"].get(..count).unwrap();
+            let present: Vec<&str> = names
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != bad)
+                .map(|(_, name)| *name)
+                .collect();
+            let dir = fixture(&present);
+            let request = request(&dir, OpKind::Trash, names);
+            // `caps` is asked once for each item, as its turn comes.
+            let (cancel, asked) = (request.clone(), Mutex::new(0));
+            let disk = Disk {
+                hook: Arc::new(move |did, _| {
+                    let mut asked = asked.lock().unwrap();
+                    if did == "caps" {
+                        if *asked == bad {
+                            cancel.request_cancel();
+                        }
+                        *asked += 1;
+                    }
+                }),
+                one_disk: false,
+                broken: Vec::new(),
+            };
+            let events = run_on(disk, request, ANY).await;
+            assert_eq!(failed(&events), [format!("src/s{bad}")], "{what}");
+            assert_eq!(said_cancelled(&events), bad + 1 < count, "{what}");
+            for (index, name) in names.iter().enumerate() {
+                let kept = index > bad;
+                assert_eq!(exists(&dir, &format!("src/{name}")), kept, "{what}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn removing_the_originals_says_whether_anything_waits_behind() {
+    let dir = fixture(&["t/a", "u/b"]);
+    let request = request(&dir, OpKind::Move, &["t", "u"]);
+    let disk = cancel_after(&request, false, "never", "");
+    let more: Vec<bool> = run_on(disk, request, ANY)
+        .await
+        .iter()
+        .filter_map(|event| match event {
+            OpEvent::Removing { more, .. } => Some(*more),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(more, [true, true, false, false]);
 }

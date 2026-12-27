@@ -296,7 +296,13 @@ pub enum OpEvent {
     Progress { files_done: usize, bytes_done: u64 },
     /// A Move has copied a folder and is removing the originals, `done` of
     /// `total` so far. The next [`OpEvent::Progress`] ends this phase.
-    Removing { done: usize, total: usize },
+    /// `more` says whether other sources wait behind this one, which is all
+    /// a Cancel can still stop.
+    Removing {
+        done: usize,
+        total: usize,
+        more: bool,
+    },
     /// A trash op moved `original` into the trash; `id` is what restores it.
     /// The app turns this into an undo entry.
     Trashed { original: Location, id: TrashId },
@@ -308,8 +314,11 @@ pub enum OpEvent {
         conflict: Conflict,
         reply: mpsc::Sender<ConflictDecision>,
     },
-    /// The op ran to completion (possibly with per-item errors, e.g. one
-    /// unreadable file in a large tree) rather than being cancelled.
+    /// The op is over: it ran to completion (possibly with per-item errors,
+    /// e.g. one unreadable file in a large tree), or it was cancelled after
+    /// something had already failed. With `errors` and
+    /// [`OpRequest::cancel_requested`], the items not in `errors` may
+    /// therefore not have been reached.
     Finished {
         errors: Vec<(Location, VfsError)>,
         /// Failures beyond `errors` (a removal keeps only the first few
@@ -320,8 +329,12 @@ pub enum OpEvent {
     /// or because nobody was listening on a *must-deliver* event anymore
     /// (the progress UI was torn down mid-conflict-prompt — see
     /// `send_event`'s doc comment) and continuing unattended would be
-    /// worse than stopping.
+    /// worse than stopping. Only when nothing had failed by then; otherwise
+    /// it ends in `Finished`, so the errors are not lost.
     Cancelled,
+    /// Sent just before `Finished` when the cancel did leave something
+    /// undone, so the app can say so beside the errors.
+    CancelledWithErrors,
 }
 
 /// Runs `request` and returns its event stream. Spawns a detached tokio
@@ -566,15 +579,19 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         rename_moves: false,    // set per source below
         open: Vec::new(),
         moved: Vec::new(),
+        more_sources: false,
         before: None,
         errors,
         cancelled: false,
     };
 
+    let mut waiting = accepted.len();
     for source in accepted {
         if ctx.cancelled {
             break;
         }
+        waiting -= 1;
+        ctx.more_sources = waiting > 0;
         ctx.rename_moves = is_move
             && same_backend(&source, &dest_dir)
             && ctx.dest_backend.caps().contains(Caps::RENAME_IN_PLACE);
@@ -586,9 +603,12 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         ctx.copy_item(source, dest).await;
     }
 
-    if ctx.cancelled {
+    if ctx.cancelled && ctx.errors.is_empty() {
         send_event(&mut ctx.tx, OpEvent::Cancelled).await;
     } else {
+        if ctx.cancelled {
+            send_event(&mut ctx.tx, OpEvent::CancelledWithErrors).await;
+        }
         send_event(
             &mut ctx.tx,
             OpEvent::Finished {
@@ -763,7 +783,8 @@ where
             accepted.push(source);
         }
         sources = accepted;
-        if !state.is_cancelled()
+        // Only a look: nothing is left undone yet.
+        if !state.cancel.load(Ordering::Relaxed)
             && !send_event(
                 &mut state.tx,
                 OpEvent::Started {
@@ -803,6 +824,9 @@ where
     if state.cancelled && state.failure_count() == 0 {
         send_event(&mut state.tx, OpEvent::Cancelled).await;
     } else {
+        if state.cancelled {
+            send_event(&mut state.tx, OpEvent::CancelledWithErrors).await;
+        }
         let (errors, omitted) = (state.errors, state.omitted);
         send_event(&mut state.tx, OpEvent::Finished { errors, omitted }).await;
     }
@@ -1060,6 +1084,8 @@ struct ExecContext {
     /// What a Move has copied out of the folder it is working through, to be
     /// removed when all of it is done ([`Self::remove_moved`]).
     moved: Vec<Moved>,
+    /// Whether sources wait behind the current one.
+    more_sources: bool,
     /// The file being copied, as it was before it was read.
     before: Option<FileEntry>,
     errors: Vec<(Location, VfsError)>,
@@ -1148,7 +1174,8 @@ impl ExecContext {
         }
         let total = moved.len();
         for (done, Moved { source, before }) in moved.into_iter().enumerate() {
-            try_send_event(&mut self.tx, OpEvent::Removing { done, total });
+            let more = self.more_sources;
+            try_send_event(&mut self.tx, OpEvent::Removing { done, total, more });
             let removed = match (self.resolve)(&source) {
                 Some(backend) => remove_unchanged(backend.as_ref(), &source, before).await,
                 None => Err(no_backend(&source)),
@@ -1524,8 +1551,11 @@ impl ExecContext {
         let leftover = match outcome {
             Ok(CopyOutcome::Done) => None,
             Ok(CopyOutcome::DoneLeavingOldFile(err)) => Some(err),
-            Ok(CopyOutcome::Cancelled) => {
+            Ok(CopyOutcome::Cancelled(leftover)) => {
                 self.cancelled = true;
+                if let Some(err) = leftover {
+                    self.errors.push((source, err));
+                }
                 return;
             }
             Err(err) => {
@@ -1705,7 +1735,9 @@ enum CopyOutcome {
     /// name (only on a backend whose rename refuses to replace; see
     /// [`place_over`]). Reported, never silent.
     DoneLeavingOldFile(VfsError),
-    Cancelled,
+    /// Stopped with nothing put in place. Holds what to report if the
+    /// partial file could not be removed.
+    Cancelled(Option<VfsError>),
 }
 
 /// The running op's progress plumbing a byte copy updates: the cancel
@@ -1758,8 +1790,13 @@ async fn stream_into(
     loop {
         if transfer.cancel.load(Ordering::Relaxed) {
             let _ = write.close().await;
-            let _ = dest_backend.remove(dest).await;
-            return Ok(CopyOutcome::Cancelled);
+            let leftover = dest_backend.remove(dest).await.err().map(|err| {
+                eprintln!("skidbladnir: couldn't remove {dest} after a cancel: {err}");
+                VfsError::Other {
+                    message: crate::tr!("cancel-partial-left", name = file_name_of(dest)),
+                }
+            });
+            return Ok(CopyOutcome::Cancelled(leftover));
         }
         match read.next().await {
             Some(Ok(chunk)) => {
@@ -1925,8 +1962,9 @@ async fn replace_file(
     let read = source_backend.read(source).await?;
     let (temp, write) =
         open_temp_sibling(dest_backend, dest, &mut || temp_name(PARTIAL_PREFIX)).await?;
-    if let CopyOutcome::Cancelled = stream_into(read, write, dest_backend, &temp, transfer).await? {
-        return Ok(CopyOutcome::Cancelled);
+    let streamed = stream_into(read, write, dest_backend, &temp, transfer).await?;
+    if let CopyOutcome::Cancelled(_) = streamed {
+        return Ok(streamed);
     }
     // Set-id bits are dropped (`0o777`): the kernel clears them when a
     // file is written in place, so carrying them onto new content would
@@ -2608,6 +2646,7 @@ mod safety_tests {
             rename_moves: false,               // the copy path; the rename tests set it
             open: Vec::new(),
             moved: Vec::new(),
+            more_sources: false,
             before: None,
             errors: Vec::new(),
             cancelled: false,

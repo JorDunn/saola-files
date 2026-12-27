@@ -1166,6 +1166,82 @@ mod tests {
     }
 
     #[test]
+    fn a_cancel_beside_errors_is_said_and_offers_no_undo() {
+        let (a, b) = (
+            Location::local("/nonexistent/a"),
+            Location::local("/nonexistent/b"),
+        );
+        for (kind, said) in [
+            (ops::OpKind::Copy, "You cancelled the copy."),
+            (ops::OpKind::Move, "You cancelled the move."),
+            (ops::OpKind::Delete, "You cancelled the delete."),
+            (ops::OpKind::Trash, "You cancelled moving to the trash."),
+        ] {
+            let mut app = app();
+            let sources = vec![a.clone(), b.clone()];
+            if matches!(kind, ops::OpKind::Copy | ops::OpKind::Move) {
+                let _ = app.submit_paste_op(kind, sources, Location::local("/nonexistent/to"));
+            } else {
+                app.submit_removal(kind, sources);
+            }
+            app.active_op.as_ref().expect("an op").request_cancel();
+            let err = core::vfs::VfsError::PermissionDenied {
+                location: a.to_string(),
+            };
+            let _ = app.handle_op_event(ops::OpEvent::CancelledWithErrors);
+            let _ = app.handle_op_event(ops::OpEvent::Finished {
+                errors: vec![(a.clone(), err)],
+                omitted: 0,
+            });
+            let lines: Vec<&str> = app
+                .error_notice
+                .notices()
+                .map(|notice| notice.summary().headline.as_str())
+                .collect();
+            // The failure on top, the cancel under it.
+            assert_eq!(lines.len(), 2, "{lines:?}");
+            assert!(lines[0].contains("“a”"), "{lines:?}");
+            assert!(lines[1].starts_with(said), "{lines:?}");
+            if matches!(kind, ops::OpKind::Copy | ops::OpKind::Move) {
+                assert!(lines[1].contains("“to”"), "{lines:?}");
+            }
+            // Nothing says whether `b` was reached before the cancel.
+            assert!(app.undo_stack.is_empty(), "{kind:?}");
+        }
+    }
+
+    #[test]
+    fn the_strip_enters_and_leaves_the_removal_of_the_originals() {
+        let mut app = app();
+        let _ = app.submit_paste_op(
+            ops::OpKind::Move,
+            vec![Location::local("/nonexistent/a")],
+            Location::local("/nonexistent/to"),
+        );
+        let _ = app.handle_op_event(ops::OpEvent::Started {
+            files_total: 1,
+            bytes_total: 1,
+        });
+        let removing = |app: &App| app.active_op_progress.as_ref().expect("a strip").removing;
+        for end in [
+            ops::OpEvent::Progress {
+                files_done: 1,
+                bytes_done: 1,
+            },
+            ops::OpEvent::FileStarted { name: "b".into() },
+        ] {
+            let _ = app.handle_op_event(ops::OpEvent::Removing {
+                done: 1,
+                total: 3,
+                more: true,
+            });
+            assert_eq!(removing(&app), Some((1, 3, true)));
+            let _ = app.handle_op_event(end);
+            assert_eq!(removing(&app), None);
+        }
+    }
+
+    #[test]
     fn an_item_too_deep_to_empty_is_said_to_be_restorable() {
         use super::core::fs::trash::Undeleted;
         use ui::trashview::Message as Trash;

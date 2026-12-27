@@ -37,9 +37,10 @@ pub struct Progress {
     /// The copy is the first half of opening a file that has no local path:
     /// the strip says "Downloading", not "Copying".
     pub downloading: bool,
-    /// `(done, total)` while a Move removes the originals of a folder it has
-    /// copied. The strip then says so and counts those.
-    pub removing: Option<(usize, usize)>,
+    /// `(done, total, more)` while a Move removes the originals of a folder
+    /// it has copied. The strip then says so and counts those. `more` says
+    /// that other items wait behind the folder.
+    pub removing: Option<(usize, usize, bool)>,
 }
 
 impl Progress {
@@ -62,7 +63,7 @@ impl Progress {
     /// near the end of such an op — this must still read as "done", never
     /// overshoot the bar past its own end.
     pub fn percent(&self) -> f32 {
-        if let Some((done, total)) = self.removing {
+        if let Some((done, total, _)) = self.removing {
             return ((done as f64 / total.max(1) as f64) * 100.0).clamp(0.0, 100.0) as f32;
         }
         // Removing is counted in items: bytes are not what takes the time.
@@ -97,10 +98,23 @@ pub fn subscription(request: &OpRequest) -> Subscription<OpEvent> {
     Subscription::run_with(request.clone(), crate::core::fs::ops::run)
 }
 
+/// Whether Cancel would still stop anything.
+fn can_cancel(progress: &Progress) -> bool {
+    !matches!(progress.removing, Some((_, _, false)))
+}
+
 /// What the strip says.
 fn label(progress: &Progress) -> String {
-    if let Some((done, total)) = progress.removing {
-        return tr!("progress-removing-originals", done = done, total = total);
+    if let Some((done, total, more)) = progress.removing {
+        return if more {
+            tr!("progress-removing-originals", done = done, total = total)
+        } else {
+            tr!(
+                "progress-removing-originals-last",
+                done = done,
+                total = total
+            )
+        };
     }
     let name = progress
         .current_name
@@ -191,7 +205,8 @@ pub fn view<'a>(t: &'a Theme, progress: &'a Progress) -> Element<'a, Message> {
     ))
     .style(style::button::bare(t, Surface::Paper))
     .padding(t.paddings.strip)
-    .on_press(Message::CancelRequested);
+    // Without `on_press` the button is drawn disabled.
+    .on_press_maybe(can_cancel(progress).then_some(Message::CancelRequested));
 
     // Stage 12: `widget::footer_strip` — the footer band a window docks its
     // transient chrome into (this strip and `ui::dialogs::undo_toast`'s,
@@ -246,12 +261,19 @@ mod tests {
     fn removing_the_originals_is_said_and_counted() {
         let mut progress = Progress::started(OpKind::Move, 2, 100);
         progress.bytes_done = 100;
-        progress.removing = Some((1, 4));
+        progress.removing = Some((1, 4, true));
         assert_eq!(progress.percent(), 25.0);
         assert_eq!(
             label(&progress),
-            "Removing the copied originals\u{2026} 1 of 4"
+            "Removing the copied originals\u{2026} 1 of 4. Cancel won't stop this, only later items."
         );
+        assert!(can_cancel(&progress));
+        progress.removing = Some((1, 4, false));
+        assert_eq!(
+            label(&progress),
+            "Removing the copied originals\u{2026} 1 of 4. This can't be cancelled."
+        );
+        assert!(!can_cancel(&progress));
     }
 
     #[test]

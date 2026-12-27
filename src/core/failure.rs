@@ -45,6 +45,7 @@ use std::path::Path;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::core::fs::ops::OpKind;
 use crate::core::vfs::{Location, VfsError};
 use crate::tr;
 
@@ -119,6 +120,10 @@ pub enum Operation {
     /// Another program asked for an item to be shown and it can't be. The
     /// target is the item's name, or the address as it came.
     Show,
+    /// Not a failure either: the person cancelled an operation that also had
+    /// errors, and this says so under them. The target is the destination
+    /// folder's name, which the removals don't use; the cause is unused.
+    Cancelled(OpKind),
 }
 
 /// What went wrong.
@@ -542,6 +547,10 @@ pub fn describe_with(
         (Operation::UndoKeptInTrash, _) => tr!("notice-undo-kept-in-trash", name = name),
         (Operation::Show, _) if name.is_empty() => tr!("failure-show-unnamed", reason = reason),
         (Operation::Show, _) => tr!("failure-show", name = name, reason = reason),
+        (Operation::Cancelled(OpKind::Copy), _) => tr!("notice-cancelled-copy", name = name),
+        (Operation::Cancelled(OpKind::Move), _) => tr!("notice-cancelled-move", name = name),
+        (Operation::Cancelled(OpKind::Delete), _) => tr!("notice-cancelled-delete"),
+        (Operation::Cancelled(OpKind::Trash), _) => tr!("notice-cancelled-trash"),
     }
 }
 
@@ -595,7 +604,9 @@ fn group_headline(operation: Operation, count: usize) -> String {
         | Operation::RunAction
         | Operation::Undo
         | Operation::EmptyTrash
-        | Operation::Clipboard => tr!("failure-summary-other", count = count),
+        | Operation::Clipboard
+        // Seen only if many such lines are joined into one notice.
+        | Operation::Cancelled(_) => tr!("failure-summary-other", count = count),
         Operation::OpenedCopy => tr!("notice-opened-copy-many", count = count),
         Operation::UndoKeptInTrash => tr!("notice-undo-kept-in-trash-many", count = count),
     }
