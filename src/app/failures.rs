@@ -557,6 +557,10 @@ mod tests {
     /// The middle of the close button on the strip whose headline is `text`.
     fn close_button(screen: &mut Screen, text: &str) -> iced::Point {
         let headline = screen.find(text).expect("the headline");
+        close_button_beside(screen, headline)
+    }
+
+    fn close_button_beside(screen: &Screen, headline: iced::Rectangle) -> iced::Point {
         let t = &screen.app.theme;
         // The headline ends where the gap before the button starts.
         let button = t.sizes.icon_row + 2.0 * t.paddings.strip[1];
@@ -588,6 +592,43 @@ mod tests {
             click_left(&mut screen);
             assert_eq!(screen.find(dismissed), None);
             assert!(screen.find(kept).is_some());
+        }
+    }
+
+    /// Closing a notice drops the ones above it by one place, the next one's
+    /// button under the pointer. A double-click must close only the notice
+    /// it was aimed at, whichever that is and however many are held.
+    #[test]
+    fn a_double_click_on_a_close_button_dismisses_one_notice() {
+        // The operation of each notice, oldest first, and its sentence.
+        let all = [
+            (Operation::Copy, "Couldn't copy “f”: "),
+            (Operation::Move, "Couldn't move “f”: "),
+            (Operation::Delete, "Couldn't delete “f”: "),
+            (Operation::Create, "Couldn't create “f”: "),
+            (Operation::Restore, "Couldn't restore “f” "),
+        ];
+        for held in 2..=all.len() {
+            for (_, target) in &all[held.saturating_sub(3)..held] {
+                let mut screen = window();
+                for (operation, _) in &all[..held] {
+                    let failure = Failure::new("f", Cause::NoDefaultApp);
+                    screen.app.report_new(*operation, vec![failure]);
+                }
+                let headline = screen.find_starting(target).expect("a headline");
+                let button = close_button_beside(&screen, headline);
+                aim(&mut screen, button);
+                click_left(&mut screen);
+                let case = format!("{held} held, {target:?}");
+                assert_eq!(
+                    screen.find_starting(target),
+                    None,
+                    "{case}: the first click"
+                );
+                click_left(&mut screen);
+                let left = screen.app.error_notice.notices().count();
+                assert_eq!(left, held - 1, "{case}: the second click");
+            }
         }
     }
 
@@ -755,5 +796,73 @@ mod tests {
                 assert_eq!(screen.find(&line).is_some(), hidden > 0, "{case}: {line}");
             }
         }
+    }
+
+    /// Notices in a short window leave some of the file list in view: one
+    /// row at least, as tall as it is in a roomy window.
+    #[test]
+    fn a_short_window_still_shows_a_file_row() {
+        let show = |height: f32, notices: usize| {
+            let mut screen = Screen::new(app(), 900.0, height);
+            let entry = skidbladnir::core::fs::entry::FileEntry {
+                name: "first-row.txt".into(),
+                kind: skidbladnir::core::fs::entry::EntryKind::File,
+                size: 1,
+                modified: None,
+                is_symlink: false,
+                mode: None,
+            };
+            let id = screen.app.focused;
+            screen.update(crate::app::directory_message((
+                id,
+                ui::dirview::Message::TargetResolved(
+                    Location::local("/nonexistent"),
+                    None,
+                    Ok(vec![entry]),
+                ),
+            )));
+            for operation in [Operation::Copy, Operation::Move, Operation::Delete]
+                .into_iter()
+                .cycle()
+                .take(notices)
+            {
+                let failure = Failure::new("f", Cause::NoDefaultApp);
+                screen.app.report_new(operation, vec![failure]);
+            }
+            let newest = screen.find_starting("Couldn't").is_some();
+            assert_eq!(newest, notices > 0, "{height}: a notice is drawn");
+            screen.find("first-row.txt").map(|bounds| bounds.height)
+        };
+        let whole = show(4000.0, 0).expect("a roomy window shows the row");
+        for height in [320.0, 360.0, 400.0, 480.0, 720.0] {
+            for notices in 1..=4 {
+                let row = show(height, notices)
+                    .unwrap_or_else(|| panic!("height {height}, {notices} notices: no row"));
+                assert!(
+                    row + 0.1 >= whole,
+                    "height {height}, {notices} notices: the row is cut to {row} of {whole}"
+                );
+            }
+        }
+    }
+
+    /// A copy with a full list of errors is up when another copy fails: the
+    /// new error can be read, not only counted.
+    #[test]
+    fn the_newest_failure_is_named_however_many_are_up() {
+        let mut screen = window();
+        let many = (0..9)
+            .map(|i| Failure::new(format!("f{i}"), Cause::NoDefaultApp))
+            .collect();
+        screen.app.report_new(Operation::Copy, many);
+        for (operation, name) in [
+            (Operation::Move, "m"),
+            (Operation::Trash, "t"),
+            (Operation::Copy, "precious"),
+        ] {
+            let failure = Failure::new(name, Cause::NoDefaultApp);
+            screen.app.report_new(operation, vec![failure]);
+        }
+        assert!(screen.find_starting("Couldn't copy “precious”").is_some());
     }
 }

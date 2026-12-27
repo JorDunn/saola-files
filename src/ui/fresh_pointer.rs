@@ -24,22 +24,23 @@ use iced::{Element, Event, Length, Rectangle, Size, mouse, touch};
 
 pub struct FreshPointer<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
-    item: u64,
+    item: (u64, usize),
 }
 
 impl<'a, Message, Theme, Renderer> FreshPointer<'a, Message, Theme, Renderer> {
     pub fn new(content: impl Into<Element<'a, Message, Theme, Renderer>>) -> Self {
         Self {
             content: content.into(),
-            item: 0,
+            item: (0, 0),
         }
     }
 
-    /// Says which item of a changing list the child acts on. iced can hand
-    /// one row's state to another when the list changes; with this, a child
-    /// that now acts on a different item starts over.
-    pub fn for_item(mut self, item: u64) -> Self {
-        self.item = item;
+    /// Says which item of a changing list the child acts on, and its place
+    /// in the list. The guard starts over when either changes: iced can hand
+    /// one row's state to another, and a row that moves can come to lie under
+    /// a pointer that was busy with its neighbour.
+    pub fn for_item(mut self, id: u64, place: usize) -> Self {
+        self.item = (id, place);
         self
     }
 }
@@ -50,7 +51,7 @@ struct State {
     /// The pointer has been seen away from the child.
     armed: bool,
     /// What the child acts on; see [`FreshPointer::for_item`].
-    item: u64,
+    item: (u64, usize),
 }
 
 /// Whether the pointer is over `bounds`. `land` because a layer above may

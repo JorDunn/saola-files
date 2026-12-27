@@ -42,20 +42,22 @@
 //!
 //! A notice can arrive under a pointer that is about to dismiss another one.
 //! Every close button is therefore a [`FreshPointer`]: it ignores the
-//! pointer until it has been seen somewhere else since that notice arrived
-//! or last changed ([`NoticeId`]).
+//! pointer until it has been seen somewhere else since that notice arrived,
+//! last changed ([`NoticeId`]) or moved because one below it was closed.
 //!
 //! # Bounded
 //!
 //! A failed 100k-item delete must not hold or format 100k failures. A
-//! notice stores a total count and only the first [`MAX_DETAIL_LINES`]
-//! failures (the rest are dropped on arrival), and its text is built once
-//! per report, not per frame.
+//! notice stores a total count and at most [`MAX_DETAIL_LINES`] failures
+//! (the rest are dropped on arrival), and its text is built once per report,
+//! not per frame.
 //!
 //! Many failed actions must not pile up either. Beyond [`MAX_NOTICES`], the
-//! two oldest failure notices of the same operation become one, and their
-//! counts add up. So there are never more than `MAX_NOTICES` notices or, if
-//! that is more, one per kind of operation plus a refusal and a caveat.
+//! two oldest failure notices of the same operation become one: their counts
+//! add up and some failures of each stay listed. The newest notice is never
+//! joined, so what just failed is always named. That leaves at most
+//! `MAX_NOTICES` notices or, if that is more, one per kind of operation, a
+//! refusal, a caveat and the newest.
 //!
 //! # Severity is wording
 //!
@@ -116,7 +118,7 @@ pub struct Notice {
     id: NoticeId,
     incident: Incident,
     operation: Operation,
-    /// The first [`MAX_DETAIL_LINES`] failures; never more.
+    /// The failures listed: at most [`MAX_DETAIL_LINES`].
     failures: Vec<Failure>,
     /// How many failed in all, including those not stored.
     total: usize,
@@ -145,12 +147,19 @@ impl Notice {
         }
     }
 
-    /// Counts `failures`, keeps what fits, and rebuilds the text.
+    /// Counts `failures`, keeps what fits, and rebuilds the text. When not
+    /// all fit, some of both the stored and the new ones are kept, so what
+    /// has just failed is always named.
     fn add(&mut self, failures: Vec<Failure>, omitted: usize) {
         self.total = self
             .total
             .saturating_add(failures.len().saturating_add(omitted));
-        let room = MAX_DETAIL_LINES.saturating_sub(self.failures.len());
+        // The new ones may use all the space that is free, and at least half.
+        let room = MAX_DETAIL_LINES
+            .saturating_sub(self.failures.len())
+            .max(MAX_DETAIL_LINES / 2)
+            .min(failures.len());
+        self.failures.truncate(MAX_DETAIL_LINES - room);
         self.failures.extend(failures.into_iter().take(room));
         if let Some(summary) = failure::summarize(self.operation, &self.failures, self.total) {
             self.summary = summary;
@@ -271,6 +280,7 @@ impl Slot {
         }
         notice.id = self.next_id();
         self.notices.push(notice);
+        // Once is enough: a push adds one notice, so at most one new pair.
         if self.notices.len() > MAX_NOTICES {
             self.join_oldest_pair();
         }
@@ -282,12 +292,13 @@ impl Slot {
     }
 
     /// Joins the oldest failure notice that has a newer one of the same
-    /// operation into that newer one. Does nothing when there is no such
-    /// pair; the number of operations bounds the list then.
+    /// operation into that newer one. The notice that just arrived is left
+    /// alone, so what it says can be read. Does nothing when there is no
+    /// such pair; the number of operations bounds the list then.
     fn join_oldest_pair(&mut self) {
-        let pair = self.notices.iter().enumerate().find_map(|(old, notice)| {
-            let newer = self
-                .notices
+        let earlier = self.notices.split_last().map_or(&[][..], |(_, rest)| rest);
+        let pair = earlier.iter().enumerate().find_map(|(old, notice)| {
+            let newer = earlier
                 .iter()
                 .skip(old + 1)
                 .position(|other| other.is_failure() && other.operation == notice.operation)?;
@@ -340,13 +351,17 @@ pub fn update(slot: &mut Slot, message: Message) {
     }
 }
 
+/// The part of the height kept free of notices, in strips: enough for the
+/// "earlier" line, the file list's own header and at least one file row.
+const BODY_STRIPS: usize = 3;
+
 /// How many notices to draw in `height`, the space the body and the notices
-/// share: all of them up to [`MAX_NOTICES`], as long as one more strip would
-/// still fit (for the body and the "earlier" line), and never none.
+/// share: all of them up to [`MAX_NOTICES`], as long as [`BODY_STRIPS`] stay
+/// free, and never none.
 fn shown_in(t: &Theme, height: f32) -> usize {
     // `as usize` on an f32 saturates; a negative or huge height is harmless.
     let fitting = (height / t.sizes.ops_strip) as usize;
-    fitting.saturating_sub(1).clamp(1, MAX_NOTICES)
+    fitting.saturating_sub(BODY_STRIPS).clamp(1, MAX_NOTICES)
 }
 
 /// Renders the notices, newest on top, and the line counting those there is
@@ -362,8 +377,7 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
         let font_size = t.typography.size.secondary;
 
         // What the strips and the line leave for an open Details list.
-        let line_height =
-            text::LineHeight::default().to_absolute(font_size.into()).0 + 2.0 * t.sizes.gap_tight;
+        let line_height = text::LineHeight::default().to_absolute(font_size.into()).0;
         let details_height = size.height
             - shown as f32 * t.sizes.ops_strip
             - if earlier > 0 { line_height } else { 0.0 };
@@ -374,7 +388,11 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
         let strips = keyed_column(
             slot.notices()
                 .take(shown)
-                .map(|notice| (notice.id.0, notice_view(t, notice, details_size))),
+                .enumerate()
+                .map(|(index, notice)| {
+                    let below = shown - 1 - index;
+                    (notice.id.0, notice_view(t, notice, below, details_size))
+                }),
         )
         .width(Fill);
 
@@ -389,7 +407,8 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
         )
         .style(style::container::card(t, Surface::Paper))
         .width(Fill)
-        .padding([t.sizes.gap_tight, t.sizes.popover_padding / 2.0]);
+        // No vertical padding: in a short window it would cut the file row.
+        .padding([0.0, t.sizes.popover_padding / 2.0]);
         column![strips, line].width(Fill).into()
     })
     .width(Fill)
@@ -399,12 +418,18 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
 
 /// One notice: an optional Details card above a `footer_strip` holding the
 /// glyph, the headline, a Details toggle (only when more than one thing
-/// failed) and the close button. `size` is the window's width and the most
-/// height the Details card may take; it scrolls when it needs more.
+/// failed) and the close button. `below` is how many notices are drawn under
+/// it. `size` is the window's width and the most height the Details card may
+/// take; it scrolls when it needs more.
 ///
 /// Long names are cut with `overflow::truncate` (one `…`), budgeted from the
 /// width, the same technique as `ui::trashview`'s rows.
-fn notice_view<'a>(t: &'a Theme, notice: &'a Notice, size: Size) -> Element<'a, Message> {
+fn notice_view<'a>(
+    t: &'a Theme,
+    notice: &'a Notice,
+    below: usize,
+    size: Size,
+) -> Element<'a, Message> {
     let has_details = !notice.summary.details.is_empty();
     let font = convert::ui_font(t);
     let font_size = t.typography.size.secondary;
@@ -459,7 +484,9 @@ fn notice_view<'a>(t: &'a Theme, notice: &'a Notice, size: Size) -> Element<'a, 
             .padding(t.paddings.strip)
             .on_press(Message::Dismiss(notice.id)),
         )
-        .for_item(notice.id.0),
+        // With its place: when a notice below goes, this button can land under
+        // a pointer that is still double-clicking.
+        .for_item(notice.id.0, below),
     );
 
     let strip = widget::footer_strip(t, Surface::Paper, strip);
@@ -610,7 +637,9 @@ mod tests {
 
     #[test]
     fn one_incidents_failure_and_caveat_are_two_notices() {
-        // A remote open of two files: one has no app, the other opens.
+        // A remote open of two files: the first one's name already says that
+        // no app opens it, so that is reported before the download. The
+        // second is downloaded and opens, which reports the caveat.
         let (incident, _) = two_incidents();
         let mut slot = Slot::default();
         slot.report(incident, Operation::Open, vec![failure("a")]);
@@ -719,6 +748,68 @@ mod tests {
     }
 
     #[test]
+    fn a_notice_that_just_arrived_is_never_joined() {
+        // Each time, the only two of one operation include the new one.
+        let mut slot = Slot::default();
+        for operation in [Operation::Copy, Operation::Move, Operation::Trash] {
+            report_new(&mut slot, operation, "old");
+        }
+        for (count, operation) in [(4, Operation::Copy), (4, Operation::Trash)] {
+            report_new(&mut slot, operation, "precious");
+            let newest = slot.notice().expect("a notice");
+            assert_eq!((newest.operation(), newest.total()), (operation, 1));
+            assert!(newest.summary().headline.contains("“precious”"));
+            assert_eq!(slot.notices().count(), count);
+        }
+    }
+
+    #[test]
+    fn joining_keeps_details_of_both_sides() {
+        let names = |prefix: &str, count: usize| -> Vec<Failure> {
+            (0..count)
+                .map(|i| failure(&format!("{prefix}{i}")))
+                .collect()
+        };
+        // How many fail in the older and the newer notice, and how many of
+        // each are still named afterwards.
+        for (old, new, kept_old, kept_new) in [
+            (20, 20, 4, 4),
+            (20, 1, 7, 1),
+            (1, 20, 1, 7),
+            (3, 2, 3, 2),
+            (20, 3, 5, 3),
+        ] {
+            let mut slot = Slot::default();
+            slot.report(Incident::mint(), Operation::Copy, names("old", old));
+            slot.report(Incident::mint(), Operation::Copy, names("new", new));
+            for name in ["x", "y"] {
+                report_new(&mut slot, Operation::Copy, name);
+            }
+            let joined = slot.notices().last().expect("a notice");
+            assert_eq!(joined.total(), old + new);
+            let named = |prefix: &str| {
+                let quoted = format!("“{prefix}");
+                let details = &joined.summary().details;
+                details.iter().filter(|line| line.contains(&quoted)).count()
+            };
+            assert_eq!((named("old"), named("new")), (kept_old, kept_new));
+        }
+    }
+
+    #[test]
+    fn a_full_notice_that_grows_names_its_newest_failure() {
+        let incident = Incident::mint();
+        let mut slot = Slot::default();
+        for i in 0..20 {
+            slot.report(incident, Operation::Open, vec![failure(&format!("f{i}"))]);
+            let notice = slot.notice().expect("a notice");
+            assert_eq!(notice.total(), i + 1);
+            assert!(notice.failures().len() <= MAX_DETAIL_LINES);
+            assert_eq!(notice.failures().last(), Some(&failure(&format!("f{i}"))));
+        }
+    }
+
+    #[test]
     fn many_failures_of_every_kind_are_all_counted_in_bounded_space() {
         const KINDS: [Operation; 14] = [
             Operation::Copy,
@@ -744,7 +835,7 @@ mod tests {
                 report_new(&mut slot, Operation::OpenedCopy, "n");
             }
         }
-        assert!(slot.notices().count() <= KINDS.len() + 2);
+        assert!(slot.notices().count() <= KINDS.len() + 3);
         let failed: usize = slot
             .notices()
             .filter(|n| n.is_failure())
@@ -816,9 +907,9 @@ mod tests {
         let t = Theme::saola();
         let strips = |count: f32| shown_in(&t, count * t.sizes.ops_strip);
         assert_eq!(strips(100.0), MAX_NOTICES);
-        assert_eq!(strips(4.0), 3);
-        assert_eq!(strips(3.5), 2);
-        assert_eq!(strips(2.0), 1);
+        assert_eq!(strips(6.0), 3);
+        assert_eq!(strips(5.5), 2);
+        assert_eq!(strips(4.0), 1);
         assert_eq!(strips(0.5), 1);
         assert_eq!(strips(-1.0), 1);
     }
