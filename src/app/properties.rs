@@ -70,8 +70,15 @@ impl App {
                 pending.properties.size_files = files;
                 pending.properties.size_bytes = bytes;
             }
-            size::SizeEvent::Finished { files, bytes }
+            size::SizeEvent::Finished { files, bytes, .. }
             | size::SizeEvent::Cancelled { files, bytes } => {
+                pending.properties.size_incomplete = matches!(
+                    event,
+                    size::SizeEvent::Finished {
+                        complete: false,
+                        ..
+                    }
+                );
                 pending.properties.size_files = files;
                 pending.properties.size_bytes = bytes;
                 pending.properties.size_done = true;
@@ -118,4 +125,41 @@ pub(super) async fn resolve_dbus_properties(
         }
     }
     (items, failures)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skidbladnir::core::fs::entry::EntryKind;
+    use skidbladnir::{cli, config};
+
+    fn app() -> App {
+        let config = config::Config::parse("").expect("valid TOML");
+        App::new(config, cli::Cli::default(), core::state::Store::default()).0
+    }
+
+    #[test]
+    fn the_dialog_hears_whether_the_count_was_complete() {
+        for complete in [true, false] {
+            let mut app = app();
+            let folder = FileEntry {
+                name: "folder".into(),
+                kind: EntryKind::Directory,
+                size: 0,
+                modified: None,
+                is_symlink: false,
+                mode: None,
+            };
+            let _ = app.open_properties(vec![(Location::local("/folder"), folder)]);
+
+            let _ = app.handle_size_event(size::SizeEvent::Finished {
+                files: 1,
+                bytes: 5,
+                complete,
+            });
+
+            let pending = app.pending_properties.as_ref().unwrap();
+            assert_eq!(pending.properties.size_incomplete, !complete);
+        }
+    }
 }

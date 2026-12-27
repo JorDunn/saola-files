@@ -188,6 +188,13 @@ impl Backend for SftpBackend {
     }
 
     async fn list(&self, location: &Location) -> Result<Vec<FileEntry>, VfsError> {
+        Ok(self.list_reporting_gaps(location).await?.0)
+    }
+
+    async fn list_reporting_gaps(
+        &self,
+        location: &Location,
+    ) -> Result<(Vec<FileEntry>, bool), VfsError> {
         let path = wire_path(location)?;
         let entries = self
             .sftp
@@ -195,17 +202,22 @@ impl Backend for SftpBackend {
             .await
             .map_err(|err| sftp_error(location, err))?;
         let mut name_of = listed_names();
-        Ok(entries
+        let mut left_out = false;
+        let listed = entries
             .filter(|entry| {
-                // Drops ".", "..", empty names and names with a "/": none
-                // is a real child, and each is dangerous to join onto a
-                // path (see `core::fs::ops::is_unsafe_entry_name`).
-                !crate::core::fs::ops::is_unsafe_entry_name(std::ffi::OsStr::new(
+                // Drops empty names and names with a "/" (the crate has
+                // already dropped "." and ".."): none is a real child, and
+                // each is dangerous to join onto a path (see
+                // `core::fs::ops::is_unsafe_entry_name`).
+                let unsafe_name = crate::core::fs::ops::is_unsafe_entry_name(std::ffi::OsStr::new(
                     &entry.file_name(),
-                ))
+                ));
+                left_out |= unsafe_name;
+                !unsafe_name
             })
             .map(|entry| entry_from_metadata(name_of(entry.file_name()), &entry.metadata()))
-            .collect())
+            .collect();
+        Ok((listed, left_out))
     }
 
     async fn metadata(&self, location: &Location) -> Result<FileEntry, VfsError> {

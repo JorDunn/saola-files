@@ -357,31 +357,38 @@ fn gnome_copied_files_body(op: ClipboardOp, uris: &[String]) -> Vec<u8> {
 
 // ── Reading (Paste) ──────────────────────────────────────────────────────
 
-fn parse_uri_list(buf: &[u8]) -> Vec<Location> {
-    String::from_utf8_lossy(buf)
-        .lines()
-        .filter(|line| !line.is_empty())
+/// The lines of a file list, without their LF or CRLF. Bytes, not text: a
+/// name that another program did not escape keeps its exact bytes.
+fn lines(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
+    buf.split(|&byte| byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+}
+
+fn local_files<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Vec<Location> {
+    // Blank lines and comments are not `file://` addresses.
+    lines
         .filter_map(parse_file_uri)
         .map(Location::local)
         .collect()
 }
 
+fn parse_uri_list(buf: &[u8]) -> Vec<Location> {
+    local_files(lines(buf))
+}
+
 fn parse_gnome_copied_files(buf: &[u8]) -> ForeignClipboard {
-    let text = String::from_utf8_lossy(buf);
-    let mut lines = text.lines();
+    let mut lines = lines(buf);
     let op = match lines.next() {
-        Some("cut") => ClipboardOp::Cut,
+        Some(b"cut") => ClipboardOp::Cut,
         // "copy", a missing first line, or anything else unrecognized —
         // the same conservative default the module doc comment explains
         // for a bare `text/uri-list` source.
         _ => ClipboardOp::Copy,
     };
-    let locations = lines
-        .filter(|line| !line.is_empty())
-        .filter_map(parse_file_uri)
-        .map(Location::local)
-        .collect();
-    ForeignClipboard { op, locations }
+    ForeignClipboard {
+        op,
+        locations: local_files(lines),
+    }
 }
 
 // ── spawn_blocking bridge ────────────────────────────────────────────────
@@ -612,5 +619,64 @@ mod tests {
             let read = clipboard.read().await.unwrap();
             assert_eq!(read.locations, [Location::local("/ok")], "{mime}");
         }
+    }
+
+    // ── names that are not UTF-8, on real files ─────────────────────────
+
+    /// A new folder that holds one file whose name is not UTF-8.
+    fn odd_file(test: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-clipboard-{test}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(OsStr::from_bytes(b"caf\xe9 \xff.txt"));
+        std::fs::write(&path, b"body").unwrap();
+        (root, path)
+    }
+
+    /// The path written as it is, without a single escape.
+    fn raw_uri(path: &std::path::Path) -> Vec<u8> {
+        [b"file://", path.as_os_str().as_bytes()].concat()
+    }
+
+    #[test]
+    fn unescaped_bytes_in_a_uri_list_are_kept() {
+        let (root, path) = odd_file("uri-list");
+        let buf = [raw_uri(&path), b"\r\n".to_vec()].concat();
+
+        let locations = parse_uri_list(&buf);
+
+        assert_eq!(locations, [Location::local(&path)]);
+        assert_eq!(std::fs::read(&locations[0].path).unwrap(), b"body");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unescaped_bytes_in_gnome_copied_files_are_kept() {
+        let (root, path) = odd_file("gnome");
+        let buf = [b"cut\n".to_vec(), raw_uri(&path)].concat();
+
+        let parsed = parse_gnome_copied_files(&buf);
+
+        assert_eq!(parsed.op, ClipboardOp::Cut);
+        assert_eq!(parsed.locations, [Location::local(&path)]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn another_programs_files_keep_their_bytes_escaped_or_not() {
+        let (root, path) = odd_file("foreign");
+        let escaped = file_uri(&Location::local(&path)).unwrap().into_bytes();
+        for body in [escaped, raw_uri(&path)] {
+            let (clipboard, desktop) = clipboard();
+            let entry = (URI_LIST_MIME.to_owned(), body);
+            desktop.offer(vec![entry]).unwrap();
+
+            let read = clipboard.read().await.unwrap();
+
+            assert_eq!(read.locations, [Location::local(&path)]);
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

@@ -30,7 +30,7 @@ use crate::core::failure::{Failure, Incident, Operation};
 use crate::core::fs::create::{self, NewKind};
 use crate::core::fs::entry::FileEntry;
 use crate::core::vfs::{Location, VfsError};
-use crate::tr;
+use crate::{tr, tr_static};
 
 // A module importing itself by name: the methods below moved here from
 // `mod.rs`, where they spelled these items `rename::RenameState` etc.;
@@ -143,11 +143,23 @@ async fn rename_item(from: &Location, to: &Location) -> Result<(), VfsError> {
 }
 
 impl DirectoryView {
+    /// What the open rename field must say before Enter: the name of its
+    /// item is not text, so the field shows “�” where it has other bytes, and
+    /// a changed name is saved as it is shown.
+    ///
+    /// Not for a server item, whose rename is refused with its own reason.
+    pub(super) fn rename_warning(&self) -> Option<&'static str> {
+        let state = self.rename.as_ref()?;
+        (self.location.is_local() && state.original.to_str().is_none())
+            .then(|| tr_static!("dirview-rename-inexact"))
+    }
+
     /// What is said beside the open name field, wherever it is (`note.rs`).
-    /// This is the one source of those words.
+    /// This is the one source of those words. Why a name was refused goes
+    /// before the warning about the name, which returns with the next change.
     pub(super) fn rename_note(&self) -> Option<Note> {
         let state = self.rename.as_ref()?;
-        let text = state.error.as_deref()?;
+        let text = state.error.as_deref().or_else(|| self.rename_warning())?;
         let folder = self.location.to_string();
         let name = state.original.to_string_lossy().into_owned();
         Some(Note::new(text, [folder, name]))
@@ -841,5 +853,81 @@ mod tests {
         assert_eq!(state.buffer, "b", "the typed name is kept");
         assert_eq!(state.error.as_deref(), Some("That name is taken"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ── names that are not UTF-8, on real files ─────────────────────────
+
+    /// A view of a new folder that holds one file called `name`, with the
+    /// rename field open on it.
+    fn renaming_on_disk(test: &str, name: &OsStr) -> (std::path::PathBuf, DirectoryView) {
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-rename-bytes-{test}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(name), b"body").unwrap();
+        let mut entry = entry("");
+        entry.name = name.to_owned();
+        let mut view = listed_view(vec![entry]);
+        view.location = Location::local(&root);
+        let _ = view.start_rename_named(name.to_owned());
+        (root, view)
+    }
+
+    fn names_on_disk(root: &std::path::Path) -> Vec<OsString> {
+        std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    fn odd_name() -> &'static OsStr {
+        std::os::unix::ffi::OsStrExt::from_bytes(b"caf\xe9.txt")
+    }
+
+    #[test]
+    fn enter_on_an_unedited_odd_name_renames_nothing() {
+        let (root, mut view) = renaming_on_disk("unedited", odd_name());
+
+        let (_, event) = view.on_rename_submitted();
+
+        assert!(event.is_none());
+        assert!(view.rename.is_none());
+        assert_eq!(names_on_disk(&root), [odd_name()]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn the_field_warns_before_it_replaces_the_bytes_of_a_name() {
+        let (root, mut view) = renaming_on_disk("edited", odd_name());
+        let warning = crate::tr!("dirview-rename-inexact");
+        assert_eq!(view.rename_warning(), Some(warning.as_str()));
+
+        let _ = view.on_rename_changed("caf\u{FFFD}.md".to_owned());
+        assert_eq!(view.rename_warning(), Some(warning.as_str()));
+        let (_, event) = view.on_rename_submitted();
+        assert!(matches!(event, Some(Event::RenameRequested)));
+        let state = view.rename.as_ref().unwrap();
+        let from = view.location.join(&state.original);
+        let to = view.location.join(state.typed());
+        rename_item(&from, &to).await.unwrap();
+
+        assert_eq!(names_on_disk(&root), ["caf\u{FFFD}.md"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_name_that_really_holds_the_replacement_character_has_no_warning() {
+        let name = OsStr::new("caf\u{FFFD}.txt");
+        let (root, view) = renaming_on_disk("real", name);
+
+        assert_eq!(view.rename_warning(), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_warning_says_that_the_odd_characters_are_replaced() {
+        let warning = crate::tr!("dirview-rename-inexact");
+        assert!(warning.contains("will be replaced"), "{warning}");
     }
 }
