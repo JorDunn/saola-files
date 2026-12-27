@@ -333,10 +333,6 @@ mod tests {
             "New Folder (2)"
         );
         assert_eq!(
-            tr!("connect-host-key-title", host = "example.org", port = 22u16),
-            "example.org:22 presented a new host key"
-        );
-        assert_eq!(
             tr!(
                 "connect-host-key-detail",
                 key_type = "ssh-ed25519",
@@ -349,7 +345,6 @@ mod tests {
             tr!("connect-passphrase-for", path = "/k/id"),
             "Passphrase for /k/id"
         );
-        assert_eq!(tr!("connect-password-for", user = "jo"), "Password for jo");
         assert_eq!(
             tr!("progress-copying", done = 1usize, total = 3usize),
             "Copying\u{2026} 1 of 3"

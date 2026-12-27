@@ -255,6 +255,14 @@ impl Slot {
             None => Notice::new(incident, operation),
         };
         notice.add(failures, omitted);
+        // An address's server is in the Details card: open it, so which
+        // server this is about is on screen without a click.
+        if operation == Operation::OpenAddress {
+            for other in &mut self.notices {
+                other.expanded = false;
+            }
+            notice.expanded = true;
+        }
         self.push(notice);
     }
 
@@ -372,7 +380,13 @@ fn shown_in(t: &Theme, height: f32) -> usize {
 /// and how tall an open Details list gets.
 pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
     responsive(move |size| {
-        let shown = shown_in(t, size.height).min(slot.notices.len());
+        // An open address notice on top takes the older strips' room, so
+        // its server is not squeezed out; they are counted below it.
+        let room = match slot.notice() {
+            Some(top) if top.operation == Operation::OpenAddress && top.expanded => 1,
+            _ => shown_in(t, size.height),
+        };
+        let shown = room.min(slot.notices.len());
         let earlier = slot.notices.len() - shown;
         let font_size = t.typography.size.secondary;
 
@@ -494,11 +508,28 @@ fn notice_view<'a>(
     if has_details && notice.expanded {
         let card_padding = t.sizes.popover_padding;
         let line_units = overflow::unit_budget(size.width - card_padding, font_size);
+        // Address lines are never cut: every one is wrapped by character,
+        // so a long host can be read to its end.
+        let address = notice.operation == Operation::OpenAddress;
         let mut lines: Vec<Element<'_, Message>> = notice
             .summary
             .details
             .iter()
             .map(|line| {
+                if address {
+                    return text(line.as_str())
+                        .size(font_size)
+                        .font(convert::mono_font(t))
+                        // Names have no spaces and break anywhere; the
+                        // reason's sentence breaks between words.
+                        .wrapping(if line.contains(' ') {
+                            Wrapping::WordOrGlyph
+                        } else {
+                            Wrapping::Glyph
+                        })
+                        .width(Fill)
+                        .into();
+                }
                 text(overflow::truncate(line, line_units))
                     .size(font_size)
                     .font(font)

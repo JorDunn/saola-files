@@ -130,8 +130,10 @@ impl Location {
             None => (rest, "/"),
         };
         // A password holding an unencoded `/` splits in the wrong place:
-        // `user:pa/ss@host`. Keep none of it.
-        let mangled = !authority.contains('@')
+        // `user:pa/ss@host`. Keep none of it. (The colons of a bracketed
+        // IPv6 host are not a password's.)
+        let mangled = !authority.starts_with('[')
+            && !authority.contains('@')
             && path.contains('@')
             && authority
                 .split_once(':')
@@ -161,6 +163,23 @@ fn without_password(authority: &str) -> String {
             format!("{user}@{host}")
         }
         None => authority.to_owned(),
+    }
+}
+
+/// `[user@]host[:port]` as `(user, host, port)`. The user ends at the
+/// *last* `@`, so what is shown as the server is what gets connected to.
+/// A port that is not a number is left as part of the host.
+pub fn split_authority(authority: &str) -> (Option<&str>, &str, Option<u16>) {
+    let (user, rest) = match authority.rsplit_once('@') {
+        Some((user, rest)) => ((!user.is_empty()).then_some(user), rest),
+        None => (None, authority),
+    };
+    match rest.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => match port.parse() {
+            Ok(port) => (user, host, Some(port)),
+            Err(_) => (user, rest, None),
+        },
+        _ => (user, rest, None),
     }
 }
 
@@ -952,6 +971,29 @@ mod tests {
             Location::parse("sftp://host:22/a@b").to_string(),
             "sftp://host:22/a@b"
         );
+    }
+
+    #[test]
+    fn a_bracketed_host_is_not_taken_for_a_mangled_password() {
+        let location = Location::parse("sftp://[::1]/a@b");
+        assert_eq!(location.authority.as_deref(), Some("[::1]"));
+        assert_eq!(location.path, PathBuf::from("/a@b"));
+    }
+
+    #[test]
+    fn the_server_is_what_follows_the_last_at_sign() {
+        for (authority, expected) in [
+            ("host", (None, "host", None)),
+            ("u@host:2222", (Some("u"), "host", Some(2222))),
+            (
+                "me@mail.example@evil.example",
+                (Some("me@mail.example"), "evil.example", None),
+            ),
+            ("@host", (None, "host", None)),
+            ("u@host:x", (Some("u"), "host:x", None)),
+        ] {
+            assert_eq!(split_authority(authority), expected, "{authority}");
+        }
     }
 
     #[test]

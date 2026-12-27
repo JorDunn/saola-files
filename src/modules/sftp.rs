@@ -95,6 +95,7 @@ use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::remote::{AuthStage, ConnectEvent, ConnectRequest, HostKeyPrompt, PROMPT_TIMEOUT};
 use crate::core::vfs::{
     Backend, Caps, DirEvent, FsStats, Location, ReadStream, VfsError, WriteOptions, WriteSink,
+    split_authority,
 };
 
 /// Default SSH port when the URI/authority didn't specify one — the same
@@ -920,23 +921,13 @@ async fn deliver(tx: &mut mpsc::Sender<ConnectEvent>, event: ConnectEvent) -> bo
 /// when absent. Pure and hand-testable (no environment/network reads) —
 /// see the module doc comment for the disclosed IPv6-literal gap.
 pub(crate) fn parse_authority(authority: &str) -> (Option<String>, String, u16) {
-    let (user, rest) = match authority.split_once('@') {
-        Some((user, rest)) if !user.is_empty() => (Some(user.to_owned()), rest),
-        // An `@` with nothing before it still splits off the (empty)
-        // user — `rest` is what's left, not the untouched original
-        // string with its leading `@` still attached.
-        Some((_, rest)) => (None, rest),
-        None => (None, authority),
-    };
-    match rest.rsplit_once(':') {
-        Some((host, port_str)) if !host.is_empty() => match port_str.parse::<u16>() {
-            Ok(port) => (user, host.to_owned(), port),
-            // Not a real port — keep the whole remainder as the host
-            // rather than guessing where the split should have gone.
-            Err(_) => (user, rest.to_owned(), DEFAULT_PORT),
-        },
-        _ => (user, rest.to_owned(), DEFAULT_PORT),
-    }
+    // The same split the prompts show the server with.
+    let (user, host, port) = split_authority(authority);
+    (
+        user.map(str::to_owned),
+        host.to_owned(),
+        port.unwrap_or(DEFAULT_PORT),
+    )
 }
 
 fn default_user() -> String {

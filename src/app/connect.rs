@@ -9,9 +9,9 @@ use iced::Task;
 use core::failure::{Cause, Failure, Operation};
 use core::fs::entry::EntryKind;
 use core::remote;
-use core::vfs::{Backend, Location, VfsError};
+use core::vfs::{Backend, Location, VfsError, split_authority};
 use skidbladnir::{config, core, modules, tr, ui};
-use ui::display_name::readable;
+use ui::display_name::{elide_middle, readable};
 
 use super::{App, Message};
 
@@ -142,8 +142,16 @@ impl App {
 
     /// Says in a notice why an address was not opened.
     fn report_address(&mut self, location: &Location, cause: Cause) {
-        let address = readable(OsStr::new(&location.to_string()));
-        self.report_new(Operation::Open, vec![Failure::new(address, cause)]);
+        let authority = location.authority.as_deref().unwrap_or_default();
+        let (user, _, _) = split_authority(authority);
+        // A name over the limits was refused, never connected to; its middle
+        // may go, so both ends of it can still be read.
+        let shown = |name: &str| elide_middle(&readable(OsStr::new(name)), SHOWN_UNITS);
+        let mut failure = Failure::new(shown(host_and_port(authority)), cause);
+        if let Some(user) = user {
+            failure = failure.to(shown(user));
+        }
+        self.report_new(Operation::OpenAddress, vec![failure]);
     }
 
     /// Goes to an address whose server is connected. Browsing has to look
@@ -153,9 +161,12 @@ impl App {
         let seq = self.address_seq;
         self.trash_active = false;
         let named = location.path.file_name().is_some();
+        // Where the person is now, to tell later whether they moved.
+        let from = ui::explorer::find(&self.views, self.focused)
+            .map_or_else(|| location.clone(), |view| view.location().clone());
         match arrival {
             Arrival::Open if named => Task::perform(is_file(location), move |(location, file)| {
-                Message::AddressProbed(seq, location, file)
+                Message::AddressProbed(seq, from.clone(), location, file)
             }),
             Arrival::Reveal if named => self.show_in_parent(location),
             _ => self.navigate_active(location),
@@ -173,15 +184,24 @@ impl App {
         task
     }
 
-    /// `Message::AddressProbed`'s handling. Dropped when a later address
-    /// has arrived, or the person has gone to the Trash meanwhile.
+    /// `Message::AddressProbed`'s handling. Dropped silently when a later
+    /// address has arrived. A person who has moved on since (gone elsewhere,
+    /// to the Trash, or into a rename) is left alone and told why.
     pub(super) fn handle_address_probed(
         &mut self,
         seq: u64,
+        from: Location,
         location: Location,
         is_file: bool,
     ) -> Task<Message> {
-        if seq != self.address_seq || self.trash_active {
+        if seq != self.address_seq {
+            return Task::none();
+        }
+        let stayed = !self.trash_active
+            && ui::explorer::find(&self.views, self.focused)
+                .is_some_and(|view| *view.location() == from && view.rename_state().is_none());
+        if !stayed {
+            self.report_address(&location, tr!("address-moved-on").into());
             Task::none()
         } else if is_file {
             self.show_in_parent(location)
@@ -216,10 +236,13 @@ impl App {
         // `location` has no password left in it; show that, not what was
         // typed.
         pending.connect.uri = location.to_string();
-        pending.connect.server = location
-            .authority
-            .as_ref()
-            .map(|authority| readable(OsStr::new(&format!("{}://{authority}", location.scheme))));
+        pending.connect.server = location.authority.as_deref().map(|authority| {
+            let (user, _, _) = split_authority(authority);
+            ui::dialogs::connect::Server {
+                host: readable(OsStr::new(host_and_port(authority))),
+                user: user.map(|user| readable(OsStr::new(user))),
+            }
+        });
         let id = self.connect_ids.alloc();
         pending.connect.phase = ui::dialogs::connect::Phase::Connecting;
         pending.request = Some(remote::ConnectRequest::new(id, location));
@@ -385,14 +408,32 @@ impl App {
     }
 }
 
+/// The longest host name DNS allows.
+const MAX_HOST_BYTES: usize = 253;
+
+/// SSH sets no limit on a user name; this is twice what Linux accepts and
+/// leaves room for the `name@domain` form hosting services use.
+const MAX_USER_BYTES: usize = 64;
+
+/// The most of an over-long, refused name a notice shows.
+const SHOWN_UNITS: usize = 300;
+
+/// The server part of an authority, as written: `host[:port]`.
+fn host_and_port(authority: &str) -> &str {
+    authority.rsplit('@').next().unwrap_or_default()
+}
+
 /// Whether the authority is one a person can read in a prompt and a server
-/// can be found by: present, printable ASCII, with a host.
+/// can be found by: printable ASCII, with a host, neither name over its
+/// limit.
 fn names_a_server(location: &Location) -> bool {
     location.authority.as_deref().is_some_and(|authority| {
-        let host = authority.rsplit('@').next().unwrap_or_default();
+        let (user, host, _) = split_authority(authority);
         authority.chars().all(|c| c.is_ascii_graphic())
             && !host.is_empty()
             && !host.starts_with(':')
+            && host.len() <= MAX_HOST_BYTES
+            && user.is_none_or(|user| user.len() <= MAX_USER_BYTES)
     })
 }
 
@@ -451,11 +492,28 @@ mod tests {
             .clone()
     }
 
-    fn headlines(app: &App) -> Vec<String> {
+    /// Every notice as its headline followed by its lines, newest first.
+    fn notices(app: &App) -> Vec<Vec<String>> {
         app.error_notice
             .notices()
-            .map(|notice| notice.summary().headline.clone())
+            .map(|notice| {
+                let summary = notice.summary();
+                std::iter::once(summary.headline.clone())
+                    .chain(summary.details.iter().cloned())
+                    .collect()
+            })
             .collect()
+    }
+
+    /// The one-failure notice for an address.
+    fn notice(server: &str, user: Option<&str>, reason: &str) -> Vec<String> {
+        let mut lines = vec!["Couldn't open a server address.", "Server", server];
+        if let Some(user) = user {
+            lines.extend(["User", user]);
+        }
+        let reason = format!("Reason: {reason}.");
+        lines.push(&reason);
+        lines.into_iter().map(str::to_owned).collect()
     }
 
     fn browse(app: &mut App, address: &str) {
@@ -466,6 +524,9 @@ mod tests {
     #[cfg(feature = "sftp")]
     mod with_sftp {
         use std::sync::Arc;
+
+        use super::super::super::MIN_WINDOW_SIZE;
+        use super::super::super::test_support::Screen;
 
         use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
         use skidbladnir::core::vfs::FakeBackend;
@@ -508,7 +569,7 @@ mod tests {
             assert_eq!(pending(&app).expect("an attempt").0, "sftp://u@host/srv");
             assert!(here(&app).is_local());
             assert!(!here(&app).path.to_string_lossy().contains("sftp:"));
-            assert!(headlines(&app).is_empty());
+            assert!(notices(&app).is_empty());
         }
 
         #[test]
@@ -516,7 +577,9 @@ mod tests {
             let app = app_with("sftp://u:hunter2@host/srv");
             let dialog = app.pending_connect.as_ref().expect("a dialog");
             assert_eq!(dialog.connect.uri, "sftp://u@host/srv");
-            assert_eq!(dialog.connect.server.as_deref(), Some("sftp://u@host"));
+            let server = dialog.connect.server.as_ref().expect("a server");
+            assert_eq!(server.host, "host");
+            assert_eq!(server.user.as_deref(), Some("u"));
         }
 
         #[test]
@@ -526,10 +589,8 @@ mod tests {
             deliver(&mut app, refused());
             assert!(app.pending_connect.is_none());
             assert_eq!(here(&app), before);
-            assert_eq!(
-                headlines(&app),
-                ["Couldn't open “sftp://u@host/srv”: host:22: the host key was not trusted."]
-            );
+            let reason = "host:22: the host key was not trusted";
+            assert_eq!(notices(&app), [notice("host", Some("u"), reason)]);
         }
 
         #[test]
@@ -537,10 +598,8 @@ mod tests {
             let mut app = app_with("sftp://u@host/srv");
             let _ = app.handle_connect_message(ui::dialogs::connect::Message::CancelRequested);
             assert!(app.pending_connect.is_none());
-            assert_eq!(
-                headlines(&app),
-                ["Couldn't open “sftp://u@host/srv”: the connection was cancelled."]
-            );
+            let reason = "the connection was cancelled";
+            assert_eq!(notices(&app), [notice("host", Some("u"), reason)]);
         }
 
         #[test]
@@ -557,13 +616,8 @@ mod tests {
             browse(&mut app, "sftp://u@second/");
             assert_eq!(pending(&app), attempt);
             assert!(answer.try_recv().is_err(), "the prompt is still unanswered");
-            assert_eq!(
-                headlines(&app),
-                [
-                    "Couldn't open “sftp://u@second/”: close the connection window first, \
-                  then try again."
-                ]
-            );
+            let reason = "close the connection window first, then try again";
+            assert_eq!(notices(&app), [notice("second", Some("u"), reason)]);
             let _ = app.handle_connect_message(ui::dialogs::connect::Message::AuthSubmitted);
             assert_eq!(answer.try_recv().ok(), Some(Some("secret".to_owned())));
         }
@@ -574,7 +628,7 @@ mod tests {
             let attempt = pending(&app);
             browse(&mut app, "sftp://u@host/srv");
             assert_eq!(pending(&app), attempt);
-            assert!(headlines(&app).is_empty());
+            assert!(notices(&app).is_empty());
         }
 
         #[test]
@@ -635,7 +689,7 @@ mod tests {
             let mut app = app_with("sftp://u@host/srv/a.txt");
             connected(&mut app);
             let target = Location::parse("sftp://u@host/srv/a.txt");
-            let _ = app.handle_address_probed(app.address_seq, target, true);
+            let _ = app.handle_address_probed(app.address_seq, here(&app), target, true);
             assert_eq!(here(&app), Location::parse("sftp://u@host/srv"));
             assert_eq!(selected_after_listing(&mut app, &["a.txt", "b"]), ["a.txt"]);
         }
@@ -653,6 +707,195 @@ mod tests {
         }
 
         #[test]
+        fn a_late_answer_leaves_a_person_who_moved_on_alone() {
+            let mut app = app_with("sftp://u@host/");
+            connected(&mut app);
+            browse(&mut app, "sftp://u@host/srv/a");
+            let from = here(&app);
+            let _ = app.navigate_active(Location::parse("sftp://u@host/elsewhere"));
+            let target = Location::parse("sftp://u@host/srv/a");
+            let _ = app.handle_address_probed(app.address_seq, from, target, false);
+            assert_eq!(here(&app), Location::parse("sftp://u@host/elsewhere"));
+            let reason = "you moved on before the server answered";
+            assert_eq!(notices(&app), [notice("host", Some("u"), reason)]);
+        }
+
+        #[test]
+        fn a_late_answer_does_not_drop_a_rename() {
+            let mut app = app_with("sftp://u@host/");
+            connected(&mut app);
+            let _ = selected_after_listing(&mut app, &["a"]);
+            let from = here(&app);
+            browse(&mut app, "sftp://u@host/srv");
+            for message in [
+                ui::dirview::Message::RowClicked(0),
+                ui::dirview::Message::Action(skidbladnir::keymap::Action::Rename),
+            ] {
+                let _ = app.update_view(app.focused, message);
+            }
+            let renaming = |app: &App| {
+                ui::explorer::find(&app.views, app.focused)
+                    .is_some_and(|view| view.rename_state().is_some())
+            };
+            assert!(renaming(&app), "the setup opens a rename");
+            let target = Location::parse("sftp://u@host/srv");
+            let _ = app.handle_address_probed(app.address_seq, from.clone(), target, false);
+            assert!(renaming(&app));
+            assert_eq!(here(&app), from);
+        }
+
+        const SIZES: [(f32, f32); 4] = [
+            (MIN_WINDOW_SIZE.width, MIN_WINDOW_SIZE.height),
+            (500.0, 400.0),
+            (900.0, 600.0),
+            (1100.0, 720.0),
+        ];
+
+        /// A host of the longest allowed length, its real domain last.
+        fn long_host() -> String {
+            let mut host = "good.example.com.".repeat(15);
+            host.truncate(253 - ".evil.example".len());
+            host + ".evil.example"
+        }
+
+        fn long_address() -> String {
+            let user = "admin.intranet.example.com.".repeat(3);
+            format!("sftp://{}@{}/", &user[..64], long_host())
+        }
+
+        /// Asserts that `text` is drawn whole inside the window: all of its
+        /// lines, wrapped by character to the width it was given.
+        fn assert_whole(screen: &mut Screen, text: &str, what: &str) {
+            let (bounds, visible) = screen
+                .find_bounds(text)
+                .unwrap_or_else(|| panic!("{what}: not drawn"));
+            let needed = screen.mono_size(text, bounds.width);
+            assert!(
+                needed.width <= bounds.width + 0.5 && needed.height <= bounds.height + 0.5,
+                "{what}: needs {needed:?}, has {bounds:?}"
+            );
+            assert!(
+                visible.is_some_and(
+                    |v| v.width + 0.5 >= bounds.width && v.height + 0.5 >= bounds.height
+                ),
+                "{what}: {bounds:?} shows only {visible:?}"
+            );
+        }
+
+        fn prompts() -> [(&'static str, remote::ConnectEvent); 3] {
+            let (answer, _) = futures::channel::mpsc::channel(1);
+            let (trust, _) = futures::channel::mpsc::channel(1);
+            let password = remote::AuthStage::Password { user: "u".into() };
+            let passphrase = remote::AuthStage::KeyPassphrase {
+                key_path: "/home/u/.ssh/id_ed25519".into(),
+            };
+            [
+                (
+                    "password",
+                    remote::ConnectEvent::AuthPrompt {
+                        stage: password,
+                        reply: answer.clone(),
+                    },
+                ),
+                (
+                    "passphrase",
+                    remote::ConnectEvent::AuthPrompt {
+                        stage: passphrase,
+                        reply: answer,
+                    },
+                ),
+                (
+                    "host key",
+                    remote::ConnectEvent::HostKeyPrompt {
+                        prompt: remote::HostKeyPrompt {
+                            host: long_host(),
+                            port: 22,
+                            key_type: "ssh-ed25519".into(),
+                            fingerprint: "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU"
+                                .into(),
+                        },
+                        reply: trust,
+                    },
+                ),
+            ]
+        }
+
+        #[test]
+        fn every_prompt_shows_the_whole_host_at_any_window_size() {
+            for (width, height) in SIZES {
+                for (name, event) in prompts() {
+                    let mut app = app_with(&long_address());
+                    deliver(&mut app, event);
+                    let mut screen = Screen::new(app, width, height);
+                    let what = format!("{name} prompt at {width}x{height}");
+                    assert_whole(&mut screen, &long_host(), &what);
+                    assert!(screen.find("Server").is_some(), "{what}: no label");
+                }
+            }
+        }
+
+        #[test]
+        fn a_notice_shows_the_whole_host_at_any_window_size() {
+            for (width, height) in SIZES {
+                let mut app = app_with(&long_address());
+                deliver(&mut app, refused());
+                let mut screen = Screen::new(app, width, height);
+                let what = format!("notice at {width}x{height}");
+                assert_whole(&mut screen, &long_host(), &what);
+            }
+        }
+
+        #[test]
+        fn a_newer_address_notice_shows_its_host_above_older_notices() {
+            let (width, height) = SIZES[0];
+            let mut app = app_with(&long_address());
+            for operation in [Operation::Copy, Operation::Move, Operation::Trash] {
+                let cause = Cause::from("older".to_owned());
+                app.report_new(operation, vec![Failure::new("f", cause)]);
+            }
+            deliver(&mut app, refused());
+            let mut screen = Screen::new(app, width, height);
+            assert_whole(&mut screen, &long_host(), "notice over three others");
+        }
+
+        #[test]
+        fn a_name_that_could_disguise_the_server_is_made_visible() {
+            let mut app = app();
+            let _ = app.open_connect_dialog(Some("sftp://u@a\u{202E}b/".into()), true);
+            let server = app
+                .pending_connect
+                .as_ref()
+                .and_then(|p| p.connect.server.as_ref());
+            assert_eq!(server.expect("a server").host, "a\u{FFFD}b");
+        }
+
+        #[test]
+        fn an_outside_address_with_an_overlong_name_never_connects() {
+            let long_user = "u".repeat(65);
+            let too_long = format!("x{}", long_host());
+            for address in [
+                format!("sftp://{long_user}@host/"),
+                format!("sftp://{too_long}/"),
+                format!("sftp://{too_long}:22/"),
+                format!("sftp://host:{too_long}/"),
+            ] {
+                let mut app = app();
+                browse(&mut app, &address);
+                assert!(app.pending_connect.is_none(), "{address}");
+                assert_eq!(notices(&app).len(), 1, "{address}");
+            }
+            let mut app = app();
+            browse(
+                &mut app,
+                &format!("sftp://{}@{}:65535/", "u".repeat(64), long_host()),
+            );
+            assert!(
+                app.pending_connect.is_some(),
+                "the limits themselves are allowed"
+            );
+        }
+
+        #[test]
         fn only_the_latest_address_is_opened() {
             let mut app = app_with("sftp://u@host/");
             connected(&mut app);
@@ -660,10 +903,10 @@ mod tests {
             let first = app.address_seq;
             browse(&mut app, "sftp://u@host/two");
             let one = Location::parse("sftp://u@host/one");
-            let _ = app.handle_address_probed(first, one, false);
+            let _ = app.handle_address_probed(first, here(&app), one, false);
             assert_eq!(here(&app), Location::parse("sftp://u@host/"));
             let two = Location::parse("sftp://u@host/two");
-            let _ = app.handle_address_probed(app.address_seq, two.clone(), false);
+            let _ = app.handle_address_probed(app.address_seq, here(&app), two.clone(), false);
             assert_eq!(here(&app), two);
         }
     }
@@ -709,7 +952,7 @@ mod tests {
             let mut app = app();
             browse(&mut app, address);
             assert!(app.pending_connect.is_none(), "{address}");
-            assert_eq!(headlines(&app).len(), 1, "{address}");
+            assert_eq!(notices(&app).len(), 1, "{address}");
         }
     }
 
@@ -723,11 +966,7 @@ mod tests {
         let app = app_with(&format!("{scheme}://host/x"));
         assert!(app.pending_connect.is_none());
         assert!(here(&app).is_local());
-        assert_eq!(
-            headlines(&app),
-            [format!(
-                "Couldn't open “{scheme}://host/x”: this version can't open {scheme} addresses."
-            )]
-        );
+        let reason = format!("this version can't open {scheme} addresses");
+        assert_eq!(notices(&app), [notice("host", None, &reason)]);
     }
 }

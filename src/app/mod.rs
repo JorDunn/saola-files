@@ -55,6 +55,11 @@ use file_ops::PendingConflict;
 use properties::PendingProperties;
 use thumbs::{THUMB_LRU_CAPACITY, THUMB_MAX_CONCURRENT};
 
+/// The smallest window the app asks for (logical pixels). The longest
+/// server name a prompt or notice has to show still fits whole at this size;
+/// a compositor that makes the window smaller anyway leaves it to scroll.
+pub(crate) const MIN_WINDOW_SIZE: iced::Size = iced::Size::new(360.0, 400.0);
+
 #[derive(Debug, Clone)]
 pub(crate) enum Message {
     Window(ui::window::Event),
@@ -143,7 +148,7 @@ pub(crate) enum Message {
     // --- features (alphabetical) ---
     /// What an address from outside names, on a connected server: the
     /// request's number, the location, and whether it is a file.
-    AddressProbed(u64, Location, bool),
+    AddressProbed(u64, Location, Location, bool),
     /// The bulk-rename dialog's controls, Apply and Cancel.
     BulkRename(ui::dialogs::bulk_rename::Message),
     /// A bulk rename finished or stopped (`app::bulk_rename`); carries the
@@ -686,8 +691,8 @@ impl App {
             Message::Dbus(event) => self.handle_dbus_event(event),
             Message::DbusPropertiesResolved(items) => self.open_properties(items),
             // --- features (alphabetical) ---
-            Message::AddressProbed(seq, location, is_file) => {
-                self.handle_address_probed(seq, location, is_file)
+            Message::AddressProbed(seq, from, location, is_file) => {
+                self.handle_address_probed(seq, from, location, is_file)
             }
             Message::BulkRename(inner) => self.handle_bulk_rename_message(inner),
             Message::BulkRenameDone(incident, dir, report) => {

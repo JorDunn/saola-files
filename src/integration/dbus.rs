@@ -104,7 +104,7 @@
 //! `Builder` always ORs it in regardless (per its own doc comment), which
 //! is the one part of the surprising default that's actually what we want.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
@@ -278,15 +278,17 @@ fn encode_file_uri(path: &Path) -> String {
 /// The inverse of [`encode_file_uri`], plus leniency for callers that
 /// aren't us: a bare local path with no `file://` prefix at all (some
 /// tools pass plain paths despite the spec calling for URIs) is accepted
-/// unmodified, and any other `scheme://` is handed to [`Location::parse`]
+/// unmodified, and any other `scheme://` is read by [`Location::from_address`]
 /// as-is (see the module doc comment's scope note on why a *remote*
 /// authority is never one of our own percent-encoded byte strings, so
 /// there's nothing to decode there). An empty result either way is `None`
 /// — nothing to reveal or browse to.
 fn decode_file_uri(uri: &str) -> Option<Location> {
     let Some(rest) = uri.strip_prefix("file://") else {
-        if uri.contains("://") {
-            return Some(Location::parse(uri));
+        // Only a real `scheme://` prefix makes an address; a local path may
+        // hold `://` further in.
+        if let Some(address) = Location::from_address(OsStr::new(uri)) {
+            return Some(address);
         }
         return (!uri.is_empty()).then(|| Location::local(PathBuf::from(uri)));
     };
@@ -608,6 +610,13 @@ mod tests {
         };
         let uri = "sftp://host/a".to_owned();
         assert_eq!(forward_plan(&cli).await, ForwardPlan::ShowItems(uri));
+    }
+
+    #[test]
+    fn a_local_path_holding_the_scheme_separator_stays_local() {
+        for path in ["/home/me/a://b", "./x://y"] {
+            assert_eq!(decode_file_uri(path), Some(Location::local(path)), "{path}");
+        }
     }
 
     #[test]

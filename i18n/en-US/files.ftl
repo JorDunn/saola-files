@@ -94,7 +94,7 @@ connect-enter-uri = Enter a server URI, e.g. sftp://user@host/path
 connect-no-saved-servers = No saved servers yet — add a [[server]] entry to files.toml.
 connect-saved-servers = SAVED SERVERS
 connect-connect = Connect
-connect-host-key-title = { $host }:{ $port } presented a new host key
+connect-host-key-heading = This server presented a new host key
 connect-host-key-detail =
     { $key_type } { $fingerprint }
     This server has never been connected to before. Only trust it if you recognize this fingerprint.
@@ -102,12 +102,15 @@ connect-trust = Trust & Connect
 connect-dont-trust = Don't Trust
 connect-passphrase-for = Passphrase for { $path }
 connect-passphrase-placeholder = Passphrase
-connect-password-for = Password for { $user }
+connect-password-heading = Password for this server
 connect-password-placeholder = Password
 connect-submit = Submit
 connect-skip-key = Skip This Key
+connect-server-label = Server
+connect-user-label = User
 address-busy = close the connection window first, then try again
 address-connect-cancelled = the connection was cancelled
+address-moved-on = you moved on before the server answered
 address-invalid = it isn't a server address that can be opened
 address-unsupported = this version can't open { $scheme } addresses
 
@@ -377,6 +380,13 @@ failure-summary-other =
     { $count ->
         [one] { $count } thing went wrong
        *[other] { $count } things went wrong
+    }
+failure-address = Couldn't open a server address.
+failure-address-reason = Reason: { $reason }.
+failure-summary-address =
+    { $count ->
+        [one] { $count } server address couldn't be opened
+       *[other] { $count } server addresses couldn't be opened
     }
 
 ## Error notice

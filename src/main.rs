@@ -90,6 +90,7 @@ fn main() -> iced::Result {
             application_id: "io.nodetwo.Midgard.Files".to_string(),
             ..window::settings::PlatformSpecific::default()
         },
+        min_size: Some(app::MIN_WINDOW_SIZE),
         ..window::Settings::default()
     })
     .window_size(window_size)
