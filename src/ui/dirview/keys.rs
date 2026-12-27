@@ -258,6 +258,8 @@ impl DirectoryView {
             }
             Action::EditPath => {
                 self.path_edit = Some(self.location.to_string());
+                // See `start_rename_named`.
+                self.rename = None;
                 self.type_ahead.clear();
                 (
                     Task::batch([

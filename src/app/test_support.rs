@@ -79,11 +79,9 @@ impl Screen {
             )
             .1
         });
-        // Keys no widget took go to `keyboard::listen`, as in the real loop.
-        if let Event::Keyboard(key) = event
-            && status == [iced::event::Status::Ignored]
-        {
-            messages.push(Message::Keyboard(key));
+        // The app hears of keys as in the real loop.
+        if let [status] = status[..] {
+            messages.extend(super::escape::heard(event, status, window::Id::unique()));
         }
         messages
     }
@@ -171,6 +169,22 @@ impl Screen {
             text: None,
             repeat: false,
         }));
+    }
+
+    /// The first text on screen that starts with `prefix`, whatever follows.
+    pub(super) fn text_starting(&mut self, prefix: &str) -> Option<String> {
+        let prefix = prefix.to_owned();
+        let mut find = Selector::find(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Text { content, .. } if content.starts_with(&prefix) => {
+                Some(content.to_owned())
+            }
+            _ => None,
+        });
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut black_box(&mut find)));
+        match find.finish() {
+            Outcome::Some(found) => found,
+            _ => None,
+        }
     }
 
     /// Where `text` is drawn, whole or in part inside the window.

@@ -18,6 +18,7 @@ mod bulk_rename;
 mod confirm_delete;
 mod connect;
 mod dbus;
+mod escape;
 mod failures;
 mod file_ops;
 mod file_work;
@@ -53,6 +54,7 @@ use core::remote;
 
 use bulk_rename::PendingBulkRename;
 use connect::PendingConnect;
+use escape::{Dialog, is_repeat};
 use file_ops::PendingConflict;
 use properties::PendingProperties;
 pub(crate) use service::Service;
@@ -190,6 +192,8 @@ pub(crate) enum Message {
 /// Where a raw key event should go; see [`App::keyboard_target`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyboardTarget {
+    /// A dialog that Esc cancels. It takes no other key.
+    Dialog(Dialog),
     /// The focused `DirectoryView` (which still guards its own popovers).
     FocusedView,
     /// The permanent-delete question is up: it takes its few keys and
@@ -207,6 +211,8 @@ pub(crate) enum KeyboardTarget {
 /// What [`App::key_route`] decided for one key event.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyRoute {
+    /// Cancel the dialog on top.
+    CloseDialog(Dialog),
     /// Hand it to the focused `DirectoryView`.
     View,
     /// Answer, or move the focus in, the permanent-delete question.
@@ -625,6 +631,7 @@ impl App {
                     self.error_notice.dismiss_newest();
                     Task::none()
                 }
+                KeyRoute::CloseDialog(dialog) => self.close_dialog(dialog),
                 KeyRoute::Drop => Task::none(),
             },
             Message::OpEvent(event) => {
@@ -739,20 +746,25 @@ impl App {
     /// they live inside the focused `DirectoryView`, whose `handle_keyboard`
     /// swallows every key but Esc (which closes them) while one is open.
     /// The empty-trash confirm is inline in the Trash view, covered by
-    /// `trash_active`. Modal dialogs have no keyboard handling of their own
-    /// (Esc does nothing today), so `Nobody` keeps that exactly as is. The
-    /// one that has is the permanent-delete question (`ConfirmDelete`).
+    /// `trash_active`. A modal dialog that can be cancelled takes only Esc
+    /// (`Dialog`); the permanent-delete question has keys of its own
+    /// (`ConfirmDelete`).
     pub(crate) fn keyboard_target(&self) -> KeyboardTarget {
         // First, because it is drawn above everything else.
         if self.pending_delete.is_some() {
             return KeyboardTarget::ConfirmDelete;
         }
-        let modal_open = self.pending_conflict.is_some()
-            || self.pending_properties.is_some()
-            || self.pending_connect.is_some()
-            || self.pending_bulk_rename.is_some();
-        if modal_open {
+        // Then the other dialogs, the one drawn highest first
+        // (`App::view`).
+        if self.pending_bulk_rename.is_some() {
+            KeyboardTarget::Dialog(Dialog::BulkRename)
+        } else if self.pending_conflict.is_some() {
+            // It has to be answered, so Esc doesn't close it.
             KeyboardTarget::Nobody
+        } else if self.pending_connect.is_some() {
+            KeyboardTarget::Dialog(Dialog::Connect)
+        } else if self.pending_properties.is_some() {
+            KeyboardTarget::Dialog(Dialog::Properties)
         } else if self.trash_active {
             if self.error_notice.is_showing() {
                 KeyboardTarget::NoticeOnly
@@ -793,6 +805,11 @@ impl App {
                     .map_or(KeyRoute::Drop, KeyRoute::ConfirmDelete),
             },
             KeyboardTarget::Nobody => KeyRoute::Drop,
+            // Holding Esc down is one press: it must not go on to close
+            // what was under the thing it just closed.
+            _ if escape && is_repeat(event) => KeyRoute::Drop,
+            KeyboardTarget::Dialog(dialog) if escape => KeyRoute::CloseDialog(dialog),
+            KeyboardTarget::Dialog(_) => KeyRoute::Drop,
             KeyboardTarget::NoticeOnly if escape => failures::escape_route(event),
             KeyboardTarget::NoticeOnly => KeyRoute::Drop,
             KeyboardTarget::FocusedView => {
@@ -1153,14 +1170,20 @@ mod tests {
             ),
             size_request: None,
         });
-        assert_eq!(app.keyboard_target(), KeyboardTarget::Nobody);
+        assert_eq!(
+            app.keyboard_target(),
+            KeyboardTarget::Dialog(Dialog::Properties)
+        );
     }
 
     #[test]
     fn connect_dialog_takes_keys_away_from_the_view() {
         let mut app = app();
         let _ = app.open_connect_dialog(None, false);
-        assert_eq!(app.keyboard_target(), KeyboardTarget::Nobody);
+        assert_eq!(
+            app.keyboard_target(),
+            KeyboardTarget::Dialog(Dialog::Connect)
+        );
     }
 
     fn bulk_request() -> ui::dirview::BulkRenameRequest {
@@ -1176,7 +1199,10 @@ mod tests {
         let mut app = app();
         assert_eq!(app.keyboard_target(), KeyboardTarget::FocusedView);
         let _ = app.open_bulk_rename(bulk_request());
-        assert_eq!(app.keyboard_target(), KeyboardTarget::Nobody);
+        assert_eq!(
+            app.keyboard_target(),
+            KeyboardTarget::Dialog(Dialog::BulkRename)
+        );
         // Cancel closes it and the view gets its keys back.
         let _ = app.handle_bulk_rename_message(ui::dialogs::bulk_rename::Message::CancelRequested);
         assert_eq!(app.keyboard_target(), KeyboardTarget::FocusedView);

@@ -234,16 +234,14 @@ impl App {
         &'a self,
         body: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        if !self.error_notice.is_showing() {
-            return body;
-        }
-        column![
-            body,
-            error_notice::view(&self.theme, &self.error_notice).map(Message::ErrorNotice),
-        ]
-        .width(Fill)
-        .height(Fill)
-        .into()
+        // A column with or without a notice: iced keeps what it knows about
+        // a widget (a text field's focus) only while the tree above it keeps
+        // its shape, and a notice can arrive while a name is being typed.
+        let notice = self
+            .error_notice
+            .is_showing()
+            .then(|| error_notice::view(&self.theme, &self.error_notice).map(Message::ErrorNotice));
+        column![body].extend(notice).width(Fill).height(Fill).into()
     }
 }
 
