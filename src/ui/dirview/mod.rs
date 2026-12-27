@@ -68,6 +68,7 @@ mod rename;
 mod reveal;
 mod rows;
 mod selection;
+mod sent_rename;
 pub mod summary;
 #[cfg(test)]
 mod test_support;
@@ -99,7 +100,8 @@ use crate::ui::right_click::RightClick;
 pub(super) use thumbs::{row_icon, thumbnail_for};
 // The bulk-rename dialog is opened with this payload (`Event::BulkRenameRequested`).
 pub use bulk_rename::BulkRenameRequest;
-pub use rename::event_without_view;
+pub use rename::{RENAME_INPUT_ID, event_without_view};
+pub use sent_rename::SentRename;
 
 /// Messages this view's `update` consumes. `Listed`/`TargetResolved`
 /// arrive from the backend calls `load`/`open_target`/`open_select` kick
@@ -180,15 +182,14 @@ pub enum Message {
     RenameSubmitted,
     /// Escape: abandon the inline rename without touching the backend.
     RenameCancelled,
-    /// The rename `Message::RenameSubmitted` kicks off.
-    /// `location` is the directory it was issued against — guarded against
-    /// staleness exactly like `Message::Listed`'s (a navigation racing
-    /// ahead of a slow rename drops the stale result rather than mutating
-    /// a directory that's no longer on screen).
-    RenameResult(Location, OsString, Result<(), VfsError>),
+    /// How a rename that was sent ended. It carries that rename, because the
+    /// field it came from may be closed or about something else by now; see
+    /// `sent_rename.rs`. The owner always hears of it, wherever the view is.
+    RenameResult(SentRename, Result<(), VfsError>),
     /// What `create_new` made for a New Folder/New File, under the name
-    /// really used (the listing's first free one can be taken on disk). Same staleness guard as `RenameResult`; on success
-    /// the view reloads and — via `pending_select`/`pending_rename` — both
+    /// really used (the listing's first free one can be taken on disk). The
+    /// owner always hears of it, wherever the view is; on success in the
+    /// folder still shown, the view reloads and — via `pending_select`/`pending_rename` — both
     /// selects and starts renaming the freshly created entry, so the human
     /// can type its real name immediately instead of "New Folder" then a
     /// second F2.
@@ -260,7 +261,7 @@ pub enum Event {
     /// purely so `App` can push a `core::fs::undo::UndoEntry::Rename` onto
     /// its (App-owned, not per-view — CLAUDE.md) undo stack; this view
     /// already applied the rename to its own `entries`/`selection` before
-    /// this fires (`Message::RenameResult`'s `Ok` arm), so nothing here
+    /// this fires, if it still shows that folder, so nothing here
     /// changes what's on screen.
     Renamed(Location, Location),
     /// A successful New Folder/New File (Ctrl+Shift+N / the context menu)
@@ -430,6 +431,9 @@ pub struct DirectoryView {
     /// then type its name".
     pending_rename: bool,
     // --- features (alphabetical) ---
+    /// Whether something is in front of this view; see
+    /// [`Self::set_covered`].
+    covered: bool,
     /// The resolved shortcut table (`files.toml`'s `[keys]` over the
     /// defaults), shared with every other view through one `Arc`.
     keymap: Arc<Keymap>,
@@ -456,6 +460,9 @@ pub struct DirectoryView {
     /// The listing's scrollable, so `reveal.rs` can scroll this view's and
     /// no other.
     scroll_id: Id,
+    /// The inline renames that will still be heard of; see
+    /// `sent_rename.rs`.
+    sent_renames: sent_rename::SentRenames,
 }
 
 impl DirectoryView {
@@ -489,6 +496,7 @@ impl DirectoryView {
             rename: None,
             pending_rename: false,
             // --- features (alphabetical) ---
+            covered: false,
             keymap: Arc::clone(&config.keys),
             listed: false,
             menu_anchor: None,
@@ -498,6 +506,7 @@ impl DirectoryView {
             rows_ready: false,
             summary: summary::Cache::default(),
             scroll_id: Id::unique(),
+            sent_renames: sent_rename::SentRenames::default(),
         }
     }
 
@@ -676,9 +685,7 @@ impl DirectoryView {
             Message::RenameChanged(value) => self.on_rename_changed(value),
             Message::RenameSubmitted => self.on_rename_submitted(),
             Message::RenameCancelled => self.on_rename_cancelled(),
-            Message::RenameResult(dir_location, old_name, result) => {
-                self.on_rename_result(dir_location, old_name, result)
-            }
+            Message::RenameResult(sent, result) => self.on_rename_result(sent, result),
             Message::CreateResult(incident, dir, kind, name, result) => {
                 self.on_create_result(incident, dir, kind, name, result)
             }

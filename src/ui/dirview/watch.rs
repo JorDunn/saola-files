@@ -178,7 +178,20 @@ impl DirectoryView {
         // within one batch, and there's no reason to fetch its metadata
         // twice.
         let mut to_fetch: std::collections::HashSet<OsString> = std::collections::HashSet::new();
+        let mut refocus = Task::none();
         for event in events {
+            // This view's own rename, which its result may have shown long
+            // ago: `from` can be another item's name by now.
+            if let DirEvent::Renamed { from, to } = &event
+                && let Some(task) = self.own_rename_reported(from, to)
+            {
+                refocus = Task::batch([refocus, task]);
+                if self.has_entry(from) {
+                    to_fetch.insert(from.clone());
+                }
+                to_fetch.insert(to.clone());
+                continue;
+            }
             match event {
                 DirEvent::Created(name) | DirEvent::Changed(name) => {
                     to_fetch.insert(name);
@@ -213,7 +226,7 @@ impl DirectoryView {
 
         let location = self.location.clone();
         let message_location = self.location.clone();
-        Task::perform(
+        let fetch = Task::perform(
             async move {
                 let backend = crate::modules::resolve(&location);
                 let mut results = Vec::with_capacity(to_fetch.len());
@@ -227,7 +240,8 @@ impl DirectoryView {
                 results
             },
             move |results| Message::WatchRefreshed(message_location.clone(), results),
-        )
+        );
+        Task::batch([refocus, fetch])
     }
 
     /// Removes `name` from `entries` if present — the synchronous half of

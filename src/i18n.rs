@@ -323,8 +323,8 @@ mod tests {
             "no backend for scheme \"ftp\""
         );
         assert_eq!(
-            tr!("error-create-failed", location = "/tmp/x"),
-            "creating /tmp/x failed"
+            tr!("error-create-left", reason = "permission denied"),
+            "permission denied, and a file may be left under that name"
         );
         assert_eq!(
             tr!("error-trash-internal", detail = "boom"),
@@ -1076,6 +1076,8 @@ mod tests {
             if file
                 .file_name()
                 .is_some_and(|name| name == "test_support.rs" || name == "depth_tests.rs")
+                // The files of a `mod tests` that has submodules.
+                || file.parent().is_some_and(|folder| folder.ends_with("tests"))
             {
                 continue;
             }
