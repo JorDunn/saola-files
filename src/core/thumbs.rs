@@ -83,6 +83,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+// `ImageDecoder` is a trait: it must be in scope to call the decoder's methods.
+use image::ImageDecoder;
+use image::metadata::Orientation;
 use tokio::sync::Semaphore;
 
 use crate::core::vfs::Location;
@@ -616,6 +619,9 @@ pub const DECODE_MAX_ALLOC_BYTES: u64 = 192 * 1024 * 1024;
 /// `default-formats` feature decodes (jpeg/png/gif/webp/bmp/ico/tiff/…, see
 /// the dated survey comment on this crate's `image` dependency in
 /// `Cargo.toml`), dispatched on the `"image/"` mimetype prefix.
+///
+/// The EXIF orientation tag (JPEG, PNG, WebP, TIFF) is applied, so a photo
+/// stored on its side gets an upright thumbnail.
 pub struct ImageThumbnailer;
 
 impl Thumbnailer for ImageThumbnailer {
@@ -634,23 +640,38 @@ impl Thumbnailer for ImageThumbnailer {
         limits.max_image_width = Some(DECODE_MAX_DIMENSION);
         limits.max_image_height = Some(DECODE_MAX_DIMENSION);
         limits.max_alloc = Some(DECODE_MAX_ALLOC_BYTES);
-        reader.limits(limits);
-        let decoded = reader.decode().map_err(|err| match err {
+        reader.limits(limits.clone());
+
+        let failed = |err| match err {
             // An I/O error mid-decode is a read problem, not a bad image.
             image::ImageError::IoError(io) => ThumbError::Unreadable(io.to_string()),
             other => ThumbError::Undecodable(other.to_string()),
-        })?;
+        };
+        // The decoder, not `reader.decode()`, because only the decoder can
+        // tell us the EXIF orientation. `reserve` is the step `decode()`
+        // does itself: it counts the output buffer against `max_alloc`.
+        let mut decoder = reader.into_decoder().map_err(failed)?;
+        limits.reserve(decoder.total_bytes()).map_err(failed)?;
+        decoder.set_limits(limits).map_err(failed)?;
+        // A missing or broken EXIF block is not a reason to have no
+        // thumbnail: show the pixels as they are stored.
+        let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        let decoded = image::DynamicImage::from_decoder(decoder).map_err(failed)?;
         // Never upscale: a 32 px icon stays 32 px (the view scales it), so
         // the big cache directories do not fill with blurry enlargements.
-        if decoded.width() <= max_pixels && decoded.height() <= max_pixels {
-            return Ok(decoded.to_rgba8());
-        }
-        let resized = decoded.resize(
-            max_pixels,
-            max_pixels,
-            image::imageops::FilterType::Triangle,
-        );
-        Ok(resized.to_rgba8())
+        let mut scaled = if decoded.width() <= max_pixels && decoded.height() <= max_pixels {
+            decoded
+        } else {
+            decoded.resize(
+                max_pixels,
+                max_pixels,
+                image::imageops::FilterType::Triangle,
+            )
+        };
+        // Rotate after scaling: the bounding box is square, so the result is
+        // the same, and only the small copy is rotated.
+        scaled.apply_orientation(orientation);
+        Ok(scaled.to_rgba8())
     }
 }
 
@@ -1350,6 +1371,169 @@ mod tests {
 
         std::fs::remove_file(&source).unwrap();
         assert!(generate_blocking(&registry, Some(&cache_root), &request).is_some());
+        cleanup(dir);
+    }
+
+    // ── EXIF orientation ────────────────────────────────────────────────
+
+    /// Upright test picture: four flat quadrants, so every rotation and
+    /// mirroring of it looks different and JPEG keeps the colours.
+    const QUADRANTS: [[u8; 3]; 4] = [[220, 30, 30], [30, 200, 30], [30, 30, 220], [230, 230, 40]];
+
+    /// The pixels a camera stores for `orientation`, written out from the
+    /// EXIF definition of the tag (where the stored first row and column
+    /// lie in the upright picture), not from the `image` crate's rotations.
+    fn stored_pixels(orientation: u16, width: u32, height: u32) -> image::RgbImage {
+        let upright = |x: u32, y: u32| {
+            let quadrant = usize::from(x >= width / 2) + 2 * usize::from(y >= height / 2);
+            image::Rgb(QUADRANTS[quadrant])
+        };
+        // Orientations 5 to 8 store the picture on its side.
+        let (stored_w, stored_h) = if orientation >= 5 {
+            (height, width)
+        } else {
+            (width, height)
+        };
+        image::RgbImage::from_fn(stored_w, stored_h, |x, y| {
+            let (right, bottom) = (width - 1, height - 1);
+            match orientation {
+                2 => upright(right - x, y),
+                3 => upright(right - x, bottom - y),
+                4 => upright(x, bottom - y),
+                5 => upright(y, x),
+                6 => upright(right - y, x),
+                7 => upright(right - y, bottom - x),
+                8 => upright(y, bottom - x),
+                _ => upright(x, y),
+            }
+        })
+    }
+
+    /// A little-endian TIFF block whose one entry is the orientation tag.
+    fn exif_block(orientation: u16) -> Vec<u8> {
+        let mut block = b"II*\0\x08\0\0\0\x01\0\x12\x01\x03\0\x01\0\0\0".to_vec();
+        block.extend_from_slice(&orientation.to_le_bytes());
+        block.extend_from_slice(&[0; 6]);
+        block
+    }
+
+    /// Writes `pixels` as a JPEG with `exif` in an APP1 segment placed right
+    /// after the start-of-image marker, as cameras do.
+    fn write_jpeg_with_exif(path: &Path, pixels: &image::RgbImage, exif: &[u8]) {
+        let mut jpeg = std::io::Cursor::new(Vec::new());
+        pixels
+            .write_to(&mut jpeg, image::ImageFormat::Jpeg)
+            .unwrap();
+        let jpeg = jpeg.into_inner();
+        let length = u16::try_from(2 + 6 + exif.len()).unwrap();
+        let mut bytes = jpeg[..2].to_vec();
+        bytes.extend_from_slice(&[0xff, 0xe1]);
+        bytes.extend_from_slice(&length.to_be_bytes());
+        bytes.extend_from_slice(b"Exif\0\0");
+        bytes.extend_from_slice(exif);
+        bytes.extend_from_slice(&jpeg[2..]);
+        std::fs::write(path, bytes).unwrap();
+    }
+
+    fn assert_upright(thumb: &image::RgbaImage, size: (u32, u32), label: &str) {
+        assert_eq!(thumb.dimensions(), size, "{label}: size");
+        let (w, h) = size;
+        let centres = [(1, 1), (3, 1), (1, 3), (3, 3)];
+        for ((qx, qy), expected) in centres.into_iter().zip(QUADRANTS) {
+            let actual = thumb.get_pixel(w * qx / 4, h * qy / 4).0;
+            let close = actual.iter().zip(expected).all(|(a, e)| a.abs_diff(e) < 40);
+            assert!(
+                close,
+                "{label}: quadrant ({qx},{qy}) is {actual:?}, want {expected:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_jpeg_thumbnails_upright_for_all_eight_orientations() {
+        let dir = tempdir();
+        // (source, expected thumbnail): one scaled down, one left at size.
+        for (source, expected) in [((320, 160), (128, 64)), ((64, 32), (64, 32))] {
+            for orientation in 1..=8 {
+                let path = dir.join(format!("{orientation}-{}.jpg", source.0));
+                let pixels = stored_pixels(orientation, source.0, source.1);
+                write_jpeg_with_exif(&path, &pixels, &exif_block(orientation));
+                let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
+                assert_upright(&thumb, expected, &format!("orientation {orientation}"));
+            }
+        }
+        cleanup(dir);
+    }
+
+    #[test]
+    fn png_and_webp_exif_orientation_is_applied_too() {
+        use image::ImageEncoder;
+
+        let dir = tempdir();
+        let pixels = stored_pixels(6, 64, 32);
+        let (width, height) = pixels.dimensions();
+        let colour = image::ExtendedColorType::Rgb8;
+        let (png, webp) = (dir.join("six.png"), dir.join("six.webp"));
+
+        let file = std::fs::File::create(&png).unwrap();
+        let mut encoder = image::codecs::png::PngEncoder::new(file);
+        encoder.set_exif_metadata(exif_block(6)).unwrap();
+        encoder.write_image(&pixels, width, height, colour).unwrap();
+        let file = std::fs::File::create(&webp).unwrap();
+        let mut encoder = image::codecs::webp::WebPEncoder::new_lossless(file);
+        encoder.set_exif_metadata(exif_block(6)).unwrap();
+        encoder.write_image(&pixels, width, height, colour).unwrap();
+
+        for path in [png, webp] {
+            let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
+            assert_upright(&thumb, (64, 32), &path.display().to_string());
+        }
+        cleanup(dir);
+    }
+
+    #[test]
+    fn a_broken_or_unknown_exif_block_still_gives_an_unrotated_thumbnail() {
+        let dir = tempdir();
+        let pixels = stored_pixels(1, 64, 32);
+        let mut past_the_end = exif_block(6);
+        past_the_end[4..8].copy_from_slice(&u32::MAX.to_le_bytes());
+        let cases: [(&str, Vec<u8>); 6] = [
+            ("empty", Vec::new()),
+            ("garbage", b"not a TIFF header".to_vec()),
+            ("truncated", exif_block(6)[..12].to_vec()),
+            ("directory past the end", past_the_end),
+            ("orientation 0", exif_block(0)),
+            ("orientation 9", exif_block(9)),
+        ];
+        for (label, exif) in cases {
+            let path = dir.join(format!("{label}.jpg"));
+            write_jpeg_with_exif(&path, &pixels, &exif);
+            let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
+            assert_upright(&thumb, (64, 32), label);
+        }
+        cleanup(dir);
+    }
+
+    #[test]
+    fn an_image_over_a_decode_limit_is_still_refused() {
+        let dir = tempdir();
+        // Header only: one side over the dimension cap, then both sides
+        // within it but the pixel buffer over the allocation cap.
+        for (width, height) in [(DECODE_MAX_DIMENSION + 1, 1), (16_000, 16_000)] {
+            let path = dir.join(format!("{width}.png"));
+            let mut encoder =
+                png::Encoder::new(std::fs::File::create(&path).unwrap(), width, height);
+            encoder.set_color(png::ColorType::Rgba);
+            let mut writer = encoder.write_header().unwrap();
+            writer.write_chunk(png::chunk::IDAT, &[]).unwrap();
+            drop(writer);
+            let result = ImageThumbnailer.generate(&path, 128);
+            assert!(
+                matches!(&result, Err(ThumbError::Undecodable(why)) if why.contains("limit")),
+                "{width}x{height}: {:?}",
+                result.map(|thumb| thumb.dimensions())
+            );
+        }
         cleanup(dir);
     }
 
