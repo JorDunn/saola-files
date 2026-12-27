@@ -253,8 +253,9 @@ where
 {
     match tokio::task::spawn_blocking(f).await {
         Ok(result) => result,
-        Err(join_err) => Err(format!(
-            "internal error talking to the Wayland clipboard: {join_err}"
+        Err(join_err) => Err(crate::tr!(
+            "clipboard-internal",
+            detail = join_err.to_string()
         )),
     }
 }

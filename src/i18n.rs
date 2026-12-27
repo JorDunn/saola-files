@@ -1,5 +1,6 @@
-//! The message catalogue: every user-visible string in `src/ui/` and
-//! `src/app/` is an id looked up here, never a literal at the call site.
+//! The message catalogue: every user-visible string is an id looked up here,
+//! never a literal at the call site. `core/` and `modules/` call it directly;
+//! it depends on neither iced nor `ui/`.
 //!
 //! English only for now (`i18n/en-US/files.ftl`, embedded in the binary).
 //! The survey behind the choice of Fluent is in `docs/decisions/i18n.md`.
@@ -17,7 +18,8 @@
 //!
 //! Ids must be string *literals* so the tests can find them: one test
 //! checks every id used in the source exists in the catalogue, another
-//! fails if a user-visible literal appears in `src/ui/` or `src/app/`.
+//! fails if a user-visible literal appears in `src/ui/`, `src/app/`,
+//! `src/core/` or `src/modules/`.
 //! Where an id has to live in a `static` table (the context menu), wrap it
 //! in [`msg!`] — it returns the literal unchanged but marks it for the
 //! tests — and resolve it later with [`lookup`].
@@ -370,6 +372,118 @@ mod tests {
         assert_eq!(
             tr!("properties-mode", symbolic = "rwxr-xr-x", octal = "755"),
             "rwxr-xr-x (755)"
+        );
+    }
+
+    /// The sentences of `core/` and `modules/`, as they read when they were
+    /// literals there.
+    #[test]
+    fn lower_layer_messages_keep_their_original_wording() {
+        let plain = [
+            ("undo-label-nothing", "Nothing to undo"),
+            ("vfs-operation-links", "creating links"),
+            ("vfs-operation-permissions", "changing permissions"),
+            ("vfs-operation-free-space", "reporting free space"),
+            ("vfs-operation-other", "that operation"),
+            ("remote-cancelled", "connection cancelled"),
+            (
+                "sftp-no-host-key-listener",
+                "nobody was listening for the host-key prompt",
+            ),
+            ("sftp-host-key-rejected", "the host key was not trusted"),
+            (
+                "sftp-host-key-timed-out",
+                "timed out waiting for host-key confirmation",
+            ),
+            (
+                "sftp-no-password-listener",
+                "nobody was listening for the password prompt",
+            ),
+            (
+                "trash-no-home",
+                "no $HOME to resolve a trash directory from",
+            ),
+            (
+                "trash-no-user-id",
+                "couldn't parse the current user id from /proc/self/status",
+            ),
+        ];
+        for (id, text) in plain {
+            assert_eq!(lookup(id, None), text, "{id}");
+        }
+        assert_eq!(
+            tr!("undo-delete-internal", detail = "d"),
+            "internal error undoing a delete: d"
+        );
+        assert_eq!(
+            tr!("vfs-internal-working", location = "/l", detail = "d"),
+            "internal error working on /l: d"
+        );
+        assert_eq!(
+            tr!("vfs-internal-writing", location = "/l", detail = "d"),
+            "internal error writing /l: d"
+        );
+        assert_eq!(
+            tr!("vfs-write-failed", location = "/l"),
+            "writing /l failed"
+        );
+        assert_eq!(
+            tr!("remote-not-compiled", scheme = "sftp"),
+            "no backend for scheme \"sftp\" (this build was compiled without it)"
+        );
+        assert_eq!(
+            tr!("sftp-timed-out", host = "h", port = "2222"),
+            "timed out connecting to h:2222"
+        );
+        assert_eq!(
+            tr!("sftp-subsystem-failed", host = "h", detail = "d"),
+            "sftp subsystem on h failed to start: d"
+        );
+        assert_eq!(
+            tr!("sftp-known-hosts-failed", detail = "d"),
+            "known_hosts check failed: d"
+        );
+        assert_eq!(
+            tr!("sftp-known-hosts-internal", detail = "d"),
+            "internal error checking known_hosts: d"
+        );
+        assert_eq!(
+            tr!("trash-no-file-name", path = "/p"),
+            "/p has no file name to trash"
+        );
+        assert_eq!(
+            tr!("trash-no-directory", path = "/p", reason = "r"),
+            "couldn't create a trash directory on /p (r) \u{2014} delete permanently instead"
+        );
+        assert_eq!(
+            tr!("trash-not-a-directory", path = "/p"),
+            "/p exists and isn't a directory"
+        );
+        assert_eq!(
+            tr!("trash-no-free-slot", name = "n"),
+            "couldn't find a free trash slot for n"
+        );
+        assert_eq!(
+            tr!("trash-status-unreadable", detail = "d"),
+            "couldn't read /proc/self/status: d"
+        );
+        assert_eq!(
+            tr!("clipboard-internal", detail = "d"),
+            "internal error talking to the Wayland clipboard: d"
+        );
+        assert_eq!(
+            tr!("copy-name", stem = "a", extension = ".txt"),
+            "a (copy).txt"
+        );
+        assert_eq!(tr!("copy-name", stem = "a", extension = ""), "a (copy)");
+        assert_eq!(
+            tr!(
+                "copy-name-numbered",
+                stem = "a",
+                n = "1000",
+                extension = ".txt"
+            ),
+            "a (copy 1000).txt"
         );
     }
 
@@ -773,11 +887,173 @@ mod tests {
         "environment variable name, not text shown to a user",
     )];
 
+    /// The rest of the allowlist: text in `core/` and `modules/` that is never
+    /// translated, as (file suffix, reason, literals).
+    const UNTRANSLATED: &[(&str, &str, &[&str])] = &[
+        (
+            "src/core/apps.rs",
+            "desktop-entry and mimeapps.list syntax",
+            &[
+                "[Desktop Entry]",
+                "Name",
+                "Exec",
+                "Terminal",
+                "NoDisplay",
+                "Hidden",
+                "MimeType",
+                "[Default Applications]",
+                "[Added Associations]",
+                "[Removed Associations]",
+                "%F",
+                "%U",
+                "%D",
+                "%N",
+            ],
+        ),
+        (
+            "src/core/apps.rs",
+            "environment variable names",
+            &[
+                "XDG_CONFIG_HOME",
+                "XDG_CONFIG_DIRS",
+                "XDG_DATA_HOME",
+                "XDG_DATA_DIRS",
+                "HOME",
+                "TERMINAL",
+            ],
+        ),
+        (
+            "src/core/failure.rs",
+            "the OS error suffix that is searched for",
+            &["(os error {errno})"],
+        ),
+        (
+            "src/core/fs/trash.rs",
+            "the .trashinfo format, /proc and trash directory names",
+            &[
+                "[Trash Info]\\nPath={encoded_path}\\nDeletionDate={}\\n",
+                ".Trash",
+                ".Trash-{uid}",
+                "Uid:",
+                "Trash",
+                "Path=",
+                "DeletionDate=",
+                "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}",
+            ],
+        ),
+        (
+            "src/core/fs/trash.rs",
+            "environment variable names",
+            &["XDG_DATA_HOME", "HOME"],
+        ),
+        (
+            "src/core/open_copy.rs",
+            "environment variable names",
+            &["XDG_CACHE_HOME", "HOME"],
+        ),
+        (
+            "src/core/places.rs",
+            "user-dirs.dirs keys and environment variable names",
+            &[
+                "XDG_DESKTOP_DIR",
+                "XDG_DOWNLOAD_DIR",
+                "XDG_TEMPLATES_DIR",
+                "XDG_PUBLICSHARE_DIR",
+                "XDG_DOCUMENTS_DIR",
+                "XDG_MUSIC_DIR",
+                "XDG_PICTURES_DIR",
+                "XDG_VIDEOS_DIR",
+                "$HOME",
+                "XDG_CONFIG_HOME",
+            ],
+        ),
+        (
+            "src/core/state.rs",
+            "log only: warnings about the state file",
+            &[
+                "last-location is not a string \u{2014} ignored",
+                "window size is missing or out of range \u{2014} using the default",
+                "folder is not an array of tables \u{2014} ignored",
+                "a folder entry is malformed \u{2014} skipped",
+                "state could not be serialised",
+            ],
+        ),
+        (
+            "src/core/state.rs",
+            "environment variable names",
+            &["XDG_STATE_HOME", "HOME"],
+        ),
+        (
+            "src/core/thumbs.rs",
+            "environment variable names and PNG chunk keys",
+            &["XDG_CACHE_HOME", "HOME", "Thumb::URI", "Thumb::MTime"],
+        ),
+        (
+            "src/core/thumbs.rs",
+            "log only, and a Debug rendering",
+            &["cache path has no parent", "ThumbHandle(..)"],
+        ),
+        (
+            "src/core/udisks.rs",
+            "D-Bus signal and property names",
+            &[
+                "PropertiesChanged",
+                "HintIgnore",
+                "IdLabel",
+                "Drive",
+                "Removable",
+                "MountPoints",
+            ],
+        ),
+        (
+            "src/core/vfs.rs",
+            "FakeBackend, the test double",
+            &[
+                "FakeBackend can't read {location}",
+                "FakeBackend can't write {location}",
+                "FakeBackend can't mkdir {location}",
+                "FakeBackend can't rename {from}",
+                "FakeBackend can't remove {location}",
+                "FakeBackend can't set times on {location}",
+                "FakeBackend has no space numbers for {location}",
+                "creating links",
+                "changing permissions",
+                "reporting free space",
+            ],
+        ),
+        (
+            "src/modules/sftp.rs",
+            "environment variable names",
+            &["USER", "HOME"],
+        ),
+    ];
+
+    /// `text` without its `{...}` format placeholders, so that a variable name
+    /// is not read as a word: `"{location}: {err}"` has nothing to translate.
+    fn without_placeholders(text: &str) -> String {
+        let mut out = String::new();
+        let mut rest = text;
+        while let Some((before, after)) = rest.split_once('{') {
+            out.push_str(before);
+            // `\u{..}` is a character, not a placeholder.
+            match after.split_once('}') {
+                Some((_, tail)) if !before.ends_with("\\u") => rest = tail,
+                _ => {
+                    out.push('{');
+                    rest = after;
+                }
+            }
+        }
+        out.push_str(rest);
+        out
+    }
+
     /// Heuristic for "a human reads this": it has a letter, and either a
     /// space, a leading capital, or a typographic character. Identifiers
     /// ("inode/directory", "skidbladnir-rename-input") pass; "Name", "Open
     /// with…" and "No known app" do not.
     fn looks_user_visible(text: &str) -> bool {
+        let text = &without_placeholders(text);
         let has_letter = text.chars().any(|c| c.is_alphabetic());
         let first_letter_upper = text
             .chars()
@@ -791,11 +1067,11 @@ mod tests {
     }
 
     #[test]
-    fn no_user_visible_literals_in_ui_or_app() {
+    fn no_user_visible_literals() {
         let mut stray = Vec::new();
-        for file in files_under("src/ui")
+        for file in ["src/ui", "src/app", "src/core", "src/modules"]
             .into_iter()
-            .chain(files_under("src/app"))
+            .flat_map(files_under)
         {
             if file
                 .file_name()
@@ -831,7 +1107,10 @@ mod tests {
                 }
                 let allowed = ALLOWED_LITERALS
                     .iter()
-                    .any(|(suffix, text, _)| shown.ends_with(suffix) && *text == literal.text);
+                    .any(|(suffix, text, _)| shown.ends_with(suffix) && *text == literal.text)
+                    || UNTRANSLATED.iter().any(|(suffix, _, texts)| {
+                        shown.ends_with(suffix) && texts.contains(&literal.text.as_str())
+                    });
                 if !allowed {
                     stray.push(format!("{shown}:{}: {:?}", literal.line, literal.text));
                 }
@@ -858,6 +1137,8 @@ mod tests {
             "Open with\u{2026}",
             "no backend here",
             "Rename\\u{2026}",
+            "{bytes} B",
+            "{stem} (copy){extension}",
         ] {
             assert!(looks_user_visible(prose), "{prose}");
         }
@@ -865,6 +1146,8 @@ mod tests {
             "inode/directory",
             "skidbladnir-rename-input",
             "{}:{}",
+            "{location}: {err}",
+            "{size:.1} {label}",
             "/",
             "sftp",
         ] {

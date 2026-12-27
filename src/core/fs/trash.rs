@@ -59,6 +59,7 @@ use crate::core::fs::format::local_zone;
 use crate::core::places::{decode_percent, encode_percent};
 use crate::core::vfs::{Location, VfsError};
 use crate::modules::local::rename_noreplace_blocking;
+use crate::tr;
 
 /// Trash-dir subdirectory names, per spec.
 const FILES: &str = "files";
@@ -132,7 +133,7 @@ pub struct Undeleted {
 /// failure.
 pub fn trash(path: &Path) -> Result<TrashId, VfsError> {
     let home_trash = home_trash_dir().ok_or_else(|| VfsError::Other {
-        message: "no $HOME to resolve a trash directory from".to_owned(),
+        message: tr!("trash-no-home"),
     })?;
     trash_into(path, &home_trash)
 }
@@ -155,7 +156,10 @@ pub fn trash(path: &Path) -> Result<TrashId, VfsError> {
 pub fn restore(id: &TrashId) -> Result<PathBuf, VfsError> {
     let contents = fs::read_to_string(&id.info_path).map_err(|err| path_err(&id.info_path, err))?;
     let info = TrashInfo::parse(&contents).ok_or_else(|| VfsError::Other {
-        message: format!("{} isn't a valid .trashinfo file", id.info_path.display()),
+        message: tr!(
+            "trash-bad-record",
+            path = id.info_path.display().to_string()
+        ),
     })?;
 
     let original = match &id.topdir {
@@ -238,7 +242,7 @@ pub(crate) fn trash_into(path: &Path, home_trash: &Path) -> Result<TrashId, VfsE
 /// another disk's trash.
 fn trash_to(path: &Path, target: TrashTarget, zone: &TimeZone) -> Result<TrashId, VfsError> {
     let name = path.file_name().ok_or_else(|| VfsError::Other {
-        message: format!("{} has no file name to trash", path.display()),
+        message: tr!("trash-no-file-name", path = path.display().to_string()),
     })?;
     let (files_path, info_path) = pick_unique_slot(&target.files_dir, &target.info_dir, name)?;
 
@@ -553,9 +557,10 @@ fn resolve_topdir_trash(topdir: &Path, uid: u32) -> Result<TrashTarget, VfsError
 
     let fallback = topdir.join(format!(".Trash-{uid}"));
     ensure_uid_owned_dir(&fallback).map_err(|err| VfsError::Other {
-        message: format!(
-            "couldn't create a trash directory on {} ({err}) — delete permanently instead",
-            topdir.display()
+        message: tr!(
+            "trash-no-directory",
+            path = topdir.display().to_string(),
+            reason = err.to_string()
         ),
     })?;
     let files_dir = fallback.join(FILES);
@@ -589,7 +594,7 @@ fn ensure_uid_owned_dir(dir: &Path) -> io::Result<()> {
         Ok(meta) if meta.is_dir() => Ok(()),
         Ok(_) => Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
-            format!("{} exists and isn't a directory", dir.display()),
+            tr!("trash-not-a-directory", path = dir.display().to_string()),
         )),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             fs::DirBuilder::new().mode(0o700).create(dir)
@@ -638,10 +643,7 @@ fn pick_unique_slot(
         }
     }
     Err(VfsError::Other {
-        message: format!(
-            "couldn't find a free trash slot for {}",
-            base.to_string_lossy()
-        ),
+        message: tr!("trash-no-free-slot", name = base.to_string_lossy()),
     })
 }
 
@@ -727,7 +729,7 @@ fn find_topdir(path: &Path) -> PathBuf {
 /// something this cheap to read directly.
 fn current_uid() -> Result<u32, VfsError> {
     let status = fs::read_to_string("/proc/self/status").map_err(|err| VfsError::Other {
-        message: format!("couldn't read /proc/self/status: {err}"),
+        message: tr!("trash-status-unreadable", detail = err.to_string()),
     })?;
     status
         .lines()
@@ -735,7 +737,7 @@ fn current_uid() -> Result<u32, VfsError> {
         .and_then(|rest| rest.split_whitespace().next())
         .and_then(|s| s.parse::<u32>().ok())
         .ok_or_else(|| VfsError::Other {
-            message: "couldn't parse the current user id from /proc/self/status".to_owned(),
+            message: tr!("trash-no-user-id"),
         })
 }
 

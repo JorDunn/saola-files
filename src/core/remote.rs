@@ -331,7 +331,7 @@ async fn run_connect(request: ConnectRequest, mut tx: mpsc::Sender<ConnectEvent>
     if request.is_cancelled() {
         let _ = tx
             .send(ConnectEvent::Failed(VfsError::Unavailable {
-                message: "connection cancelled".to_owned(),
+                message: crate::tr!("remote-cancelled"),
             }))
             .await;
         return;
@@ -373,10 +373,7 @@ async fn dispatch_connect(
 
 fn unsupported_scheme(location: &Location) -> VfsError {
     VfsError::Unavailable {
-        message: format!(
-            "no backend for scheme \"{}\" (this build was compiled without it)",
-            location.scheme
-        ),
+        message: crate::tr!("remote-not-compiled", scheme = location.scheme.as_str()),
     }
 }
 
