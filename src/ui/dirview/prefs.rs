@@ -38,7 +38,9 @@ impl DirectoryView {
         self.view_mode = prefs.view;
         self.sort = prefs.sort;
         self.sort_descending = prefs.descending;
-        if resort {
+        // Without rows (still loading) there is nothing to sort, and trying
+        // would drop the keyboard cursor.
+        if resort && self.rows_ready {
             self.recompute_visible();
         }
     }

@@ -61,6 +61,7 @@ mod list;
 mod listing;
 pub mod menu;
 mod navigation;
+mod old_rows;
 mod pointer;
 mod prefs;
 mod rename;
@@ -201,6 +202,13 @@ pub enum Message {
     /// The listing's scrolling area was built, so it starts unscrolled:
     /// first draw, a view-mode switch, or a return from another screen.
     ListingShown(Size),
+    /// The rows of the folder left at this time have been on screen long
+    /// enough; see `old_rows.rs`.
+    OldRowsExpired(std::time::Instant),
+    /// What `watch.rs` sends: a [`Message::Watch`] batch with the folder it
+    /// is about. A batch can still be queued when the view leaves, and must
+    /// not touch the same names in the next folder.
+    WatchedIn(Location, Vec<DirEvent>),
 }
 
 /// What the owner (the app, via `ui::explorer`) decides to act on. The
@@ -336,6 +344,8 @@ pub enum DeleteMode {
 
 pub struct DirectoryView {
     location: Location,
+    /// Rows of `location` and nothing else: empty while a new folder is
+    /// loading (`old_rows.rs`), so no action can reach another folder's.
     entries: Vec<FileEntry>,
     /// Sorted, hidden-filtered indices into `entries` — the single source
     /// of row order. Rebuilt by `recompute_visible` whenever `entries`,
@@ -425,6 +435,13 @@ pub struct DirectoryView {
     /// Where the latest right button press landed, held between the
     /// position message and the row/empty message that follows it.
     last_press: Option<iced::Point>,
+    /// Whether a folder this view was asked to show is still being listed.
+    awaited_target: old_rows::AwaitedTarget,
+    /// The rows of the folder just left, for drawing only.
+    old_rows: Option<old_rows::OldRows>,
+    /// Whether `entries` is a listing of `location`: false from leaving a
+    /// folder until the next one has listed, and after a failed listing.
+    rows_ready: bool,
     /// The status bar's cached facts (selection totals, refresh stamp);
     /// see `summary.rs`.
     summary: summary::Cache,
@@ -468,6 +485,9 @@ impl DirectoryView {
             listed: false,
             menu_anchor: None,
             last_press: None,
+            awaited_target: old_rows::AwaitedTarget::default(),
+            old_rows: None,
+            rows_ready: false,
             summary: summary::Cache::default(),
             scroll_id: Id::unique(),
         }
@@ -658,6 +678,16 @@ impl DirectoryView {
             Message::Context(inner) => self.on_context(inner),
             Message::ListingResized(size) => self.on_listing_resized(size),
             Message::ListingShown(size) => self.on_listing_shown(size),
+            Message::OldRowsExpired(since) => {
+                self.on_old_rows_expired(since);
+                (Task::none(), None)
+            }
+            Message::WatchedIn(location, events) => {
+                if location != self.location {
+                    return (Task::none(), None);
+                }
+                self.dispatch(Message::Watch(events))
+            }
         }
     }
 

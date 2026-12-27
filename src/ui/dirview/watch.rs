@@ -60,7 +60,10 @@ fn build(location: &Location) -> BoxStream<'static, Message> {
     let Some(events) = backend.watch(location) else {
         return stream::empty().boxed();
     };
-    debounced(events).map(Message::Watch).boxed()
+    let location = location.clone();
+    debounced(events)
+        .map(move |events| Message::WatchedIn(location.clone(), events))
+        .boxed()
 }
 
 /// State the debounce loop below folds over one step at a time via
@@ -135,6 +138,10 @@ impl DirectoryView {
     ) -> (Task<Message>, Option<Event>) {
         if location != self.location {
             // A later navigation raced ahead of this fetch.
+            return (Task::none(), None);
+        }
+        if !self.rows_ready {
+            // No listing to add to: a few rows must not pass for one.
             return (Task::none(), None);
         }
         for (name, entry) in results {

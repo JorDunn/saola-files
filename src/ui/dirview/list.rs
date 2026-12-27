@@ -131,7 +131,8 @@ pub(super) fn view<'a>(
         // `Element<'a, _>` must.
         return empty_state_owned(t, s, err.to_string());
     }
-    if state.entries.is_empty() {
+    let drawn = state.drawn();
+    if drawn.entries.is_empty() {
         let message = if state.loading {
             tr_static!("status-loading")
         } else {
@@ -165,7 +166,7 @@ pub(super) fn view<'a>(
         );
 
         let row_height = t.sizes.list_row;
-        let total = state.visible.len();
+        let total = drawn.visible.len();
         let offset = state
             .scroll
             .map_or(0.0, |viewport| viewport.absolute_offset().y);
@@ -176,14 +177,14 @@ pub(super) fn view<'a>(
         let before = Space::new().height(row_height * first as f32);
         let after = Space::new().height(row_height * total.saturating_sub(last) as f32);
 
-        let rows = state
+        let rows = drawn
             .visible
             .get(first..last)
             .unwrap_or(&[])
             .iter()
             .enumerate()
             .filter_map(|(offset, &entry_index)| {
-                state.entries.get(entry_index).map(|entry| {
+                drawn.entries.get(entry_index).map(|entry| {
                     entry_row(
                         state,
                         t,
@@ -400,13 +401,14 @@ fn entry_row<'a>(
     // still in flight) falls back to the glyph exactly as before this
     // stage. Scaled to the same `sizes.icon_row` box the glyph already
     // draws in — no separate thumbnail-specific size token needed here.
-    let icon: Element<'a, Message> = match thumbnail_for(state, thumb_cache, entry) {
+    let icon: Element<'a, Message> = match thumbnail_for(state.drawn().location, thumb_cache, entry)
+    {
         Some(handle) => iced::widget::image(handle.handle())
             .width(t.sizes.icon_row)
             .height(t.sizes.icon_row)
             .into(),
         None => icon::icon(
-            row_icon(state.location(), entry, mime_db),
+            row_icon(state.drawn().location, entry, mime_db),
             t.sizes.icon_row,
             icon_color.into_iced(),
         )
@@ -493,11 +495,13 @@ fn entry_row<'a>(
             .width(Fill)
             .height(t.sizes.list_row)
             .padding(0)
-            .on_press(Message::RowClicked(visible_index)),
+            .on_press(state.row_press(Message::RowClicked(visible_index))),
     )
-    .on_right_press(Message::Context(super::context::Message::RowPressed(
-        visible_index,
-    )))
+    .on_right_press(
+        state.row_press(Message::Context(super::context::Message::RowPressed(
+            visible_index,
+        ))),
+    )
     .into()
 }
 
