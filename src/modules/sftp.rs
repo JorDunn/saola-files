@@ -544,6 +544,11 @@ fn sftp_error(location: &Location, err: SftpError) -> VfsError {
             StatusCode::NoConnection | StatusCode::ConnectionLost => VfsError::Unavailable {
                 message: tr!("sftp-connection-lost", location = location.to_string()),
             },
+            // The server only says "Failure" when a path is too long for it.
+            // This is the limit on Linux.
+            _ if location.path.as_os_str().len() >= crate::core::fs::PATH_MAX => {
+                VfsError::PathTooLong
+            }
             _ => VfsError::Other {
                 message: format!("{location}: {err}"),
             },
@@ -1456,6 +1461,25 @@ mod tests {
         assert!(matches!(
             sftp_error(&location, err),
             VfsError::Unsupported { .. }
+        ));
+    }
+
+    #[test]
+    fn a_plain_failure_on_a_path_beyond_the_limit_is_worded_as_too_long() {
+        use russh_sftp::protocol::Status;
+        let failure = || {
+            SftpError::Status(Status {
+                id: 1,
+                status_code: StatusCode::Failure,
+                error_message: String::new(),
+                language_tag: String::new(),
+            })
+        };
+        let at = |length: usize| Location::parse("sftp://host/").join("n".repeat(length));
+        assert_eq!(sftp_error(&at(5000), failure()), VfsError::PathTooLong);
+        assert!(matches!(
+            sftp_error(&at(100), failure()),
+            VfsError::Other { .. }
         ));
     }
 

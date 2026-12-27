@@ -253,6 +253,7 @@ pub fn reason(cause: &Cause) -> Reason {
             VfsError::Unavailable { .. } => Reason::Disconnected,
             VfsError::Unsupported { operation } => Reason::Unsupported(operation.clone()),
             VfsError::CrossDevice { .. } => Reason::CrossDevice,
+            VfsError::TooDeep | VfsError::PathTooLong => Reason::Other(err.to_string()),
             VfsError::Other { message } => classify_other(message),
         },
     }
@@ -501,6 +502,14 @@ mod tests {
                     message: "x".to_owned(),
                 },
                 Reason::CrossDevice,
+            ),
+            (
+                VfsError::TooDeep,
+                Reason::Other("its folders are nested too deeply".to_owned()),
+            ),
+            (
+                VfsError::PathTooLong,
+                Reason::Other("a name in it, or a path, is too long".to_owned()),
             ),
             (other("odd"), Reason::Other("odd".to_owned())),
         ];
