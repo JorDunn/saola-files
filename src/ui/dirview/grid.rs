@@ -28,6 +28,7 @@ use iced::widget::{
 };
 use iced::{Center, Element, Fill, Length};
 use saola_theme::icon;
+use saola_theme::tokens::Sizes;
 use saola_theme::{ColorExt, Surface, Theme, convert, style};
 
 use crate::core::fs::entry::FileEntry;
@@ -65,8 +66,8 @@ const INITIAL_ROWS: usize = 6;
 ///
 /// Every term is read straight off `view`'s layout below:
 ///
-/// - the tile band's outer `column` carries `.padding(grid_tile_gap)`, a
-///   uniform inset, so one `gap` is spent on each side: `width - 2 × gap`
+/// - the tile band's outer `column` is padded by `grid_tile_gap` on the
+///   left and right, so one `gap` is spent on each side: `width - 2 × gap`
 ///   is what a row of tiles actually gets.
 /// - each row carries `.spacing(grid_tile_gap)`, which falls in the `n - 1`
 ///   seams *between* n tiles, not around them.
@@ -108,6 +109,21 @@ pub(super) fn column_count(width: f32, tile: f32, gap: f32) -> usize {
     (((width - gap) / step).floor() as usize).max(1)
 }
 
+/// Where tile row `row` starts inside the scrolled content. The one
+/// statement of the grid's vertical layout: `view` sizes its padding and
+/// leading spacer from it, and `reveal.rs` and `context.rs` find rows with
+/// it.
+///
+/// There is one gap above the first row, and each row carries its own gap
+/// below it. The column itself has no spacing on purpose: iced drops a
+/// zero-height spacer together with the spacing next to it, so column
+/// spacing would move every tile the moment the first row is virtualized
+/// away.
+pub(super) fn tile_row_top(row: usize, sizes: &Sizes) -> f32 {
+    let stride = sizes.grid_tile + sizes.grid_tile_label + sizes.grid_tile_gap;
+    sizes.grid_tile_gap + row as f32 * stride
+}
+
 /// Tiles per row for the update-side cursor math
 /// (`DirectoryView::row_step`, which steps Up/Down by a whole visual row in
 /// grid mode).
@@ -129,7 +145,7 @@ pub(super) fn column_count(width: f32, tile: f32, gap: f32) -> usize {
 /// If skidbladnir ever grows runtime theming, this is the call site that
 /// has to start taking a `&Theme` instead.
 pub(super) fn columns_for_scroll(scroll: Option<scrollable::Viewport>) -> usize {
-    let sizes = saola_theme::tokens::Sizes::default();
+    let sizes = Sizes::default();
     let width = scroll.map_or(INITIAL_GRID_WIDTH, |viewport| viewport.bounds().width);
     column_count(width, sizes.grid_tile, sizes.grid_tile_gap)
 }
@@ -172,11 +188,12 @@ pub(super) fn view<'a>(
         let columns = column_count(size.width, t.sizes.grid_tile, t.sizes.grid_tile_gap);
 
         let total = state.visible.len();
-        let tile_row_height = t.sizes.grid_tile + t.sizes.grid_tile_label + t.sizes.grid_tile_gap;
+        let first_top = tile_row_top(0, &t.sizes);
+        let tile_row_height = tile_row_top(1, &t.sizes) - first_top;
         let total_rows = total.div_ceil(columns);
         let (first_row, last_row) = visible_row_range(state, tile_row_height, total_rows);
 
-        let before = Space::new().height(tile_row_height * first_row as f32);
+        let before = Space::new().height(tile_row_top(first_row, &t.sizes) - first_top);
         let after =
             Space::new().height(tile_row_height * total_rows.saturating_sub(last_row) as f32);
 
@@ -195,7 +212,10 @@ pub(super) fn view<'a>(
                         .get(entry_index)
                         .map(|entry| tile(state, t, s, mime_db, thumb_cache, start + offset, entry))
                 });
-            row(tiles).spacing(t.sizes.grid_tile_gap).into()
+            row(tiles)
+                .spacing(t.sizes.grid_tile_gap)
+                .padding(iced::Padding::ZERO.bottom(t.sizes.grid_tile_gap))
+                .into()
         });
 
         let body_column = column(
@@ -203,11 +223,17 @@ pub(super) fn view<'a>(
                 .chain(rows)
                 .chain(std::iter::once(after.into())),
         )
-        .spacing(t.sizes.grid_tile_gap)
-        .padding(t.sizes.grid_tile_gap)
+        // No bottom padding: the last row brings its own gap.
+        .padding(iced::Padding {
+            top: first_top,
+            right: t.sizes.grid_tile_gap,
+            bottom: 0.0,
+            left: t.sizes.grid_tile_gap,
+        })
         .width(Fill);
 
         scrollable(body_column)
+            .id(state.scroll_id.clone())
             .on_scroll(Message::Scrolled)
             .style(style::scrollable::rest(t, s))
             .width(Fill)

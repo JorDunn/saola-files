@@ -198,6 +198,7 @@ pub(super) fn view<'a>(
         .width(Fill);
 
         let body = scrollable(body_column)
+            .id(state.scroll_id.clone())
             .on_scroll(Message::Scrolled)
             .style(style::scrollable::rest(t, s))
             .width(Fill)
