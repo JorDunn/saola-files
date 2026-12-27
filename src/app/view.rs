@@ -25,6 +25,7 @@ pub(super) enum Modal {
     Properties,
     Connect,
     Conflict,
+    LinkConflict,
     BulkRename,
     ConfirmDelete,
     /// "Empty the trash?", inline above the Trash list.
@@ -42,7 +43,8 @@ impl Modal {
         match self {
             Modal::Properties => Some(Modal::Connect),
             Modal::Connect => Some(Modal::Conflict),
-            Modal::Conflict => Some(Modal::BulkRename),
+            Modal::Conflict => Some(Modal::LinkConflict),
+            Modal::LinkConflict => Some(Modal::BulkRename),
             Modal::BulkRename => Some(Modal::ConfirmDelete),
             Modal::ConfirmDelete => Some(Modal::EmptyTrash),
             Modal::EmptyTrash => None,
@@ -166,6 +168,7 @@ impl App {
             Modal::Properties => self.with_properties(below),
             Modal::Connect => self.with_connect(below),
             Modal::Conflict => self.with_conflict(below),
+            Modal::LinkConflict => self.with_link_conflict(below),
             Modal::BulkRename => self.with_bulk_rename(below),
             Modal::ConfirmDelete => self.with_confirm_delete(below),
             // Asked inline by the Trash view, which draws it itself.
@@ -216,6 +219,27 @@ impl App {
                 );
                 let dialog = iced::widget::container(
                     ui::dialogs::connect::view(t, &pending.connect).map(Message::Connect),
+                )
+                .width(Fill)
+                .height(Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Center);
+                iced::widget::stack![below, scrim, dialog].into()
+            }
+            None => below,
+        }
+    }
+
+    /// The question about a folder that meets a link. A press on its scrim
+    /// does nothing, like the conflict dialog's.
+    fn with_link_conflict<'a>(&'a self, below: Element<'a, Message>) -> Element<'a, Message> {
+        let t = &self.theme;
+        match &self.pending_link_conflict {
+            Some(pending) => {
+                let scrim = ui::shield::scrim(t, None);
+                let dialog = iced::widget::container(
+                    ui::dialogs::link_conflict::view(t, &pending.conflict, pending.apply_to_all)
+                        .map(Message::LinkConflict),
                 )
                 .width(Fill)
                 .height(Fill)

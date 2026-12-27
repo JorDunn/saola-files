@@ -23,6 +23,8 @@ mod failures;
 mod file_ops;
 mod file_work;
 mod folders;
+#[cfg(test)]
+mod link_conflict_tests;
 mod navigation;
 #[cfg(test)]
 mod pointer_tests;
@@ -59,7 +61,7 @@ use core::remote;
 use bulk_rename::PendingBulkRename;
 use connect::PendingConnect;
 use escape::{Dialog, is_repeat};
-use file_ops::PendingConflict;
+use file_ops::{PendingConflict, PendingLinkConflict};
 use folders::Folders;
 use properties::PendingProperties;
 pub(crate) use service::Service;
@@ -80,6 +82,8 @@ pub(crate) enum Message {
     Progress(ui::dialogs::progress::Message),
     /// The conflict dialog's buttons/checkbox.
     Conflict(ui::dialogs::conflict::Message),
+    /// The question about a folder that meets a link.
+    LinkConflict(ui::dialogs::link_conflict::Message),
     /// The Trash browser (Stage 9) — routed here rather than nested inside
     /// `ui::explorer::Message` the way `sidebar`/`dirview` are, because
     /// `TrashView` isn't part of that portal seam at all (see
@@ -292,6 +296,9 @@ pub(crate) struct App {
     /// `App`'s half of the capacity-1 reply-channel pattern (CLAUDE.md; see
     /// `core::fs::ops`'s module docs).
     pending_conflict: Option<PendingConflict>,
+    /// The same for a folder that meets a link. One op waits for one answer,
+    /// so at most one of the two is set.
+    pending_link_conflict: Option<PendingLinkConflict>,
     /// The Trash browser (Stage 9) — always constructed, like `sidebar`
     /// (not `Option`), so its list survives being switched away from and
     /// back to without reloading from scratch mid-transition. `files.
@@ -576,6 +583,7 @@ impl App {
             active_op: None,
             active_op_progress: None,
             pending_conflict: None,
+            pending_link_conflict: None,
             trash_view: ui::trashview::TrashView::new(config.confirm_empty_trash),
             trash_active: false,
             undo_stack: undo::UndoStack::new(),
@@ -695,6 +703,10 @@ impl App {
                 if let Some(request) = &self.active_op {
                     request.request_cancel();
                 }
+                Task::none()
+            }
+            Message::LinkConflict(message) => {
+                self.handle_link_conflict(message);
                 Task::none()
             }
             Message::Conflict(ui::dialogs::conflict::Message::ChoiceSelected(choice)) => {
@@ -826,7 +838,7 @@ impl App {
         // (`App::view`).
         if self.pending_bulk_rename.is_some() {
             KeyboardTarget::Dialog(Dialog::BulkRename)
-        } else if self.pending_conflict.is_some() {
+        } else if self.pending_conflict.is_some() || self.pending_link_conflict.is_some() {
             // It has to be answered, so Esc doesn't close it.
             KeyboardTarget::Nobody
         } else if self.pending_connect.is_some() {
@@ -852,7 +864,7 @@ impl App {
     ///   (`ui::dialogs::confirm_delete::key_message`), the view hears only
     ///   that a modifier changed, and the rest is dropped.
     /// - A dialog that can be cancelled (properties, connect, bulk rename) is
-    ///   on top: only a bare Esc, which cancels it. The copy conflict has to
+    ///   on top: only a bare Esc, which cancels it. A conflict has to
     ///   be answered, so it gets nothing. Nothing reaches behind a modal.
     /// - The Trash view is up: only a bare Esc, and only to dismiss the
     ///   notice (`KeyboardTarget::NoticeOnly`). Every other key is dropped.
@@ -1572,6 +1584,40 @@ mod tests {
             assert_eq!(std::fs::read_to_string(path).unwrap(), content);
         }
         assert!(app.undo_stack.is_empty());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Copies are not undoable, so undo can never take the original for one.
+    #[tokio::test]
+    async fn a_folder_copied_beside_itself_leaves_nothing_to_undo() {
+        use iced::futures::StreamExt;
+
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-app-beside-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let folder = root.join("d");
+        std::fs::create_dir_all(&folder).unwrap();
+        let mut app = app();
+        let request = ops::OpRequest::new(
+            app.op_ids.alloc(),
+            ops::OpKind::Copy,
+            vec![Location::local(&folder)],
+            Location::local(&root),
+        );
+        app.active_op = Some(request.clone());
+        let mut events = ops::run(&request);
+        while let Some(event) = events.next().await {
+            let _ = app.handle_op_event(event);
+        }
+        assert!(root.join("d (copy)").is_dir());
+        assert!(app.undo_stack.is_empty() && app.undo_toast.is_none());
+        let _ = app.start_undo();
+        assert!(folder.is_dir());
         let _ = std::fs::remove_dir_all(root);
     }
 
