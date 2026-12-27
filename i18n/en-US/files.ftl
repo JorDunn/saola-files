@@ -276,6 +276,12 @@ undo-move-replaced =
     }
 # Two picked folders with one name were put together, say, and something in them was replaced or copied.
 undo-move-tangled = that move replaced or copied items that it had moved itself, so nothing was put back
+# A link or a folder was changed for another one while the move was running.
+undo-move-unsure = a folder of that move was replaced while it was running, so it isn't certain which items were moved and nothing was put back
+# Beside the reason for the first of several items.
+undo-move-left = { $count } items in all were not put back
+# What `{ $name }` is now leads to another folder.
+undo-folder-elsewhere = “{ $name }” leads to another folder now, so nothing was put into it
 undo-new-file-changed = “{ $name }” is no longer empty and there is no trash here, so it was left alone
 undo-new-file-not-trashed = “{ $name }” couldn't be moved to the trash, so it was left where it is ({ $reason })
 undo-new-folder-not-empty = the folder “{ $name }” isn't empty, so it was left alone
@@ -392,6 +398,8 @@ failure-open-with = Couldn't open “{ $name }” with { $destination }: { $reas
 failure-open-terminal = Couldn't open a terminal in “{ $name }”: { $reason }.
 failure-run-action = Couldn't run “{ $name }”: { $reason }.
 failure-undo = Couldn't undo that: { $reason }.
+# Some items went back and some didn't.
+failure-undo-partly = That was undone only in part: { $reason }.
 # A file name inside a reason, such as “a.txt” already exists.
 failure-quoted-name = “{ $name }”
 failure-restore = Couldn't restore “{ $name }” from the trash: { $reason }.

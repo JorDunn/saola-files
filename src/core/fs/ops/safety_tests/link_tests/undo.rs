@@ -17,6 +17,7 @@ async fn push(stack: &mut UndoStack, entry: UndoEntry) {
 
 async fn undo_newest(stack: &mut UndoStack) -> Applied {
     let applied = apply_step(stack.pop_step().expect("a step")).await;
+    stack.recognise(&applied.made_again);
     stack.distrust(&applied.unsettled);
     applied
 }
@@ -285,8 +286,10 @@ async fn a_doubt_reaches_a_step_that_spells_the_folder_in_another_way() {
             no_name_question,
         )
         .await;
-        let moved = UndoEntry::Move(went.record.expect("it was moved"));
+        let mut record = went.record.expect("it was moved");
         // Nothing is known about the items, as on a server.
+        record.forget_identities();
+        let moved = UndoEntry::Move(record);
         let mut stack = UndoStack::new();
         if refused_first == "the Move" {
             let (from, to) = (at("dst/x/e"), at("dst/x/f"));
@@ -391,6 +394,364 @@ async fn a_tangled_move_with_something_that_stays_is_not_undone_in_part() {
         assert!(record.plan().tangled, "{case}: {record:?}");
         assert!(undo(record).await.result.is_err(), "{case}");
         assert_eq!(all_items(&root), after, "{case}");
+        cleanup(root);
+    }
+}
+
+/// Another program changes where the paths of a Move lead while a question is
+/// open. Then it isn't certain where the later items went or came from.
+#[tokio::test]
+async fn a_folder_that_changed_during_a_question_is_not_taken_for_the_one_before() {
+    let changes = [
+        "destination link",
+        "source link",
+        "destination folder",
+        "there and back",
+    ];
+    for change in changes {
+        let root = std::fs::canonicalize(tempdir()).unwrap();
+        for at in ["x", "y", "src", "src2"] {
+            folder(root.join(at));
+        }
+        for at in ["src", "src2"] {
+            put(root.join(at).join("taken"), NEW);
+            put(root.join(at).join("zfile"), at.as_bytes());
+        }
+        link(root.join("x"), root.join("way"));
+        link(root.join("src"), root.join("from"));
+        for name in ["taken", "zfile"] {
+            put(root.join("x").join(name), b"theirs");
+        }
+        let into = if change == "destination folder" {
+            "x"
+        } else {
+            "way"
+        };
+        let went = paste_with(
+            Places::OneDisk,
+            Places::OneDisk.backend(),
+            OpKind::Move,
+            &["from/taken", "from/zfile"].map(|path| root.join(path)),
+            &root.join(into),
+            |_| panic!("no folder meets a link"),
+            |asked| {
+                let repoint = |way: &str, to: &str| {
+                    std::fs::remove_file(root.join(way)).unwrap();
+                    link(root.join(to), root.join(way));
+                };
+                if !asked.source.path.ends_with("taken") {
+                    if change == "there and back" {
+                        repoint("way", "x");
+                    }
+                    return (ConflictChoice::RenameCopy, false);
+                }
+                match change {
+                    "destination link" => repoint("way", "y"),
+                    // Its next item meets a file there, and asks once more.
+                    "there and back" => {
+                        put(root.join("y/zfile"), b"theirs");
+                        repoint("way", "y");
+                    }
+                    "source link" => repoint("from", "src2"),
+                    _ => {
+                        std::fs::rename(root.join("x"), root.join("aside")).unwrap();
+                        folder(root.join("x"));
+                    }
+                }
+                (ConflictChoice::Skip, false)
+            },
+        )
+        .await;
+        assert_eq!(went.errors, [], "{change}");
+        if change != "source link" {
+            put(root.join("x/zfile"), b"theirs");
+        }
+        let after = all_items(&root);
+        let record = went.record.expect("it moved something");
+        assert!(!record.can_be_undone(), "{change}");
+        let told = undo(record).await.result.expect_err("it says so");
+        assert!(told.contains("nothing was put back"), "{change}: {told}");
+        assert_eq!(all_items(&root), after, "{change}");
+        cleanup(root);
+    }
+}
+
+/// Steps that build on each other stop at the first one that can't be undone.
+#[tokio::test]
+async fn an_undo_that_fails_puts_nothing_into_another_folder() {
+    for taken in ["two/p", "two/p/second", "nested", "nothing"] {
+        let root = std::fs::canonicalize(tempdir()).unwrap();
+        for at in ["one/p", "two/p", "out", "foreign"] {
+            folder(root.join(at));
+        }
+        put(root.join("one/p/first"), NEW);
+        put(root.join("two/p/second"), NEW);
+        let sources = if taken == "nested" {
+            ["one/p/first", "one/p"]
+        } else {
+            ["one/p", "two/p"]
+        };
+        let went = paste_with(
+            Places::OneDisk,
+            Places::OneDisk.backend(),
+            OpKind::Move,
+            &sources.map(|path| root.join(path)),
+            &root.join("out"),
+            |_| panic!("no link"),
+            no_name_question,
+        )
+        .await;
+        assert_eq!(went.errors, [], "{taken}");
+        match taken {
+            "two/p" => put(root.join("two/p"), b"theirs"),
+            // `two/p` is made again, and then there is nothing to put there.
+            "nothing" => {
+                std::fs::rename(root.join("out/p/second"), root.join("aside")).unwrap();
+            }
+            "two/p/second" => {
+                folder(root.join("two/p"));
+                put(root.join("two/p/second"), b"theirs");
+            }
+            _ => link(root.join("foreign"), root.join("one/p")),
+        }
+        let before = all_items(&root);
+        let undone = undo(went.record.expect("it moved something")).await;
+        assert!(undone.result.is_err(), "{taken}");
+        assert_eq!(all_items(&root), before, "{taken}");
+        cleanup(root);
+    }
+}
+
+/// A folder that comes back is a new one on the disk, but the same one to the
+/// steps before.
+#[tokio::test]
+async fn older_steps_know_a_folder_that_an_undo_made_again() {
+    for older in ["rename", "move", "paste", "new"] {
+        let root = std::fs::canonicalize(tempdir()).unwrap();
+        for at in ["work", "elsewhere", "out/q"] {
+            folder(root.join(at));
+        }
+        let at = |path: &str| Location::local(root.join(path));
+        put(root.join("out/q/theirs"), OLD);
+        let mut stack = UndoStack::new();
+        let start = all_items(&root);
+        let (first, from) = match older {
+            "rename" => {
+                let (from, to) = (at("work/p"), at("work/q"));
+                (UndoEntry::Rename { from, to }, Some("work/p"))
+            }
+            "move" => {
+                let pair = (at("elsewhere/q"), at("work/q"));
+                let record = MoveRecord::of_renames([pair]);
+                (UndoEntry::Move(record), Some("elsewhere/q"))
+            }
+            _ => {
+                let created = at("work/q");
+                (UndoEntry::New { created }, None)
+            }
+        };
+        let (first, from) = if older == "paste" {
+            folder(root.join("elsewhere/q"));
+            let went = paste_with(
+                Places::OneDisk,
+                Places::OneDisk.backend(),
+                OpKind::Move,
+                &[root.join("elsewhere/q")],
+                &root.join("work"),
+                |_| panic!("no link"),
+                no_name_question,
+            )
+            .await;
+            (UndoEntry::Move(went.record.unwrap()), Some("elsewhere/q"))
+        } else {
+            folder(root.join("work/q"));
+            (first, from)
+        };
+        // An empty folder is all that New Folder's undo takes away.
+        if from.is_some() {
+            put(root.join("work/q/file"), NEW);
+        }
+        push(&mut stack, first).await;
+        let went = paste_with(
+            Places::OneDisk,
+            Places::OneDisk.backend(),
+            OpKind::Move,
+            &[root.join("work/q")],
+            &root.join("out"),
+            |_| panic!("no link"),
+            no_name_question,
+        )
+        .await;
+        push(&mut stack, UndoEntry::Move(went.record.unwrap())).await;
+        for _ in 0..2 {
+            let undone = undo_newest(&mut stack).await;
+            assert_eq!(undone.result, Ok(Undone::Reverted), "{older}");
+        }
+        if let Some(from) = from {
+            assert_eq!(read(root.join(from).join("file")), NEW, "{older}");
+            std::fs::remove_dir_all(root.join(from)).unwrap();
+        }
+        assert_eq!(all_items(&root), start, "{older}");
+        cleanup(root);
+    }
+}
+
+/// Nothing goes through a link that took the place of a source folder.
+#[tokio::test]
+async fn nothing_goes_back_through_a_link_in_the_place_of_its_folder() {
+    let root = std::fs::canonicalize(tempdir()).unwrap();
+    for at in ["src/in", "out", "foreign/in"] {
+        folder(root.join(at));
+    }
+    put(root.join("src/in/f"), NEW);
+    let went = paste_with(
+        Places::OneDisk,
+        Places::OneDisk.backend(),
+        OpKind::Move,
+        &[root.join("src/in/f")],
+        &root.join("out"),
+        |_| panic!("no link"),
+        no_name_question,
+    )
+    .await;
+    std::fs::rename(root.join("src"), root.join("aside")).unwrap();
+    link(root.join("foreign"), root.join("src"));
+    let before = all_items(&root);
+    assert!(undo(went.record.unwrap()).await.result.is_err());
+    assert_eq!(all_items(&root), before);
+    cleanup(root);
+}
+
+/// An item that was moved already is changed for another one, while the Move
+/// still asks about the next. The undo leaves that one alone.
+#[tokio::test]
+async fn an_item_changed_while_the_move_still_ran_is_not_taken_for_ours() {
+    let root = std::fs::canonicalize(tempdir()).unwrap();
+    for at in ["src/first", "out"] {
+        folder(root.join(at));
+    }
+    put(root.join("src/taken"), NEW);
+    put(root.join("out/taken"), OLD);
+    let went = paste_with(
+        Places::OneDisk,
+        Places::OneDisk.backend(),
+        OpKind::Move,
+        &["src/first", "src/taken"].map(|path| root.join(path)),
+        &root.join("out"),
+        |_| panic!("no link"),
+        |_| {
+            std::fs::rename(root.join("out/first"), root.join("aside")).unwrap();
+            folder(root.join("out/first"));
+            put(root.join("out/first/theirs"), OLD);
+            (ConflictChoice::Skip, false)
+        },
+    )
+    .await;
+    let before = all_items(&root);
+    let mut stack = UndoStack::new();
+    push(&mut stack, UndoEntry::Move(went.record.unwrap())).await;
+    let undone = undo_newest(&mut stack).await;
+    assert!(undone.result.unwrap_err().contains("“first”"));
+    assert!(!undone.partly);
+    assert_eq!(all_items(&root), before);
+    cleanup(root);
+}
+
+/// The same for an item inside a folder that is merged into another one.
+#[tokio::test]
+async fn an_inner_item_changed_while_the_move_still_ran_is_not_taken_for_ours() {
+    let root = std::fs::canonicalize(tempdir()).unwrap();
+    for at in ["src/pack", "out/pack"] {
+        folder(root.join(at));
+    }
+    // One question comes after `mine`, in whatever order a folder is listed.
+    for name in ["one", "mine", "two"] {
+        put(root.join("src/pack").join(name), NEW);
+    }
+    for name in ["one", "two"] {
+        put(root.join("out/pack").join(name), OLD);
+    }
+    let mine = root.join("out/pack/mine");
+    let went = paste_with(
+        Places::OneDisk,
+        Places::OneDisk.backend(),
+        OpKind::Move,
+        &[root.join("src/pack")],
+        &root.join("out"),
+        |_| panic!("no link"),
+        |_| {
+            if present(&mine) && !present(&root.join("aside")) {
+                std::fs::rename(&mine, root.join("aside")).unwrap();
+                folder(&mine);
+                put(mine.join("theirs"), OLD);
+            }
+            (ConflictChoice::Skip, false)
+        },
+    )
+    .await;
+    assert!(present(&root.join("aside")));
+    let before = all_items(&root);
+    let mut stack = UndoStack::new();
+    push(&mut stack, UndoEntry::Move(went.record.unwrap())).await;
+    assert!(undo_newest(&mut stack).await.result.is_err());
+    assert_eq!(all_items(&root), before);
+    cleanup(root);
+}
+
+/// Looked up for the last time at the end, also where nothing was asked.
+#[tokio::test]
+async fn a_link_pointed_elsewhere_by_the_end_of_a_move_leaves_nothing_to_undo() {
+    let root = std::fs::canonicalize(tempdir()).unwrap();
+    for at in ["x", "y", "src"] {
+        folder(root.join(at));
+    }
+    link(root.join("x"), root.join("way"));
+    let at = |path: &str| Location::local(root.join(path));
+    let resolve: Resolve = Arc::new(|_| Some(Box::new(Places::OneDisk.backend())));
+    let names = links::RealNames::of(&[at("src/f")], &at("way"), &resolve).await;
+    for changed in [false, true] {
+        if changed {
+            std::fs::remove_file(root.join("way")).unwrap();
+            link(root.join("y"), root.join("way"));
+        }
+        let mut record = MoveRecord::of_renames([(at("src/f"), at("way/f"))]);
+        names.settle(&mut record, &resolve, false).await;
+        assert_eq!(record.can_be_undone(), !changed);
+    }
+    cleanup(root);
+}
+
+/// One of three items can't go back: the notice doesn't say that none did.
+#[tokio::test]
+async fn an_undo_that_went_only_in_part_says_so() {
+    for taken in [1, 2] {
+        let root = std::fs::canonicalize(tempdir()).unwrap();
+        for at in ["src", "out"] {
+            folder(root.join(at));
+        }
+        let names = ["src/one", "src/two", "src/three"];
+        for name in names {
+            put(root.join(name), NEW);
+        }
+        let went = paste_with(
+            Places::OneDisk,
+            Places::OneDisk.backend(),
+            OpKind::Move,
+            &names.map(|path| root.join(path)),
+            &root.join("out"),
+            |_| panic!("no link"),
+            no_name_question,
+        )
+        .await;
+        for name in names.iter().take(taken) {
+            put(root.join(name), OLD);
+        }
+        let undone = undo(went.record.unwrap()).await;
+        assert!(undone.partly);
+        assert_eq!(read(root.join("src/three")), NEW);
+        let told = undone.result.unwrap_err();
+        let says = told.contains("2 items in all were not put back");
+        assert_eq!(says, taken == 2, "{told}");
         cleanup(root);
     }
 }
@@ -512,7 +873,10 @@ async fn undoing_random_operations_brings_back_all_that_it_does_not_name() {
                 );
             }
         }
-        if plan.as_ref().is_some_and(|plan| plan.tangled) {
+        if plan
+            .as_ref()
+            .is_some_and(|plan| plan.tangled || plan.unsure)
+        {
             assert_eq!(after, done, "{}", what());
             assert!(undone.is_some_and(|undone| undone.result.is_err()));
             tangled += 1;
@@ -612,4 +976,184 @@ async fn undoing_random_operations_brings_back_all_that_it_does_not_name() {
         exact > 80 && named > 200 && tangled > 50 && links > 100 && troubled > 200,
         "{seen}"
     );
+}
+
+// ── several moves and all their undos ────────────────────────────────────
+
+/// Where each item is, by what tells it from others.
+type ById = std::collections::HashMap<(u64, u64), (PathBuf, Item)>;
+
+fn by_inode(root: &Path) -> ById {
+    use std::os::unix::fs::MetadataExt;
+    all_items(root)
+        .into_iter()
+        .map(|(path, item)| {
+            let meta = std::fs::symlink_metadata(&path).unwrap();
+            ((meta.dev(), meta.ino()), (path, item))
+        })
+        .collect()
+}
+
+/// Another program takes a random item away from its name, and most often
+/// puts something else there. It never deletes anything.
+fn meddle(dice: &mut Dice, root: &Path, count: &mut usize) {
+    let items: Vec<PathBuf> = all_items(root)
+        .into_keys()
+        .filter(|at| !at.starts_with(root.join("aside")) && at.parent() != Some(root))
+        .collect();
+    if items.is_empty() {
+        return;
+    }
+    let at = dice.pick(&items).clone();
+    *count += 1;
+    folder(root.join("aside"));
+    std::fs::rename(&at, root.join(format!("aside/{count}"))).unwrap();
+    match dice.roll(5) {
+        0 => {}
+        1 => link(root.join(dice.pick(&["a", "b", "c"])), &at),
+        2 => link(dice.pick(&items), &at),
+        3 => {
+            folder(&at);
+            put(
+                at.join(dice.pick(&NAMES)),
+                format!("theirs {count}").as_bytes(),
+            );
+        }
+        _ => put(&at, format!("theirs {count}").as_bytes()),
+    }
+}
+
+/// One to three moves and then all their undos. In half of the runs another
+/// program changes things meanwhile. An undo brings an item only to where it
+/// was before the Move that took it, and one that reports nothing has put
+/// everything back.
+#[tokio::test]
+async fn every_undo_of_several_moves_touches_only_what_its_own_move_did() {
+    let (mut clean, mut met, mut refused) = (0, 0, 0);
+    for seed in 0..400 {
+        let mut dice = Dice(0x232_0000 + seed);
+        let root = random_tree(&mut dice);
+        let is_alone = dice.roll(2) == 0;
+        let mut meddled = 0;
+        let mut stack = UndoStack::new();
+        // For each step: the states before and during its Move, and whether
+        // all of it can come back.
+        let mut steps = Vec::new();
+        let mut log = Vec::new();
+        for _ in 0..1 + dice.roll(3) {
+            let into = random_path(&mut dice, &root);
+            let mut sources = Vec::new();
+            for _ in 0..12 {
+                let source = random_path(&mut dice, &root).join(dice.pick(&NAMES));
+                if present(&source) && sources.len() < 2 && !sources.contains(&source) {
+                    sources.push(source);
+                }
+            }
+            let states = std::cell::RefCell::new(vec![(all_items(&root), by_inode(&root))]);
+            let cell = std::cell::RefCell::new((&mut dice, &mut meddled));
+            let answered = |choices: &[usize]| {
+                let (dice, meddled) = &mut *cell.borrow_mut();
+                if !is_alone && dice.roll(4) == 0 {
+                    meddle(dice, &root, meddled);
+                    states
+                        .borrow_mut()
+                        .push((all_items(&root), by_inode(&root)));
+                }
+                *dice.pick(choices)
+            };
+            let places = Places::OneDisk;
+            let went = paste_with(
+                places,
+                places.backend(),
+                OpKind::Move,
+                &sources,
+                &into,
+                |asked| match answered(&[0, 1, 1]) {
+                    1 if asked.merge == MergeOffer::Possible => (LinkChoice::Merge, false),
+                    _ => (LinkChoice::Overwrite, false),
+                },
+                |asked| match answered(&[0, 0, 1, 1, 2]) {
+                    // Keep both would put a copy beside the item itself.
+                    _ if std::fs::canonicalize(&asked.source.path).ok()
+                        == std::fs::canonicalize(&asked.dest.path).ok() =>
+                    {
+                        (ConflictChoice::Skip, false)
+                    }
+                    0 => (ConflictChoice::Skip, false),
+                    1 => (ConflictChoice::RenameCopy, false),
+                    _ => (ConflictChoice::Overwrite, false),
+                },
+            )
+            .await;
+            log.push(format!("{sources:?} into {into:?}: {:?}", went.errors));
+            if let Some(record) = went.record {
+                log.push(format!("{record:?}"));
+                let plan = record.plan();
+                let is_whole = plan.replaced.is_empty() && !plan.tangled && !plan.unsure;
+                push(&mut stack, UndoEntry::Move(record)).await;
+                steps.push((states.into_inner(), all_items(&root), is_whole));
+            }
+            if !is_alone && dice.roll(2) == 0 {
+                meddle(&mut dice, &root, &mut meddled);
+            }
+        }
+
+        // Which one each folder was before it was made again.
+        let mut once = std::collections::HashMap::new();
+        while let Some((states, done, is_whole)) = steps.pop() {
+            let (now, places) = (all_items(&root), by_inode(&root));
+            let undone = undo_newest(&mut stack).await;
+            let (after, places_after) = (all_items(&root), by_inode(&root));
+            let what = || {
+                format!(
+                    "seed {seed}, alone {is_alone}\n{log:#?}\nundone {undone:?}\n\
+                     now {now:?}\nafter {after:?}"
+                )
+                .replace(&format!("{}/", root.display()), "")
+            };
+            if meddled == 0 && now == done && is_whole {
+                assert_eq!(undone.result, Ok(Undone::Reverted), "{}", what());
+                assert!(after == states[0].0, "{}", what());
+                clean += 1;
+            }
+            refused += usize::from(undone.result.is_err());
+            for (was, now) in &undone.made_again {
+                once.insert((now.device, now.inode), (was.device, was.inode));
+            }
+            for (id, (was, item)) in &places {
+                let Some((is, still)) = places_after.get(id) else {
+                    assert_eq!(*item, Item::Folder, "{was:?} is lost\n{}", what());
+                    continue;
+                };
+                assert_eq!(still, item, "{was:?} changed\n{}", what());
+                if is == was {
+                    continue;
+                }
+                met += usize::from(meddled > 0);
+                let ids: Vec<_> =
+                    std::iter::successors(Some(*id), |id| once.get(id).copied()).collect();
+                let was_there = states.iter().any(|(_, places)| {
+                    ids.iter()
+                        .any(|id| places.get(id).is_some_and(|(at, _)| at == is))
+                });
+                // In a folder that came back with everything in it.
+                let went_along = is.file_name() == was.file_name()
+                    && places
+                        .iter()
+                        .find(|(_, (at, _))| Some(at.as_path()) == was.parent())
+                        .and_then(|(folder, _)| places_after.get(folder))
+                        .is_some_and(|(at, _)| Some(at.as_path()) == is.parent());
+                // A file under the name of one of ours can be ours, saved again.
+                let maybe_saved = matches!(item, Item::File(text) if text.starts_with("theirs"));
+                assert!(
+                    was_there || went_along || maybe_saved,
+                    "{was:?} went to {is:?}\n{}",
+                    what()
+                );
+            }
+        }
+        cleanup(root);
+    }
+    let seen = format!("{clean} whole, {met} items back after a change, {refused} refused");
+    assert!(clean > 100 && met > 50 && refused > 50, "{seen}");
 }

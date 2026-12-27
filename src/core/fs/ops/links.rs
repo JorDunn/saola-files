@@ -176,6 +176,7 @@ impl ExecContext {
         if decision.apply_to_all {
             self.remembered_link = Some(decision.choice);
         }
+        self.confirm_paths().await;
         decision.choice
     }
 
@@ -517,6 +518,19 @@ impl ExecContext {
         self.settle_paths(source, dest).await
     }
 
+    /// Looks whether the paths of a Move still lead where they did, after a
+    /// time in which anything can have happened. If not, it can't be undone.
+    pub(super) async fn confirm_paths(&mut self) {
+        if self.is_move
+            && !self
+                .real_names
+                .still_lead_there(&self.resolve, self.settled)
+                .await
+        {
+            self.record.doubt();
+        }
+    }
+
     /// Turns every path this operation still uses into its real one, so that
     /// none goes through a link that is about to be replaced. An item whose
     /// folder is gone is reported and left out: its path could lead to
@@ -534,6 +548,7 @@ impl ExecContext {
         if self.real_names.incomplete {
             return Err(path_unknown());
         }
+        self.confirm_paths().await;
         let mut real = RealPaths {
             resolve: self.resolve.clone(),
             must_know: self.dest_dir.clone(),
@@ -600,6 +615,12 @@ pub(super) struct RealNames {
     dest: HashMap<Location, Location>,
     /// Something couldn't be looked up, so no such link may be replaced.
     incomplete: bool,
+    /// Something is known to be reached in a way that can't be looked up, so
+    /// nothing may be undone.
+    unsure: bool,
+    /// Every folder that was looked up: as spelled, really, and which one it
+    /// was, where that can be told.
+    folders: Vec<(Location, Location, Option<FileId>)>,
 }
 
 impl RealNames {
@@ -619,7 +640,7 @@ impl RealNames {
             Ok(found) => {
                 names.dest.insert(dest_dir.clone(), found);
             }
-            Err(_) => names.incomplete = true,
+            Err(err) => names.miss(&err),
         }
         for source in sources {
             let mut found = real.entry(source).await;
@@ -632,18 +653,66 @@ impl RealNames {
                 }
                 // Gone already, so nothing of it will be moved.
                 Err(VfsError::NotFound { .. } | VfsError::NotADirectory { .. }) => {}
-                Err(_) => names.incomplete = true,
+                Err(err) => names.miss(&err),
             }
         }
+        for (spelled, real) in real.seen {
+            let id = identity_of(resolve, &real).await;
+            names.folders.push((spelled, real, id));
+        }
         names
+    }
+
+    fn miss(&mut self, err: &VfsError) {
+        self.incomplete = true;
+        // A backend that never tells is taken by its word, as always.
+        self.unsure |= !matches!(err, VfsError::Unsupported { .. });
+    }
+
+    /// Whether every path still leads to the folder it led to at the start.
+    /// Another program can point a link elsewhere while a question is open.
+    /// Then the Move goes on in another folder than the record says. With
+    /// `settled` only the real paths are in use any more.
+    pub(super) async fn still_lead_there(&self, resolve: &Resolve, settled: bool) -> bool {
+        for (spelled, real, id) in &self.folders {
+            let spelled = if settled { real } else { spelled };
+            let mut now = RealPaths {
+                resolve: resolve.clone(),
+                must_know: real.clone(),
+                seen: Vec::new(),
+            };
+            let mut found = now.folder(spelled).await;
+            if found.is_err() {
+                found = now.folder(spelled).await;
+            }
+            match found {
+                Ok(found) if found == *real => {
+                    let now = identity_of(resolve, real).await;
+                    if id.is_some() && now.is_some() && now != *id {
+                        return false;
+                    }
+                }
+                // The Move itself can have taken it, with another picked item.
+                // Nothing leads elsewhere then.
+                Err(VfsError::NotFound { .. }) if spelled == real => {}
+                _ => return false,
+            }
+        }
+        true
     }
 
     /// Turns a finished `record` into real paths, unless that `is_done`: the
     /// Move may have taken away a link that its own paths go through. Paths
     /// that couldn't be looked up stay as they were spelled.
-    pub(super) fn settle(&self, record: &mut MoveRecord, is_done: bool) {
+    pub(super) async fn settle(&self, record: &mut MoveRecord, resolve: &Resolve, is_done: bool) {
+        if !record.is_empty() && (self.unsure || !self.still_lead_there(resolve, is_done).await) {
+            record.doubt();
+        }
         if !is_done {
             record.respell(|step| self.respell(step));
+        }
+        if !self.incomplete {
+            record.has_real_paths();
         }
         record.look_for_nested(self.sources.values());
         for (spelled, real) in &self.dest {
@@ -654,20 +723,25 @@ impl RealNames {
                 record.add_alias(real, spelled);
             }
         }
+        record.finish();
     }
 
     fn respell(&self, step: &mut MoveStep) {
         match step {
-            MoveStep::Renamed { from, to }
+            MoveStep::Renamed { from, to, .. }
             | MoveStep::Replaced { from, to }
             | MoveStep::Copied { from, to }
-            | MoveStep::FolderMade { from, to } => {
+            | MoveStep::FolderMade { from, to, .. } => {
                 *from = real_name(&self.sources, from);
                 *to = real_name(&self.dest, to);
             }
             MoveStep::FolderRemoved(folder) => folder.at = real_name(&self.sources, &folder.at),
         }
     }
+}
+
+async fn identity_of(resolve: &Resolve, at: &Location) -> Option<FileId> {
+    resolve(at)?.identity(at).await.ok().flatten()
 }
 
 /// `at` with the innermost of `names` that it is, or is in, in its real

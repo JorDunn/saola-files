@@ -561,6 +561,7 @@ fn identity_blocking(location: &Location) -> Result<FileId, VfsError> {
         inode: meta.ino(),
         created: meta.created().ok(),
         is_folder: meta.is_dir(),
+        is_link: meta.is_symlink(),
     })
 }
 

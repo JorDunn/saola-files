@@ -148,7 +148,7 @@ use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::fs::move_record::{MoveRecord, MoveStep, RemovedFolder};
 use crate::core::fs::trash::{self, TrashId};
 use crate::core::fs::{MAX_WALK_DEPTH, PATH_MAX};
-use crate::core::vfs::{Backend, Caps, LinkTarget, Location, VfsError, WriteOptions};
+use crate::core::vfs::{Backend, Caps, FileId, LinkTarget, Location, VfsError, WriteOptions};
 
 mod links;
 
@@ -547,7 +547,8 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
                 remaining.push(source);
             } else {
                 let from = source.clone();
-                record.push(MoveStep::Renamed { from, to: dest });
+                let id = backend.identity(&dest).await.ok().flatten();
+                record.push(MoveStep::Renamed { from, to: dest, id });
                 record.end_item(source);
             }
         }
@@ -556,7 +557,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
     }
 
     if remaining.is_empty() {
-        real_names.settle(&mut record, false);
+        real_names.settle(&mut record, &resolve, false).await;
         send_record(&mut tx, record).await;
         send_event(
             &mut tx,
@@ -574,7 +575,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         let err = VfsError::Other {
             message: crate::tr!("error-no-backend", scheme = dest_dir.scheme.as_str()),
         };
-        real_names.settle(&mut record, false);
+        real_names.settle(&mut record, &resolve, false).await;
         send_record(&mut tx, record).await;
         send_event(
             &mut tx,
@@ -664,7 +665,9 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         ctx.copy_item(source.clone(), dest).await;
         ctx.record.end_item(source);
     }
-    ctx.real_names.settle(&mut ctx.record, ctx.settled);
+    ctx.real_names
+        .settle(&mut ctx.record, &ctx.resolve, ctx.settled)
+        .await;
     send_record(&mut ctx.tx, std::mem::take(&mut ctx.record)).await;
 
     if ctx.cancelled && ctx.errors.is_empty() {
@@ -1249,11 +1252,16 @@ impl ExecContext {
                 && self.finish_swap(&done).await
                 && self.is_move
             {
+                let id = match (self.resolve)(&done.source) {
+                    Some(backend) => backend.identity(&done.source).await.ok().flatten(),
+                    None => None,
+                };
                 let step = done.replaced_link().unwrap_or_else(|| {
                     MoveStep::FolderRemoved(RemovedFolder {
                         at: done.source.clone(),
                         mode: done.before.mode,
                         modified: done.before.modified,
+                        id,
                     })
                 });
                 self.moved.push(Moved {
@@ -1456,10 +1464,14 @@ impl ExecContext {
 
         match self.real_folder_at(&final_dest).await {
             Ok(false) => {}
-            Ok(true) => self.record.push(MoveStep::FolderMade {
-                from: source.clone(),
-                to: final_dest.clone(),
-            }),
+            Ok(true) => {
+                let id = self.identity_there(&final_dest).await;
+                self.record.push(MoveStep::FolderMade {
+                    from: source.clone(),
+                    to: final_dest.clone(),
+                    id,
+                });
+            }
             Err(err) => {
                 self.errors.push((source, err));
                 return;
@@ -1786,6 +1798,15 @@ impl ExecContext {
         Ok(CopyOutcome::Done)
     }
 
+    /// What tells the item at the destination `at` from others. Nothing for a
+    /// Copy, which needs no undo.
+    async fn identity_there(&self, at: &Location) -> Option<FileId> {
+        if !self.is_move {
+            return None;
+        }
+        self.dest_backend.identity(at).await.ok().flatten()
+    }
+
     /// Moves `source` to `dest` with one no-replace rename, if this op may
     /// ([`Self::may_rename`]), and counts it as done. `false` means nothing
     /// happened and the caller carries on: the name is taken, or the rename
@@ -1801,9 +1822,11 @@ impl ExecContext {
         {
             return false;
         }
+        let id = self.identity_there(dest).await;
         self.record.push(MoveStep::Renamed {
             from: source.clone(),
             to: dest.clone(),
+            id,
         });
         self.count_tree_done(dest).await;
         true
@@ -1930,6 +1953,7 @@ impl ExecContext {
                         if decision.apply_to_all {
                             self.remembered = Some(decision.choice);
                         }
+                        self.confirm_paths().await;
                         decision.choice
                     }
                     None => {

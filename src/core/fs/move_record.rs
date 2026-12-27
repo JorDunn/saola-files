@@ -30,20 +30,31 @@
 use std::collections::HashSet;
 use std::time::SystemTime;
 
-use crate::core::vfs::Location;
+use crate::core::vfs::{FileId, Location};
 
 /// One thing a Move did.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MoveStep {
     /// `from` is at `to` now, by one rename onto a free name. A folder went
     /// with everything in it.
-    Renamed { from: Location, to: Location },
+    Renamed {
+        from: Location,
+        to: Location,
+        /// Which item it is, where that could be told. Looked up at once:
+        /// another program can change it for another before the Move ends.
+        id: Option<FileId>,
+    },
     /// `from` took the place of what was at `to`.
     Replaced { from: Location, to: Location },
     /// `from` was copied to the free name `to`, and then removed.
     Copied { from: Location, to: Location },
     /// The folder `to` was made, to hold what is in the folder `from`.
-    FolderMade { from: Location, to: Location },
+    FolderMade {
+        from: Location,
+        to: Location,
+        /// The same as in [`MoveStep::Renamed`].
+        id: Option<FileId>,
+    },
     /// The folder `from` was removed, with nothing left in it.
     FolderRemoved(RemovedFolder),
 }
@@ -56,6 +67,9 @@ pub struct RemovedFolder {
     pub mode: Option<u32>,
     /// When it was modified, before the Move took anything out of it.
     pub modified: Option<SystemTime>,
+    /// Which folder it was, where that could be told. Older undo steps know it
+    /// by this.
+    pub id: Option<FileId>,
 }
 
 /// Everything one Move did, in order.
@@ -73,6 +87,12 @@ pub struct MoveRecord {
     aliases: Vec<(Location, Location)>,
     /// Whether a picked item was inside another one.
     nested: bool,
+    /// Whether all the steps have real paths, that go through no link.
+    is_real: bool,
+    /// [`UndoPlan::unsure`].
+    unsure: bool,
+    /// [`Self::can_be_undone`], worked out once by [`Self::finish`].
+    offers_undo: Option<bool>,
 }
 
 /// What an undo of a Move has to do, in this order.
@@ -87,6 +107,10 @@ pub struct UndoPlan {
     /// Nothing is taken back, because steps that stay and steps that could
     /// be undone build on each other. The other fields are empty.
     pub tangled: bool,
+    /// Nothing is taken back, because a folder of the Move was changed for
+    /// another one meanwhile, and it isn't certain which items are whose. The
+    /// other fields are empty.
+    pub unsure: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -102,7 +126,7 @@ impl MoveRecord {
         let mut record = MoveRecord::default();
         for (from, to) in pairs {
             let item = from.clone();
-            record.push(MoveStep::Renamed { from, to });
+            record.push(MoveStep::Renamed { from, to, id: None });
             record.end_item(item);
         }
         record
@@ -150,6 +174,26 @@ impl MoveRecord {
             let folder = item.parent();
             folder.is_some_and(|folder| is_at_or_in(&folder, &picked))
         });
+    }
+
+    /// The steps have only real paths from now on.
+    pub fn has_real_paths(&mut self) {
+        self.is_real = true;
+    }
+
+    pub fn is_real(&self) -> bool {
+        self.is_real
+    }
+
+    /// It isn't certain that the steps are about the folders they name.
+    pub fn doubt(&mut self) {
+        self.unsure = true;
+    }
+
+    /// Nothing more is written down. Works out now what the app asks later on
+    /// the thread that draws its window.
+    pub fn finish(&mut self) {
+        self.offers_undo = Some(self.works_out_to_something());
     }
 
     /// Remembers that the folder `real` was called `spelled`.
@@ -203,8 +247,36 @@ impl MoveRecord {
         })
     }
 
+    /// As if made on a server, which can't tell one item from another.
+    #[cfg(test)]
+    pub fn forget_identities(&mut self) {
+        for step in &mut self.steps {
+            match step {
+                MoveStep::Renamed { id, .. } | MoveStep::FolderMade { id, .. } => *id = None,
+                MoveStep::FolderRemoved(folder) => folder.id = None,
+                MoveStep::Replaced { .. } | MoveStep::Copied { .. } => {}
+            }
+        }
+    }
+
+    /// Which items [`Self::held_at`] are, where the Move could tell.
+    pub fn identities(&self) -> impl Iterator<Item = (&Location, FileId)> {
+        self.steps.iter().filter_map(|step| match step {
+            MoveStep::Renamed { to, id, .. } | MoveStep::FolderMade { to, id, .. } => {
+                Some((to, (*id)?))
+            }
+            _ => None,
+        })
+    }
+
     /// Works out what an undo does, and what it leaves.
     pub fn plan(&self) -> UndoPlan {
+        if self.unsure {
+            return UndoPlan {
+                unsure: true,
+                ..UndoPlan::default()
+            };
+        }
         if self.is_tangled() {
             return UndoPlan {
                 tangled: true,
@@ -233,7 +305,7 @@ impl MoveRecord {
         let mut copied = Vec::new();
         for step in self.steps.iter().rev() {
             match step {
-                MoveStep::Renamed { from, to } => plan.steps.push(UndoMoveStep::PutBack {
+                MoveStep::Renamed { from, to, .. } => plan.steps.push(UndoMoveStep::PutBack {
                     from: from.clone(),
                     to: to.clone(),
                 }),
@@ -248,7 +320,7 @@ impl MoveRecord {
                         stay_gone.insert(at);
                     }
                 }
-                MoveStep::FolderMade { from, to } => {
+                MoveStep::FolderMade { from, to, .. } => {
                     if !stay_gone.contains(from) && !above_stays.contains(to) {
                         plan.steps.push(UndoMoveStep::RemoveFolder(to.clone()));
                     }
@@ -272,17 +344,19 @@ impl MoveRecord {
         plan
     }
 
-    /// Whether something stays, and its step builds on another one or another
-    /// one on it. Either a step went on with what an earlier one had put
-    /// somewhere: took it, or put something into it or in its place. Or what
-    /// stays is a folder that an earlier step took an item from or put one in.
-    /// Or one picked item was inside another.
+    /// Whether something stays, and the steps build on each other.
     fn is_tangled(&self) -> bool {
         let stays =
             |step: &MoveStep| matches!(step, MoveStep::Replaced { .. } | MoveStep::Copied { .. });
-        if !self.steps.iter().any(stays) {
-            return false;
-        }
+        self.steps.iter().any(stays) && self.builds_on_itself()
+    }
+
+    /// Whether the steps can only be undone all together, or backwards up to
+    /// some point. Either one went on with what an earlier one had put
+    /// somewhere: took it, or put something into it or in its place. Or it
+    /// took a folder that an earlier one had taken an item from or put one in.
+    /// Or one picked item was inside another.
+    pub fn builds_on_itself(&self) -> bool {
         if self.nested {
             return true;
         }
@@ -290,10 +364,10 @@ impl MoveRecord {
         let mut above_touched = HashSet::new();
         for step in &self.steps {
             let (from, to) = match step {
-                MoveStep::Renamed { from, to }
+                MoveStep::Renamed { from, to, .. }
                 | MoveStep::Replaced { from, to }
                 | MoveStep::Copied { from, to }
-                | MoveStep::FolderMade { from, to } => (from, Some(to)),
+                | MoveStep::FolderMade { from, to, .. } => (from, Some(to)),
                 MoveStep::FolderRemoved(folder) => (&folder.at, None),
             };
             if [Some(from), to]
@@ -303,7 +377,11 @@ impl MoveRecord {
             {
                 return true;
             }
-            if stays(step) && above_touched.contains(from) {
+            let is_item = !matches!(
+                step,
+                MoveStep::FolderMade { .. } | MoveStep::FolderRemoved(_)
+            );
+            if is_item && above_touched.contains(from) {
                 return true;
             }
             add_above(&mut above_touched, from);
@@ -321,7 +399,7 @@ impl MoveRecord {
     /// Every item that was moved, `(from, to)`.
     pub fn moved(&self) -> impl Iterator<Item = (&Location, &Location)> {
         self.steps.iter().filter_map(|step| match step {
-            MoveStep::Renamed { from, to }
+            MoveStep::Renamed { from, to, .. }
             | MoveStep::Replaced { from, to }
             | MoveStep::Copied { from, to } => Some((from, to)),
             _ => None,
@@ -330,6 +408,11 @@ impl MoveRecord {
 
     /// Whether an undo would bring anything back.
     pub fn can_be_undone(&self) -> bool {
+        self.offers_undo
+            .unwrap_or_else(|| self.works_out_to_something())
+    }
+
+    fn works_out_to_something(&self) -> bool {
         self.plan()
             .steps
             .iter()

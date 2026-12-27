@@ -1162,6 +1162,8 @@ mod tests {
             result: Err(taken.to_string()),
             retry: None,
             unsettled: Vec::new(),
+            partly: false,
+            made_again: Vec::new(),
         };
         let _ = app.handle_undo_finished(incident, applied);
         assert_eq!(
@@ -1171,6 +1173,22 @@ mod tests {
                 .summary()
                 .headline,
             "Couldn't undo that: /home/a.txt already exists."
+        );
+        let applied = undo::Applied {
+            result: Err(taken.to_string()),
+            retry: None,
+            unsettled: Vec::new(),
+            partly: true,
+            made_again: Vec::new(),
+        };
+        let _ = app.handle_undo_finished(core::failure::Incident::mint(), applied);
+        assert_eq!(
+            app.error_notice
+                .notice()
+                .expect("a notice")
+                .summary()
+                .headline,
+            "That was undone only in part: /home/a.txt already exists."
         );
     }
 
@@ -1764,6 +1782,55 @@ mod tests {
         }
     }
 
+    /// A folder that an undo made again is still the one that the step before
+    /// it is about.
+    #[tokio::test]
+    async fn the_undo_before_knows_a_folder_that_was_made_again() {
+        use skidbladnir::core::fs::move_record::{MoveStep, RemovedFolder};
+        use skidbladnir::core::vfs::Backend;
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-undo-again-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("q")).unwrap();
+        let at = |name: &str| Location::local(root.join(name));
+        let mut app = app();
+        let (from, to) = (at("p"), at("q"));
+        let task = app.push_undo(undo::UndoEntry::Rename { from, to });
+        settle(&mut app, task).await;
+
+        let backend = skidbladnir::modules::local::LocalBackend::new();
+        let mut record = MoveRecord::default();
+        record.push(MoveStep::FolderRemoved(RemovedFolder {
+            at: at("q"),
+            mode: None,
+            modified: None,
+            id: backend.identity(&at("q")).await.unwrap(),
+        }));
+        // An item has to come back too, or there is nothing to undo.
+        std::fs::write(root.join("moved"), b"").unwrap();
+        record.push(MoveStep::Renamed {
+            from: at("item"),
+            to: at("moved"),
+            id: None,
+        });
+        std::fs::remove_dir(root.join("q")).unwrap();
+        let task = app.push_undo(undo::UndoEntry::Move(record));
+        settle(&mut app, task).await;
+
+        for _ in 0..2 {
+            let task = app.start_undo();
+            settle(&mut app, task).await;
+            assert!(!app.error_notice.is_showing());
+        }
+        assert!(root.join("p").is_dir() && root.join("item").is_file());
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn a_move_that_failed_in_part_still_offers_to_undo_the_rest() {
         let (a, b) = (
@@ -1883,6 +1950,8 @@ mod tests {
             result: Ok(undone),
             retry: None,
             unsettled: Vec::new(),
+            partly: false,
+            made_again: Vec::new(),
         };
         let _ = app.handle_undo_finished(incident(), applied(undo::Undone::Reverted));
         assert!(!app.error_notice.is_showing());
@@ -1912,6 +1981,8 @@ mod tests {
                 result: Err("stuck".to_owned()),
                 retry: Some(retry.clone().into()),
                 unsettled: Vec::new(),
+                partly: false,
+                made_again: Vec::new(),
             },
         );
         assert!(app.error_notice.is_showing());

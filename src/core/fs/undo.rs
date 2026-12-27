@@ -281,7 +281,8 @@ enum Check {
 pub type Identities = HashMap<Location, FileId>;
 
 /// An entry together with what is known about its items. One made straight
-/// from an entry knows nothing, so its undo goes by names alone.
+/// from an entry knows only what a Move wrote down; where that is nothing,
+/// its undo goes by names alone.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UndoStep {
     entry: UndoEntry,
@@ -290,10 +291,23 @@ pub struct UndoStep {
 
 impl From<UndoEntry> for UndoStep {
     fn from(entry: UndoEntry) -> Self {
-        UndoStep {
-            entry,
-            known: HashMap::new(),
-        }
+        let known = match &entry {
+            UndoEntry::Move(record) => record
+                .identities()
+                .map(|(at, id)| {
+                    let id = Some(id);
+                    (
+                        at.clone(),
+                        Known {
+                            id,
+                            ..Known::default()
+                        },
+                    )
+                })
+                .collect(),
+            _ => HashMap::new(),
+        };
+        UndoStep { entry, known }
     }
 }
 
@@ -356,10 +370,12 @@ impl UndoStack {
     pub fn record(&mut self, id: StepId, identities: Identities) {
         if let Some((_, step)) = self.steps.iter_mut().find(|(other, _)| *other == id) {
             for (location, found) in identities {
-                step.known.entry(location).or_insert(Known {
+                let known = step.known.entry(location).or_insert(Known {
                     id: Some(found),
                     ..Known::default()
                 });
+                // Another item was there when the Move had just ended.
+                known.doubted |= known.id.is_some_and(|id| id != found);
             }
         }
     }
@@ -399,6 +415,22 @@ impl UndoStack {
                     let known = step.known.entry(location).or_default();
                     known.doubted |= doubted;
                     known.doubted_inside |= inside;
+                }
+            }
+        }
+    }
+
+    /// An undo made folders again. They are new ones to the backend, but the
+    /// same to the entries that know them.
+    pub fn recognise(&mut self, made_again: &[(FileId, FileId)]) {
+        if made_again.is_empty() {
+            return;
+        }
+        for (_, step) in &mut self.steps {
+            for known in step.known.values_mut() {
+                let is_it = |(was, _): &&(FileId, FileId)| known.id == Some(*was);
+                if let Some((_, now)) = made_again.iter().find(is_it) {
+                    known.id = Some(*now);
                 }
             }
         }
@@ -464,6 +496,11 @@ pub struct Applied {
     /// The names of what was not put back and is not in `retry` either; for
     /// [`UndoStack::distrust`].
     pub unsettled: Vec<Location>,
+    /// With an error: some items were put back all the same.
+    pub partly: bool,
+    /// Folders that were made again, which one each was and which it is now;
+    /// for [`UndoStack::recognise`].
+    pub made_again: Vec<(FileId, FileId)>,
 }
 
 /// [`apply`], but also says what the stack has to be told afterwards.
@@ -520,65 +557,72 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
         result,
         retry: None,
         unsettled,
+        partly: false,
+        made_again: Vec::new(),
     }
 }
 
-/// Carries out [`MoveRecord::plan`], best effort: an item that can't be put
-/// back (a permission change, or something else has the original name) does
-/// not stop the others. The first error is what's reported, followed by what
-/// the Move did for good.
+/// Carries out [`MoveRecord::plan`]. An item that can't be put back (a
+/// permission change, or something else has the original name) stops the
+/// others only if the steps build on each other: going on could put an item
+/// into a folder it was never in. The first error is what's reported, with how
+/// many were left, followed by what the Move did for good.
 async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> Applied {
     let plan = record.plan();
+    let all_or_none = record.builds_on_itself();
     let mut failed = None;
+    let (mut back, mut left) = (0, 0);
     let mut unsettled = Vec::new();
     let mut made = Vec::new();
-    // Folders that could not be made again. Nothing goes to their names: a
-    // link may be there now, and lead anywhere.
+    // Folders that could not be made again or put back. Nothing goes to their
+    // names: a link may be there now, and lead anywhere.
     let mut missing: HashSet<Location> = HashSet::new();
-    let is_in = |at: &Location, folders: &HashSet<Location>| {
-        at.parent().is_some_and(|parent| folders.contains(&parent))
-    };
     for step in plan.steps {
-        let (done, names) = match step {
-            UndoMoveStep::MakeFolder(folder) if is_in(&folder.at, &missing) => {
-                missing.insert(folder.at.clone());
-                unsettled.push(folder.at);
-                continue;
-            }
-            UndoMoveStep::PutBack { from, to } if is_in(&from, &missing) => {
-                unsettled.extend([from, to]);
-                continue;
-            }
-            UndoMoveStep::MakeFolder(folder) => {
-                let done = make_folder_again(&folder).await.map(|is_new| {
-                    if is_new {
-                        made.push(folder.clone());
-                    }
-                });
-                if done.is_err() {
-                    missing.insert(folder.at.clone());
-                }
-                (done, vec![folder.at])
-            }
-            UndoMoveStep::PutBack { from, to } => {
-                (rename_back(&to, &from, known).await, vec![from, to])
-            }
-            UndoMoveStep::RemoveFolder(folder) => {
-                (remove_made_folder(&folder, known).await, vec![folder])
-            }
+        let (place, names) = match &step {
+            UndoMoveStep::MakeFolder(folder) => (Some(&folder.at), vec![folder.at.clone()]),
+            UndoMoveStep::PutBack { from, to } => (Some(from), vec![from.clone(), to.clone()]),
+            UndoMoveStep::RemoveFolder(folder) => (None, vec![folder.clone()]),
         };
-        if let Err(err) = done {
-            failed.get_or_insert(err);
+        let is_lost = (all_or_none && failed.is_some())
+            || place.is_some_and(|place| is_in_any(place, &missing));
+        let done = if is_lost {
+            None
+        } else {
+            Some(undo_move_step(&step, record, known, &mut made).await)
+        };
+        let is_done = matches!(done, Some(Ok(())));
+        if let UndoMoveStep::PutBack { .. } = &step {
+            *(if is_done { &mut back } else { &mut left }) += 1;
+        }
+        if !is_done {
+            missing.extend(place.cloned());
             unsettled.extend(names);
         }
+        if let Some(Err(err)) = done {
+            failed.get_or_insert(err);
+        }
+    }
+    if all_or_none && failed.is_some() {
+        remove_what_stayed_empty(&mut made).await;
     }
     // Inner folders first: finishing one would change the time of the folder
     // around it, if that were finished already.
-    for folder in made.iter().rev() {
+    for (folder, _) in made.iter().rev() {
         if let Err(err) = finish_folder(folder).await {
             failed.get_or_insert(err);
         }
     }
+    let made_again = made
+        .into_iter()
+        .filter_map(|(folder, now)| Some((folder.id?, now?)))
+        .collect();
+    let failed = failed.map(|first| match left {
+        0 | 1 => first,
+        _ => {
+            let all = tr!("undo-move-left", count = left);
+            tr!("undo-reasons", first = first, second = all)
+        }
+    });
 
     // What the Move did for good. Older entries can be about the same names.
     let replaced = (!plan.replaced.is_empty()).then(|| {
@@ -597,13 +641,17 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
             name = first_name(plan.copied.iter().map(|(from, _)| from))
         )
     });
-    let tangled = plan.tangled.then(|| {
+    let nothing = (plan.tangled || plan.unsure).then(|| {
         unsettled.extend(
             record
                 .moved()
                 .flat_map(|(from, to)| [from.clone(), to.clone()]),
         );
-        tr!("undo-move-tangled")
+        if plan.unsure {
+            tr!("undo-move-unsure")
+        } else {
+            tr!("undo-move-tangled")
+        }
     });
     for (from, to) in plan.replaced.into_iter().chain(plan.copied) {
         unsettled.extend([from, to]);
@@ -613,15 +661,85 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
         .flat_map(|name| record.other_names(name))
         .collect();
     unsettled.extend(others);
-    let problem = [failed, replaced, copied, tangled]
+    let problem = [failed, replaced, copied, nothing]
         .into_iter()
         .flatten()
         .reduce(|first, second| tr!("undo-reasons", first = first, second = second));
     Applied {
+        partly: problem.is_some() && back > 0,
+        made_again,
         result: problem.map_or(Ok(Undone::Reverted), Err),
         retry: None,
         unsettled,
     }
+}
+
+/// Whether `at` is inside one of `folders`.
+fn is_in_any(at: &Location, folders: &HashSet<Location>) -> bool {
+    let mut above = at.parent();
+    while let Some(folder) = above {
+        if folders.contains(&folder) {
+            return true;
+        }
+        above = folder.parent();
+    }
+    false
+}
+
+/// One step of [`undo_move`]. A folder that it makes goes into `made`, with
+/// what tells that one from others.
+async fn undo_move_step(
+    step: &UndoMoveStep,
+    record: &MoveRecord,
+    known: &HashMap<Location, Known>,
+    made: &mut Vec<(RemovedFolder, Option<FileId>)>,
+) -> Result<(), String> {
+    match step {
+        UndoMoveStep::MakeFolder(folder) => {
+            check_leads_there(record, &folder.at).await?;
+            if make_folder_again(folder).await? {
+                let id = resolve(&folder.at)?.identity(&folder.at).await;
+                made.push((folder.clone(), id.ok().flatten()));
+            }
+            Ok(())
+        }
+        UndoMoveStep::PutBack { from, to } => {
+            check_leads_there(record, from).await?;
+            rename_back(to, from, known).await
+        }
+        UndoMoveStep::RemoveFolder(folder) => remove_made_folder(folder, known).await,
+    }
+}
+
+/// Refuses to put anything at `place` if a link has taken the place of a
+/// folder above it since the Move. Such a link can lead anywhere.
+async fn check_leads_there(record: &MoveRecord, place: &Location) -> Result<(), String> {
+    let Some(folder) = place.parent().filter(|_| record.is_real()) else {
+        return Ok(());
+    };
+    match resolve(place)?.real_path(&folder).await {
+        Ok(real) if real != folder => Err(tr!("undo-folder-elsewhere", name = named(&folder))),
+        // One that is gone fails with a reason of its own.
+        Ok(_) | Err(VfsError::NotFound { .. } | VfsError::Unsupported { .. }) => Ok(()),
+        Err(err) => Err(naming_only_the_file(err)),
+    }
+}
+
+/// Takes away the folders of `made` that nothing came back to, after an undo
+/// that stopped. `remove` takes only an empty folder.
+async fn remove_what_stayed_empty(made: &mut Vec<(RemovedFolder, Option<FileId>)>) {
+    let mut kept = Vec::new();
+    for (folder, id) in made.drain(..).rev() {
+        let is_gone = match resolve(&folder.at) {
+            Ok(backend) => backend.remove(&folder.at).await.is_ok(),
+            Err(_) => false,
+        };
+        if !is_gone {
+            kept.push((folder, id));
+        }
+    }
+    kept.reverse();
+    *made = kept;
 }
 
 /// The name of the first of `items`.
@@ -713,6 +831,22 @@ async fn restore(id: TrashId) -> Result<(), String> {
     }
 }
 
+/// Whether there is certainly no folder at `location`: nothing, a file, or a
+/// link that doesn't lead to one. Not if it only can't be read now.
+async fn is_no_folder(backend: &dyn Backend, location: &Location) -> bool {
+    match backend.metadata(location).await {
+        Ok(entry) if entry.is_symlink => backend
+            .read_link(location)
+            .await
+            .is_ok_and(|link| link.leads_to != Some(EntryKind::Directory)),
+        Ok(entry) => entry.kind != EntryKind::Directory,
+        Err(err) => matches!(
+            err,
+            VfsError::NotFound { .. } | VfsError::NotADirectory { .. }
+        ),
+    }
+}
+
 /// Inverts a [`UndoEntry::BulkRename`] through `bulk_rename::undo` (planner,
 /// checked renames, stop-at-stuck rollback), turning what it left behind
 /// into the result and an optional retry step.
@@ -732,15 +866,19 @@ async fn undo_bulk_rename(
             result: Err(tr!("error-no-backend", scheme = dir.scheme.as_str())),
             retry: None,
             unsettled: names_of(moves),
+            partly: false,
+            made_again: Vec::new(),
         };
     };
     // Without the folder there is nothing to undo, now or later. Keeping the
     // step would block every older one.
-    if let Err(VfsError::NotFound { .. }) = backend.metadata(dir).await {
+    if is_no_folder(backend.as_ref(), dir).await {
         return Applied {
             result: Err(tr!("undo-folder-gone", name = named(dir))),
             retry: None,
             unsettled: names_of(moves),
+            partly: false,
+            made_again: Vec::new(),
         };
     }
     // The step for `left`, `(name now, original name)`, keeping what is
@@ -788,6 +926,8 @@ async fn undo_bulk_rename(
                     result: Err(naming_only_the_file(err)),
                     retry: Some(retry_of(moves.to_vec())),
                     unsettled: Vec::new(),
+                    partly: false,
+                    made_again: Vec::new(),
                 };
             }
         }
@@ -799,6 +939,8 @@ async fn undo_bulk_rename(
         result: outcome.error.map_or(Ok(Undone::Reverted), Err),
         retry,
         unsettled: names_of(&outcome.skipped),
+        partly: false,
+        made_again: Vec::new(),
     }
 }
 
@@ -831,7 +973,8 @@ async fn look(
     let may_be_saved = !item.doubted
         && check == Check::IfDoubted
         && !id.is_folder
-        && !now.is_some_and(|now| now.is_folder);
+        && !id.is_link
+        && !now.is_some_and(|now| now.is_folder || now.is_link);
     if may_be_saved && is_same_folder(backend, location, known).await? {
         return Ok(Found::Same);
     }
@@ -1775,15 +1918,17 @@ mod tests {
         std::fs::write(dir.join("a2"), b"other").unwrap();
 
         // The folder can't be read for a moment: everything is retried.
-        let hidden = dir.with_extension("hidden");
-        std::fs::rename(&dir, &hidden).unwrap();
-        std::fs::write(&dir, b"").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let allow = |mode| std::fs::Permissions::from_mode(mode);
+        std::fs::set_permissions(&dir, allow(0o000)).unwrap();
+        if std::fs::read_dir(&dir).is_ok() {
+            return cleanup(dir); // root is not held back by permissions
+        }
         let applied = apply_step(step.clone()).await;
         assert!(applied.result.is_err());
         assert_eq!(applied.retry.as_ref(), Some(&step), "nothing is forgotten");
         assert_eq!(applied.unsettled, []);
-        std::fs::remove_file(&dir).unwrap();
-        std::fs::rename(&hidden, &dir).unwrap();
+        std::fs::set_permissions(&dir, allow(0o755)).unwrap();
 
         let applied = apply_step(applied.retry.unwrap()).await;
         assert_eq!(std::fs::read(dir.join("a2")).unwrap(), b"other");
@@ -1796,33 +1941,82 @@ mod tests {
         cleanup(dir);
     }
 
-    /// The folder of a bulk rename is gone: the step is dropped with a
-    /// reason, and the older one is reached.
+    /// The folder of a bulk rename is gone, whatever has its name now: the
+    /// step is dropped with a reason, and the older one is reached.
     #[tokio::test]
     async fn a_bulk_rename_in_a_deleted_folder_does_not_block_older_undos() {
-        let dir = tempdir();
-        let at = |name: &str| Location::local(dir.join(name));
-        std::fs::create_dir(dir.join("gone")).unwrap();
-        std::fs::write(dir.join("gone/a2"), b"").unwrap();
-        std::fs::write(dir.join("new"), b"older").unwrap();
-        let mut stack = UndoStack::new();
-        let (from, to) = (at("old"), at("new"));
-        stack.push(identified(UndoEntry::Rename { from, to }).await);
-        let bulk = UndoEntry::BulkRename {
-            dir: at("gone"),
-            moves: vec![("a2".into(), "a".into())],
-        };
-        stack.push(identified(bulk).await);
-        std::fs::remove_dir_all(dir.join("gone")).unwrap();
+        use std::os::unix::fs::symlink;
+        for now in [
+            "nothing",
+            "file",
+            "dangling",
+            "circle",
+            "to a file",
+            "file above",
+        ] {
+            for is_known in [true, false] {
+                let what = format!("{now}, known: {is_known}");
+                let dir = tempdir();
+                let at = |name: &str| Location::local(dir.join(name));
+                std::fs::create_dir_all(dir.join("up/gone")).unwrap();
+                std::fs::write(dir.join("up/gone/a2"), b"").unwrap();
+                std::fs::write(dir.join("new"), b"older").unwrap();
+                let mut stack = UndoStack::new();
+                let (from, to) = (at("old"), at("new"));
+                let bulk = UndoEntry::BulkRename {
+                    dir: at("up/gone"),
+                    moves: vec![("a2".into(), "a".into())],
+                };
+                for entry in [UndoEntry::Rename { from, to }, bulk] {
+                    if is_known {
+                        stack.push(identified(entry).await);
+                    } else {
+                        stack.push(entry);
+                    }
+                }
+                std::fs::remove_dir_all(dir.join("up/gone")).unwrap();
+                let gone = dir.join("up/gone");
+                match now {
+                    "nothing" => {}
+                    "file" => std::fs::write(&gone, b"theirs").unwrap(),
+                    "dangling" => symlink(dir.join("nowhere"), &gone).unwrap(),
+                    "circle" => symlink(&gone, &gone).unwrap(),
+                    "to a file" => symlink(dir.join("new"), &gone).unwrap(),
+                    _ => {
+                        std::fs::remove_dir(dir.join("up")).unwrap();
+                        std::fs::write(dir.join("up"), b"theirs").unwrap();
+                    }
+                }
 
-        let applied = apply_step(stack.pop_step().unwrap()).await;
-        let gone = "the folder “gone” isn't there any more";
-        assert_eq!(applied.result, Err(gone.to_owned()));
-        assert_eq!(applied.retry, None);
-        stack.distrust(&applied.unsettled);
-        let trash = dir.join("Trash");
-        assert_eq!(undo_top(&mut stack, &trash).await, Ok(Undone::Reverted));
-        assert_eq!(std::fs::read(dir.join("old")).unwrap(), b"older");
+                let applied = apply_step(stack.pop_step().unwrap()).await;
+                let gone = "the folder “gone” isn't there any more";
+                assert_eq!(applied.result, Err(gone.to_owned()), "{what}");
+                assert_eq!(applied.retry, None, "{what}");
+                stack.distrust(&applied.unsettled);
+                let trash = dir.join("Trash");
+                assert_eq!(undo_top(&mut stack, &trash).await, Ok(Undone::Reverted));
+                assert_eq!(std::fs::read(dir.join("old")).unwrap(), b"older");
+                cleanup(dir);
+            }
+        }
+    }
+
+    /// Editors save a file by putting a new one in its place, never a link.
+    #[tokio::test]
+    async fn a_link_that_took_a_files_name_is_not_that_file_saved_again() {
+        let dir = tempdir();
+        std::fs::write(dir.join("new"), b"mine").unwrap();
+        let (from, to) = (dir.join("old"), dir.join("new"));
+        let step = identified(UndoEntry::Rename {
+            from: Location::local(&from),
+            to: Location::local(&to),
+        })
+        .await;
+        std::fs::rename(&to, dir.join("aside")).unwrap();
+        std::os::unix::fs::symlink(dir.join("aside"), &to).unwrap();
+        assert!(apply_step(step).await.result.is_err());
+        assert!(std::fs::symlink_metadata(&to).unwrap().is_symlink());
+        assert!(std::fs::symlink_metadata(&from).is_err());
         cleanup(dir);
     }
 

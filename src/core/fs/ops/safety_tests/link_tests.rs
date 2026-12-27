@@ -152,11 +152,15 @@ impl Backend for Steps {
         })
     }
     async fn identity(&self, l: &Location) -> Result<Option<FileId>, VfsError> {
+        if !self.tells_disks && !self.remote {
+            return self.trip.call(LocalBackend::new().identity(l)).await;
+        }
         Ok(self.tells_disks.then(|| FileId {
             device: u64::from(l.path.ends_with("dst")),
             inode: 1,
             created: None,
             is_folder: true,
+            is_link: false,
         }))
     }
     async fn mkdir(&self, l: &Location) -> Result<(), VfsError> {

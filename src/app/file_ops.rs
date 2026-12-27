@@ -365,7 +365,10 @@ impl App {
             result,
             retry,
             unsettled,
+            partly,
+            made_again,
         } = applied;
+        self.undo_stack.recognise(&made_again);
         match result {
             Ok(undo::Undone::Reverted) => {}
             Ok(undo::Undone::KeptInTrash(name)) => {
@@ -376,9 +379,14 @@ impl App {
             }
             Err(err) => {
                 eprintln!("skidbladnir: couldn't undo: {err}");
+                let operation = if partly {
+                    Operation::UndoPartly
+                } else {
+                    Operation::Undo
+                };
                 self.report_failures(
                     incident,
-                    Operation::Undo,
+                    operation,
                     vec![Failure::new(OsString::new(), err)],
                 );
             }

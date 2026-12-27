@@ -101,6 +101,8 @@ pub enum Operation {
     /// A `[[action]]` from `files.toml`; the target is its command.
     RunAction,
     Undo,
+    /// An undo that put some items back, but not all.
+    UndoPartly,
     /// Restore from the trash.
     Restore,
     EmptyTrash,
@@ -542,6 +544,7 @@ pub fn describe_with(
         (Operation::OpenTerminal, _) => tr!("failure-open-terminal", name = name, reason = reason),
         (Operation::RunAction, _) => tr!("failure-run-action", name = name, reason = reason),
         (Operation::Undo, _) => tr!("failure-undo", reason = reason),
+        (Operation::UndoPartly, _) => tr!("failure-undo-partly", reason = reason),
         (Operation::Restore, _) if name.is_empty() => {
             tr!("failure-restore-unnamed", reason = reason)
         }
@@ -635,6 +638,7 @@ fn group_headline(operation: Operation, count: usize) -> String {
         Operation::OpenTerminal
         | Operation::RunAction
         | Operation::Undo
+        | Operation::UndoPartly
         | Operation::EmptyTrash
         | Operation::Clipboard
         // Seen only if many such lines are joined into one notice.
