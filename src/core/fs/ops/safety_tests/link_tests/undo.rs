@@ -680,7 +680,7 @@ async fn an_inner_item_changed_while_the_move_still_ran_is_not_taken_for_ours() 
         &root.join("out"),
         |_| panic!("no link"),
         |_| {
-            if present(&mine) && !present(&root.join("aside")) {
+            if present(&mine) && !present(root.join("aside")) {
                 std::fs::rename(&mine, root.join("aside")).unwrap();
                 folder(&mine);
                 put(mine.join("theirs"), OLD);
@@ -689,7 +689,7 @@ async fn an_inner_item_changed_while_the_move_still_ran_is_not_taken_for_ours() 
         },
     )
     .await;
-    assert!(present(&root.join("aside")));
+    assert!(present(root.join("aside")));
     let before = all_items(&root);
     let mut stack = UndoStack::new();
     push(&mut stack, UndoEntry::Move(went.record.unwrap())).await;

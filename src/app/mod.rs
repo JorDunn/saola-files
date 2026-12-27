@@ -1164,6 +1164,7 @@ mod tests {
             unsettled: Vec::new(),
             partly: false,
             made_again: Vec::new(),
+            bulk_rename: None,
         };
         let _ = app.handle_undo_finished(incident, applied);
         assert_eq!(
@@ -1180,6 +1181,7 @@ mod tests {
             unsettled: Vec::new(),
             partly: true,
             made_again: Vec::new(),
+            bulk_rename: None,
         };
         let _ = app.handle_undo_finished(core::failure::Incident::mint(), applied);
         assert_eq!(
@@ -1952,6 +1954,7 @@ mod tests {
             unsettled: Vec::new(),
             partly: false,
             made_again: Vec::new(),
+            bulk_rename: None,
         };
         let _ = app.handle_undo_finished(incident(), applied(undo::Undone::Reverted));
         assert!(!app.error_notice.is_showing());
@@ -1983,6 +1986,7 @@ mod tests {
                 unsettled: Vec::new(),
                 partly: false,
                 made_again: Vec::new(),
+                bulk_rename: None,
             },
         );
         assert!(app.error_notice.is_showing());

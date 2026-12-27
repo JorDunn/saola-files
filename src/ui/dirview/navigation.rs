@@ -45,7 +45,7 @@ impl DirectoryView {
             }
             Err(err) => {
                 self.entries.clear();
-                self.visible.clear();
+                self.recompute_visible();
                 self.error = Some(err);
                 (Task::none(), None)
             }
@@ -207,6 +207,7 @@ impl DirectoryView {
         self.forward.clear();
         self.location = location;
         self.selection.clear();
+        self.shown.clear();
         self.pending_select = None;
         self.error = None;
         self.path_edit = None;
@@ -249,6 +250,7 @@ impl DirectoryView {
         let expire = self.set_rows_aside();
         self.location = target;
         self.selection.clear();
+        self.shown.clear();
         self.pending_select = None;
         self.error = None;
         self.path_edit = None;
@@ -516,5 +518,46 @@ mod tests {
                 path: PathBuf::from("/"),
             }
         );
+    }
+
+    // ── a new folder does not take over the old folder's cursor ─────────
+
+    /// The cursor on `c`, in a folder holding `a`, `b`, `c`.
+    fn cursor_on_c() -> DirectoryView {
+        let mut view = listed_view(vec![file("a"), file("b"), file("c")]);
+        for _ in 0..3 {
+            act(&mut view, Action::MoveCursorDown);
+        }
+        view
+    }
+
+    /// Lands a listing whose own `c` is not the first row.
+    fn list(view: &mut DirectoryView, path: &str) {
+        let entries = vec![file("a9"), file("c"), file("x")];
+        let _ = view.update(Message::Listed(Location::local(path), Ok(entries)));
+    }
+
+    #[test]
+    fn a_new_folder_does_not_look_for_the_old_cursor_name() {
+        let mut view = cursor_on_c();
+        let _ = view.navigate(Location::local("/other"));
+        list(&mut view, "/other");
+        assert_eq!(cursor_name(&view).as_deref(), Some("a9"));
+    }
+
+    #[test]
+    fn going_back_does_not_look_for_the_old_cursor_name() {
+        let mut view = listed_view(vec![]);
+        let _ = view.navigate(Location::local("/other"));
+        let _ = view.update(Message::Listed(
+            Location::local("/other"),
+            Ok(vec![file("a"), file("b"), file("c")]),
+        ));
+        for _ in 0..3 {
+            act(&mut view, Action::MoveCursorDown);
+        }
+        act(&mut view, Action::HistoryBack);
+        list(&mut view, "/home");
+        assert_eq!(cursor_name(&view).as_deref(), Some("a9"));
     }
 }

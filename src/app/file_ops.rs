@@ -346,9 +346,21 @@ impl App {
         };
         self.undo_toast = None;
         let incident = self.new_incident();
-        Task::perform(undo::apply_step(step), move |applied| {
+        // The views stop trusting the names, as for the rename itself.
+        let told = match step.bulk_rename() {
+            Some((dir, moves)) => {
+                let started = skidbladnir::ui::dirview::Message::BulkRenameStarted(
+                    dir.clone(),
+                    moves.to_vec(),
+                );
+                self.tell_all_views(started)
+            }
+            None => Task::none(),
+        };
+        let undo = Task::perform(undo::apply_step(step), move |applied| {
             Message::UndoFinished(incident, applied)
-        })
+        });
+        Task::batch([told, undo])
     }
 
     /// `Message::UndoFinished`: word a failure, say when a new file was kept
@@ -367,6 +379,7 @@ impl App {
             unsettled,
             partly,
             made_again,
+            bulk_rename,
         } = applied;
         self.undo_stack.recognise(&made_again);
         match result {
@@ -395,7 +408,10 @@ impl App {
         if let Some(step) = retry {
             self.push_undo_step(step);
         }
-        Task::none()
+        match bulk_rename {
+            Some(dir) => self.bulk_rename_ended(dir),
+            None => Task::none(),
+        }
     }
 
     /// `Event::DeleteRequested`'s handling: submits a trash or delete op to

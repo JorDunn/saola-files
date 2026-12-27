@@ -139,6 +139,7 @@ impl DirectoryView {
         self.menu_open = true;
         self.open_with_open = false;
         self.menu_anchor = Some(anchor);
+        self.remember_menu_items();
     }
 
     /// Where the open popover is anchored, in the view's own frame, or

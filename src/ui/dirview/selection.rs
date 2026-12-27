@@ -182,6 +182,15 @@ impl Selection {
         self.cursor = cursor;
     }
 
+    /// Drops every selected name that `keep` rejects.
+    pub fn retain(&mut self, keep: impl Fn(&OsStr) -> bool) {
+        let before = self.selected.len();
+        self.selected.retain(|name| keep(name));
+        if self.selected.len() != before {
+            self.touch();
+        }
+    }
+
     /// Drops `name` from the selection if it's there — a no-op otherwise.
     /// Used when a watched removal (or the "from" half of a watched
     /// rename) takes an entry out from under the user (Stage 5:

@@ -312,6 +312,15 @@ impl From<UndoEntry> for UndoStep {
 }
 
 impl UndoStep {
+    /// The folder and `(current, original)` names of a bulk rename, which
+    /// the views of the folder are told of before it is undone.
+    pub fn bulk_rename(&self) -> Option<(&Location, &[(OsString, OsString)])> {
+        match &self.entry {
+            UndoEntry::BulkRename { dir, moves } => Some((dir, moves)),
+            _ => None,
+        }
+    }
+
     pub fn label(&self) -> String {
         self.entry.label()
     }
@@ -501,6 +510,9 @@ pub struct Applied {
     /// Folders that were made again, which one each was and which it is now;
     /// for [`UndoStack::recognise`].
     pub made_again: Vec<(FileId, FileId)>,
+    /// The folder of a bulk rename that was undone, whose views have to hear
+    /// that it is over.
+    pub bulk_rename: Option<Location>,
 }
 
 /// [`apply`], but also says what the stack has to be told afterwards.
@@ -516,7 +528,11 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
     let result = match step.entry {
         UndoEntry::Move(record) => return undo_move(&record, known).await,
         UndoEntry::BulkRename { dir, moves } => {
-            return undo_bulk_rename(&dir, &moves, known).await;
+            let applied = undo_bulk_rename(&dir, &moves, known).await;
+            return Applied {
+                bulk_rename: Some(dir),
+                ..applied
+            };
         }
         UndoEntry::Rename { from, to } => rename_back(&to, &from, known)
             .await
@@ -559,6 +575,7 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
         unsettled,
         partly: false,
         made_again: Vec::new(),
+        bulk_rename: None,
     }
 }
 
@@ -671,6 +688,7 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
         result: problem.map_or(Ok(Undone::Reverted), Err),
         retry: None,
         unsettled,
+        bulk_rename: None,
     }
 }
 
@@ -868,6 +886,7 @@ async fn undo_bulk_rename(
             unsettled: names_of(moves),
             partly: false,
             made_again: Vec::new(),
+            bulk_rename: None,
         };
     };
     // Without the folder there is nothing to undo, now or later. Keeping the
@@ -879,6 +898,7 @@ async fn undo_bulk_rename(
             unsettled: names_of(moves),
             partly: false,
             made_again: Vec::new(),
+            bulk_rename: None,
         };
     }
     // The step for `left`, `(name now, original name)`, keeping what is
@@ -928,6 +948,7 @@ async fn undo_bulk_rename(
                     unsettled: Vec::new(),
                     partly: false,
                     made_again: Vec::new(),
+                    bulk_rename: None,
                 };
             }
         }
@@ -941,6 +962,7 @@ async fn undo_bulk_rename(
         unsettled: names_of(&outcome.skipped),
         partly: false,
         made_again: Vec::new(),
+        bulk_rename: None,
     }
 }
 
@@ -1927,6 +1949,7 @@ mod tests {
         let applied = apply_step(step.clone()).await;
         assert!(applied.result.is_err());
         assert_eq!(applied.retry.as_ref(), Some(&step), "nothing is forgotten");
+        assert_eq!(applied.bulk_rename, Some(Location::local(&dir)));
         assert_eq!(applied.unsettled, []);
         std::fs::set_permissions(&dir, allow(0o755)).unwrap();
 
@@ -1992,6 +2015,7 @@ mod tests {
                 let gone = "the folder “gone” isn't there any more";
                 assert_eq!(applied.result, Err(gone.to_owned()), "{what}");
                 assert_eq!(applied.retry, None, "{what}");
+                assert_eq!(applied.bulk_rename, Some(at("up/gone")), "{what}");
                 stack.distrust(&applied.unsettled);
                 let trash = dir.join("Trash");
                 assert_eq!(undo_top(&mut stack, &trash).await, Ok(Undone::Reverted));
