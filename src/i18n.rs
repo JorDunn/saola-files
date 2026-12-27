@@ -728,7 +728,7 @@ mod tests {
 
     /// The production part of a file, with test-only code blanked out.
     ///
-    /// - A column-0 `#[cfg(test)]` directly followed by `mod tests` is the
+    /// - A column-0 `#[cfg(test)]` directly followed by `mod tests {` is the
     ///   trailing test module: it and everything after it is dropped.
     /// - Any other `#[cfg(test)]` item (a `mod x;` line, or a fn/impl/mod
     ///   with a body) is dropped on its own; production code after it is
@@ -746,9 +746,11 @@ mod tests {
                 continue;
             }
             let trailing_tests = lines[i] == "#[cfg(test)]"
-                && lines
-                    .get(i + 1)
-                    .is_some_and(|next| next.trim_start().starts_with("mod tests"));
+                && lines.get(i + 1).is_some_and(|next| {
+                    // `mod tests;` ends on its own line and hides nothing
+                    // else, so it is an ordinary item below.
+                    next.trim_start().starts_with("mod tests") && !next.trim_end().ends_with(';')
+                });
             if trailing_tests {
                 out.extend(std::iter::repeat_n("", lines.len() - i));
                 break;
@@ -1023,9 +1025,6 @@ mod tests {
                 "FakeBackend can't remove {location}",
                 "FakeBackend can't set times on {location}",
                 "FakeBackend has no space numbers for {location}",
-                "creating links",
-                "changing permissions",
-                "reporting free space",
             ],
         ),
         (
@@ -1037,17 +1036,26 @@ mod tests {
 
     /// `text` without its `{...}` format placeholders, so that a variable name
     /// is not read as a word: `"{location}: {err}"` has nothing to translate.
+    /// `{{` and `}}` are braces that are shown, not placeholders: what they
+    /// enclose is read like any other text.
     fn without_placeholders(text: &str) -> String {
         let mut out = String::new();
         let mut rest = text;
-        while let Some((before, after)) = rest.split_once('{') {
+        while let Some(at) = rest.find(['{', '}']) {
+            let (before, found) = rest.split_at(at);
             out.push_str(before);
+            if found.starts_with("{{") || found.starts_with("}}") {
+                out.push_str(&found[..1]);
+                rest = &found[2..];
+                continue;
+            }
             // `\u{..}` is a character, not a placeholder.
-            match after.split_once('}') {
-                Some((_, tail)) if !before.ends_with("\\u") => rest = tail,
+            let placeholder = found.starts_with('{') && !before.ends_with("\\u");
+            match found.find('}') {
+                Some(end) if placeholder => rest = &found[end + 1..],
                 _ => {
-                    out.push('{');
-                    rest = after;
+                    out.push_str(&found[..1]);
+                    rest = &found[1..];
                 }
             }
         }
@@ -1073,60 +1081,159 @@ mod tests {
                 || text.contains("\\u{"))
     }
 
+    /// The literals of one source file that read like text for a person,
+    /// with their line numbers, before the allowlist is applied.
+    fn visible_literals(source: &str) -> Vec<(usize, String)> {
+        let mut found = Vec::new();
+        for literal in literals(&production_part(source)) {
+            // Log text, id markers and embedded assets are not
+            // user-visible.
+            if follows(
+                &literal,
+                &[
+                    "tr!(",
+                    "tr_static!(",
+                    "msg!(",
+                    "eprintln!(",
+                    "println!(",
+                    "include_bytes!(",
+                    "include_str!(",
+                ],
+            ) || !looks_user_visible(&literal.text)
+            {
+                continue;
+            }
+            let line_start = literal.before.rfind('\n').map_or(0, |at| at + 1);
+            if literal.before[line_start..].trim_start().starts_with("#[") {
+                continue;
+            }
+            found.push((literal.line, literal.text));
+        }
+        found
+    }
+
+    /// Whether `source` has a `mod name;` line, with or without visibility.
+    fn declares(source: &str, name: &str) -> bool {
+        source.lines().map(str::trim).any(|line| {
+            let Some(item) = line.strip_suffix(';') else {
+                return false;
+            };
+            let mut words = item.split_whitespace().rev();
+            !line.starts_with("//") && words.next() == Some(name) && words.next() == Some("mod")
+        })
+    }
+
+    /// Whether a file (a path from the crate root) is compiled for tests
+    /// only: the `mod` line that includes it is under `#[cfg(test)]`, or the
+    /// file with that line is itself test-only. A file or folder name alone
+    /// proves nothing, and a file whose `mod` line is not found is scanned.
+    fn test_only(file: &Path, read: &dyn Fn(&Path) -> Option<String>) -> bool {
+        let (mut module, mut folder) = (file.file_stem(), file.parent());
+        if module.is_some_and(|stem| stem == "mod") {
+            module = folder.and_then(Path::file_name);
+            folder = folder.and_then(Path::parent);
+        }
+        let Some(module) = module.and_then(std::ffi::OsStr::to_str) else {
+            return false;
+        };
+        // The declaring file is the module of the nearest folder that has
+        // one. A folder made by an inline `mod x {}` has none.
+        while let Some(dir) = folder {
+            let parent = [
+                dir.join("mod.rs"),
+                dir.with_extension("rs"),
+                dir.join("lib.rs"),
+            ]
+            .into_iter()
+            .filter(|candidate| candidate != file)
+            .find_map(|candidate| read(&candidate).map(|source| (candidate, source)));
+            if let Some((parent, source)) = parent {
+                return declares(&source, module)
+                    && (!declares(&production_part(&source), module) || test_only(&parent, read));
+            }
+            folder = dir.parent();
+        }
+        false
+    }
+
+    /// Both allowlists as one list of (file suffix, literal).
+    fn allowlist() -> Vec<(&'static str, &'static str)> {
+        let single = ALLOWED_LITERALS
+            .iter()
+            .map(|(suffix, text, _)| (*suffix, *text));
+        let grouped = UNTRANSLATED
+            .iter()
+            .flat_map(|(suffix, _, texts)| texts.iter().map(move |text| (*suffix, *text)));
+        single.chain(grouped).collect()
+    }
+
+    /// What a scan of some files found wrong.
+    struct Audit {
+        /// Text for a person that is not in the catalogue.
+        stray: Vec<String>,
+        /// Allowlist entries that excused nothing.
+        unused: Vec<String>,
+    }
+
+    /// Scans (path, source) pairs against an allowlist.
+    fn audit(files: &[(&str, &str)], allowed: &[(&str, &str)]) -> Audit {
+        let mut used = vec![false; allowed.len()];
+        let mut stray = Vec::new();
+        for (path, source) in files {
+            for (line, text) in visible_literals(source) {
+                let mut excused = false;
+                for (index, (suffix, entry)) in allowed.iter().enumerate() {
+                    if path.ends_with(suffix) && *entry == text {
+                        used[index] = true;
+                        excused = true;
+                    }
+                }
+                if !excused {
+                    stray.push(format!("{path}:{line}: {text:?}"));
+                }
+            }
+        }
+        let unused = allowed
+            .iter()
+            .zip(used)
+            .filter(|(_, used)| !used)
+            .map(|((suffix, entry), _)| format!("{suffix}: {entry:?}"))
+            .collect();
+        Audit { stray, unused }
+    }
+
     #[test]
     fn no_user_visible_literals() {
-        let mut stray = Vec::new();
+        let mut sources = Vec::new();
         for file in ["src/ui", "src/app", "src/core", "src/modules"]
             .into_iter()
             .flat_map(files_under)
         {
-            if file
-                .file_name()
-                .is_some_and(|name| name == "test_support.rs" || name == "depth_tests.rs")
-            {
+            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
+            let relative = file.strip_prefix(manifest).unwrap_or(&file);
+            let read = |path: &Path| std::fs::read_to_string(manifest.join(path)).ok();
+            if test_only(relative, &read) {
                 continue;
             }
             let Ok(source) = std::fs::read_to_string(&file) else {
                 continue;
             };
-            let shown = file.to_string_lossy().into_owned();
-            for literal in literals(&production_part(&source)) {
-                // Log text, id markers and embedded assets are not
-                // user-visible.
-                if follows(
-                    &literal,
-                    &[
-                        "tr!(",
-                        "tr_static!(",
-                        "msg!(",
-                        "eprintln!(",
-                        "println!(",
-                        "include_bytes!(",
-                        "include_str!(",
-                    ],
-                ) || !looks_user_visible(&literal.text)
-                {
-                    continue;
-                }
-                let line_start = literal.before.rfind('\n').map_or(0, |at| at + 1);
-                if literal.before[line_start..].trim_start().starts_with("#[") {
-                    continue;
-                }
-                let allowed = ALLOWED_LITERALS
-                    .iter()
-                    .any(|(suffix, text, _)| shown.ends_with(suffix) && *text == literal.text)
-                    || UNTRANSLATED.iter().any(|(suffix, _, texts)| {
-                        shown.ends_with(suffix) && texts.contains(&literal.text.as_str())
-                    });
-                if !allowed {
-                    stray.push(format!("{shown}:{}: {:?}", literal.line, literal.text));
-                }
-            }
+            sources.push((file.to_string_lossy().into_owned(), source));
         }
+        let files: Vec<(&str, &str)> = sources
+            .iter()
+            .map(|(path, source)| (path.as_str(), source.as_str()))
+            .collect();
+        let found = audit(&files, &allowlist());
         assert!(
-            stray.is_empty(),
+            found.stray.is_empty(),
             "user-visible literals must go through tr!/msg! and i18n/en-US/files.ftl:\n{}",
-            stray.join("\n")
+            found.stray.join("\n")
+        );
+        assert!(
+            found.unused.is_empty(),
+            "allowlist entries that match nothing; remove them:\n{}",
+            found.unused.join("\n")
         );
     }
 
@@ -1160,5 +1267,117 @@ mod tests {
         ] {
             assert!(!looks_user_visible(ident), "{ident}");
         }
+    }
+
+    #[test]
+    fn refusal_literals_in_a_trait_default_are_reported() {
+        let source = "\
+async fn symlink(&self) -> Result<(), VfsError> {
+    Err(VfsError::Unsupported { operation: \"creating links\".to_owned() })
+}
+async fn set_permissions(&self) -> Result<(), VfsError> {
+    Err(VfsError::Unsupported { operation: \"changing permissions\".to_owned() })
+}
+async fn statfs(&self) -> Result<FsStats, VfsError> {
+    Err(VfsError::Unsupported { operation: \"reporting free space\".into() })
+}
+";
+        let found = audit(&[("src/core/vfs.rs", source)], &allowlist());
+        assert_eq!(
+            found.stray,
+            [
+                "src/core/vfs.rs:2: \"creating links\"",
+                "src/core/vfs.rs:5: \"changing permissions\"",
+                "src/core/vfs.rs:8: \"reporting free space\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn escaped_braces_do_not_hide_text() {
+        for prose in ["{{no home}}", "{{{name}}} is gone", "{{Trash}}"] {
+            assert!(looks_user_visible(prose), "{prose}");
+        }
+        for ident in ["{{}}", "{{{name}}}", "{{{}:{}}}"] {
+            assert!(!looks_user_visible(ident), "{ident}");
+        }
+    }
+
+    #[test]
+    fn an_allowlist_entry_that_matches_nothing_is_reported() {
+        let found = audit(
+            &[("src/core/a.rs", "let a = \"Used here\";")],
+            &[
+                ("src/core/a.rs", "Used here"),
+                ("src/core/a.rs", "Gone now"),
+                ("src/core/b.rs", "Used here"),
+            ],
+        );
+        assert!(found.stray.is_empty(), "{:?}", found.stray);
+        assert_eq!(
+            found.unused,
+            [
+                "src/core/a.rs: \"Gone now\"",
+                "src/core/b.rs: \"Used here\"",
+            ]
+        );
+    }
+
+    #[test]
+    fn only_files_declared_for_tests_are_skipped() {
+        let sources = [
+            ("src/lib.rs", "pub mod a;\npub mod b;\n"),
+            (
+                "src/a.rs",
+                "\
+#[cfg(test)]
+pub(in crate::a) mod test_support;
+mod depth_tests;
+#[cfg(test)]
+mod tests {
+    mod renames;
+}
+",
+            ),
+            ("src/a/test_support.rs", "mod fake;\n"),
+            ("src/b.rs", "mod tests;\n"),
+            ("src/b/tests/mod.rs", "mod real;\n"),
+        ];
+        let read = |path: &Path| {
+            sources
+                .iter()
+                .find(|(name, _)| path == Path::new(name))
+                .map(|(_, source)| (*source).to_owned())
+        };
+        for skipped in [
+            "src/a/test_support.rs",
+            "src/a/test_support/fake.rs",
+            "src/a/tests/renames.rs",
+        ] {
+            assert!(test_only(Path::new(skipped), &read), "{skipped}");
+        }
+        for scanned in [
+            "src/a.rs",
+            "src/a/depth_tests.rs",
+            "src/b/tests/mod.rs",
+            "src/b/tests/real.rs",
+            "src/c/test_support.rs",
+        ] {
+            assert!(!test_only(Path::new(scanned), &read), "{scanned}");
+        }
+    }
+
+    #[test]
+    fn a_test_module_in_its_own_file_hides_nothing_after_it() {
+        let source = "\
+#[cfg(test)]
+mod tests;
+fn after() { let a = \"Still seen\"; }
+";
+        let texts: Vec<String> = literals(&production_part(source))
+            .into_iter()
+            .map(|l| l.text)
+            .collect();
+        assert_eq!(texts, ["Still seen"]);
     }
 }
