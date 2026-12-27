@@ -253,13 +253,20 @@ russh = { version = "0.52", optional = true, default-features = false, features 
 # `impl Into<String>`, not raw bytes — unlike `modules::local` (which
 # preserves non-UTF8 filenames losslessly via `OsStrExt`/`symlink_metadata`,
 # see that module's own tests), a remote filename that isn't valid UTF-8
-# cannot round-trip through this crate's API at all. CLAUDE.md's OsString
-# discipline is honored everywhere *this app's own code* touches a path
-# (`core::vfs::Location::path` stays `PathBuf` end-to-end, converted to the
-# wire string at exactly one point — `modules::sftp::wire_path`, sibling to
-# `Location::Display`'s own single `to_string_lossy` call site); the gap is
-# strictly inside the third-party crate's wire encoding, disclosed here and
-# in that module's doc comment rather than silently accepted.
+# cannot round-trip through this crate's API at all. So the app lists such
+# items and refuses to act on them (`modules::sftp::wire_text`).
+# What the crate would need (read in 2.4.0, 2026-12-27):
+# - received: `src/buf.rs:25` decodes every string with `from_utf8_lossy`,
+#   so the bytes are gone; it would have to keep them;
+# - the packets hold `String`: `protocol/file.rs:8` (`File::filename`, used
+#   by listings, readlink and realpath), `open.rs`, `opendir.rs`, `lstat.rs`,
+#   `stat.rs`, `setstat.rs`, `mkdir.rs`, `rmdir.rs`, `remove.rs`,
+#   `rename.rs`, `readlink.rs`, `realpath.rs` and `symlink.rs`, and the paths
+#   in `extensions.rs`; they would have to hold bytes;
+# - the calls: `client/rawsession.rs` and `client/session.rs` take
+#   `Into<String>`, `canonicalize` and `read_link` return `String`, and so
+#   does `DirEntry::file_name` (`client/fs/dir.rs:16`).
+# Sending needs nothing more: `ser.rs` can already write a byte string.
 russh-sftp = { version = "2.4", optional = true, default-features = true }
 
 # `Backend::statfs` on the local backend (`modules::local`) needs one

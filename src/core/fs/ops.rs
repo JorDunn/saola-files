@@ -315,6 +315,17 @@ pub fn run(request: &OpRequest) -> BoxStream<'static, OpEvent> {
     always_ending(rx.boxed(), request.sources.clone())
 }
 
+/// [`run`] with the backends handed in, for a backend module's tests.
+#[cfg(all(test, feature = "sftp"))]
+pub(crate) fn run_with(
+    request: &OpRequest,
+    resolve: impl Fn(&Location) -> Option<Box<dyn Backend>> + Send + Sync + 'static,
+) -> BoxStream<'static, OpEvent> {
+    let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+    tokio::spawn(execute(request.clone(), tx, Arc::new(resolve)));
+    always_ending(rx.boxed(), request.sources.clone())
+}
+
 /// `events`, with a last event added if they stop without one. That happens
 /// only when the task sending them panicked; without this the app would wait
 /// for the operation for ever and refuse all other file work.
