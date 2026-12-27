@@ -14,6 +14,42 @@ use skidbladnir::{core, tr_static, ui};
 
 use super::{App, Message};
 
+/// Every dialog, lowest first, which is the order they are drawn in. The
+/// permanent-delete question is above the others: it also gets the keys
+/// first (`App::keyboard_target`).
+///
+/// A new dialog is a new variant, so that the pointer test
+/// (`app::pointer_tests`) opens it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Modal {
+    Properties,
+    Connect,
+    Conflict,
+    BulkRename,
+    ConfirmDelete,
+    /// "Empty the trash?", inline above the Trash list.
+    EmptyTrash,
+}
+
+impl Modal {
+    pub(super) fn all() -> impl Iterator<Item = Modal> {
+        std::iter::successors(Some(Modal::Properties), |modal| modal.next())
+    }
+
+    /// The dialog above this one. Written as a `match` so that a new variant
+    /// does not compile until it has a place here.
+    fn next(self) -> Option<Modal> {
+        match self {
+            Modal::Properties => Some(Modal::Connect),
+            Modal::Connect => Some(Modal::Conflict),
+            Modal::Conflict => Some(Modal::BulkRename),
+            Modal::BulkRename => Some(Modal::ConfirmDelete),
+            Modal::ConfirmDelete => Some(Modal::EmptyTrash),
+            Modal::EmptyTrash => None,
+        }
+    }
+}
+
 impl App {
     pub(crate) fn view(&self) -> Element<'_, Message> {
         let t = &self.theme;
@@ -110,24 +146,46 @@ impl App {
                 .into()
         };
 
-        // The properties dialog (Stage 13) is a modal too, but — unlike the
-        // conflict dialog — has a sane dismiss default (there's no decision
-        // to force), so its scrim closes it instead of swallowing the
-        // click into a no-op.
-        let with_properties: Element<'_, Message> = match &self.pending_properties {
+        // The dialogs, lowest first: [`Modal`] is the list of them.
+        let with_dialogs =
+            Modal::all().fold(with_layers, |below, modal| self.with_modal(modal, below));
+
+        ui::window::view(
+            t,
+            self.surface,
+            tr_static!("window-title"),
+            with_dialogs,
+            Message::Window,
+        )
+    }
+
+    /// `below` with the dialog `modal` over it, or `below` while that
+    /// dialog is closed.
+    fn with_modal<'a>(&'a self, modal: Modal, below: Element<'a, Message>) -> Element<'a, Message> {
+        match modal {
+            Modal::Properties => self.with_properties(below),
+            Modal::Connect => self.with_connect(below),
+            Modal::Conflict => self.with_conflict(below),
+            Modal::BulkRename => self.with_bulk_rename(below),
+            Modal::ConfirmDelete => self.with_confirm_delete(below),
+            // Asked inline by the Trash view, which draws it itself.
+            Modal::EmptyTrash => below,
+        }
+    }
+
+    /// The properties dialog (Stage 13) is a modal too, but — unlike the
+    /// conflict dialog — has a sane dismiss default (there's no decision
+    /// to force), so a press on its scrim closes it.
+    fn with_properties<'a>(&'a self, below: Element<'a, Message>) -> Element<'a, Message> {
+        let t = &self.theme;
+        match &self.pending_properties {
             Some(pending) => {
-                let scrim = iced::widget::mouse_area(
-                    iced::widget::container(iced::widget::Space::new())
-                        .style(saola_theme::style::container::scrim(
-                            t,
-                            saola_theme::style::container::ScrimKind::Modal,
-                        ))
-                        .width(Fill)
-                        .height(Fill),
-                )
-                .on_press(Message::Properties(
-                    ui::dialogs::properties::Message::CloseRequested,
-                ));
+                let scrim = ui::shield::scrim(
+                    t,
+                    Some(Message::Properties(
+                        ui::dialogs::properties::Message::CloseRequested,
+                    )),
+                );
                 let dialog = iced::widget::container(
                     ui::dialogs::properties::view(t, &self.mime_db, &pending.properties)
                         .map(Message::Properties),
@@ -136,30 +194,26 @@ impl App {
                 .height(Fill)
                 .align_x(iced::alignment::Horizontal::Center)
                 .align_y(iced::alignment::Vertical::Center);
-                iced::widget::stack![with_layers, scrim, dialog].into()
+                iced::widget::stack![below, scrim, dialog].into()
             }
-            None => with_layers,
-        };
+            None => below,
+        }
+    }
 
-        // The connect dialog (Stage 14) is a modal with the same "sane
-        // dismiss default" posture as properties: its scrim closes it
-        // (`Self::close_connect_dialog`'s cancel-and-clear, not a Noop
-        // swallow) — there's always a reasonable "never mind" for a
-        // connect attempt, unlike the conflict dialog's forced decision.
-        let with_connect: Element<'_, Message> = match &self.pending_connect {
+    /// The connect dialog (Stage 14) is a modal with the same "sane
+    /// dismiss default" posture as properties: its scrim closes it
+    /// (`Self::close_connect_dialog`'s cancel-and-clear) — there's always a reasonable "never mind" for a
+    /// connect attempt, unlike the conflict dialog's forced decision.
+    fn with_connect<'a>(&'a self, below: Element<'a, Message>) -> Element<'a, Message> {
+        let t = &self.theme;
+        match &self.pending_connect {
             Some(pending) => {
-                let scrim = iced::widget::mouse_area(
-                    iced::widget::container(iced::widget::Space::new())
-                        .style(saola_theme::style::container::scrim(
-                            t,
-                            saola_theme::style::container::ScrimKind::Modal,
-                        ))
-                        .width(Fill)
-                        .height(Fill),
-                )
-                .on_press(Message::Connect(
-                    ui::dialogs::connect::Message::CancelRequested,
-                ));
+                let scrim = ui::shield::scrim(
+                    t,
+                    Some(Message::Connect(
+                        ui::dialogs::connect::Message::CancelRequested,
+                    )),
+                );
                 let dialog = iced::widget::container(
                     ui::dialogs::connect::view(t, &pending.connect).map(Message::Connect),
                 )
@@ -167,32 +221,20 @@ impl App {
                 .height(Fill)
                 .align_x(iced::alignment::Horizontal::Center)
                 .align_y(iced::alignment::Vertical::Center);
-                iced::widget::stack![with_properties, scrim, dialog].into()
+                iced::widget::stack![below, scrim, dialog].into()
             }
-            None => with_properties,
-        };
+            None => below,
+        }
+    }
 
-        // The conflict dialog is a true modal: stacked over everything
-        // else with a scrim that swallows clicks (`Message::Noop` — see
-        // its doc comment) rather than closing on an outside click, since
-        // there is no sane default resolution to fall back to.
-        let with_conflict: Element<'_, Message> = match &self.pending_conflict {
+    /// The conflict dialog is a true modal: a press on its scrim does
+    /// nothing, rather than closing it, since there is no sane default
+    /// resolution to fall back to.
+    fn with_conflict<'a>(&'a self, below: Element<'a, Message>) -> Element<'a, Message> {
+        let t = &self.theme;
+        match &self.pending_conflict {
             Some(pending) => {
-                // Stage 12: the invisible click-swallowing scrim now paints
-                // the real §2 modal backdrop (`scrim.modal`,
-                // `rgba(12,10,0,0.62)`) instead of nothing — the click-swallow
-                // behavior (`Message::Noop`, see its own doc comment) is
-                // unchanged, only the paint underneath it.
-                let scrim = iced::widget::mouse_area(
-                    iced::widget::container(iced::widget::Space::new())
-                        .style(saola_theme::style::container::scrim(
-                            t,
-                            saola_theme::style::container::ScrimKind::Modal,
-                        ))
-                        .width(Fill)
-                        .height(Fill),
-                )
-                .on_press(Message::Noop);
+                let scrim = ui::shield::scrim(t, None);
                 let dialog = iced::widget::container(
                     ui::dialogs::conflict::view(t, &pending.conflict, pending.apply_to_all)
                         .map(Message::Conflict),
@@ -201,24 +243,9 @@ impl App {
                 .height(Fill)
                 .align_x(iced::alignment::Horizontal::Center)
                 .align_y(iced::alignment::Vertical::Center);
-                iced::widget::stack![with_connect, scrim, dialog].into()
+                iced::widget::stack![below, scrim, dialog].into()
             }
-            None => with_connect,
-        };
-
-        // Bulk rename (a modal, so above the other dialogs).
-        let with_bulk_rename = self.with_bulk_rename(with_conflict);
-
-        // The permanent-delete question, above everything: it also gets the
-        // keys first (`App::keyboard_target`).
-        let with_confirm_delete = self.with_confirm_delete(with_bulk_rename);
-
-        ui::window::view(
-            t,
-            self.surface,
-            tr_static!("window-title"),
-            with_confirm_delete,
-            Message::Window,
-        )
+            None => below,
+        }
     }
 }

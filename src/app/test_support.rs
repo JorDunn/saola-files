@@ -14,7 +14,7 @@ use iced::advanced::widget::operation::{Operation, Outcome, Scrollable, black_bo
 use iced::futures::{FutureExt, StreamExt};
 use iced::{Event, Pixels, Point, Rectangle, Size, Task, Vector, keyboard, mouse, window};
 use iced_test::Selector;
-use iced_test::runtime::user_interface::{Cache, UserInterface};
+use iced_test::runtime::user_interface::{Cache, State, UserInterface};
 use iced_test::runtime::{Action, task};
 use iced_test::selector::{Bounded, Candidate};
 
@@ -66,7 +66,8 @@ impl Screen {
         result
     }
 
-    fn send(&mut self, event: Event) -> Vec<Message> {
+    /// One event, and what it sends, without carrying any of it out.
+    pub(super) fn send(&mut self, event: Event) -> Vec<Message> {
         let cursor = self.cursor;
         let mut messages = Vec::new();
         let status = self.with_ui(|ui, renderer| {
@@ -140,6 +141,48 @@ impl Screen {
     pub(super) fn move_to(&mut self, position: Point) {
         self.cursor = mouse::Cursor::Available(position);
         self.event(Event::Mouse(mouse::Event::CursorMoved { position }));
+    }
+
+    /// A finger's event, with the pointer where the finger is.
+    pub(super) fn touch(&mut self, event: iced::touch::Event) {
+        let (iced::touch::Event::FingerPressed { position, .. }
+        | iced::touch::Event::FingerMoved { position, .. }
+        | iced::touch::Event::FingerLifted { position, .. }
+        | iced::touch::Event::FingerLost { position, .. }) = event;
+        self.cursor = mouse::Cursor::Available(position);
+        self.event(Event::Touch(event));
+    }
+
+    /// Takes the pointer out of the window.
+    pub(super) fn leave(&mut self) {
+        self.cursor = mouse::Cursor::Unavailable;
+        self.event(Event::Mouse(mouse::Event::CursorLeft));
+    }
+
+    /// The shape of the pointer where it is now.
+    pub(super) fn shape_under_pointer(&mut self) -> mouse::Interaction {
+        let cursor = self.cursor;
+        let event = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+        self.with_ui(|ui, renderer| {
+            let (state, _) = ui.update(
+                std::slice::from_ref(&event),
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            match state {
+                State::Updated {
+                    mouse_interaction, ..
+                } => mouse_interaction,
+                State::Outdated => mouse::Interaction::None,
+            }
+        })
+    }
+
+    /// The window as drawn, for comparing one moment with another.
+    pub(super) fn drawn(&mut self) -> Vec<u8> {
+        self.picture().pixels
     }
 
     /// Press and release without moving the pointer first.

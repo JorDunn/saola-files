@@ -175,8 +175,8 @@ impl App {
     }
 
     /// The modal layer for the bulk-rename dialog, stacked over `below`
-    /// when it is open. Its scrim swallows clicks (`Message::Noop`) instead
-    /// of closing: a half-typed pattern shouldn't vanish on a stray click.
+    /// when it is open. A press on its scrim does nothing, where it might
+    /// close: a half-typed pattern shouldn't vanish on a stray click.
     pub(super) fn with_bulk_rename<'a>(
         &'a self,
         below: iced::Element<'a, Message>,
@@ -185,16 +185,7 @@ impl App {
             return below;
         };
         let t = &self.theme;
-        let scrim = iced::widget::mouse_area(
-            iced::widget::container(iced::widget::Space::new())
-                .style(saola_theme::style::container::scrim(
-                    t,
-                    saola_theme::style::container::ScrimKind::Modal,
-                ))
-                .width(iced::Fill)
-                .height(iced::Fill),
-        )
-        .on_press(Message::Noop);
+        let scrim = skidbladnir::ui::shield::scrim(t, None);
         let refusal = pending
             .refused
             .then(|| self.apply_refusal(pending.opened_at))
