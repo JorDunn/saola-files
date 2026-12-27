@@ -54,6 +54,7 @@ use std::time::{Duration, SystemTime};
 use jiff::Timestamp;
 use jiff::tz::TimeZone;
 
+use crate::core::fs::MAX_WALK_DEPTH;
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::format::local_zone;
 use crate::core::places::{decode_percent, encode_percent};
@@ -224,7 +225,7 @@ pub fn empty() -> Result<Vec<Undeleted>, VfsError> {
 /// `Caps::TRASH` doesn't cover (today, only the local backend claims it —
 /// see the module doc comment).
 pub fn delete_permanently(path: &Path) -> Result<(), VfsError> {
-    remove_path_never_following_symlinks(path).map_err(|err| path_err(path, err))
+    remove_path_never_following_symlinks(path)
 }
 
 // ── Testable cores (env-free — see each public wrapper above) ─────────────
@@ -425,7 +426,7 @@ fn empty_listed(home_trash: &Path, listing: TrashListing) -> Result<Vec<Undelete
             // Restored or replaced since the listing: not ours to delete.
             Ok(now) if listed != Some(now) => continue,
             Ok(_) => remove_path_never_following_symlinks(&files_path),
-            Err(err) => Err(err),
+            Err(err) => Err(path_err(&files_path, err)),
         };
         if let Err(err) = removed {
             if is_absent(&files_path) {
@@ -437,7 +438,7 @@ fn empty_listed(home_trash: &Path, listing: TrashListing) -> Result<Vec<Undelete
             );
             undeleted.push(Undeleted {
                 name: original_name(&info_path).unwrap_or(name),
-                error: path_err(&files_path, err),
+                error: err,
             });
             continue;
         }
@@ -656,22 +657,63 @@ fn write_new_file(path: &Path, contents: &[u8]) -> io::Result<()> {
     file.write_all(contents)
 }
 
-/// Removes `path`: recursively, if it's a real directory (never a symlink
-/// — `symlink_metadata`'s `is_dir()` is `false` for a symlink even when it
-/// points at a directory, matching `modules::local::entry_from_metadata`'s
-/// own "never resolved" posture); as a single `remove_file` (which
-/// unlinks, not follows) otherwise — covering plain files and symlinks
-/// alike in one branch.
-fn remove_path_never_following_symlinks(path: &Path) -> io::Result<()> {
-    let meta = fs::symlink_metadata(path)?;
-    if meta.is_dir() {
-        for entry in fs::read_dir(path)? {
-            remove_path_never_following_symlinks(&entry?.path())?;
+/// Removes `path`: with everything in it, if it's a real directory (never a
+/// symlink — `symlink_metadata`'s `is_dir()` is `false` for a symlink even
+/// when it points at a directory, matching `modules::local::
+/// entry_from_metadata`'s own "never resolved" posture); as a single
+/// `remove_file` (which unlinks, not follows) otherwise — covering plain
+/// files and symlinks alike in one branch.
+///
+/// A tree beyond the limits ([`check_limits`]) is refused while it is still
+/// whole.
+fn remove_path_never_following_symlinks(path: &Path) -> Result<(), VfsError> {
+    let failed = |err| path_err(path, err);
+    check_limits(path)?;
+    // Still to be done, last first: a folder is put back, as `emptied`, below
+    // what it holds. A list instead of a function that calls itself, so depth
+    // costs memory and not stack.
+    let mut pending = vec![(path.to_path_buf(), 0, false)];
+    while let Some((path, depth, emptied)) = pending.pop() {
+        if emptied {
+            fs::remove_dir(&path).map_err(failed)?;
+        } else if !fs::symlink_metadata(&path).map_err(failed)?.is_dir() {
+            fs::remove_file(&path).map_err(failed)?;
+        } else if depth >= MAX_WALK_DEPTH {
+            return Err(VfsError::TooDeep); // it grew since the check
+        } else {
+            let entries = fs::read_dir(&path).map_err(failed)?;
+            pending.push((path, depth, true));
+            for entry in entries {
+                pending.push((entry.map_err(failed)?.path(), depth + 1, false));
+            }
         }
-        fs::remove_dir(path)
-    } else {
-        fs::remove_file(path)
     }
+    Ok(())
+}
+
+/// Whether everything under `path` can be reached: no folder deeper than
+/// [`MAX_WALK_DEPTH`], no path too long for the system. Anything else that is
+/// wrong is left for the removal to report.
+fn check_limits(path: &Path) -> Result<(), VfsError> {
+    let mut pending = vec![(path.to_path_buf(), 0)];
+    while let Some((path, depth)) = pending.pop() {
+        let entries = match fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => continue,
+            Ok(_) if depth >= MAX_WALK_DEPTH => return Err(VfsError::TooDeep),
+            Ok(_) => fs::read_dir(&path),
+            Err(err) => Err(err),
+        };
+        match entries {
+            Ok(entries) => {
+                pending.extend(entries.flatten().map(|entry| (entry.path(), depth + 1)));
+            }
+            Err(err) if err.kind() == io::ErrorKind::InvalidFilename => {
+                return Err(VfsError::PathTooLong);
+            }
+            Err(_) => {}
+        }
+    }
+    Ok(())
 }
 
 fn kind_from_metadata(meta: &fs::Metadata) -> EntryKind {
@@ -828,6 +870,7 @@ fn path_err(path: &Path, err: io::Error) -> VfsError {
         io::ErrorKind::AlreadyExists => VfsError::AlreadyExists { location },
         io::ErrorKind::NotADirectory => VfsError::NotADirectory { location },
         io::ErrorKind::IsADirectory => VfsError::IsADirectory { location },
+        io::ErrorKind::InvalidFilename => VfsError::PathTooLong,
         _ => VfsError::Other {
             message: format!("{location}: {err}"),
         },
@@ -1519,6 +1562,56 @@ mod tests {
 
         cleanup(source_dir);
         cleanup(home_trash.parent().unwrap().to_path_buf());
+    }
+
+    #[test]
+    fn emptying_keeps_a_tree_beyond_the_limits_whole_and_deletes_the_rest() {
+        use crate::core::fs::ops::depth_tests::{DeepDir, STACK};
+        let dir = DeepDir::new();
+        let trash = dir.at("Trash");
+        dir.chain("fits", "d", MAX_WALK_DEPTH);
+        dir.chain("deep", "d", MAX_WALK_DEPTH + 1);
+        std::fs::write(dir.at("deep/first"), b"x").unwrap();
+        // Each half can be named, the two together can't.
+        let long = "n".repeat(200);
+        let inner = dir.chain("long", &long, 15);
+        dir.chain("spare", &long, 10);
+        std::fs::rename(dir.at("spare"), inner.join(&long)).unwrap();
+        for name in ["fits", "deep", "long"] {
+            trash_into(&dir.at(name), &trash).unwrap();
+        }
+
+        let root = trash.clone();
+        let mut undeleted = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || empty_from(&root).unwrap())
+            .unwrap()
+            .join()
+            .unwrap();
+        undeleted.sort_by(|a, b| a.name.cmp(&b.name));
+
+        let kept = |name: &str, error| Undeleted {
+            name: name.into(),
+            error,
+        };
+        assert_eq!(
+            undeleted,
+            [
+                kept("deep", VfsError::TooDeep),
+                kept("long", VfsError::PathTooLong)
+            ]
+        );
+        assert!(!trash.join("files/fits").exists());
+        assert!(trash.join("files/deep/first").exists());
+        assert!(inner_end(&trash.join("files/long"), &long));
+        assert_eq!(list_from(&trash).unwrap().len(), 2);
+    }
+
+    /// Whether the 15 folders that can be named from `top` are still there.
+    fn inner_end(top: &Path, name: &str) -> bool {
+        let mut path = top.to_path_buf();
+        path.extend(std::iter::repeat_n(name, 14));
+        path.join("end").exists()
     }
 
     /// A trashed read-only folder that holds a file, which can't be deleted.

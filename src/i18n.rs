@@ -1075,7 +1075,7 @@ mod tests {
         {
             if file
                 .file_name()
-                .is_some_and(|name| name == "test_support.rs")
+                .is_some_and(|name| name == "test_support.rs" || name == "depth_tests.rs")
             {
                 continue;
             }

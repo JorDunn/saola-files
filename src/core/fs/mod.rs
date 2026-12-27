@@ -24,3 +24,16 @@ pub mod size;
 pub mod sort;
 pub mod trash;
 pub mod undo;
+
+/// How many folders inside one another any walk here goes into: the scan
+/// before a copy, move or delete, those three themselves, Empty Trash and the
+/// size counter. The one it starts from is the first.
+///
+/// No walk uses the stack for its depth, so this is not about crashing. It
+/// ends a tree that has no end: a hostile server's, or a folder mounted
+/// inside itself. Real trees stay far below (`node_modules` rarely passes
+/// 50 levels).
+pub(crate) const MAX_WALK_DEPTH: usize = 512;
+
+/// The longest path Linux takes, with the zero byte that ends it.
+pub(crate) const PATH_MAX: usize = 4096;

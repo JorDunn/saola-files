@@ -112,7 +112,7 @@ pub(crate) enum Message {
     /// `AtomicBool`-cancel shape `Message::OpEvent` already bridges for
     /// `core::fs::ops`, a different engine for a different, non-mutating
     /// job (see `core::fs::size`'s module doc comment for why it isn't
-    /// just `ops::count_totals` reused).
+    /// just `ops::count_tree` reused).
     SizeEvent(size::SizeEvent),
     /// The connect dialog's own messages (Stage 14) — URI field, saved-
     /// server picks, the host-key/auth prompt buttons and fields.
