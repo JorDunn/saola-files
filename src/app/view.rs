@@ -10,7 +10,8 @@
 //!
 //! Every layer goes through `ui::layers`, and a layer function returns only
 //! what it draws, never what is under it, so opening it cannot reset the
-//! widget state below.
+//! widget state below. A dialog goes through `ui::layers::modal`, which also
+//! keeps the keyboard from that state.
 
 use iced::{Element, Fill};
 
@@ -101,15 +102,16 @@ impl App {
         // --- features (alphabetical) ---
         let with_layers = ui::layers::over(with_progress, layers);
 
-        // The dialogs, lowest first. Each layer is empty while closed.
-        let with_properties = ui::layers::over(with_layers, self.properties_layer());
-        let with_connect = ui::layers::over(with_properties, self.connect_layer());
-        let with_conflict = ui::layers::over(with_connect, self.conflict_layer());
+        // The dialogs, lowest first. Each layer is empty while closed, and
+        // goes through `modal`, which keeps typing from what is under it.
+        let with_properties = ui::layers::modal(with_layers, self.properties_layer());
+        let with_connect = ui::layers::modal(with_properties, self.connect_layer());
+        let with_conflict = ui::layers::modal(with_connect, self.conflict_layer());
         // Bulk rename (a modal, so above the other dialogs).
-        let with_bulk_rename = ui::layers::over(with_conflict, self.bulk_rename_layer());
+        let with_bulk_rename = ui::layers::modal(with_conflict, self.bulk_rename_layer());
         // The permanent-delete question, above everything: it also gets the
         // keys first (`App::keyboard_target`).
-        let with_confirm_delete = ui::layers::over(with_bulk_rename, self.confirm_delete_layer());
+        let with_confirm_delete = ui::layers::modal(with_bulk_rename, self.confirm_delete_layer());
 
         ui::window::view(
             t,
@@ -223,6 +225,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
+    use iced::advanced::input_method;
     use iced::keyboard::{self, Modifiers, key::Named};
     use iced::{Event, Point, Rectangle, futures, mouse};
     use saola_theme::tokens::Sizes;
@@ -231,6 +234,7 @@ mod tests {
     use skidbladnir::core::fs::ops;
     use skidbladnir::core::vfs::{Location, VfsError};
     use skidbladnir::keymap::Action;
+    use skidbladnir::ui::dialogs::connect::Phase;
     use skidbladnir::ui::dialogs::{
         bulk_rename, confirm_delete, conflict, connect, progress, properties, undo_toast,
     };
@@ -238,7 +242,7 @@ mod tests {
     use skidbladnir::{cli, config, core, tr};
 
     use crate::app::test_support::Screen;
-    use crate::app::{App, Message, directory_message};
+    use crate::app::{App, KeyboardTarget, Message, directory_message};
 
     fn entry(name: String) -> FileEntry {
         FileEntry {
@@ -258,6 +262,19 @@ mod tests {
 
     /// A window on a long folder, `file-000` onwards, scrolled well down.
     fn scrolled(grid: bool) -> Screen {
+        scrolled_to(grid, folder(), EntryKind::File)
+    }
+
+    fn entries(kind: EntryKind) -> Vec<FileEntry> {
+        (0..200)
+            .map(|n| FileEntry {
+                kind,
+                ..entry(format!("file-{n:03}"))
+            })
+            .collect()
+    }
+
+    fn scrolled_to(grid: bool, location: Location, kind: EntryKind) -> Screen {
         let contents = if grid { "view = \"grid\"" } else { "" };
         let mut app = App::new(
             config::Config::parse(contents).expect("valid TOML"),
@@ -265,21 +282,15 @@ mod tests {
             core::state::Store::default(),
         )
         .0;
-        let entries = (0..200).map(|n| entry(format!("file-{n:03}"))).collect();
         let id = app.focused;
         let _ = app.update(directory_message((
             id,
-            dirview::Message::TargetResolved(folder(), None, Ok(entries)),
+            dirview::Message::TargetResolved(location, None, Ok(entries(kind))),
         )));
         let mut screen = Screen::new(app, 1100.0, 720.0);
         screen.move_to(Point::new(600.0, 400.0));
         wheel(&mut screen, -900.0);
-        let offsets = screen.scroll_offsets();
-        assert!(
-            offset(&mut screen) > 0.0,
-            "scrolled: {offsets:?} {:?}",
-            screen.scroll_bounds()
-        );
+        assert!(offset(&mut screen) > 0.0, "scrolled");
         screen
     }
 
@@ -314,6 +325,12 @@ mod tests {
         screen.app.focused_view().expect("a view")
     }
 
+    /// Draws a frame, so that the widget tree sees what has just changed.
+    /// `Screen::update` alone does not.
+    fn draw(screen: &mut Screen) {
+        screen.resize(1100.0, 720.0);
+    }
+
     fn show_notice(screen: &mut Screen) {
         let failure = Failure::new(
             "a.txt",
@@ -322,8 +339,7 @@ mod tests {
             },
         );
         screen.app.report_new(Operation::Open, vec![failure]);
-        // Draws the frame after the change, like the real loop.
-        screen.update(Message::Noop);
+        draw(screen);
     }
 
     fn ask_about_a_conflict(screen: &mut Screen) {
@@ -336,7 +352,7 @@ mod tests {
             },
             reply,
         });
-        screen.update(Message::Noop);
+        draw(screen);
     }
 
     fn answer_the_conflict(screen: &mut Screen) {
@@ -345,8 +361,20 @@ mod tests {
         )));
     }
 
+    #[derive(Clone, Copy, PartialEq)]
+    enum Kind {
+        /// A dialog that takes the focus away (delete question) or to a
+        /// field of its own (bulk rename).
+        Modal,
+        /// A dialog after which the field under it has the keys again.
+        ModalKeepingFocus,
+        /// Not a modal: what is under it can still be used.
+        Other,
+    }
+
     struct Layer {
         name: &'static str,
+        kind: Kind,
         open: fn(&mut Screen),
         is_open: fn(&App) -> bool,
         close: fn(&mut Screen),
@@ -363,9 +391,10 @@ mod tests {
     const LAYERS: &[Layer] = &[
         Layer {
             name: "delete question",
+            kind: Kind::Modal,
             open: |screen| {
                 let _ = screen.app.ask_to_delete(vec![folder()]);
-                screen.update(Message::Noop);
+                draw(screen);
             },
             is_open: |app| app.pending_delete.is_some(),
             close: |screen| {
@@ -376,32 +405,36 @@ mod tests {
         },
         Layer {
             name: "properties",
+            kind: Kind::ModalKeepingFocus,
             open: |screen| {
                 let items = vec![(folder(), entry("file-000".to_owned()))];
                 let _ = screen.app.open_properties(items);
-                screen.update(Message::Noop);
+                draw(screen);
             },
             is_open: |app| app.pending_properties.is_some(),
             close: |screen| screen.update(Message::Properties(properties::Message::CloseRequested)),
         },
         Layer {
             name: "connect",
+            kind: Kind::ModalKeepingFocus,
             open: |screen| {
                 let task = screen.app.open_connect_dialog(None, false);
                 screen.run(task);
-                screen.update(Message::Noop);
+                draw(screen);
             },
             is_open: |app| app.pending_connect.is_some(),
             close: |screen| screen.update(Message::Connect(connect::Message::CancelRequested)),
         },
         Layer {
             name: "conflict",
+            kind: Kind::ModalKeepingFocus,
             open: ask_about_a_conflict,
             is_open: |app| app.pending_conflict.is_some(),
             close: answer_the_conflict,
         },
         Layer {
             name: "bulk rename",
+            kind: Kind::Modal,
             open: |screen| {
                 let task = screen.app.open_bulk_rename(dirview::BulkRenameRequest {
                     dir: Location::local("/nonexistent"),
@@ -409,7 +442,7 @@ mod tests {
                     others: Vec::new(),
                 });
                 screen.run(task);
-                screen.update(Message::Noop);
+                draw(screen);
             },
             is_open: |app| app.pending_bulk_rename.is_some(),
             close: |screen| {
@@ -418,24 +451,28 @@ mod tests {
         },
         Layer {
             name: "context menu by right-click",
+            kind: Kind::Other,
             open: |screen| screen.click_here(mouse::Button::Right),
             is_open: menu_is_open,
             close: close_menu,
         },
         Layer {
             name: "context menu by keyboard",
+            kind: Kind::Other,
             open: |screen| in_view(screen, dirview::Message::Action(Action::OpenContextMenu)),
             is_open: menu_is_open,
             close: close_menu,
         },
         Layer {
             name: "header menu",
+            kind: Kind::Other,
             open: |screen| in_view(screen, dirview::Message::Menu(menu::Message::Open)),
             is_open: menu_is_open,
             close: close_menu,
         },
         Layer {
             name: "open with",
+            kind: Kind::Other,
             open: |screen| {
                 screen.click_here(mouse::Button::Right);
                 in_view(
@@ -448,25 +485,28 @@ mod tests {
         },
         Layer {
             name: "failure notice",
+            kind: Kind::Other,
             open: show_notice,
             is_open: |app| app.error_notice.is_showing(),
             close: |screen| screen.press(Named::Escape, Modifiers::empty()),
         },
         Layer {
             name: "undo notice",
+            kind: Kind::Other,
             open: |screen| {
                 screen.app.undo_toast =
                     Some(undo_toast::Toast::new("Moved".to_owned(), Instant::now()));
-                screen.update(Message::Noop);
+                draw(screen);
             },
             is_open: |app| app.undo_toast.is_some(),
             close: |screen| {
                 screen.app.undo_toast = None;
-                screen.update(Message::Noop);
+                draw(screen);
             },
         },
         Layer {
             name: "progress",
+            kind: Kind::Other,
             open: |screen| {
                 screen.app.active_op_progress = Some(progress::Progress {
                     kind: ops::OpKind::Copy,
@@ -477,12 +517,12 @@ mod tests {
                     bytes_total: 1,
                     downloading: false,
                 });
-                screen.update(Message::Noop);
+                draw(screen);
             },
             is_open: |app| app.active_op_progress.is_some(),
             close: |screen| {
                 screen.app.active_op_progress = None;
-                screen.update(Message::Noop);
+                draw(screen);
             },
         },
     ];
@@ -497,6 +537,12 @@ mod tests {
                 let before = offset(&mut screen);
                 (layer.open)(&mut screen);
                 assert!((layer.is_open)(&screen.app), "{name} opened");
+                // A new dialog can't be listed as something milder.
+                let modal = matches!(
+                    screen.app.keyboard_target(),
+                    KeyboardTarget::Nobody | KeyboardTarget::ConfirmDelete
+                );
+                assert_eq!(modal, layer.kind != Kind::Other, "{name}");
                 let open = offset(&mut screen);
                 (layer.close)(&mut screen);
                 assert!(!(layer.is_open)(&screen.app), "{name} closed");
@@ -535,6 +581,69 @@ mod tests {
                 assert!(!screen.app.error_notice.is_showing());
                 assert_eq!(screen.focused_field(), field, "{edit:?}: gone");
                 assert_eq!(offset(&mut screen), before, "{edit:?}: gone");
+            }
+        }
+    }
+
+    /// The text of the rename field or path editor, whichever is open.
+    fn field_text(screen: &Screen) -> Option<String> {
+        let view = view_of(screen);
+        view.rename_state()
+            .map(|rename| rename.buffer.clone())
+            .or_else(|| view.path_edit().map(str::to_owned))
+    }
+
+    /// Everything a person might type at a field: text, deletion, a chord,
+    /// an input method's text, and Enter.
+    fn type_at_the_field(screen: &mut Screen) {
+        type_char(screen, "x");
+        screen.press(Named::Backspace, Modifiers::empty());
+        screen.press(Named::Delete, Modifiers::empty());
+        for chord in ["a", "v", "x"] {
+            screen.event(Event::Keyboard(keyboard::Event::KeyPressed {
+                key: keyboard::Key::Character(chord.into()),
+                modified_key: keyboard::Key::Character(chord.into()),
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: Modifiers::CTRL,
+                text: None,
+                repeat: false,
+            }));
+        }
+        screen.event(Event::InputMethod(input_method::Event::Opened));
+        screen.event(Event::InputMethod(input_method::Event::Commit("y".into())));
+        screen.press(Named::Enter, Modifiers::empty());
+    }
+
+    #[test]
+    fn nothing_typed_reaches_a_field_behind_a_dialog() {
+        for layer in LAYERS.iter().filter(|layer| layer.kind != Kind::Other) {
+            for edit in [Action::Rename, Action::EditPath] {
+                let name = format!("{} over {edit:?}", layer.name);
+                let mut screen = scrolled(false);
+                screen.click_here(mouse::Button::Left);
+                in_view(&mut screen, dirview::Message::Action(edit));
+                type_char(&mut screen, "q");
+                let typed = field_text(&screen).expect("a field");
+                assert!(typed.contains('q'), "{name}: the field has the keys");
+
+                (layer.open)(&mut screen);
+                draw(&mut screen);
+                type_at_the_field(&mut screen);
+                assert_eq!(field_text(&screen), Some(typed.clone()), "{name}");
+                assert_eq!(view_of(&screen).location(), &folder(), "{name}");
+                assert!(screen.app.active_op.is_none(), "{name}");
+                screen.press(Named::Escape, Modifiers::empty());
+                assert_eq!(field_text(&screen), Some(typed.clone()), "{name}: Esc");
+
+                (layer.close)(&mut screen);
+                draw(&mut screen);
+                type_char(&mut screen, "z");
+                let after = field_text(&screen).expect("still open");
+                let has_the_keys = layer.kind == Kind::ModalKeepingFocus;
+                assert_eq!(after != typed, has_the_keys, "{name}: {after:?}");
             }
         }
     }
@@ -585,7 +694,18 @@ mod tests {
         };
         assert_eq!(typed(&mut screen), "x", "the address has the focus");
         ask_about_a_conflict(&mut screen);
+        // Nothing reaches the address while the question is over it.
+        assert_eq!(typed(&mut screen), "x", "under the question");
+        screen.press(Named::Enter, Modifiers::empty());
+        assert!(
+            screen.app.pending_conflict.is_some(),
+            "Enter answers nothing"
+        );
+        let pending = screen.app.pending_connect.as_ref().expect("the dialog");
+        let entering = matches!(pending.connect.phase, Phase::Entering);
+        assert!(entering, "nor connects");
         answer_the_conflict(&mut screen);
+        draw(&mut screen);
         assert_eq!(typed(&mut screen), "xx", "still focused");
     }
 
@@ -619,6 +739,11 @@ mod tests {
     /// Only `ui/layers.rs` may build a stack: its helpers give the tree the
     /// same shape whether a layer is open or closed, and a hand-built one
     /// would lose that.
+    ///
+    /// This finds stacks only. It does not find a `column!` footer strip that
+    /// is added under a condition, or a `layers` helper that is itself called
+    /// only while a layer is open: both change the shape too. `LAYERS` catches
+    /// those for the layers listed in it, so list every new one there.
     #[test]
     fn every_stack_is_built_by_the_layers_helper() {
         fn visit(dir: &Path, found: &mut Vec<String>) {

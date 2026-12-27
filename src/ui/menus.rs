@@ -74,10 +74,10 @@ use super::anchored::Anchored;
 use super::dirview::{DirectoryView, Message, menu};
 use super::layers;
 
-/// Wraps `content` (the ordinary directory view) with whichever overlay is
-/// currently open, if any — otherwise returns `content` untouched. Called
-/// from `DirectoryView::view` once per frame; cheap when nothing is open
-/// (a single `bool`/`bool` check, no allocation).
+/// Stacks whichever popover is open, if any, over `content` (the ordinary
+/// directory view). With none open it is still a stack, of `content` alone,
+/// so that the widget tree keeps its shape (`ui::layers`). Called from
+/// `DirectoryView::view` once per frame.
 pub fn overlay<'a>(
     t: &'a Theme,
     state: &'a DirectoryView,

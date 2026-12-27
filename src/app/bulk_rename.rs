@@ -158,8 +158,9 @@ impl App {
         Task::batch(refreshes)
     }
 
-    /// The modal layer for the bulk-rename dialog, empty while closed. Its scrim swallows clicks (`Message::Noop`) instead
-    /// of closing: a half-typed pattern shouldn't vanish on a stray click.
+    /// The modal layer for the bulk-rename dialog, empty while closed. Its
+    /// scrim swallows clicks (`Message::Noop`) instead of closing: a
+    /// half-typed pattern shouldn't vanish on a stray click.
     pub(super) fn bulk_rename_layer(&self) -> Vec<iced::Element<'_, Message>> {
         let Some(pending) = &self.pending_bulk_rename else {
             return Vec::new();
