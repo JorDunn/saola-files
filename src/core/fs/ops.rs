@@ -71,6 +71,11 @@
 //! link with the same target; one that leads to a file is copied as that
 //! file. An op built with [`OpRequest::contents_only`] never makes links.
 //!
+//! **Nothing is ever written through a link at the destination.** A source
+//! decides where the links it holds lead, so one copied earlier could send a
+//! later copy anywhere. A folder meeting a link asks, and Overwrite replaces
+//! the link itself (`ExecContext::replace_link_with_folder`).
+//!
 //! **Deletes and trashing** ([`OpKind::Trash`], [`OpKind::Delete`]) run
 //! through the same engine, so they get the same progress strip, Cancel and
 //! failure reporting as copy and move. They have no destination: the
@@ -1009,7 +1014,13 @@ impl ExecContext {
                 self.copy_dir(source, dest, source_backend.as_ref()).await;
             } else {
                 let link = if meta.is_symlink && !self.contents_only {
-                    link_to_copy(source_backend.as_ref(), &source).await
+                    match link_to_copy(source_backend.as_ref(), &source).await {
+                        Ok(link) => link,
+                        Err(err) => {
+                            self.errors.push((source, err));
+                            return;
+                        }
+                    }
                 } else {
                     None
                 };
@@ -1059,9 +1070,9 @@ impl ExecContext {
             if self.move_by_rename(&source, &final_dest).await {
                 return;
             }
-        } else if let Some(kind) = existing_kind {
+        } else if existing_kind == Some(EntryKind::Directory) {
             // What is there may lead back into the folder being copied (a
-            // symlink, usually).
+            // bind mount, say).
             if let Err(err) = self.check_merge(&source, &dest).await {
                 self.errors.push((source, err));
                 return;
@@ -1083,21 +1094,25 @@ impl ExecContext {
                     }
                 }
             }
-            // Overwrite onto a non-folder works only if it leads to a folder
-            // (a symlink to one). A plain file is not replaced by a folder:
-            // say so once, and keep both.
-            if kind != EntryKind::Directory
-                && let Err(err) = self.dest_backend.list(&dest).await
-            {
-                self.errors.push((source, err));
-                return;
+        } else if existing_kind.is_some() {
+            // Overwrite was the answer. A link gives way to the folder; what
+            // it leads to is never touched. A plain file is not replaced by
+            // a folder: `real_folder_at` below says so, and both stay.
+            let is_link = self.dest_backend.metadata(&dest).await;
+            if is_link.is_ok_and(|entry| entry.is_symlink) {
+                match self.replace_link_with_folder(&source, &dest).await {
+                    Ok(LinkReplaced::ByEmptyFolder) => {}
+                    Ok(LinkReplaced::BySource) => return,
+                    Err(err) => {
+                        self.errors.push((source, err));
+                        return;
+                    }
+                }
             }
         }
 
-        if self.dest_backend.metadata(&final_dest).await.is_err()
-            && let Err(err) = self.dest_backend.mkdir(&final_dest).await
-        {
-            self.errors.push((final_dest, err));
+        if let Err(err) = self.real_folder_at(&final_dest).await {
+            self.errors.push((source, err));
             return;
         }
 
@@ -1159,6 +1174,91 @@ impl ExecContext {
         })
     }
 
+    /// Makes sure `dest` is a real folder, creating it if nothing is there.
+    /// Looked at without following a link, right before it is filled.
+    async fn real_folder_at(&self, dest: &Location) -> Result<(), VfsError> {
+        match self.dest_backend.metadata(dest).await {
+            Ok(entry) if entry.kind == EntryKind::Directory => Ok(()),
+            Ok(_) => Err(VfsError::NotADirectory {
+                location: dest.to_string(),
+            }),
+            Err(_) => self.dest_backend.mkdir(dest).await,
+        }
+    }
+
+    /// Overwrite of a link by the folder `source`: the link itself goes, and
+    /// what it leads to is not touched.
+    ///
+    /// No rename puts a folder over a link, so the link is first renamed
+    /// aside to a [`REPLACED_PREFIX`] name. It is removed only once the
+    /// folder is in place, and put back if that fails.
+    async fn replace_link_with_folder(
+        &mut self,
+        source: &Location,
+        dest: &Location,
+    ) -> Result<LinkReplaced, VfsError> {
+        if same_backend(source, dest) && self.leads_through(source, dest).await? {
+            return Err(VfsError::Other {
+                message: crate::tr!("replace-link-on-the-way"),
+            });
+        }
+        let Some(parent) = dest.parent() else {
+            return Err(VfsError::NotADirectory {
+                location: dest.to_string(),
+            });
+        };
+        let aside = parent.join(temp_name(REPLACED_PREFIX));
+        self.dest_backend.rename_noreplace(dest, &aside).await?;
+        // Looked at again under its new name, where nobody else swaps it:
+        // only a link may be removed below.
+        let failed = match self.dest_backend.metadata(&aside).await {
+            Ok(entry) if !entry.is_symlink => Some(VfsError::AlreadyExists {
+                location: dest.to_string(),
+            }),
+            Ok(_) => None,
+            Err(err) => Some(err),
+        };
+        let replaced = match failed {
+            Some(err) => Err(err),
+            None if self.move_by_rename(source, dest).await => Ok(LinkReplaced::BySource),
+            None => self
+                .dest_backend
+                .mkdir(dest)
+                .await
+                .map(|()| LinkReplaced::ByEmptyFolder),
+        };
+        match replaced {
+            Ok(by) => {
+                if self.dest_backend.remove(&aside).await.is_err() {
+                    let message = crate::tr!("replace-link-kept", old = file_name_of(&aside));
+                    self.errors
+                        .push((source.clone(), VfsError::Other { message }));
+                }
+                Ok(by)
+            }
+            Err(err) => match self.dest_backend.rename_noreplace(&aside, dest).await {
+                Ok(()) => Err(err),
+                Err(_) => Err(VfsError::Other {
+                    message: crate::tr!("replace-link-stranded", old = file_name_of(&aside)),
+                }),
+            },
+        }
+    }
+
+    /// Whether the path to `source` goes through the link `link` (both on the
+    /// destination's backend), so that replacing it would cut `source` off.
+    async fn leads_through(&self, source: &Location, link: &Location) -> Result<bool, VfsError> {
+        let mut folder = source.parent();
+        while let Some(at) = folder {
+            match same_entry(self.dest_backend.as_ref(), &at, link).await {
+                Ok(false) => folder = at.parent(),
+                Ok(true) => return Ok(true),
+                Err(err) => return Err(identity_unknown(&err)),
+            }
+        }
+        Ok(false)
+    }
+
     /// Refuses to merge the folder `source` into the existing `dest` when
     /// that is inside the top-level folder being copied ([`Self::root`]).
     /// The whole of it, not just `source`: writing into a part that is still
@@ -1191,7 +1291,7 @@ impl ExecContext {
         source: Location,
         dest: Location,
         size: u64,
-        link: Option<PathBuf>,
+        link: Option<LinkTarget>,
     ) {
         try_send_event(
             &mut self.tx,
@@ -1215,7 +1315,7 @@ impl ExecContext {
                 owner_only: false,
             };
             let outcome = match &link {
-                Some(target) => self.make_link(target, &dest, size).await,
+                Some(link) => self.make_link(&link.path, &dest, size).await,
                 None => {
                     copy_bytes(
                         source_backend,
@@ -1308,7 +1408,7 @@ impl ExecContext {
                     }
                 }
                 let outcome = match &link {
-                    Some(target) => {
+                    Some(LinkTarget { path: target, .. }) => {
                         let placed =
                             replace_with_link(self.dest_backend.as_ref(), target, &dest, &existing)
                                 .await;
@@ -1337,7 +1437,10 @@ impl ExecContext {
                     .await;
             }
             ConflictChoice::RenameCopy => {
-                let target = unique_rename_dest(self.dest_backend.as_ref(), &dest, false).await;
+                let to_folder = link
+                    .as_ref()
+                    .is_some_and(|link| link.leads_to == Some(EntryKind::Directory));
+                let target = unique_rename_dest(self.dest_backend.as_ref(), &dest, to_folder).await;
                 if !same && self.move_by_rename(&source, &target).await {
                     return;
                 }
@@ -1349,7 +1452,7 @@ impl ExecContext {
                     owner_only: false,
                 };
                 let outcome = match &link {
-                    Some(link_target) => self.make_link(link_target, &target, size).await,
+                    Some(link) => self.make_link(&link.path, &target, size).await,
                     None => {
                         copy_bytes(
                             source_backend,
@@ -1382,10 +1485,7 @@ impl ExecContext {
         dest: &Location,
         size: u64,
     ) -> Result<CopyOutcome, VfsError> {
-        self.dest_backend
-            .symlink(target, dest)
-            .await
-            .map_err(link_error)?;
+        create_link(self.dest_backend.as_ref(), target, dest).await?;
         self.bytes_done += size;
         Ok(CopyOutcome::Done)
     }
@@ -1536,12 +1636,37 @@ fn identity_unknown(err: &VfsError) -> VfsError {
     }
 }
 
-/// The target to give a copy of the symlink `source`, or `None` to copy what
+/// The link to make as a copy of the symlink `source`, or `None` to copy what
 /// it leads to instead: a link to a file is copied as the file, and so is one
-/// that can't be read (the copy then reports what is wrong).
-async fn link_to_copy(source_backend: &dyn Backend, source: &Location) -> Option<PathBuf> {
-    let LinkTarget { path, leads_to } = source_backend.read_link(source).await.ok()?;
-    matches!(leads_to, Some(EntryKind::Directory) | None).then_some(path)
+/// on a backend that can't read links at all. A link that couldn't be read or
+/// followed is an error, never taken for a broken one.
+async fn link_to_copy(
+    source_backend: &dyn Backend,
+    source: &Location,
+) -> Result<Option<LinkTarget>, VfsError> {
+    match source_backend.read_link(source).await {
+        Ok(link) if matches!(link.leads_to, Some(EntryKind::Directory) | None) => Ok(Some(link)),
+        Ok(_) | Err(VfsError::Unsupported { .. }) => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+/// Makes a link to `target` at `link`, and looks that it is really there: a
+/// server may read the two in the other order, make a link somewhere else and
+/// answer "OK", and a Move removes its source next.
+async fn create_link(
+    backend: &dyn Backend,
+    target: &Path,
+    link: &Location,
+) -> Result<(), VfsError> {
+    backend.symlink(target, link).await.map_err(link_error)?;
+    match backend.metadata(link).await {
+        Ok(made) if made.is_symlink => Ok(()),
+        Ok(_) | Err(VfsError::NotFound { .. }) => Err(VfsError::Other {
+            message: crate::tr!("copy-link-missing"),
+        }),
+        Err(err) => Err(err),
+    }
 }
 
 /// The error for a link going to a place that can't hold one.
@@ -1612,6 +1737,14 @@ fn into_itself_unknown(err: &VfsError) -> VfsError {
     VfsError::Other {
         message: crate::tr!("copy-into-itself-unknown", reason = err.to_string()),
     }
+}
+
+/// What took a link's place in [`ExecContext::replace_link_with_folder`].
+enum LinkReplaced {
+    /// A new folder, still to be filled.
+    ByEmptyFolder,
+    /// The source folder itself, moved whole: nothing is left to do.
+    BySource,
 }
 
 enum CopyOutcome {
@@ -1874,10 +2007,10 @@ async fn replace_with_link(
     let parent = dest.parent().ok_or(is_folder)?;
     for _ in 0..TEMP_NAME_ATTEMPTS {
         let temp = parent.join(temp_name(PARTIAL_PREFIX));
-        match dest_backend.symlink(target, &temp).await {
+        match create_link(dest_backend, target, &temp).await {
             Ok(()) => return place_over(dest_backend, &temp, dest).await,
             Err(VfsError::AlreadyExists { .. }) => {}
-            Err(err) => return Err(link_error(err)),
+            Err(err) => return Err(err),
         }
     }
     Err(VfsError::AlreadyExists {
@@ -2240,6 +2373,8 @@ mod safety_tests {
         Unclaimed,
         /// Claimed, then refused when asked: an SFTP server without them.
         Refused,
+        /// Answers "OK", but the link is not where it was asked for.
+        Lost,
     }
 
     /// The local backend with injected faults and a choice of rename
@@ -2265,6 +2400,8 @@ mod safety_tests {
         source_at_place: Option<(PathBuf, Arc<Mutex<Option<bool>>>)>,
         /// Another program takes the name first for this many `mkdir`s.
         mkdir_races: Mutex<usize>,
+        /// Every `mkdir` fails.
+        mkdir_refused: bool,
         links: Links,
         /// Create this file as soon as something is renamed to a
         /// `REPLACED_PREFIX` name.
@@ -2284,6 +2421,7 @@ mod safety_tests {
                 generic_exclusive_clash: false,
                 source_at_place: None,
                 mkdir_races: Mutex::new(0),
+                mkdir_refused: false,
                 links: Links::Work,
                 plant_after_aside: None,
             }
@@ -2423,6 +2561,9 @@ mod safety_tests {
             self.inner.is_inside(l, folder).await
         }
         async fn mkdir(&self, l: &Location) -> Result<(), VfsError> {
+            if self.mkdir_refused {
+                return Err(injected("mkdir"));
+            }
             {
                 let mut races = self.mkdir_races.lock().unwrap();
                 if *races > 0 {
@@ -2433,6 +2574,9 @@ mod safety_tests {
             self.inner.mkdir(l).await
         }
         async fn symlink(&self, target: &Path, link: &Location) -> Result<(), VfsError> {
+            if self.links == Links::Lost {
+                return Ok(());
+            }
             if self.links != Links::Work {
                 return Err(VfsError::Unsupported {
                     operation: "that operation".to_owned(),
@@ -3720,14 +3864,20 @@ mod safety_tests {
     }
 
     #[tokio::test]
-    async fn moving_a_folder_onto_a_link_to_itself_keeps_the_folder() {
+    async fn moving_a_folder_onto_a_link_to_itself_puts_the_folder_there() {
         let root = tempdir();
         std::fs::create_dir_all(root.join("src/d")).unwrap();
         std::fs::create_dir(root.join("dst")).unwrap();
+        std::fs::write(root.join("src/d/f"), OLD).unwrap();
         std::os::unix::fs::symlink(root.join("src/d"), root.join("dst/d")).unwrap();
         let choice = ConflictChoice::Overwrite;
-        cut_and_paste(&root.join("src/d"), &root.join("dst"), choice, || {}).await;
-        assert!(root.join("src/d").is_dir(), "the only real folder");
+        let (_, errors) =
+            cut_and_paste(&root.join("src/d"), &root.join("dst"), choice, || {}).await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let moved = std::fs::symlink_metadata(root.join("dst/d")).unwrap();
+        assert!(moved.is_dir(), "the link gave way to the only real folder");
+        assert_eq!(read(root.join("dst/d/f")), OLD);
+        assert!(!present(root.join("src/d")));
         cleanup(root);
     }
 
@@ -3935,6 +4085,17 @@ mod safety_tests {
         dest_dir: &Path,
         choice: ConflictChoice,
     ) -> (usize, Vec<(Location, VfsError)>) {
+        paste_answering(kind, sources, dest_dir, choice, false).await
+    }
+
+    /// [`paste`], with "apply to all" ticked or not.
+    async fn paste_answering(
+        kind: OpKind,
+        sources: &[&Path],
+        dest_dir: &Path,
+        choice: ConflictChoice,
+        apply_to_all: bool,
+    ) -> (usize, Vec<(Location, VfsError)>) {
         let request = OpRequest::new(
             OpIdSource::default().alloc(),
             kind,
@@ -3949,7 +4110,7 @@ mod safety_tests {
                     prompts += 1;
                     let decision = ConflictDecision {
                         choice,
-                        apply_to_all: false,
+                        apply_to_all,
                     };
                     reply.try_send(decision).unwrap();
                 }
@@ -4260,6 +4421,216 @@ mod safety_tests {
         }
     }
 
+    /// `pack/x` was a link to `home` when it was copied, and is a folder now.
+    /// Copying it again must not write into `home`.
+    #[tokio::test]
+    async fn a_link_planted_by_a_copy_never_leads_a_later_one_outside() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            for apply_to_all in [false, true] {
+                for level in ["x", "in/x", "in/deeper/x"] {
+                    let what = format!("{kind:?}, all: {apply_to_all}, {level}");
+                    let root = tempdir();
+                    let (home, pack, dst) =
+                        (root.join("home"), root.join("src/pack"), root.join("dst"));
+                    let x = pack.join(level);
+                    std::fs::create_dir_all(x.parent().unwrap()).unwrap();
+                    std::fs::create_dir(&home).unwrap();
+                    std::fs::create_dir(&dst).unwrap();
+                    std::fs::write(home.join("authorized_keys"), OLD).unwrap();
+                    // Clashes too, so a remembered answer comes from here
+                    // or from the link, whichever is met first.
+                    std::fs::write(pack.join("a"), OLD).unwrap();
+                    std::os::unix::fs::symlink(&home, &x).unwrap();
+                    let choice = ConflictChoice::Overwrite;
+                    let (_, errors) = paste(OpKind::Copy, &[&pack], &dst, choice).await;
+                    assert!(errors.is_empty(), "{what}: {errors:?}");
+                    let copied = dst.join("pack").join(level);
+                    assert_eq!(target_of(&copied), home, "{what}: planted");
+
+                    std::fs::remove_file(&x).unwrap();
+                    std::fs::create_dir(&x).unwrap();
+                    std::fs::write(x.join("authorized_keys"), NEW).unwrap();
+                    std::fs::write(x.join("planted"), NEW).unwrap();
+                    let (prompts, errors) =
+                        paste_answering(kind, &[&pack], &dst, choice, apply_to_all).await;
+                    assert!(errors.is_empty(), "{what}: {errors:?}");
+                    assert_eq!(prompts, if apply_to_all { 1 } else { 2 }, "{what}");
+                    assert_eq!(
+                        snapshot(&home),
+                        [(home.join("authorized_keys"), Some(OLD.to_vec()))],
+                        "{what}: nothing written outside"
+                    );
+                    assert!(std::fs::symlink_metadata(&copied).unwrap().is_dir());
+                    assert_eq!(read(copied.join("authorized_keys")), NEW, "{what}");
+                    assert_eq!(read(copied.join("planted")), NEW, "{what}");
+                    let parent = copied.parent().unwrap();
+                    assert_eq!(temporaries_with(parent, REPLACED_PREFIX), [], "{what}");
+                    assert_eq!(present(&pack), kind == OpKind::Copy, "{what}");
+                    cleanup(root);
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_replaces_a_link_and_never_writes_through_it() {
+        for kind in [OpKind::Copy, OpKind::Move] {
+            for leads_to in ["kept", "folder", "gone"] {
+                let (root, source, dest) = overwrite_fixture();
+                std::fs::write(root.join("kept"), OLD).unwrap();
+                std::fs::create_dir(root.join("folder")).unwrap();
+                std::fs::remove_file(&dest).unwrap();
+                std::os::unix::fs::symlink(root.join(leads_to), &dest).unwrap();
+                let choice = ConflictChoice::Overwrite;
+                let (_, errors) = paste(kind, &[&source], &root.join("dst"), choice).await;
+                assert!(errors.is_empty(), "{errors:?}");
+                assert!(std::fs::symlink_metadata(&dest).unwrap().is_file());
+                assert_eq!(read(&dest), new_bytes());
+                assert_eq!(read(root.join("kept")), OLD);
+                assert_eq!(snapshot(&root.join("folder")), []);
+                assert!(!present(root.join("gone")));
+                cleanup(root);
+            }
+        }
+    }
+
+    /// A folder overwrites the link `dst/l` to `src/real` through `backend`.
+    /// Returns the root and the errors; checks that `src/real` is untouched.
+    async fn folder_over_link(backend: FaultyBackend) -> (PathBuf, Vec<(Location, VfsError)>) {
+        let (root, link) = link_fixture("real");
+        std::fs::remove_file(&link).unwrap();
+        std::fs::create_dir(&link).unwrap();
+        std::fs::write(link.join("f"), NEW).unwrap();
+        let dest = root.join("dst/l");
+        std::os::unix::fs::symlink("../src/real", &dest).unwrap();
+        let choice = ConflictChoice::Overwrite;
+        let (mut ctx, _rx) = context(Box::new(backend), false, choice, no_cancel());
+        ctx.copy_item(Location::local(&link), Location::local(&dest))
+            .await;
+        assert_eq!(read(root.join("src/real/f")), OLD, "never written through");
+        assert_eq!(read(link.join("f")), NEW);
+        (root, ctx.errors)
+    }
+
+    #[tokio::test]
+    async fn a_link_that_cannot_be_replaced_by_a_folder_is_put_back() {
+        // It can't be moved aside; or the folder can't be made.
+        for renames in [Renames::NoAside, Renames::Replace] {
+            let mut backend = FaultyBackend::new(Fault::None).renames(renames);
+            backend.mkdir_refused = true;
+            let (root, errors) = folder_over_link(backend).await;
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(target_of(root.join("dst/l")), Path::new("../src/real"));
+            assert_eq!(snapshot(&root.join("dst")).len(), 1);
+            cleanup(root);
+        }
+        // Nor can it be put back: it is kept, and the error says where.
+        let mut backend = FaultyBackend::new(Fault::None).renames(Renames::Stranded);
+        backend.mkdir_refused = true;
+        let (root, errors) = folder_over_link(backend).await;
+        let left = snapshot(&root.join("dst"));
+        assert_eq!(left.len(), 1);
+        assert_eq!(target_of(&left[0].0), Path::new("../src/real"));
+        let name = left[0].0.file_name().unwrap().to_string_lossy();
+        assert!(errors[0].1.to_string().contains(&*name), "{errors:?}");
+        cleanup(root);
+    }
+
+    #[tokio::test]
+    async fn a_replaced_link_that_cannot_be_removed_is_reported() {
+        let mut backend = FaultyBackend::new(Fault::None);
+        backend.keep_replaced = true;
+        let (root, errors) = folder_over_link(backend).await;
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert!(errors[0].1.to_string().contains(REPLACED_PREFIX));
+        assert_eq!(read(root.join("dst/l/f")), NEW, "the copy is complete");
+        cleanup(root);
+    }
+
+    #[tokio::test]
+    async fn a_link_on_the_way_to_the_source_is_not_replaced() {
+        // `dst/l` leads to `real`, which holds the folder `l`: replacing
+        // `dst/l` would cut off `dst/l/l`, the folder being pasted.
+        for kind in [OpKind::Copy, OpKind::Move] {
+            let root = tempdir();
+            std::fs::create_dir_all(root.join("real/l/sub")).unwrap();
+            std::fs::create_dir(root.join("dst")).unwrap();
+            std::fs::write(root.join("real/l/f"), OLD).unwrap();
+            let link = root.join("dst/l");
+            std::os::unix::fs::symlink(root.join("real"), &link).unwrap();
+            let before = snapshot(&root);
+            let choice = ConflictChoice::Overwrite;
+            let (_, errors) = paste(kind, &[&link.join("l")], &root.join("dst"), choice).await;
+            assert_eq!(errors.len(), 1, "{errors:?}");
+            assert_eq!(
+                errors[0].1.to_string(),
+                crate::tr!("replace-link-on-the-way")
+            );
+            assert_eq!(snapshot(&root), before);
+            assert_eq!(target_of(&link), root.join("real"));
+            cleanup(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_moved_link_that_never_arrived_keeps_its_source() {
+        for taken in [false, true] {
+            let (root, link) = link_fixture("real");
+            let dest = root.join("dst/l");
+            if taken {
+                std::fs::write(&dest, OLD).unwrap();
+            }
+            let mut backend = FaultyBackend::new(Fault::None);
+            backend.links = Links::Lost;
+            let choice = ConflictChoice::Overwrite;
+            let (mut ctx, _rx) = context(Box::new(backend), true, choice, no_cancel());
+            ctx.copy_item(Location::local(&link), Location::local(&dest))
+                .await;
+            assert_eq!(ctx.errors.len(), 1);
+            let reason = ctx.errors[0].1.to_string();
+            assert_eq!(reason, crate::tr!("copy-link-missing"));
+            assert_eq!(target_of(&link), Path::new("real"), "still there");
+            assert_eq!(present(&dest), taken);
+            cleanup(root);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_link_that_cannot_be_followed_is_reported_and_stays() {
+        let (root, link) = link_fixture("real/f");
+        let real = root.join("src/real");
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // Root can follow it anyway.
+        if std::fs::metadata(&link).is_err() {
+            let backend = FaultyBackend::new(Fault::None);
+            let choice = ConflictChoice::Overwrite;
+            let (mut ctx, _rx) = context(Box::new(backend), true, choice, no_cancel());
+            let dest = Location::local(root.join("dst/l"));
+            ctx.copy_item(Location::local(&link), dest).await;
+            assert_eq!(ctx.errors.len(), 1, "{:?}", ctx.errors);
+            assert!(matches!(ctx.errors[0].1, VfsError::PermissionDenied { .. }));
+            assert_eq!(target_of(&link), Path::new("real/f"));
+            assert_eq!(snapshot(&root.join("dst")), []);
+        }
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
+        cleanup(root);
+    }
+
+    #[tokio::test]
+    async fn keeping_both_of_a_link_names_it_after_what_it_leads_to() {
+        for (target, expected) in [("real", "v1.2 (copy)"), ("gone", "v1 (copy).2")] {
+            let (root, _) = link_fixture("real");
+            let link = root.join("src/v1.2");
+            std::os::unix::fs::symlink(target, &link).unwrap();
+            let src = root.join("src");
+            let choice = ConflictChoice::RenameCopy;
+            let (_, errors) = paste(OpKind::Copy, &[&link], &src, choice).await;
+            assert!(errors.is_empty(), "{errors:?}");
+            assert_eq!(target_of(src.join(expected)), Path::new(target));
+            cleanup(root);
+        }
+    }
+
     #[tokio::test]
     async fn moving_a_link_across_disks_moves_the_link() {
         for taken in [false, true] {
@@ -4307,7 +4678,7 @@ mod safety_tests {
     }
 
     #[tokio::test]
-    async fn merging_through_a_link_back_into_the_folder_is_refused() {
+    async fn a_link_back_into_the_folder_is_replaced_never_merged_through() {
         for kind in [OpKind::Copy, OpKind::Move] {
             // `dst/the-folder` is itself the link; or it is a real folder and
             // `sub` in it is the link, back to the folder or into it.
@@ -4325,27 +4696,18 @@ mod safety_tests {
                 let link = merged.join(link_at);
                 let link = link.components().collect::<PathBuf>(); // no trailing slash
                 std::os::unix::fs::symlink(folder.join(leads_to), &link).unwrap();
-                let before = snapshot(&folder.join("sub"));
+                let before = snapshot(&folder);
                 let choice = ConflictChoice::Overwrite;
                 let (prompts, errors) = paste(kind, &[&folder], &root.join("dst"), choice).await;
                 let what = format!("{kind:?}, link at {link_at:?} to {leads_to:?}");
                 assert_eq!(prompts, 1, "{what}: the link holds the name");
-                let refused = folder.join(link_at).components().collect::<PathBuf>();
-                let itself = |(at, err): &&(Location, VfsError)| {
-                    at.path == refused && err.to_string().contains("into itself")
-                };
-                assert_eq!(
-                    errors.iter().filter(itself).count(),
-                    1,
-                    "{what}: {errors:?}"
-                );
-                assert_eq!(snapshot(&folder.join("sub")), before, "{what}");
-                assert!(
-                    !present(folder.join("g")) && !present(folder.join("deep")),
-                    "{what}"
-                );
-                if !link_at.is_empty() {
-                    assert_eq!(read(merged.join("f")), OLD, "{what}: the rest proceeds");
+                assert!(errors.is_empty(), "{what}: {errors:?}");
+                assert_eq!(read(merged.join("f")), OLD, "{what}");
+                assert_eq!(read(merged.join("sub/deep/g")), OLD, "{what}");
+                assert_eq!(snapshot(&merged).len(), before.len(), "{what}");
+                match kind {
+                    OpKind::Copy => assert_eq!(snapshot(&folder), before, "{what}"),
+                    _ => assert!(!present(&folder), "{what}"),
                 }
                 cleanup_nest(root);
             }

@@ -399,19 +399,30 @@ impl Backend for SftpBackend {
         }
     }
 
-    /// `SSH_FXP_READLINK`, then `SSH_FXP_STAT`, which follows links.
+    /// `SSH_FXP_READLINK`, then `SSH_FXP_STAT`, which follows links. OpenSSH
+    /// answers "no such file" for a circle of links too.
+    ///
+    /// russh-sftp decodes the target lossily, so U+FFFD in it means the real
+    /// bytes are gone (or, rarely, that the target really has that character,
+    /// which can't be told apart).
     async fn read_link(&self, link: &Location) -> Result<LinkTarget, VfsError> {
         let path = self
             .sftp
             .read_link(wire_path(link))
             .await
             .map_err(|err| sftp_error(link, err))?;
-        let leads_to = self
-            .sftp
-            .metadata(wire_path(link))
-            .await
-            .ok()
-            .map(|meta| entry_from_metadata(OsString::new(), &meta).kind);
+        if path.contains(char::REPLACEMENT_CHARACTER) {
+            return Err(VfsError::Other {
+                message: crate::tr!("link-target-unreadable"),
+            });
+        }
+        let leads_to = match self.sftp.metadata(wire_path(link)).await {
+            Ok(meta) => Some(entry_from_metadata(OsString::new(), &meta).kind),
+            Err(err) => match sftp_error(link, err) {
+                VfsError::NotFound { .. } => None,
+                other => return Err(other),
+            },
+        };
         Ok(LinkTarget {
             path: PathBuf::from(path),
             leads_to,
@@ -2007,6 +2018,8 @@ mod tests {
             let target = match path.as_str() {
                 "/l" => "../a",
                 "/broken" => "gone",
+                "/denied" => "secret",
+                "/lossy" => "a-\u{fffd}",
                 _ => return Err(StatusCode::NoSuchFile),
             };
             Ok(russh_sftp::protocol::Name {
@@ -2020,6 +2033,9 @@ mod tests {
             id: u32,
             path: String,
         ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
+            if path == "/denied" {
+                return Err(StatusCode::PermissionDenied);
+            }
             if path != "/l" {
                 return Err(StatusCode::NoSuchFile);
             }
@@ -2074,6 +2090,10 @@ mod tests {
             };
             assert_eq!(backend.read_link(&at(link)).await, Ok(expected));
         }
+        let denied = backend.read_link(&at("/denied")).await;
+        assert!(matches!(denied, Err(VfsError::PermissionDenied { .. })));
+        let lossy = backend.read_link(&at("/lossy")).await.unwrap_err();
+        assert_eq!(lossy.to_string(), crate::tr!("link-target-unreadable"));
         let taken = backend.symlink(Path::new("a"), &at("/l")).await;
         assert!(matches!(taken, Err(VfsError::AlreadyExists { .. })));
         let bytes = Path::new(std::ffi::OsStr::from_bytes(b"a-\xff"));

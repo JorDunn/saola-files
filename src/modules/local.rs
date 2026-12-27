@@ -414,12 +414,24 @@ fn symlink_blocking(target: &Path, link: &Location) -> Result<(), VfsError> {
 }
 
 /// `fs::read_link` gives the target's raw bytes; `fs::metadata` follows the
-/// whole chain, so any failure there means "leads nowhere we can see".
+/// whole chain. Three failures there say for certain that it leads nowhere:
+/// nothing has the name, a file is used as a folder on the way, or the links
+/// go round in a circle.
 fn read_link_blocking(link: &Location) -> Result<LinkTarget, VfsError> {
     let path = fs::read_link(&link.path).map_err(|err| io_error(link, err))?;
-    let leads_to = fs::metadata(&link.path)
-        .ok()
-        .map(|meta| entry_from_metadata(OsString::new(), &meta).kind);
+    let circle = rustix::io::Errno::LOOP.raw_os_error();
+    let leads_to = match fs::metadata(&link.path) {
+        Ok(meta) => Some(entry_from_metadata(OsString::new(), &meta).kind),
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) || err.raw_os_error() == Some(circle) =>
+        {
+            None
+        }
+        Err(err) => return Err(io_error(link, err)),
+    };
     Ok(LinkTarget { path, leads_to })
 }
 
@@ -1345,6 +1357,7 @@ mod tests {
             ("c", b"a", Some(EntryKind::Directory)),
             ("d", b"gone-\xff", None),
             ("e", b"e", None),
+            ("f", b"file/x", None),
         ] {
             let (link, target) = (dir.join(name), std::ffi::OsStr::from_bytes(target));
             std::os::unix::fs::symlink(target, &link).unwrap();
@@ -1357,6 +1370,18 @@ mod tests {
         }
         let not_a_link = Location::local(dir.join("file"));
         assert!(backend().read_link(&not_a_link).await.is_err());
+
+        // "Couldn't look" is not "leads nowhere". (Root can always look.)
+        let closed = dir.join("closed");
+        std::fs::create_dir(&closed).unwrap();
+        std::fs::write(closed.join("secret"), b"x").unwrap();
+        std::os::unix::fs::symlink("closed/secret", dir.join("g")).unwrap();
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read_dir(&closed).is_err() {
+            let answer = backend().read_link(&Location::local(dir.join("g"))).await;
+            assert!(matches!(answer, Err(VfsError::PermissionDenied { .. })));
+        }
+        std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
         cleanup(dir);
     }
 

@@ -148,6 +148,15 @@ copy-into-itself-unknown = it couldn't be checked whether the destination is ins
 copy-link-unsupported = this is a link, and links can't be saved there
 # A link whose stored target can't be sent to a server (src/modules/sftp.rs).
 link-target-not-text = the server can't store where this link points
+# The other way round: the server's answer lost part of the target.
+link-target-unreadable = it couldn't be read exactly where this link points, so it was left where it is
+# A server answered that it made a link, but nothing is there.
+copy-link-missing = the link was reported as made, but it isn't there
+# A folder replaces a link (src/core/fs/ops.rs). `$old` is the temporary name
+# the link has meanwhile, inside the same folder.
+replace-link-stranded = the folder couldn't be put in place; the link that was there is saved as “{ $old }”
+replace-link-kept = the link it replaced couldn't be removed and is still there as “{ $old }”
+replace-link-on-the-way = the link it would replace is part of the path to this folder, so nothing was changed
 # A rename that only changes upper and lower case on a case-insensitive folder
 # goes through a temporary name (src/modules/local.rs) and got stuck there.
 rename-stranded = the new name couldn't be set, and neither could the old one; the item is saved as “{ $temp }”

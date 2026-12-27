@@ -296,7 +296,7 @@ pub struct LinkTarget {
     /// necessarily there.
     pub path: PathBuf,
     /// What the link leads to in the end, through further links. `None` when
-    /// there is nothing there (a broken link) or it can't be looked at.
+    /// there is nothing there: a broken link, or one that leads to itself.
     pub leads_to: Option<EntryKind>,
 }
 
@@ -492,6 +492,10 @@ pub trait Backend: Send + Sync {
     /// The target of the symbolic link `link`, and what it leads to. The
     /// target can be handed to [`Self::symlink`] to make the same link again.
     /// The default says [`VfsError::Unsupported`].
+    ///
+    /// Never a guess: a target that isn't known byte for byte, or whose kind
+    /// can't be told (permission denied, a lost connection), is an error. The
+    /// caller may be about to remove the only link that has it right.
     async fn read_link(&self, _link: &Location) -> Result<LinkTarget, VfsError> {
         Err(VfsError::Unsupported {
             operation: "reading links".to_owned(),
