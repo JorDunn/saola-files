@@ -211,12 +211,26 @@ undo-bulk-rename-skipped =
        *[other] { $count } items have changed since they were renamed, so they were left as they are (starting with “{ $name }”)
     }
 
+undo-folder-gone = the folder “{ $name }” isn't there any more
 undo-item-replaced = “{ $name }” has been replaced since then, so it was left alone
 undo-item-unsure = “{ $name }” may be a different item by now, so it was left alone
+# What an undo of a move leaves where it is.
+undo-move-copied =
+    { $count ->
+        [one] “{ $name }” was copied to another place and its original removed, so it was left where it is
+       *[other] { $count } items were copied to another place and their originals removed, so they were left where they are (starting with “{ $name }”)
+    }
+undo-move-replaced =
+    { $count ->
+        [one] “{ $name }” replaced another item when it was moved, so it was left where it is
+       *[other] { $count } items replaced others when they were moved, so they were left where they are (starting with “{ $name }”)
+    }
 undo-new-file-changed = “{ $name }” is no longer empty and there is no trash here, so it was left alone
 undo-new-file-not-trashed = “{ $name }” couldn't be moved to the trash, so it was left where it is ({ $reason })
 undo-new-folder-not-empty = the folder “{ $name }” isn't empty, so it was left alone
 undo-new-replaced = “{ $name }” is no longer what was created, so it was left alone
+# Two reasons for one undo.
+undo-reasons = { $first }; { $second }
 notice-undo-kept-in-trash = “{ $name }” was moved to the trash because it was no longer empty.
 notice-undo-kept-in-trash-many =
     { $count ->

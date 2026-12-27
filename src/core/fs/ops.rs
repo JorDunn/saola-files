@@ -86,6 +86,11 @@
 //! have already moved, each in one piece.) No walk here calls itself: depth
 //! costs memory, not stack.
 //!
+//! **What a Move moved** is written down as it happens
+//! (`ExecContext::record`) and sent in [`OpEvent::Moved`] just before the
+//! last event, whatever that is: after a Cancel or a failure too, the undo
+//! has to know which items are at their new place.
+//!
 //! **Deletes and trashing** ([`OpKind::Trash`], [`OpKind::Delete`]) run
 //! through the same engine, so they get the same progress strip, Cancel and
 //! failure reporting as copy and move. They have no destination: the
@@ -115,6 +120,7 @@
 //! here is the internal `{op, locations}` model CLAUDE.md calls
 //! authoritative.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -125,6 +131,7 @@ use futures::sink::SinkExt;
 use futures::stream::{BoxStream, StreamExt};
 
 use crate::core::fs::entry::{EntryKind, FileEntry};
+use crate::core::fs::move_record::{MoveRecord, MoveStep, RemovedFolder};
 use crate::core::fs::trash::{self, TrashId};
 use crate::core::fs::{MAX_WALK_DEPTH, PATH_MAX};
 use crate::core::vfs::{Backend, Caps, Location, VfsError, WriteOptions};
@@ -306,6 +313,9 @@ pub enum OpEvent {
     /// A trash op moved `original` into the trash; `id` is what restores it.
     /// The app turns this into an undo entry.
     Trashed { original: Location, id: TrashId },
+    /// What a Move did, for undo. Sent once, just before the last event, and
+    /// only when something was moved.
+    Moved(MoveRecord),
     /// `dest` already exists; the UI must answer via `reply` before the
     /// engine proceeds past this item. `reply` is a fresh capacity-1
     /// channel per conflict (CLAUDE.md's blocking-prompt pattern) — see the
@@ -474,6 +484,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
 
     // ── Fast path: same-backend rename, tried per top-level source ──────
     let mut remaining: Vec<Location> = Vec::with_capacity(request.sources.len());
+    let mut record = MoveRecord::default();
     if is_move {
         for source in request.sources {
             // Cut and pasted into the folder it is already in: it is where
@@ -498,6 +509,10 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
             // taken name; see the module doc comment.
             if backend.rename_noreplace(&source, &dest).await.is_err() {
                 remaining.push(source);
+            } else {
+                let from = source.clone();
+                record.push(MoveStep::Renamed { from, to: dest });
+                record.end_item(source);
             }
         }
     } else {
@@ -505,6 +520,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
     }
 
     if remaining.is_empty() {
+        send_record(&mut tx, record).await;
         send_event(
             &mut tx,
             OpEvent::Finished {
@@ -521,6 +537,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         let err = VfsError::Other {
             message: crate::tr!("error-no-backend", scheme = dest_dir.scheme.as_str()),
         };
+        send_record(&mut tx, record).await;
         send_event(
             &mut tx,
             OpEvent::Finished {
@@ -579,6 +596,8 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         rename_moves: false,    // set per source below
         open: Vec::new(),
         moved: Vec::new(),
+        record,
+        landing: None,
         more_sources: false,
         before: None,
         errors,
@@ -600,8 +619,10 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         };
         let dest = dest_dir.join(&name);
         ctx.root = source.clone();
-        ctx.copy_item(source, dest).await;
+        ctx.copy_item(source.clone(), dest).await;
+        ctx.record.end_item(source);
     }
+    send_record(&mut ctx.tx, std::mem::take(&mut ctx.record)).await;
 
     if ctx.cancelled && ctx.errors.is_empty() {
         send_event(&mut ctx.tx, OpEvent::Cancelled).await;
@@ -617,6 +638,13 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
             },
         )
         .await;
+    }
+}
+
+/// Tells the app what a Move did, if it moved anything.
+async fn send_record(tx: &mut mpsc::Sender<OpEvent>, record: MoveRecord) {
+    if !record.is_empty() {
+        send_event(tx, OpEvent::Moved(record)).await;
     }
 }
 
@@ -1084,6 +1112,13 @@ struct ExecContext {
     /// What a Move has copied out of the folder it is working through, to be
     /// removed when all of it is done ([`Self::remove_moved`]).
     moved: Vec<Moved>,
+    /// What a Move has done so far ([`OpEvent::Moved`]). Every step that
+    /// takes something away from its old place has to be in it: undo goes by
+    /// it, and so does [`Self::copy_item`] to tell what stayed behind.
+    record: MoveRecord,
+    /// The step that the file being copied will be, once it is copied and its
+    /// source removed.
+    landing: Option<MoveStep>,
     /// Whether sources wait behind the current one.
     more_sources: bool,
     /// The file being copied, as it was before it was read.
@@ -1099,6 +1134,8 @@ struct ExecContext {
 struct OpenFolder {
     source: Location,
     dest: Location,
+    /// `source` as it was before anything was taken out of it.
+    before: FileEntry,
     /// What is still to be copied from it.
     children: std::vec::IntoIter<FileEntry>,
 }
@@ -1108,6 +1145,8 @@ struct Moved {
     source: Location,
     /// A file as it was before it was copied; `None` for a folder.
     before: Option<FileEntry>,
+    /// What to write down once it is removed.
+    step: Option<MoveStep>,
 }
 
 impl ExecContext {
@@ -1129,6 +1168,9 @@ impl ExecContext {
     /// memory and not stack.
     async fn copy_item(&mut self, source: Location, dest: Location) {
         let errors_before = self.errors.len();
+        // Folders with something left in them that nothing went wrong with: it
+        // was skipped, most often.
+        let mut kept = HashSet::new();
         self.copy_one(source, dest).await;
         // `copy_one` looks at `cancel`, so it is seen only if something is
         // still to be copied.
@@ -1138,18 +1180,41 @@ impl ExecContext {
             if let Some(child) = folder.children.next() {
                 let source = folder.source.join(&child.name);
                 let dest = folder.dest.join(&child.name);
+                let holder = folder.source.clone();
+                let before = self.settled();
                 self.copy_one(source, dest).await;
+                if self.is_move && self.settled() == before {
+                    kept.insert(holder);
+                }
             } else if let Some(done) = self.open.pop()
                 && self.is_move
             {
+                let removed = RemovedFolder {
+                    at: done.source.clone(),
+                    mode: done.before.mode,
+                    modified: done.before.modified,
+                };
                 self.moved.push(Moved {
                     source: done.source,
                     before: None,
+                    step: Some(MoveStep::FolderRemoved(removed)),
                 });
             }
         }
         self.open.clear();
-        self.remove_moved(errors_before).await;
+        self.remove_moved(errors_before, kept).await;
+    }
+
+    /// Changes with every item that was moved, was copied and is to be
+    /// removed, is a folder that was entered, or failed. An item that doesn't
+    /// change it was left where it is on purpose.
+    fn settled(&self) -> [usize; 4] {
+        [
+            self.record.taken(),
+            self.moved.len(),
+            self.open.len(),
+            self.errors.len(),
+        ]
     }
 
     /// Ends the Move of a folder: removes what was copied from the source,
@@ -1159,10 +1224,11 @@ impl ExecContext {
     /// at: the copy is complete, and stopping would leave half of each.
     ///
     /// Only what was copied is removed. What is no longer that stays, and is
-    /// reported. `Backend::remove` on a folder that isn't empty (something in
-    /// it was skipped, failed or is new) fails, which is reported and harms
-    /// nothing.
-    async fn remove_moved(&mut self, errors_before: usize) {
+    /// reported. A folder in `kept` stays without a word, because something in
+    /// it was skipped, and so does the folder around it. `Backend::remove` on
+    /// any other folder that isn't empty (something in it failed or is new)
+    /// fails, which is reported and harms nothing.
+    async fn remove_moved(&mut self, errors_before: usize, mut kept: HashSet<Location>) {
         let moved = std::mem::take(&mut self.moved);
         let too_deep = self
             .errors
@@ -1173,15 +1239,25 @@ impl ExecContext {
             return;
         }
         let total = moved.len();
-        for (done, Moved { source, before }) in moved.into_iter().enumerate() {
+        for (done, moved) in moved.into_iter().enumerate() {
+            let Moved {
+                source,
+                before,
+                step,
+            } = moved;
             let more = self.more_sources;
             try_send_event(&mut self.tx, OpEvent::Removing { done, total, more });
+            if kept.contains(&source) {
+                kept.extend(source.parent());
+                continue;
+            }
             let removed = match (self.resolve)(&source) {
                 Some(backend) => remove_unchanged(backend.as_ref(), &source, before).await,
                 None => Err(no_backend(&source)),
             };
-            if let Err(err) = removed {
-                self.errors.push((source, err));
+            match removed {
+                Ok(()) => step.into_iter().for_each(|step| self.record.push(step)),
+                Err(err) => self.errors.push((source, err)),
             }
         }
         self.emit_progress();
@@ -1219,7 +1295,8 @@ impl ExecContext {
             self.copy_file(source_backend.as_ref(), source, dest, size)
                 .await;
         } else if self.open.len() < MAX_WALK_DEPTH {
-            self.copy_dir(source, dest, source_backend.as_ref()).await;
+            self.copy_dir(source, dest, meta, source_backend.as_ref())
+                .await;
         } else {
             // The scan saw a shallower tree. What is left may be endless, so
             // this source ends here, reported as a whole: it is not complete.
@@ -1230,7 +1307,13 @@ impl ExecContext {
 
     /// Finds or makes the folder that `source` goes into and enters it: puts
     /// it on `self.open`.
-    async fn copy_dir(&mut self, source: Location, dest: Location, source_backend: &dyn Backend) {
+    async fn copy_dir(
+        &mut self,
+        source: Location,
+        dest: Location,
+        before: FileEntry,
+        source_backend: &dyn Backend,
+    ) {
         // An existing directory of the same name is a merge, never a
         // conflict — pasting a folder into a destination that already has
         // one by that name is ordinary, expected file-manager behavior.
@@ -1291,11 +1374,15 @@ impl ExecContext {
             }
         }
 
-        if self.dest_backend.metadata(&final_dest).await.is_err()
-            && let Err(err) = self.dest_backend.mkdir(&final_dest).await
-        {
-            self.errors.push((final_dest, err));
-            return;
+        if self.dest_backend.metadata(&final_dest).await.is_err() {
+            if let Err(err) = self.dest_backend.mkdir(&final_dest).await {
+                self.errors.push((final_dest, err));
+                return;
+            }
+            self.record.push(MoveStep::FolderMade {
+                from: source.clone(),
+                to: final_dest.clone(),
+            });
         }
 
         let children = match source_backend.list(&source).await {
@@ -1308,6 +1395,7 @@ impl ExecContext {
         self.open.push(OpenFolder {
             source,
             dest: final_dest,
+            before,
             children: children.into_iter(),
         });
     }
@@ -1352,6 +1440,11 @@ impl ExecContext {
                     .unwrap_or_default(),
             },
         );
+
+        self.landing = Some(MoveStep::Copied {
+            from: source.clone(),
+            to: dest.clone(),
+        });
 
         // Nothing at `dest`: write straight to it. Created exclusively, so a
         // file that appears there in the meantime is refused ("already
@@ -1412,6 +1505,10 @@ impl ExecContext {
             // and for a Move nothing to remove.
             ConflictChoice::Overwrite if same => self.count_unwritten(size),
             ConflictChoice::Overwrite => {
+                let replaced = MoveStep::Replaced {
+                    from: source.clone(),
+                    to: dest.clone(),
+                };
                 // A Move on one backend: the source itself takes the old
                 // file's place in one rename, keeping its own permissions
                 // and times. That rename replaces `dest` or changes nothing.
@@ -1419,6 +1516,7 @@ impl ExecContext {
                     match self.dest_backend.rename(&source, &dest).await {
                         Ok(()) => {
                             self.bytes_done += size;
+                            self.record.push(replaced);
                             let done = Ok(CopyOutcome::Done);
                             self.finish_file(source_backend, source, done, false).await;
                             return;
@@ -1449,6 +1547,7 @@ impl ExecContext {
                         }
                     }
                 }
+                self.landing = Some(replaced);
                 let outcome = replace_file(
                     source_backend,
                     self.dest_backend.as_ref(),
@@ -1470,6 +1569,10 @@ impl ExecContext {
                 if !same && self.move_by_rename(&source, &target).await {
                     return;
                 }
+                self.landing = Some(MoveStep::Copied {
+                    from: source.clone(),
+                    to: target.clone(),
+                });
                 // Exclusive, so the fresh name can never truncate a file
                 // that took it after `unique_rename_dest` looked.
                 let options = WriteOptions {
@@ -1513,6 +1616,10 @@ impl ExecContext {
         {
             return false;
         }
+        self.record.push(MoveStep::Renamed {
+            from: source.clone(),
+            to: dest.clone(),
+        });
         self.count_tree_done(dest).await;
         true
     }
@@ -1571,11 +1678,18 @@ impl ExecContext {
         if !self.is_move || !remove_source {
             return;
         }
+        let step = self.landing.take();
         if !self.open.is_empty() {
             let before = self.before.take();
-            self.moved.push(Moved { source, before });
+            self.moved.push(Moved {
+                source,
+                before,
+                step,
+            });
         } else if let Err(err) = source_backend.remove(&source).await {
             self.errors.push((source, err));
+        } else {
+            step.into_iter().for_each(|step| self.record.push(step));
         }
     }
 
@@ -2269,6 +2383,8 @@ fn try_send_event(tx: &mut mpsc::Sender<OpEvent>, event: OpEvent) {
 mod cancel_tests;
 #[cfg(test)]
 pub(in crate::core::fs) mod depth_tests;
+#[cfg(test)]
+mod undo_tests;
 
 /// Data-safety tests for Overwrite, same-file copies, failed and cancelled
 /// writes and Move's source removal (issue #119). Every assertion is on
@@ -2646,6 +2762,8 @@ mod safety_tests {
             rename_moves: false,               // the copy path; the rename tests set it
             open: Vec::new(),
             moved: Vec::new(),
+            record: MoveRecord::default(),
+            landing: None,
             more_sources: false,
             before: None,
             errors: Vec::new(),

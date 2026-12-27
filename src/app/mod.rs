@@ -312,16 +312,6 @@ pub(crate) struct App {
     /// `core::fs::undo`'s module doc comment for exactly what's pushed and
     /// what's a dead end.
     undo_stack: undo::UndoStack,
-    /// Set to `true` the moment the *currently running* op reports even
-    /// one `OpEvent::Conflict` — `Self::handle_op_event`'s `Finished` arm
-    /// reads this to decide whether the just-finished op is safe to push
-    /// onto `undo_stack` at all (see `core::fs::undo`'s module doc comment,
-    /// "a Move that hit even one conflict prompt is never pushed"). Reset
-    /// to `false` every time `Self::submit_paste_op` starts a fresh op —
-    /// this is deliberately *not* part of `active_op`/`OpRequest` itself
-    /// (which is `Clone`d out to the progress subscription and has no
-    /// natural place for one-shot bookkeeping like this).
-    active_op_had_conflict: bool,
     /// The undo toast currently fading in/showing/fading out in the ops
     /// strip, if any — `Self::push_undo` sets this every time it pushes
     /// onto `undo_stack`, so it always reflects the current top of the
@@ -577,7 +567,6 @@ impl App {
             trash_view: ui::trashview::TrashView::new(config.confirm_empty_trash),
             trash_active: false,
             undo_stack: undo::UndoStack::new(),
-            active_op_had_conflict: false,
             undo_toast: None,
             thumb_cache: core::thumbs::ThumbCache::new(THUMB_LRU_CAPACITY),
             thumb_registry: Arc::new(core::thumbs::Registry::with_defaults()),
@@ -942,6 +931,7 @@ fn trash_task(task: Task<ui::trashview::Message>) -> Task<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use skidbladnir::core::fs::move_record::MoveRecord;
 
     fn app() -> App {
         App::new(
@@ -1474,12 +1464,10 @@ mod tests {
     /// being deleted. Every way to ask for an undo has to refuse.
     #[test]
     fn undo_waits_for_a_running_op_and_keeps_its_entry() {
-        let entry = undo::UndoEntry::Move {
-            pairs: vec![(
-                Location::local("/nonexistent/busy/a"),
-                Location::local("/nonexistent/a"),
-            )],
-        };
+        let entry = undo::UndoEntry::Move(MoveRecord::of_renames([(
+            Location::local("/nonexistent/busy/a"),
+            Location::local("/nonexistent/a"),
+        )]));
         type Ask = fn(&mut App);
         let asks: [(&str, Ask); 2] = [
             ("the keyboard shortcut", |app| {
@@ -1702,13 +1690,88 @@ mod tests {
         let err = core::vfs::VfsError::PermissionDenied {
             location: a.to_string(),
         };
+        let record = MoveRecord::of_renames([(b.clone(), to.join("b"))]);
+        let _ = app.handle_op_event(ops::OpEvent::Moved(record.clone()));
         let _ = app.handle_op_event(ops::OpEvent::Finished {
             errors: vec![(a, err)],
             omitted: 0,
         });
         assert!(app.error_notice.is_showing());
-        let pairs = vec![(b, to.join("b"))];
-        assert_eq!(app.undo_stack.pop(), Some(undo::UndoEntry::Move { pairs }));
+        assert_eq!(app.undo_stack.pop(), Some(undo::UndoEntry::Move(record)));
+    }
+
+    /// Runs the app's active operation on the real engine, answering every
+    /// question with `choice`.
+    async fn run_active_op(app: &mut App, choice: ops::ConflictChoice) {
+        use iced::futures::StreamExt;
+        let mut events = ops::run(app.active_op.as_ref().expect("an op"));
+        while let Some(event) = events.next().await {
+            let asks = matches!(event, ops::OpEvent::Conflict { .. });
+            let task = app.handle_op_event(event);
+            if asks {
+                app.answer_conflict(choice);
+            }
+            settle(app, task).await;
+        }
+    }
+
+    /// A merge offers an undo that leaves the destination's own files, and a
+    /// Move that only replaced something says that it can't be undone before
+    /// anything older is.
+    #[tokio::test]
+    async fn a_merge_is_undone_exactly_and_a_replacing_move_says_it_cannot_be() {
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-app-merge-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let put = |path: &str, contents: &str| {
+            let path = root.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, contents).unwrap();
+        };
+        let read = |path: &str| std::fs::read_to_string(root.join(path)).ok();
+        put("src/p/mine", "mine");
+        put("out/p/theirs", "theirs");
+        put("src/file", "mine");
+        put("out/file", "theirs");
+        let mut app = app();
+        let paste = |app: &mut App, name: &str| {
+            let _ = app.submit_paste_op(
+                ops::OpKind::Move,
+                vec![Location::local(root.join("src").join(name))],
+                Location::local(root.join("out")),
+            );
+        };
+
+        paste(&mut app, "p");
+        run_active_op(&mut app, ops::ConflictChoice::Skip).await;
+        assert!(app.undo_toast.is_some());
+        let label = app.undo_stack.peek_label();
+        assert_eq!(label.as_deref(), Some("Moved \"p\""));
+        paste(&mut app, "file");
+        run_active_op(&mut app, ops::ConflictChoice::Overwrite).await;
+        assert!(app.undo_toast.is_none(), "nothing to offer");
+        assert!(!app.error_notice.is_showing());
+
+        let task = app.start_undo();
+        settle(&mut app, task).await;
+        let notice = app.error_notice.notice().expect("a notice");
+        let told = &notice.summary().headline;
+        assert!(told.contains("“file” replaced another item"), "{told}");
+        assert_eq!(read("out/file").as_deref(), Some("mine"));
+        assert_eq!(read("src/p/mine"), None, "the older step waits");
+
+        let task = app.start_undo();
+        settle(&mut app, task).await;
+        assert_eq!(app.error_notice.notices().count(), 1);
+        assert_eq!(read("src/p/mine").as_deref(), Some("mine"));
+        assert_eq!(read("out/p/theirs").as_deref(), Some("theirs"));
+        assert_eq!(read("out/p/mine"), None);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

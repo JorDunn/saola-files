@@ -397,8 +397,11 @@ fn set_times_blocking(
     accessed: Option<SystemTime>,
     modified: Option<SystemTime>,
 ) -> Result<(), VfsError> {
+    // A folder can't be opened for writing, and doesn't need to be.
+    let is_folder = fs::metadata(&location.path).is_ok_and(|meta| meta.is_dir());
     let file = fs::OpenOptions::new()
-        .write(true)
+        .read(is_folder)
+        .write(!is_folder)
         .open(&location.path)
         .map_err(|err| io_error(location, err))?;
     let mut times = fs::FileTimes::new();
@@ -531,6 +534,7 @@ fn identity_blocking(location: &Location) -> Result<FileId, VfsError> {
         device: meta.dev(),
         inode: meta.ino(),
         created: meta.created().ok(),
+        is_folder: meta.is_dir(),
     })
 }
 

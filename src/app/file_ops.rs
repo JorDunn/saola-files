@@ -88,8 +88,12 @@ impl App {
                 // pushed per item; see `core::fs::undo`.
                 return self.push_undo(undo::UndoEntry::Trash { id, original });
             }
+            ops::OpEvent::Moved(record) => {
+                // Before the last event, however the Move ends: what a
+                // cancelled or partly failed one did move can be undone too.
+                return self.push_undo(undo::UndoEntry::Move(record));
+            }
             ops::OpEvent::Conflict { conflict, reply } => {
-                self.active_op_had_conflict = true;
                 self.pending_conflict = Some(PendingConflict {
                     conflict,
                     reply,
@@ -115,42 +119,9 @@ impl App {
                     self.report_failures_omitting(incident, operation, failures, omitted);
                 }
 
-                // Stage 10: a clean (zero-conflict) Move is undo-able —
-                // see `core::fs::undo`'s module doc comment for exactly
-                // why a conflict-touched op is excluded wholesale rather
-                // than partially reconstructed. `had_conflict` is read
-                // into a local first so this closure doesn't need to
-                // borrow `self` a second way while `self.active_op` is
-                // already borrowed below.
-                let had_conflict = self.active_op_had_conflict;
-                let move_undo = self.active_op.as_ref().and_then(|request| {
-                    if request.kind != ops::OpKind::Move || had_conflict {
-                        return None;
-                    }
-                    // Cancelled after a failure: nothing says which of the
-                    // others were moved before that.
-                    if request.cancel_requested() && !errors.is_empty() {
-                        return None;
-                    }
-                    let pairs: Vec<(Location, Location)> = request
-                        .sources
-                        .iter()
-                        .filter(|source| !errors.iter().any(|(loc, _)| loc == *source))
-                        .filter_map(|source| {
-                            let name = source.path.file_name()?;
-                            let to = request.dest_dir.join(name);
-                            undo::can_undo_rename(source, &to).then(|| (source.clone(), to))
-                        })
-                        .collect();
-                    (!pairs.is_empty()).then_some(undo::UndoEntry::Move { pairs })
-                });
-
                 self.active_op = None;
                 self.active_op_progress = None;
                 self.pending_conflict = None;
-                if let Some(entry) = move_undo {
-                    return self.push_undo(entry);
-                }
             }
             ops::OpEvent::Cancelled => {
                 self.incidents
@@ -261,7 +232,6 @@ impl App {
         self.file_work.note_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
-        self.active_op_had_conflict = false;
         self.active_op = Some(ops::OpRequest::new(id, kind, sources, dest_dir));
         Task::none()
     }
@@ -282,12 +252,13 @@ impl App {
         })
     }
 
-    /// [`Self::push_undo`] for a step whose items were looked up before.
+    /// [`Self::push_undo`] for a step whose items were looked up before. One
+    /// that can't bring anything back is not offered in a toast; asked for
+    /// with Ctrl+Z, it says why.
     fn push_undo_step(&mut self, step: undo::UndoStep) -> undo::StepId {
-        self.undo_toast = Some(ui::dialogs::undo_toast::Toast::new(
-            step.label(),
-            std::time::Instant::now(),
-        ));
+        self.undo_toast = step
+            .can_be_undone()
+            .then(|| ui::dialogs::undo_toast::Toast::new(step.label(), std::time::Instant::now()));
         self.undo_stack.push(step)
     }
 
@@ -436,7 +407,6 @@ impl App {
         self.file_work.note_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
-        self.active_op_had_conflict = false;
         self.active_op = Some(ops::OpRequest::removal(id, kind, locations));
     }
 }
