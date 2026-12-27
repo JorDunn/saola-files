@@ -112,7 +112,7 @@ use futures::channel::mpsc;
 use futures::stream::{BoxStream, StreamExt};
 use zbus::fdo::RequestNameFlags;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, Start};
 use crate::core::fs::entry::EntryKind;
 use crate::core::vfs::Location;
 use crate::modules;
@@ -516,13 +516,23 @@ enum ForwardPlan {
 /// [`probe_is_dir`], so [`plan_for_target`] (the actual precedence logic)
 /// stays pure and is what the tests below exercise directly.
 async fn forward_plan(cli: &Cli) -> ForwardPlan {
-    if let Some(select) = &cli.select {
-        return ForwardPlan::ShowItems(encode_file_uri(&absolute(select)));
-    }
-    let Some(target) = &cli.target else {
-        return ForwardPlan::Activate;
+    let path = match cli.start() {
+        // A server address goes over as written, less any password: it is
+        // not a path to make absolute or to probe here.
+        Start::Address { location, reveal } => {
+            let uri = location.to_string();
+            return if reveal {
+                ForwardPlan::ShowItems(uri)
+            } else {
+                ForwardPlan::ShowFolders(uri)
+            };
+        }
+        Start::Select(select) => {
+            return ForwardPlan::ShowItems(encode_file_uri(&absolute(&select)));
+        }
+        Start::LastSession => return ForwardPlan::Activate,
+        Start::Target(target) => absolute(Path::new(&target)),
     };
-    let path = absolute(Path::new(target));
     let is_dir = probe_is_dir(&path).await;
     plan_for_target(path, is_dir)
 }
@@ -583,6 +593,30 @@ mod tests {
     }
 
     // -- file:// URI encode/decode -----------------------------------------
+
+    #[tokio::test]
+    async fn a_server_address_is_forwarded_as_written_without_its_password() {
+        let cli = Cli {
+            target: Some(OsString::from("sftp://bob:hunter2@host/srv")),
+            ..Cli::default()
+        };
+        let uri = "sftp://bob@host/srv".to_owned();
+        assert_eq!(forward_plan(&cli).await, ForwardPlan::ShowFolders(uri));
+        let cli = Cli {
+            select: Some(PathBuf::from("sftp://host/a")),
+            ..Cli::default()
+        };
+        let uri = "sftp://host/a".to_owned();
+        assert_eq!(forward_plan(&cli).await, ForwardPlan::ShowItems(uri));
+    }
+
+    #[test]
+    fn a_password_sent_over_the_bus_is_dropped() {
+        let uris = ["sftp://bob:hunter2@host/srv".to_owned()];
+        let expected = Location::parse("sftp://bob@host/srv");
+        assert_eq!(browse_event(&uris), Event::Browse(expected.clone()));
+        assert_eq!(reveal_event(&uris), Event::Reveal(expected));
+    }
 
     #[test]
     fn encode_decode_round_trips_an_ascii_path() {

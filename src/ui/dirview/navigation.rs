@@ -186,6 +186,12 @@ impl DirectoryView {
         self.load()
     }
 
+    /// Selects `name` once the listing now loading lands (call after
+    /// [`Self::navigate`]).
+    pub fn select_when_listed(&mut self, name: OsString) {
+        self.pending_select = Some(name);
+    }
+
     /// `Action::HistoryBack`: pop the most recent `back` entry, push the
     /// current location onto `forward` so `go_forward` can return to it,
     /// and load the popped location. A no-op `Task::none()` at the start

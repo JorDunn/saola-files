@@ -9,7 +9,8 @@
 //!
 //!   PATH|URI            directory: browse it; file: reveal it (open the
 //!                       parent with the file selected) — `skidbladnir
-//!                       /some/file` is a universal "reveal" command
+//!                       /some/file` is a universal "reveal" command.
+//!                       A server address connects first ([`Cli::start`])
 //!   --select <PATH>     reveal PATH (same as passing a file positional)
 //!   --config-dir <DIR>  read files.toml from DIR instead of the standard
 //!                       chain
@@ -35,6 +36,8 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
 
+use crate::core::vfs::Location;
+
 /// What the process was asked to do. `Run` carries the parsed options;
 /// `Version`/`Help` short-circuit in `main` before any window exists.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -56,10 +59,40 @@ pub struct Cli {
     pub config_dir: Option<PathBuf>,
 }
 
+/// What the window should do first, decided from the arguments alone.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Start {
+    /// `--select PATH`: reveal a local path.
+    Select(PathBuf),
+    /// A local positional target.
+    Target(OsString),
+    /// A server address was asked for: connect, then open it (`reveal`:
+    /// select it in its parent). Never replaced by a local fallback.
+    Address { location: Location, reveal: bool },
+    /// Nothing was asked for: reopen the last session's folder.
+    LastSession,
+}
+
+impl Cli {
+    pub fn start(&self) -> Start {
+        let address = |arg, reveal| {
+            Location::from_address(arg).map(|location| Start::Address { location, reveal })
+        };
+        if let Some(select) = &self.select {
+            address(select.as_os_str(), true).unwrap_or_else(|| Start::Select(select.clone()))
+        } else if let Some(target) = &self.target {
+            address(target, false).unwrap_or_else(|| Start::Target(target.clone()))
+        } else {
+            Start::LastSession
+        }
+    }
+}
+
 pub const USAGE: &str = "\
 Usage: skidbladnir [OPTIONS] [PATH|URI]
 
-  PATH|URI            directory: browse it; file: reveal it in its parent
+  PATH|URI            directory: browse it; file: reveal it in its parent.
+                      An sftp://[user@]host[:port]/path address connects first
   --select <PATH>     reveal PATH (open its parent with it selected)
   --config-dir <DIR>  read files.toml from DIR
   -V, --version       print version and exit
@@ -136,6 +169,43 @@ mod tests {
             Ok(Invocation::Run(cli)) => cli,
             other => panic!("expected Run, got {other:?}"),
         }
+    }
+
+    fn server(authority: &str, path: &str) -> Location {
+        Location {
+            scheme: "sftp".to_owned(),
+            authority: Some(authority.to_owned()),
+            path: PathBuf::from(path),
+        }
+    }
+
+    #[test]
+    fn an_explicit_address_connects_and_is_never_a_local_start() {
+        let expected = Start::Address {
+            location: server("u@host:2222", "/srv/data"),
+            reveal: false,
+        };
+        assert_eq!(run(&["sftp://u@host:2222/srv/data"]).start(), expected);
+        assert_eq!(
+            run(&["--select", "sftp://host/a"]).start(),
+            Start::Address {
+                location: server("host", "/a"),
+                reveal: true,
+            }
+        );
+    }
+
+    #[test]
+    fn local_arguments_and_none_start_as_before() {
+        assert_eq!(run(&[]).start(), Start::LastSession);
+        assert_eq!(
+            run(&["/tmp/x"]).start(),
+            Start::Target(OsString::from("/tmp/x"))
+        );
+        assert_eq!(
+            run(&["--select", "a.txt"]).start(),
+            Start::Select(PathBuf::from("a.txt"))
+        );
     }
 
     #[test]

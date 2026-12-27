@@ -106,6 +106,9 @@ pub enum Phase {
 /// App/dialog state split.
 pub struct Connect {
     pub uri: String,
+    /// `scheme://[user@]host[:port]` of the attempt under way, shown beside
+    /// every prompt so it is clear which server is asking.
+    pub server: Option<String>,
     pub servers: Vec<SavedServer>,
     pub phase: Phase,
 }
@@ -114,6 +117,7 @@ impl Connect {
     pub fn new(uri: String, servers: Vec<SavedServer>) -> Self {
         Connect {
             uri,
+            server: None,
             servers,
             phase: Phase::Entering,
         }
@@ -148,7 +152,21 @@ pub fn view<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message> {
         ),
     };
 
-    let content = column![title, body]
+    // Which server the prompt below belongs to.
+    let server = match &connect.phase {
+        Phase::Entering => None,
+        _ => connect.server.as_deref(),
+    }
+    .map(|server| {
+        text(server)
+            .size(t.typography.size.secondary)
+            .font(convert::mono_font(t))
+            .color(t.on_paper.secondary.into_iced())
+    });
+
+    let content = column![title]
+        .push(server)
+        .push(body)
         .spacing(t.sizes.popover_padding / 2.0)
         .width(Length::Fixed(t.sizes.dialog_width));
 

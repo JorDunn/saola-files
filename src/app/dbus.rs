@@ -11,7 +11,7 @@ use core::vfs::Location;
 use skidbladnir::{core, integration, modules, tr, ui};
 
 use super::properties::resolve_dbus_properties;
-use super::{App, Message, directory_task};
+use super::{App, Arrival, Message, directory_task};
 
 impl App {
     /// `Message::Dbus`'s handling (Stage 15): every `integration::dbus::
@@ -23,8 +23,18 @@ impl App {
         let raise = raise_window_task();
         match event {
             Event::Raise => raise,
-            Event::Browse(location) => Task::batch([raise, self.navigate_active(location)]),
-            Event::Reveal(location) => Task::batch([raise, self.reveal_active(location)]),
+            Event::Browse(location) if location.is_local() => {
+                Task::batch([raise, self.navigate_active(location)])
+            }
+            Event::Reveal(location) if location.is_local() => {
+                Task::batch([raise, self.reveal_active(location)])
+            }
+            Event::Browse(location) => {
+                Task::batch([raise, self.open_address(location, Arrival::Open)])
+            }
+            Event::Reveal(location) => {
+                Task::batch([raise, self.open_address(location, Arrival::Reveal)])
+            }
             Event::Properties(locations) => Task::batch([
                 raise,
                 Task::perform(
@@ -47,10 +57,8 @@ impl App {
     /// Degrades to an ordinary browse (`Self::navigate_active`) — no
     /// selection highlight, just landing in the right place — when there's
     /// nothing to select (`location` names a bare root, with no filename
-    /// component) or when `location`'s parent is a remote scheme this
-    /// session hasn't connected to yet (routes into the same auto-connect
-    /// dialog `navigate_active` already opens for that case; there's no
-    /// listing to select against until a connection exists).
+    /// component). Local locations only: a server address goes through
+    /// `Self::open_address`.
     fn reveal_active(&mut self, location: Location) -> Task<Message> {
         let (Some(parent), Some(name)) = (
             location.parent(),
@@ -58,9 +66,6 @@ impl App {
         ) else {
             return self.navigate_active(location);
         };
-        if !parent.is_local() && self.remote.pooled(&parent).is_none() {
-            return self.navigate_active(parent);
-        }
         directory_task(
             self.focused,
             Task::perform(

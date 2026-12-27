@@ -106,6 +106,10 @@ connect-password-for = Password for { $user }
 connect-password-placeholder = Password
 connect-submit = Submit
 connect-skip-key = Skip This Key
+address-busy = close the connection window first, then try again
+address-connect-cancelled = the connection was cancelled
+address-invalid = it isn't a server address that can be opened
+address-unsupported = this version can't open { $scheme } addresses
 
 ## Confirming a permanent delete
 
