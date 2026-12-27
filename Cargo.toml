@@ -467,8 +467,10 @@ iced_test = "0.14"
 # runtime itself, `macros` for the `#[tokio::test]` attribute, `time` for
 # the async poll-sleep the write-streaming test uses to wait on a detached
 # blocking writer thread — the smallest feature set that makes the
-# local-backend tests runnable.
-tokio = { version = "1", features = ["rt", "macros", "time"] }
+# local-backend tests runnable. `test-util` (2026-12-27) gives the paused
+# clock, so the thumbnail hold-back delays are tested without sleeping; a
+# hand-made clock trait in the app would be the alternative, for one caller.
+tokio = { version = "1", features = ["rt", "macros", "test-util", "time"] }
 
 [profile.dev.package."*"]
 # Dependencies at full optimization even in dev builds (capture precedent):
