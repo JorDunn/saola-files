@@ -444,6 +444,9 @@ pub(crate) struct App {
     /// Files with a content-sniff head read in flight (`app::sniff`), so a
     /// second scroll batch does not queue a duplicate read.
     sniff_inflight: HashSet<Location>,
+    /// The clipboard shared with other programs; `clipboard` is this app's
+    /// own.
+    system_clipboard: core::clipboard_interop::SystemClipboard,
     /// Files that are changing too fast to thumbnail, each waiting a while
     /// (`app/thumbs.rs`).
     thumb_held: HashMap<Location, thumbs::Hold>,
@@ -582,6 +585,7 @@ impl App {
             pending_open: None,
             session,
             sniff_inflight: HashSet::new(),
+            system_clipboard: file_ops::system_clipboard(),
             thumb_held: HashMap::new(),
             thumb_serial: 0,
             thumb_turns: HashMap::new(),

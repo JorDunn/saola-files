@@ -7,7 +7,7 @@ use std::ffi::OsString;
 
 use iced::Task;
 
-use core::clipboard_interop;
+use core::clipboard_interop::{self, SystemClipboard};
 use core::failure::{Failure, Incident, Operation};
 use core::fs::{ops, undo};
 use core::vfs::{Caps, Location, VfsError};
@@ -163,7 +163,7 @@ impl App {
     /// (`core::fs::ops::Clipboard`, "authoritative" per CLAUDE.md) wins
     /// when it has contents; an *empty* internal clipboard falls back to a
     /// best-effort read of the foreign (Wayland) clipboard (Stage 10) —
-    /// `core::clipboard_interop::read`, which never blocks this call (it's
+    /// `SystemClipboard::read`, which never blocks this call (it's
     /// dispatched as its own `Task::perform`, landing later as
     /// `Message::ForeignPasteReady`) and never fails loudly (a foreign
     /// read that finds nothing, or can't reach a compositor at all, just
@@ -181,20 +181,36 @@ impl App {
                     ops::ClipboardOp::Cut => ops::OpKind::Move,
                 };
                 // A refused paste leaves the cut files on the clipboard.
-                if clipboard_op == ops::ClipboardOp::Cut && !self.file_work_busy() {
+                let retired = if clipboard_op == ops::ClipboardOp::Cut && !self.file_work_busy() {
                     self.clipboard.clear();
-                }
-                return self.submit_paste_op(kind, sources, dest_dir);
+                    self.retire_system_entry()
+                } else {
+                    Task::none()
+                };
+                let pasted = self.submit_paste_op(kind, sources, dest_dir);
+                return Task::batch([pasted, retired]);
             }
         }
 
-        Task::perform(clipboard_interop::read(), move |foreign| match foreign {
+        Task::perform(self.system_clipboard.read(), move |foreign| match foreign {
             Some(clipboard_interop::ForeignClipboard { op, locations })
                 if !locations.is_empty() =>
             {
                 Message::ForeignPasteReady(op, locations, dest_dir)
             }
             _ => Message::Noop,
+        })
+    }
+
+    /// Cut files are pasted once: takes them off the system clipboard too,
+    /// so no other program pastes them again. A failure is only logged; this
+    /// app never reads its own entry back.
+    fn retire_system_entry(&self) -> Task<Message> {
+        Task::perform(self.system_clipboard.retire(), |result| {
+            if let Err(err) = result {
+                eprintln!("skidbladnir: couldn't clear the system clipboard: {err}");
+            }
+            Message::Noop
         })
     }
 
@@ -433,19 +449,18 @@ pub(super) fn plan_removal(
 /// `Event::CopyRequested`/`CutRequested`'s foreign-clipboard half (Stage
 /// 10): writes `locations` to the Wayland clipboard alongside the
 /// existing `self.clipboard.set_copy`/`set_cut` call that already updates
-/// this app's *internal* clipboard. A free function (not an `App` method)
-/// since it touches no `App` state — plain `Task::perform` composition,
-/// the same shape `directory_task`/`trash_task` already use. A failure
+/// this app's *internal* clipboard. A failure
 /// (most commonly: no Wayland compositor) is worded to stderr; this app's
 /// own internal clipboard/paste already worked before this stage existed
 /// and keeps working regardless of whether this succeeds.
 pub(super) fn write_foreign_clipboard(
+    system_clipboard: &SystemClipboard,
     incident: Incident,
     op: ops::ClipboardOp,
     locations: Vec<Location>,
 ) -> Task<Message> {
     Task::perform(
-        clipboard_interop::write(op, locations),
+        system_clipboard.write(op, locations),
         move |result| match result {
             Ok(()) => Message::Noop,
             Err(err) => {
@@ -460,10 +475,105 @@ pub(super) fn write_foreign_clipboard(
     )
 }
 
+/// The clipboard a new `App` uses. A test build gets one in memory: the real
+/// one belongs to the person at the screen.
+pub(super) fn system_clipboard() -> SystemClipboard {
+    #[cfg(not(test))]
+    let desktop = clipboard_interop::WaylandDesktop;
+    #[cfg(test)]
+    let desktop = clipboard_interop::MemoryDesktop::default();
+    SystemClipboard::new(desktop)
+}
+
 #[cfg(test)]
 mod tests {
+    use clipboard_interop::{Desktop, MemoryDesktop, URI_LIST_MIME};
+    use futures::StreamExt;
+    use iced_test::runtime::{Action, task};
+    use ui::dirview::{DeleteMode, Event};
+
     use super::*;
-    use ui::dirview::DeleteMode;
+    use skidbladnir::{cli, config};
+
+    /// An app on a clipboard the test can look at.
+    struct Bench {
+        app: App,
+        desktop: MemoryDesktop,
+    }
+
+    impl Bench {
+        fn new() -> Bench {
+            let config = config::Config::default();
+            let (mut app, _) = App::new(config, cli::Cli::default(), Default::default());
+            let desktop = MemoryDesktop::default();
+            app.system_clipboard = SystemClipboard::new(desktop.clone());
+            Bench { app, desktop }
+        }
+
+        /// Handles `event` and everything that follows from it.
+        async fn event(&mut self, event: Event) {
+            let id = self.app.focused;
+            let mut tasks = vec![self.app.handle_directory_event(id, event)];
+            while let Some(task) = tasks.pop() {
+                let Some(mut actions) = task::into_stream(task) else {
+                    continue;
+                };
+                while let Some(action) = actions.next().await {
+                    if let Action::Output(message) = action {
+                        tasks.push(self.app.update(message));
+                    }
+                }
+            }
+        }
+
+        /// Pastes and returns the sources of the op that started, if any,
+        /// as if it had finished.
+        async fn paste(&mut self) -> Option<Vec<Location>> {
+            let dest = Location::local("/nonexistent/dest");
+            self.event(Event::PasteRequested(dest)).await;
+            let request = self.app.active_op.take()?;
+            Some(request.sources)
+        }
+    }
+
+    #[tokio::test]
+    async fn cut_items_are_pasted_once_here_and_nowhere_else() {
+        for item in [
+            Location::parse("sftp://me@host/nonexistent/x"),
+            Location::local("/nonexistent/x"),
+        ] {
+            let mut bench = Bench::new();
+            let items = vec![item.clone()];
+            bench.event(Event::CutRequested(items.clone())).await;
+            let offered = bench.desktop.contents(URI_LIST_MIME).is_some();
+            assert_eq!(offered, item.is_local(), "{item}");
+            assert_eq!(bench.paste().await, Some(items), "{item}");
+            assert!(bench.desktop.types().unwrap().is_empty(), "{item}");
+            assert_eq!(bench.paste().await, None, "{item}");
+        }
+    }
+
+    #[tokio::test]
+    async fn pasting_cut_items_keeps_what_another_program_copied_meanwhile() {
+        let mut bench = Bench::new();
+        let items = vec![Location::local("/nonexistent/x")];
+        bench.event(Event::CutRequested(items.clone())).await;
+        let theirs = (URI_LIST_MIME.to_owned(), b"file:///theirs".to_vec());
+        bench.desktop.offer(vec![theirs]).unwrap();
+        assert_eq!(bench.paste().await, Some(items));
+        let theirs = vec![Location::local("/theirs")];
+        assert_eq!(bench.paste().await, Some(theirs));
+    }
+
+    #[tokio::test]
+    async fn copied_server_items_are_pasted_here_again_and_never_offered() {
+        let mut bench = Bench::new();
+        let items = vec![Location::parse("sftp://me@host/nonexistent/x")];
+        bench.event(Event::CopyRequested(items.clone())).await;
+        assert_eq!(bench.desktop.contents(URI_LIST_MIME), None);
+        assert_eq!(bench.paste().await, Some(items.clone()));
+        assert_eq!(bench.paste().await, Some(items));
+    }
 
     const LOCAL_TRASH: ItemFacts = ItemFacts {
         is_local: true,
