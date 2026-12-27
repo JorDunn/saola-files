@@ -12,7 +12,7 @@ use core::vfs::{Location, VfsError};
 use skidbladnir::{core, integration, modules, tr, ui};
 
 use super::properties::resolve_dbus_properties;
-use super::{App, Message, directory_task};
+use super::{App, Arrival, Message, directory_task};
 
 impl App {
     /// `Message::Dbus`'s handling (Stage 15): every `integration::dbus::
@@ -24,6 +24,12 @@ impl App {
         let raise = raise_window_task();
         match event {
             Event::Raise => raise,
+            Event::Browse(location) if !location.is_local() => {
+                Task::batch([raise, self.open_address(location, Arrival::Open)])
+            }
+            Event::Reveal(location) if !location.is_local() => {
+                Task::batch([raise, self.open_address(location, Arrival::Reveal)])
+            }
             Event::Browse(location) => {
                 if self.turned_down(&location) {
                     return raise;
@@ -74,7 +80,7 @@ impl App {
     /// when it still can't be shown: going there would throw away what is
     /// being typed, here or in the connect dialog. Nothing is held back for
     /// later; the person asks again.
-    fn turned_down(&mut self, location: &Location) -> bool {
+    pub(super) fn turned_down(&mut self, location: &Location) -> bool {
         self.leave_trash();
         let needs_dialog = !location.is_local() && self.remote.pooled(location).is_none();
         let reason = if self.is_typing() {
@@ -150,7 +156,7 @@ impl App {
     /// so the listing an earlier one still waits for is stopped. Not for a
     /// server address: that opens the connect dialog, and the view behind it
     /// keeps what it is loading.
-    fn supersede_listing(&mut self, location: &Location) {
+    pub(super) fn supersede_listing(&mut self, location: &Location) {
         if location.is_local() {
             self.dbus_listing.abort();
         }
@@ -160,6 +166,10 @@ impl App {
             && let Some(view) = ui::explorer::find_mut(&mut self.views, self.focused)
         {
             view.forget_reveal();
+        }
+        // Nor is an address still being looked at.
+        if location.is_local() || self.remote.pooled(location).is_some() {
+            self.address_seq += 1;
         }
     }
 
@@ -175,11 +185,9 @@ impl App {
     /// Degrades to an ordinary browse (`Self::navigate_active`) — no
     /// selection highlight, just landing in the right place — when there's
     /// nothing to select (`location` names a bare root, with no filename
-    /// component) or when `location`'s parent is a remote scheme this
-    /// session hasn't connected to yet (routes into the same auto-connect
-    /// dialog `navigate_active` already opens for that case; there's no
-    /// listing to select against until a connection exists).
-    fn reveal_active(&mut self, location: Location) -> Task<Message> {
+    /// component). A server address from outside goes through
+    /// `Self::open_address`, which comes here once the server is connected.
+    pub(super) fn reveal_active(&mut self, location: Location) -> Task<Message> {
         let (Some(parent), Some(name)) = (
             location.parent(),
             location.path.file_name().map(|n| n.to_os_string()),

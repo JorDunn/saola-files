@@ -266,6 +266,48 @@ impl Screen {
         }
     }
 
+    // Only the server-name tests (feature "sftp") measure text.
+    #[cfg(feature = "sftp")]
+    /// The laid-out bounds of the text exactly `text`, and the part of them
+    /// inside the window and its scrollables.
+    pub(super) fn find_bounds(&mut self, text: &str) -> Option<(Rectangle, Option<Rectangle>)> {
+        let wanted = text.to_owned();
+        let mut find = Selector::find(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Text {
+                content,
+                bounds,
+                visible_bounds,
+                ..
+            } if content == wanted => Some((bounds, visible_bounds)),
+            _ => None,
+        });
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut black_box(&mut find)));
+        match find.finish() {
+            Outcome::Some(found) => found,
+            _ => None,
+        }
+    }
+
+    // Only the server-name tests (feature "sftp") measure text.
+    #[cfg(feature = "sftp")]
+    /// The room `text` takes in the small monospace style when wrapped by
+    /// character to `width`.
+    pub(super) fn mono_size(&self, text: &str, width: f32) -> Size {
+        use iced::advanced::text::{Paragraph, Renderer, Text, Wrapping};
+        <iced::Renderer as Renderer>::Paragraph::with_text(Text {
+            content: text,
+            bounds: Size::new(width, f32::INFINITY),
+            size: Pixels(self.app.theme.typography.size.secondary),
+            line_height: Default::default(),
+            font: saola_theme::convert::mono_font(&self.app.theme),
+            align_x: Default::default(),
+            align_y: iced::alignment::Vertical::Top,
+            shaping: Default::default(),
+            wrapping: Wrapping::Glyph,
+        })
+        .min_bounds()
+    }
+
     /// Where the first text starting with `prefix` is drawn, inside the
     /// window. For text whose exact wording depends on the layout.
     pub(super) fn find_starting(&mut self, prefix: &str) -> Option<Rectangle> {

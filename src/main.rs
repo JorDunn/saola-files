@@ -122,6 +122,7 @@ fn window_settings(size: Size) -> window::Settings {
             application_id: "io.nodetwo.Midgard.Files".to_string(),
             ..window::settings::PlatformSpecific::default()
         },
+        min_size: Some(app::MIN_WINDOW_SIZE),
         ..window::Settings::default()
     }
 }

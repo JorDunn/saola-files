@@ -22,6 +22,9 @@
 //! directly rather than this module defining its own parallel copies —
 //! one type per concept, per CLAUDE.md's simplification instincts.
 
+use std::ffi::OsStr;
+
+use iced::widget::text::Wrapping;
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Center, Element, Fill, Length, Subscription};
 use saola_theme::icon::{self, Icon};
@@ -29,6 +32,7 @@ use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style, widget};
 
 use crate::config::SavedServer;
 use crate::core::remote::{AuthStage, ConnectEvent, ConnectRequest, HostKeyPrompt};
+use crate::ui::display_name::readable;
 use crate::{tr, tr_static};
 
 /// The saved-servers list's fixed height — layout-specific to this
@@ -102,10 +106,21 @@ pub enum Phase {
     Failed(String),
 }
 
+/// The server an attempt is talking to, ready to draw.
+pub struct Server {
+    pub host: String,
+    /// `None` for a scheme with no port of its own and none written.
+    pub port: Option<u16>,
+    pub user: Option<String>,
+}
+
 /// The dialog's render-time snapshot. See the module doc comment for the
 /// App/dialog state split.
 pub struct Connect {
     pub uri: String,
+    /// `scheme://[user@]host[:port]` of the attempt under way, shown beside
+    /// every prompt so it is clear which server is asking.
+    pub server: Option<Server>,
     pub servers: Vec<SavedServer>,
     pub phase: Phase,
 }
@@ -114,6 +129,7 @@ impl Connect {
     pub fn new(uri: String, servers: Vec<SavedServer>) -> Self {
         Connect {
             uri,
+            server: None,
             servers,
             phase: Phase::Entering,
         }
@@ -130,10 +146,12 @@ pub fn subscription(request: &ConnectRequest) -> Subscription<ConnectEvent> {
 }
 
 pub fn view<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message> {
-    let title = text(tr!("connect-title"))
-        .size(t.typography.size.dialog_title)
-        .font(convert::display_font(t))
-        .color(t.on_paper.primary.into_iced());
+    let title = || {
+        text(tr!("connect-title"))
+            .size(t.typography.size.dialog_title)
+            .font(convert::display_font(t))
+            .color(t.on_paper.primary.into_iced())
+    };
 
     let body: Element<'a, Message> = match &connect.phase {
         Phase::Entering => entering_body(t, connect),
@@ -148,17 +166,76 @@ pub fn view<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message> {
         ),
     };
 
-    let content = column![title, body]
+    // Past the URI field the server takes the title's place: it is the first
+    // thing in the dialog, so it stays on screen when the window is small.
+    let server = match &connect.phase {
+        Phase::Entering => None,
+        _ => connect.server.as_ref(),
+    };
+    let heading: Element<'a, Message> = match server {
+        Some(server) => {
+            // The user being signed in, which a default may have filled in.
+            let user = match &connect.phase {
+                Phase::Auth(AuthStage::Password { user }, _) => Some(readable(OsStr::new(user))),
+                _ => server.user.clone(),
+            };
+            server_block(t, server, user)
+        }
+        None => title().into(),
+    };
+
+    let content = column![heading, body]
         .spacing(t.sizes.popover_padding / 2.0)
         .width(Length::Fixed(t.sizes.dialog_width));
+
+    // Scrolls when the window is too short for it, so the buttons stay
+    // reachable under a long server name.
+    let content = scrollable(container(content).padding(t.sizes.popover_padding))
+        .style(style::scrollable::rest(t, Surface::Paper))
+        .height(Length::Shrink);
 
     // Same recipe `ui::dialogs::conflict::view`/`properties::view` use —
     // see either's own comment on why `style::dialog::surface` takes no
     // `Surface` parameter.
-    container(content)
-        .style(style::dialog::surface(t))
-        .padding(t.sizes.popover_padding)
-        .into()
+    container(content).style(style::dialog::surface(t)).into()
+}
+
+/// Which server is asking: the host on lines of its own, wrapped by
+/// character so it is never cut, then the port on its own line, then the user.
+fn server_block<'a>(
+    t: &'a Theme,
+    server: &'a Server,
+    user: Option<String>,
+) -> Element<'a, Message> {
+    let label = |words: String| {
+        text(words)
+            .size(t.typography.size.secondary)
+            .font(convert::ui_font(t))
+            .color(t.on_paper.secondary.into_iced())
+    };
+    let name = |words: String| {
+        text(words)
+            .size(t.typography.size.secondary)
+            .font(convert::mono_font(t))
+            .color(t.on_paper.primary.into_iced())
+            .wrapping(Wrapping::Glyph)
+            .width(Fill)
+    };
+
+    let mut block = column![
+        label(tr!("connect-server-label")),
+        name(server.host.clone())
+    ];
+    if let Some(port) = server.port {
+        // As text: a number would be grouped ("2,222").
+        block = block.push(label(tr!("connect-port", port = port.to_string())));
+    }
+    if let Some(user) = user {
+        block = block
+            .push(label(tr!("connect-user-label")))
+            .push(name(user));
+    }
+    block.into()
 }
 
 fn entering_body<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message> {
@@ -288,13 +365,9 @@ fn status_body<'a>(
 fn host_key_body<'a>(t: &'a Theme, prompt: &'a HostKeyPrompt) -> Element<'a, Message> {
     let title = row![
         icon::icon(Icon::Lock, t.sizes.icon_row, t.on_paper.primary.into_iced()),
-        text(tr!(
-            "connect-host-key-title",
-            host = prompt.host.as_str(),
-            port = prompt.port
-        ))
-        .size(t.typography.size.body)
-        .font(convert::ui_font(t)),
+        text(tr!("connect-host-key-heading"))
+            .size(t.typography.size.body)
+            .font(convert::ui_font(t)),
     ]
     .spacing(t.sizes.pill_gap)
     .align_y(Center);
@@ -352,8 +425,8 @@ fn auth_body<'a>(t: &'a Theme, stage: &'a AuthStage, input: &'a str) -> Element<
             ),
             tr_static!("connect-passphrase-placeholder"),
         ),
-        AuthStage::Password { user } => (
-            tr!("connect-password-for", user = user.as_str()),
+        AuthStage::Password { .. } => (
+            tr!("connect-password-heading"),
             tr_static!("connect-password-placeholder"),
         ),
     };
@@ -362,7 +435,8 @@ fn auth_body<'a>(t: &'a Theme, stage: &'a AuthStage, input: &'a str) -> Element<
         icon::icon(Icon::Lock, t.sizes.icon_row, t.on_paper.primary.into_iced()),
         text(label)
             .size(t.typography.size.body)
-            .font(convert::ui_font(t)),
+            .font(convert::ui_font(t))
+            .wrapping(Wrapping::WordOrGlyph),
     ]
     .spacing(t.sizes.pill_gap)
     .align_y(Center);
