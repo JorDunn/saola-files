@@ -688,7 +688,8 @@ fn open_attrs(options: WriteOptions) -> FileAttributes {
 ///
 /// Generic over `AsyncWrite` (not tied to `russh_sftp`'s `File`) so a test
 /// can inject a writer that fails, the same seam `modules::local`'s
-/// `write_chunks` has; there is no fake SFTP session to test against.
+/// `write_chunks` has, without standing up the fake SFTP server the tests
+/// below use for whole requests.
 ///
 /// Why each step reports: russh-sftp pipelines writes, so `write_all`
 /// returning only means the request was queued; a server's refusal of an
@@ -1826,6 +1827,8 @@ mod tests {
         nodes: Arc<Mutex<Nodes>>,
         /// Every create is refused with this status.
         refuses_with: Option<StatusCode>,
+        /// Closing a file that was opened for writing fails.
+        refuses_close: bool,
     }
 
     fn ok_status(id: u32) -> russh_sftp::protocol::Status {
@@ -1855,6 +1858,13 @@ mod tests {
                 return Err(status);
             }
             let mut nodes = lock_mutex(&self.nodes);
+            if !pflags.contains(OpenFlags::CREATE) {
+                // Opened for reading.
+                return Ok(russh_sftp::protocol::Handle {
+                    id,
+                    handle: "read".to_owned(),
+                });
+            }
             let mut written = filename.clone();
             match nodes.get(&filename) {
                 Some(_) if pflags.contains(OpenFlags::EXCLUDE) => return Err(StatusCode::Failure),
@@ -1872,8 +1882,31 @@ mod tests {
         async fn close(
             &mut self,
             id: u32,
-            _handle: String,
+            handle: String,
         ) -> Result<russh_sftp::protocol::Status, StatusCode> {
+            if self.refuses_close && handle != "read" {
+                return Err(StatusCode::Failure);
+            }
+            Ok(ok_status(id))
+        }
+
+        /// Every file here is empty.
+        async fn read(
+            &mut self,
+            _id: u32,
+            _handle: String,
+            _offset: u64,
+            _len: u32,
+        ) -> Result<russh_sftp::protocol::Data, StatusCode> {
+            Err(StatusCode::Eof)
+        }
+
+        async fn remove(
+            &mut self,
+            id: u32,
+            filename: String,
+        ) -> Result<russh_sftp::protocol::Status, StatusCode> {
+            lock_mutex(&self.nodes).remove(&filename);
             Ok(ok_status(id))
         }
 
@@ -1903,7 +1936,13 @@ mod tests {
                 .contains_key(&path)
                 .then(|| russh_sftp::protocol::Attrs {
                     id,
-                    attrs: FileAttributes::empty(),
+                    // A regular file, as far as a create looks.
+                    attrs: FileAttributes {
+                        size: Some(0),
+                        permissions: Some(0o100_644),
+                        mtime: Some(7),
+                        ..FileAttributes::empty()
+                    },
                 })
                 .ok_or(StatusCode::NoSuchFile)
         }
@@ -1916,6 +1955,7 @@ mod tests {
         names: &[&str],
         kind: NewKind,
         refuses_with: Option<StatusCode>,
+        refuses_close: bool,
     ) -> ((OsString, Result<(), VfsError>), Nodes, Nodes) {
         let before: Nodes = [
             ("/d/file", Node::File("precious")),
@@ -1932,6 +1972,7 @@ mod tests {
         let server = CreateServer {
             nodes: nodes.clone(),
             refuses_with,
+            refuses_close,
         };
         russh_sftp::server::run(theirs, server).await;
         let backend = SftpBackend {
@@ -1957,7 +1998,7 @@ mod tests {
             (NewKind::Folder, Node::Folder),
         ] {
             let offered = ["file", "folder", "link", "dangling", "free", "unused"];
-            let (outcome, before, after) = create_on_server(&offered, kind, None).await;
+            let (outcome, before, after) = create_on_server(&offered, kind, None, false).await;
             assert_eq!(outcome, ("free".into(), Ok(())));
             let mut expected = before;
             expected.insert("/d/free".to_owned(), made);
@@ -1974,7 +2015,7 @@ mod tests {
                 ("file", StatusCode::PermissionDenied),
             ] {
                 let ((_, result), before, after) =
-                    create_on_server(&[name], kind, Some(status)).await;
+                    create_on_server(&[name], kind, Some(status), false).await;
                 match status {
                     StatusCode::Failure => assert!(matches!(result, Err(VfsError::Other { .. }))),
                     _ => assert!(matches!(result, Err(VfsError::PermissionDenied { .. }))),
@@ -1982,6 +2023,14 @@ mod tests {
                 assert_eq!(after, before);
             }
         }
+    }
+
+    #[tokio::test]
+    async fn a_file_the_server_fails_to_close_is_removed() {
+        let ((_, result), before, after) =
+            create_on_server(&["free"], NewKind::File, None, true).await;
+        assert!(matches!(result, Err(VfsError::Other { .. })), "{result:?}");
+        assert_eq!(after, before);
     }
 
     // ── is_inside, against an in-process SFTP server ────────────────────

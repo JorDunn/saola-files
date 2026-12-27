@@ -186,27 +186,18 @@ impl DirectoryView {
         result: Result<(), VfsError>,
     ) -> (Task<Message>, Option<Event>) {
         // A late result is judged by where the create was attempted, not
-        // where the view is now: a failure is reported either way, but a
-        // success must not select or rename anything in the wrong folder.
+        // where the view is now: both outcomes reach the owner either way,
+        // but nothing is selected or renamed in the wrong folder.
         let in_place = dir_location == self.location;
-        match result {
-            // Succeeded after the user moved on: nothing visible to do.
-            Ok(()) if !in_place => (Task::none(), None),
-            Ok(()) => {
-                let created = dir_location.join(&name);
-                self.pending_select = Some(name);
-                self.pending_rename = true;
-                (self.load(), Some(Event::Created(created, kind)))
-            }
-            Err(err) => {
-                eprintln!("skidbladnir: could not create {name:?} in {dir_location}: {err}");
-                let failure = Failure::new(name, err).into_folder(&dir_location);
-                (
-                    Task::none(),
-                    Some(Event::Failed(incident, Operation::Create, vec![failure])),
-                )
-            }
-        }
+        let event = create_outcome(incident, &dir_location, kind, name.clone(), result);
+        let task = if in_place && matches!(event, Event::Created(..)) {
+            self.pending_select = Some(name);
+            self.pending_rename = true;
+            self.load()
+        } else {
+            Task::none()
+        };
+        (task, Some(event))
     }
 
     // ── Stage 8: rename / new folder / new file helpers ─────────────────
@@ -341,6 +332,38 @@ impl DirectoryView {
                 Message::CreateResult(incident, dir_for_message.clone(), kind, name, result)
             },
         )
+    }
+}
+
+/// What the owner is told of a finished New File or New Folder: what to
+/// record for undo, or what to report. It needs no view, so the owner calls
+/// it too when the view that asked has been closed
+/// ([`event_without_view`]).
+fn create_outcome(
+    incident: Incident,
+    dir: &Location,
+    kind: NewKind,
+    name: OsString,
+    result: Result<(), VfsError>,
+) -> Event {
+    match result {
+        Ok(()) => Event::Created(dir.join(&name), kind),
+        Err(err) => {
+            eprintln!("skidbladnir: could not create {name:?} in {dir}: {err}");
+            let failure = Failure::new(name, err).into_folder(dir);
+            Event::Failed(incident, Operation::Create, vec![failure])
+        }
+    }
+}
+
+/// What the owner must still be told of `message` when the view it is for
+/// has been closed. Everything else about a closed view is dropped.
+pub fn event_without_view(message: Message) -> Option<Event> {
+    match message {
+        Message::CreateResult(incident, dir, kind, name, result) => {
+            Some(create_outcome(incident, &dir, kind, name, result))
+        }
+        _ => None,
     }
 }
 
@@ -667,7 +690,7 @@ mod tests {
     }
 
     #[test]
-    fn create_result_for_a_stale_directory_is_dropped() {
+    fn a_create_that_ends_after_leaving_is_recorded_but_not_shown() {
         let mut view = listed_view(vec![]);
         let _ = view.navigate(Location::local("/elsewhere"));
         let (_, event) = view.update(Message::CreateResult(
@@ -677,9 +700,14 @@ mod tests {
             OsString::from("New Folder"),
             Ok(()),
         ));
-        assert!(event.is_none());
+        assert!(
+            matches!(&event, Some(Event::Created(made, NewKind::Folder))
+                if *made == Location::local("/home/New Folder")),
+            "{event:?}"
+        );
         assert_eq!(view.location(), &Location::local("/elsewhere"));
         assert!(view.rename_state().is_none());
+        assert_eq!(view.pending_select, None);
     }
 
     /// A fresh folder on disk for one test.
