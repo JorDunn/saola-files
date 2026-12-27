@@ -31,7 +31,8 @@ impl DirectoryView {
         self.old_rows = None;
         self.rows_ready = result.is_ok();
         match result {
-            Ok(entries) => {
+            Ok(mut entries) => {
+                self.drop_removed_from(&mut entries);
                 self.listed = true;
                 self.error = None;
                 let marks = self.marks();
@@ -65,7 +66,8 @@ impl DirectoryView {
         // being listed. Leaving now would throw it away.
         if self.reveal.is_some() && self.is_typing() {
             self.end_reveal(tr!("show-reason-typing"));
-            return (self.list_if_stopped(), None);
+            let list = self.list_if_stopped();
+            return (Task::batch([list, self.read_details()]), None);
         }
         let reveal = self.reveal.take();
         if location != self.location {
@@ -260,6 +262,8 @@ impl DirectoryView {
 
     /// Lists the current folder, for a view whose first listing was stopped.
     pub fn list_again(&mut self) -> Task<Message> {
+        // A stopped listing of the start target never answers.
+        self.awaited_target = AwaitedTarget::default();
         self.load()
     }
 
@@ -267,6 +271,7 @@ impl DirectoryView {
     pub(super) fn load(&mut self) -> Task<Message> {
         self.loading = true;
         self.listed = false;
+        let number = self.number_listing();
         let location_for_task = self.location.clone();
         let location_for_message = self.location.clone();
         Task::perform(
@@ -282,7 +287,7 @@ impl DirectoryView {
                     }),
                 }
             },
-            move |result| Message::Listed(location_for_message.clone(), result),
+            move |result| Message::Read(number, location_for_message, result),
         )
     }
 
