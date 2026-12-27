@@ -185,10 +185,11 @@ mod tests {
             let taken = VfsError::AlreadyExists {
                 location: "/nonexistent/srv/n".to_owned(),
             };
-            let at = Location::local("/nonexistent/srv");
+            let field = view(&screen).rename_state().expect("the field is open");
+            let sent = field.sent.clone().expect("a rename was sent");
             in_view(
                 &mut screen,
-                dirview::Message::RenameResult(at, "a.txt".into(), Err(taken)),
+                dirview::Message::RenameResult(sent, Err(taken)),
             );
             type_key(&mut screen, "2");
             assert_eq!(name_in_field(&screen).as_deref(), Some("n2"), "{layout}");

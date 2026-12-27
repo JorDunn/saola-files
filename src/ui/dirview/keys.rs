@@ -31,7 +31,7 @@ impl DirectoryView {
 
     /// Gives an open rename field or path editor the focus back, with the
     /// cursor after what was typed. Opening a menu over it took the focus.
-    fn refocus_field(&self) -> Task<Message> {
+    pub(super) fn refocus_field(&self) -> Task<Message> {
         let id = if self.rename.is_some() {
             super::rename::RENAME_INPUT_ID
         } else if self.path_edit.is_some() {

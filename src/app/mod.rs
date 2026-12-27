@@ -729,11 +729,12 @@ impl App {
 
     /// Delivers `message` to the view with id `id` and acts on whatever
     /// `Event` it bubbles. A view that has since closed is simply not
-    /// found, and the message is dropped — late async results (a listing,
-    /// a rename result) for a closed view are expected, not an error.
+    /// found, and the message is dropped — late async results (a listing)
+    /// for a closed view are expected, not an error. The result of something
+    /// that changed files still has to be recorded or reported.
     fn update_view(&mut self, id: ViewId, message: ui::dirview::Message) -> Task<Message> {
+        let covered = self.keyboard_target() != KeyboardTarget::FocusedView;
         let Some(view) = ui::explorer::find_mut(&mut self.views, id) else {
-            // A New Folder reply for a closed view still has to be undoable.
             return match ui::dirview::event_without_view(message) {
                 Some(event) => self.handle_directory_event(id, event),
                 None => Task::none(),
@@ -745,6 +746,7 @@ impl App {
         if self.pending_delete.is_some() {
             view.drop_pending_rename();
         }
+        view.set_covered(covered);
         let epoch_before = view.refresh_epoch();
         let (task, event) = view.update(message);
         // A listing or watch batch landed: the free space may have changed.

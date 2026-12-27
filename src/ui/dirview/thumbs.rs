@@ -21,7 +21,7 @@ impl DirectoryView {
         viewport: scrollable::Viewport,
     ) -> (Task<Message>, Option<Event>) {
         self.scroll = Some(viewport);
-        (Task::none(), self.thumbnail_event())
+        (self.refocus_after_scroll(), self.thumbnail_event())
     }
 
     /// `update`'s `Message::ListingResized` arm.
