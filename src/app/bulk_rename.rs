@@ -11,8 +11,8 @@
 //!    [`run`] as a task. One incident is minted here, when the action starts,
 //!    so everything that fails in the batch is one notice.
 //! 3. [`App::handle_bulk_rename_done`] reports failures, pushes ONE
-//!    `UndoEntry::BulkRename` for whatever changed, and refreshes views of
-//!    the folder (a backend without `Caps::WATCH` wouldn't tell them).
+//!    `UndoEntry::BulkRename` for whatever changed. Views of the folder on a
+//!    backend without `Caps::WATCH` are then read again (`reread.rs`).
 //!
 //! The dialog is a modal: it is listed in `App::keyboard_target`, so keys
 //! don't reach the directory behind it.
@@ -25,11 +25,11 @@ use skidbladnir::core::failure::{Failure, Incident, Operation};
 use skidbladnir::core::fs::bulk_rename::{self, ApplyReport};
 use skidbladnir::core::fs::undo;
 use skidbladnir::core::vfs::{Caps, Location, VfsError};
-use skidbladnir::keymap::Action;
 use skidbladnir::ui::dialogs::bulk_rename as dialog;
 use skidbladnir::ui::dirview::BulkRenameRequest;
-use skidbladnir::{modules, tr, ui};
+use skidbladnir::{modules, tr};
 
+use super::reread::Changed;
 use super::{App, Message};
 
 /// The open dialog. A wrapper rather than the bare dialog state so a later
@@ -125,10 +125,12 @@ impl App {
                 self.pending_bulk_rename = None;
                 // One incident for the whole batch, minted as it starts.
                 let incident = self.new_incident();
+                let names = moves.iter().flat_map(|(old, new)| [old, new]);
+                let changed = Changed::items(names.map(|name| dir.join(name)));
                 let batch = Task::perform(run(dir.clone(), moves), move |report| {
                     Message::BulkRenameDone(incident, dir.clone(), report)
                 });
-                self.hold(batch)
+                self.hold_changing(changed, batch)
             }
         }
     }
@@ -158,20 +160,7 @@ impl App {
             self.report_failures(incident, Operation::Rename, failures);
         }
 
-        // Re-list every view of this folder: names changed, and a backend
-        // without `Caps::WATCH` won't say so itself. (Local watching also
-        // reports it; a second listing is harmless.)
-        let ids: Vec<_> = self
-            .views
-            .iter()
-            .filter(|(_, view)| *view.location() == dir)
-            .map(|(id, _)| *id)
-            .collect();
-        let refreshes: Vec<Task<Message>> = ids
-            .into_iter()
-            .map(|id| self.update_view(id, ui::dirview::Message::Action(Action::Refresh)))
-            .collect();
-        Task::batch(refreshes)
+        Task::none()
     }
 
     /// The modal layer for the bulk-rename dialog, stacked over `below`

@@ -14,6 +14,7 @@ use core::vfs::{Caps, Location, VfsError};
 use skidbladnir::{core, modules, tr, ui};
 
 use super::failures::{self, failed};
+use super::reread::Changed;
 use super::{App, Message, file_work};
 
 /// See `App::pending_conflict`'s doc comment.
@@ -248,8 +249,8 @@ impl App {
     /// Every undo request (shortcut, toast button) comes through here. The
     /// undo counts as file work until [`Self::handle_undo_finished`] is done.
     pub(super) fn start_undo(&mut self) -> Task<Message> {
-        let undo = self.undo_newest();
-        self.hold(undo)
+        let (changed, undo) = self.undo_newest();
+        self.hold_changing(changed, undo)
     }
 
     /// Ctrl+Z / the undo toast's own "Undo" button: pops the most recent
@@ -260,7 +261,7 @@ impl App {
     /// entry just popped (`Self::push_undo`'s invariant). A failure is
     /// worded to stderr, the same posture every other backend failure in
     /// this file already takes.
-    fn undo_newest(&mut self) -> Task<Message> {
+    fn undo_newest(&mut self) -> (Changed, Task<Message>) {
         // Undo moves files, so it waits for whatever else is moving or
         // removing them. An undo during a delete could put a file into the
         // folder being deleted, or swap names so the wrong file goes; one
@@ -272,16 +273,18 @@ impl App {
                 message: tr!("error-op-busy"),
             };
             self.report_refusal(Operation::Undo, vec![Failure::new(OsString::new(), busy)]);
-            return Task::none();
+            return (Changed::default(), Task::none());
         }
         let Some(entry) = self.undo_stack.pop() else {
-            return Task::none();
+            return (Changed::default(), Task::none());
         };
         self.undo_toast = None;
         let incident = self.new_incident();
-        Task::perform(undo::apply_with_retry(entry), move |(result, retry)| {
+        let changed = Changed::by_undo(&entry);
+        let task = Task::perform(undo::apply_with_retry(entry), move |(result, retry)| {
             Message::UndoFinished(incident, result, retry)
-        })
+        });
+        (changed, task)
     }
 
     /// `Message::UndoFinished`: word a failure, say when a new file was kept
@@ -334,8 +337,8 @@ impl App {
     ///
     /// The view is not edited optimistically: the local backend's
     /// `Caps::WATCH` stream reports the removals and the rows follow (see
-    /// `DirectoryView::apply_watch_events`); a backend without `WATCH`
-    /// refreshes on navigate or F5.
+    /// `DirectoryView::apply_watch_events`); a folder on a backend without
+    /// `WATCH` is read again when the op ends (`reread.rs`).
     ///
     /// One incident covers the whole op: five failures are one notice, "5
     /// items couldn't be ...".

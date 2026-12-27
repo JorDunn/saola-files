@@ -65,6 +65,7 @@ mod old_rows;
 mod pointer;
 mod prefs;
 mod rename;
+mod reread;
 mod reveal;
 mod rows;
 mod selection;
@@ -454,6 +455,14 @@ pub struct DirectoryView {
     /// Whether `entries` is a listing of `location`: false from leaving a
     /// folder until the next one has listed, and after a failed listing.
     rows_ready: bool,
+    /// A reading is owed to file work that ended while one was under way;
+    /// see `reread.rs`.
+    read_again: bool,
+    /// See [`Self::readings`].
+    readings: u64,
+    /// `(name before, name after)` of items that the next reading may find
+    /// under the second name.
+    renamed_back: Vec<(OsString, OsString)>,
     /// The list is being scrolled to the open rename field, which gets the
     /// focus when that is reported; see `sent_rename.rs`.
     refocus_on_scroll: bool,
@@ -507,6 +516,9 @@ impl DirectoryView {
             awaited_target: old_rows::AwaitedTarget::default(),
             old_rows: None,
             rows_ready: false,
+            read_again: false,
+            readings: 0,
+            renamed_back: Vec::new(),
             refocus_on_scroll: false,
             summary: summary::Cache::default(),
             scroll_id: Id::unique(),

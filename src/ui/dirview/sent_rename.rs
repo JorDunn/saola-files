@@ -41,6 +41,11 @@ pub struct SentRename {
 }
 
 impl SentRename {
+    /// Where the item was, and where it is to be.
+    pub fn locations(&self) -> [Location; 2] {
+        [self.dir.join(&self.old_name), self.dir.join(&self.new_name)]
+    }
+
     /// What the owner is told of a rename that worked: what to undo.
     pub(super) fn renamed(&self) -> Event {
         Event::Renamed(self.dir.join(&self.old_name), self.dir.join(&self.new_name))
@@ -188,6 +193,16 @@ pub(super) struct Marks {
 }
 
 impl Marks {
+    /// [`Self::rename`] for several items at once, so that two which swap
+    /// names are followed.
+    pub(super) fn rename_all(&mut self, pairs: &[(OsString, OsString)]) {
+        for mark in [&mut self.cursor, &mut self.anchor].into_iter().flatten() {
+            if let Some((_, new)) = pairs.iter().find(|(old, _)| old == mark) {
+                mark.clone_from(new);
+            }
+        }
+    }
+
     fn rename(&mut self, old: &OsStr, new: &OsStr) {
         for mark in [&mut self.cursor, &mut self.anchor].into_iter().flatten() {
             if mark == old {

@@ -27,6 +27,7 @@ mod navigation;
 mod pointer_tests;
 mod properties;
 mod remote_open;
+mod reread;
 mod service;
 mod session;
 mod sniff;
@@ -647,9 +648,17 @@ impl App {
             Message::OpEvent(event) => {
                 // A finished or cancelled operation changed what is free.
                 let ended = statusbar::op_event_ends_op(&event);
+                // Noted now: the handling lets go of the request.
+                let changed = self
+                    .active_op
+                    .as_ref()
+                    .filter(|_| ended)
+                    .map(reread::Changed::by_op);
                 let task = self.handle_op_event(event);
                 if ended {
-                    Task::batch([task, self.refresh_all_free_space()])
+                    let changed = changed.unwrap_or_default();
+                    let listing = self.read_again(&changed, &[]);
+                    Task::batch([task, self.refresh_all_free_space(), listing])
                 } else {
                     task
                 }

@@ -34,19 +34,21 @@ impl DirectoryView {
             Ok(entries) => {
                 self.listed = true;
                 self.error = None;
-                let marks = self.marks();
+                let mut marks = self.marks();
                 self.entries = entries;
+                self.follow_renamed_back(&mut marks);
                 self.doubt_sent_renames(&marks);
                 self.recompute_visible();
                 self.follow(&marks);
                 let task = self.apply_pending_select();
-                (task, self.thumbnail_event())
+                let next = self.start_owed_reading();
+                (Task::batch([task, next]), self.thumbnail_event())
             }
             Err(err) => {
                 self.entries.clear();
                 self.visible.clear();
                 self.error = Some(err);
-                (Task::none(), None)
+                (self.start_owed_reading(), None)
             }
         }
     }
@@ -250,6 +252,9 @@ impl DirectoryView {
     pub(super) fn load(&mut self) -> Task<Message> {
         self.loading = true;
         self.listed = false;
+        // This one is newer than any that was owed.
+        self.read_again = false;
+        self.readings = self.readings.wrapping_add(1);
         let location_for_task = self.location.clone();
         let location_for_message = self.location.clone();
         Task::perform(
