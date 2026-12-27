@@ -23,8 +23,16 @@ impl App {
         let raise = raise_window_task();
         match event {
             Event::Raise => raise,
-            Event::Browse(location) => Task::batch([raise, self.navigate_active(location)]),
-            Event::Reveal(location) => Task::batch([raise, self.reveal_active(location)]),
+            Event::Browse(location) => {
+                self.supersede_listing(&location);
+                Task::batch([raise, self.navigate_active(location)])
+            }
+            Event::Reveal(location) => {
+                self.supersede_listing(&location);
+                let (reveal, listing) = self.reveal_active(location).abortable();
+                self.dbus_listing = listing;
+                Task::batch([raise, reveal])
+            }
             Event::Properties(locations) => Task::batch([
                 raise,
                 Task::perform(
@@ -32,6 +40,17 @@ impl App {
                     Message::DbusPropertiesResolved,
                 ),
             ]),
+        }
+    }
+
+    /// Several calls can arrive close together, above all when D-Bus started
+    /// the app and hands over everything it kept waiting. The last one wins,
+    /// so the listing an earlier one still waits for is stopped. Not for a
+    /// server address: that opens the connect dialog, and the view behind it
+    /// keeps what it is loading.
+    fn supersede_listing(&mut self, location: &Location) {
+        if location.is_local() {
+            self.dbus_listing.abort();
         }
     }
 
@@ -111,4 +130,51 @@ async fn list_for_reveal(
         }),
     };
     (parent, Some(name), listing)
+}
+
+#[cfg(test)]
+mod tests {
+    use futures::StreamExt;
+    use iced_test::runtime::{Action, task};
+    use integration::dbus::Event;
+
+    use super::*;
+
+    /// The directory messages `task` ends up sending.
+    async fn listings(task: Task<Message>) -> usize {
+        let Some(stream) = task::into_stream(task) else {
+            return 0;
+        };
+        stream
+            .filter(|action| {
+                let listing = matches!(action, Action::Output(Message::Explorer(_)));
+                std::future::ready(listing)
+            })
+            .count()
+            .await
+    }
+
+    #[tokio::test]
+    async fn a_newer_request_stops_the_listing_an_older_one_waits_for() {
+        let dir = std::env::temp_dir().join(format!("skid-dbus-listing-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let file = Location::local(dir.join("a.txt"));
+        std::fs::write(&file.path, "a").expect("a scratch file");
+        let folder = Location::local(dir.clone());
+        let args = skidbladnir::cli::Cli {
+            target: Some(dir.as_os_str().to_owned()),
+            ..Default::default()
+        };
+
+        let (mut app, start) = App::new(Default::default(), args, Default::default());
+        let reveal = app.handle_dbus_event(Event::Reveal(file.clone()));
+        let browse = app.handle_dbus_event(Event::Browse(folder));
+        assert_eq!(listings(start).await, 0, "the start's own listing");
+        assert_eq!(listings(reveal).await, 0, "the older request's");
+        assert_eq!(listings(browse).await, 1, "the newest request's");
+
+        let last = app.handle_dbus_event(Event::Reveal(file));
+        assert_eq!(listings(last).await, 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
