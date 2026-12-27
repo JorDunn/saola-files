@@ -28,6 +28,7 @@
 //! showing — CLAUDE.md's "nothing ticks without a documented exception",
 //! and this is that exception, same as capture's own toast tick).
 
+use std::ffi::OsStr;
 use std::time::{Duration, Instant};
 
 use iced::widget::{button, container, progress_bar, row, text};
@@ -142,7 +143,9 @@ pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Mes
 
     // The strip has room for two lines in the narrowest window; a long file
     // name is cut in its middle to fit.
-    let label = text(display_name::elide_middle(&toast.label, LABEL_UNITS))
+    // A name can hold line breaks.
+    let label = display_name::readable(OsStr::new(&toast.label));
+    let label = text(display_name::elide_middle(&label, LABEL_UNITS))
         .size(t.typography.size.secondary)
         .font(convert::ui_font(t))
         .color(text_color);

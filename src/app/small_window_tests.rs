@@ -600,6 +600,17 @@ fn a_dialog_is_drawn_over_the_card() {
 }
 
 #[test]
+fn a_name_with_line_breaks_takes_no_extra_line_in_the_undo_notice() {
+    let folder = Folder::new(0);
+    let mut screen = screen("list", &folder.shown, 3, (640.0, 480.0));
+    let label = tr!("undo-label-renamed", name = "a\nb\nc\nd");
+    screen.app.undo_toast = Some(Toast::new(label, std::time::Instant::now()));
+    screen.draw_again();
+    let words = screen.find_starting("Renamed").expect("the notice");
+    assert!(words.height < 20.0, "{words:?}");
+}
+
+#[test]
 fn a_long_name_leaves_the_undo_button_in_the_notice() {
     let folder = Folder::new(0);
     let label = tr!(
