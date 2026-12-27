@@ -1024,6 +1024,32 @@ mod tests {
     }
 
     #[test]
+    fn items_that_emptying_could_not_delete_are_named_in_one_notice() {
+        use super::core::fs::trash::Undeleted;
+        use ui::trashview::Message as Trash;
+        let undeleted = |name: &str| Undeleted {
+            name: name.into(),
+            error: denied(),
+        };
+        let mut app = app();
+        let incident = core::failure::Incident::mint();
+        let _ = app.update(Message::Trash(Trash::EmptyResult(incident, Ok(Vec::new()))));
+        assert!(!app.error_notice.is_showing(), "everything was deleted");
+
+        let _ = app.update(Message::Trash(Trash::EmptyResult(
+            incident,
+            Ok(vec![undeleted("a"), undeleted("b")]),
+        )));
+        let summary = app.error_notice.notice().expect("a notice").summary();
+        assert_eq!(showing(&app), [(incident, 2)]);
+        assert_eq!(summary.headline, "2 items couldn't be deleted");
+        assert_eq!(
+            summary.details[0],
+            "Couldn't delete “a”: permission denied."
+        );
+    }
+
+    #[test]
     fn each_press_of_esc_dismisses_one_notice_and_holding_it_no_more() {
         for trash_active in [false, true] {
             let mut app = app();

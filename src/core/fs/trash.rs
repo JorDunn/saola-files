@@ -42,12 +42,14 @@
 //! `ui::trashview` has no registry of "every topdir something has ever
 //! been trashed from" to enumerate there too.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use crate::core::fs::entry::EntryKind;
 use crate::core::places::{decode_percent, encode_percent};
@@ -104,6 +106,16 @@ pub struct TrashedItem {
     pub kind: EntryKind,
     pub size: u64,
     pub is_symlink: bool,
+}
+
+/// One item [`empty`] couldn't delete. It is still in the trash, with its
+/// record, so it stays listed and can be restored.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Undeleted {
+    /// The name it had before it was trashed, or its name inside the trash
+    /// when no record says.
+    pub name: OsString,
+    pub error: VfsError,
 }
 
 // ── Public API ───────────────────────────────────────────────────────────
@@ -188,14 +200,16 @@ pub fn list() -> Result<Vec<TrashedItem>, VfsError> {
     }
 }
 
-/// Empties the home trash: removes every entry under `files/`/`info/`,
-/// best-effort per entry (one stubborn file — permission-denied, or still
-/// open elsewhere — doesn't abort the rest). Never follows a symlinked
-/// trash entry — see [`remove_path_never_following_symlinks`].
-pub fn empty() -> Result<(), VfsError> {
+/// Empties the home trash of what it held when the call started, and returns
+/// the items that couldn't be deleted. One stubborn item doesn't stop the
+/// rest, and it keeps its record; an item trashed meanwhile is left alone.
+/// `Err` means the trash couldn't be read, and nothing was deleted. Never
+/// follows a symlinked trash entry (see
+/// [`remove_path_never_following_symlinks`]).
+pub fn empty() -> Result<Vec<Undeleted>, VfsError> {
     match home_trash_dir() {
         Some(home_trash) => empty_from(&home_trash),
-        None => Ok(()),
+        None => Ok(Vec::new()),
     }
 }
 
@@ -325,23 +339,147 @@ fn list_from(home_trash: &Path) -> Result<Vec<TrashedItem>, VfsError> {
     Ok(items)
 }
 
-fn empty_from(home_trash: &Path) -> Result<(), VfsError> {
-    for sub in [FILES, INFO] {
-        let dir = home_trash.join(sub);
-        let Ok(entries) = fs::read_dir(&dir) else {
-            continue; // nothing trashed yet — an absent dir is not an error
+fn empty_from(home_trash: &Path) -> Result<Vec<Undeleted>, VfsError> {
+    empty_listed(home_trash, TrashListing::take(home_trash)?)
+}
+
+/// How old a record without an item must be before [`empty_listed`] removes
+/// it. A trashing program writes the record first and may then need a long
+/// time to copy the item in from another disk, so a younger one may belong
+/// to an item that is still on its way.
+const STALE_RECORD_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// What the trash held at one moment: the only things emptying may touch.
+struct TrashListing {
+    /// Each name in `files/`, with which file it was ([`file_identity`];
+    /// `None` if that couldn't be read).
+    items: Vec<(OsString, Option<(u64, u64)>)>,
+    /// Every name in `info/`.
+    records: HashSet<OsString>,
+}
+
+impl TrashListing {
+    /// Reads `files/` before `info/`. A record is written before its item
+    /// arrives, so every item listed here has its record listed too.
+    fn take(home_trash: &Path) -> Result<Self, VfsError> {
+        let files_dir = home_trash.join(FILES);
+        let items = names_in(&files_dir)?
+            .into_iter()
+            .map(|name| {
+                let identity = file_identity(&files_dir.join(&name)).ok();
+                (name, identity)
+            })
+            .collect();
+        let records = names_in(&home_trash.join(INFO))?.into_iter().collect();
+        Ok(TrashListing { items, records })
+    }
+}
+
+/// The names in `dir`; none when it doesn't exist (nothing trashed yet).
+fn names_in(dir: &Path) -> Result<Vec<OsString>, VfsError> {
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(err) => return Err(path_err(dir, err)),
+    };
+    entries
+        .map(|entry| entry.map(|entry| entry.file_name()))
+        .collect::<io::Result<_>>()
+        .map_err(|err| path_err(dir, err))
+}
+
+/// Device and inode: tells a listed item from another one that has taken
+/// its name since.
+fn file_identity(path: &Path) -> io::Result<(u64, u64)> {
+    fs::symlink_metadata(path).map(|meta| (meta.dev(), meta.ino()))
+}
+
+/// [`empty_from`] once the listing is taken, so a test can change the trash
+/// in between.
+///
+/// Each item goes before its record: until the record is gone no other
+/// program can take the name, and a failure leaves the item listed.
+fn empty_listed(home_trash: &Path, listing: TrashListing) -> Result<Vec<Undeleted>, VfsError> {
+    let files_dir = home_trash.join(FILES);
+    let info_dir = home_trash.join(INFO);
+    let TrashListing { items, mut records } = listing;
+    let mut undeleted = Vec::new();
+
+    for (name, listed) in items {
+        let files_path = files_dir.join(&name);
+        let mut record = name.clone();
+        record.push(".");
+        record.push(TRASHINFO_SUFFIX);
+        // Taken out whatever happens next, so the loop over leftover
+        // records below never sees a record that has an item.
+        let has_record = records.remove(&record);
+        let info_path = info_dir.join(record);
+
+        let removed = match file_identity(&files_path) {
+            // Restored or replaced since the listing: not ours to delete.
+            Ok(now) if listed != Some(now) => continue,
+            Ok(_) => remove_path_never_following_symlinks(&files_path),
+            Err(err) => Err(err),
         };
-        for entry in entries {
-            let Ok(entry) = entry else { continue };
-            if let Err(err) = remove_path_never_following_symlinks(&entry.path()) {
-                eprintln!(
-                    "skidbladnir: couldn't remove {} while emptying the trash: {err}",
-                    entry.path().display()
-                );
+        if let Err(err) = removed {
+            if is_absent(&files_path) {
+                continue; // someone else took it out, and its record is theirs
             }
+            eprintln!(
+                "skidbladnir: couldn't remove {} while emptying the trash: {err}",
+                files_path.display()
+            );
+            undeleted.push(Undeleted {
+                name: original_name(&info_path).unwrap_or(name),
+                error: path_err(&files_path, err),
+            });
+            continue;
+        }
+        if has_record {
+            remove_record(&info_path);
         }
     }
-    Ok(())
+
+    for record in records {
+        let info_path = info_dir.join(&record);
+        let item = files_dir.join(Path::new(&record).file_stem().unwrap_or(&record));
+        if is_stale(&info_path) && is_absent(&item) {
+            remove_record(&info_path);
+        }
+    }
+    Ok(undeleted)
+}
+
+/// Removes something from `info/`. Its item is already gone, so a failure
+/// is only clutter and is logged, not reported.
+fn remove_record(info_path: &Path) {
+    if let Err(err) = remove_path_never_following_symlinks(info_path) {
+        eprintln!(
+            "skidbladnir: couldn't remove the trash record {}: {err}",
+            info_path.display()
+        );
+    }
+}
+
+/// Whether there is certainly nothing at `path`, not even a dangling link.
+fn is_absent(path: &Path) -> bool {
+    matches!(fs::symlink_metadata(path), Err(err) if err.kind() == io::ErrorKind::NotFound)
+}
+
+/// Whether `info_path` is older than [`STALE_RECORD_AGE`]. When in doubt
+/// (unreadable, or dated in the future) it is not.
+fn is_stale(info_path: &Path) -> bool {
+    fs::symlink_metadata(info_path)
+        .and_then(|meta| meta.modified())
+        .ok()
+        .and_then(|modified| modified.elapsed().ok())
+        .is_some_and(|age| age > STALE_RECORD_AGE)
+}
+
+/// The name an item had before it was trashed, from its record.
+fn original_name(info_path: &Path) -> Option<OsString> {
+    let info = TrashInfo::parse(&fs::read_to_string(info_path).ok()?)?;
+    info.path.file_name().map(OsStr::to_owned)
 }
 
 // ── Trash-directory resolution (home vs. cross-device topdir) ─────────────
@@ -1370,6 +1508,143 @@ mod tests {
 
         cleanup(source_dir);
         cleanup(home_trash.parent().unwrap().to_path_buf());
+    }
+
+    /// A trashed read-only folder that holds a file, which can't be deleted.
+    /// `None` when running as root, which ignores mode bits.
+    fn trash_undeletable(source: &Path, home_trash: &Path) -> Option<TrashId> {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::create_dir(source).unwrap();
+        std::fs::write(source.join("kept.txt"), b"kept").unwrap();
+        let id = trash_into(source, home_trash).unwrap();
+        std::fs::set_permissions(id.files_path(), std::fs::Permissions::from_mode(0o555)).unwrap();
+        let probe = id.files_path().join("probe");
+        if std::fs::write(&probe, b"").is_ok() {
+            return None;
+        }
+        Some(id)
+    }
+
+    fn make_deletable(id: &TrashId) {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(id.files_path(), std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn an_item_that_cannot_be_deleted_stays_listed_and_is_reported() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        // An earlier item of the same name, so the name inside the trash
+        // differs from the one the person knows.
+        let stuck_path = root.join("stuck");
+        std::fs::write(&stuck_path, b"x").unwrap();
+        trash_into(&stuck_path, &home_trash).unwrap();
+        let Some(stuck) = trash_undeletable(&stuck_path, &home_trash) else {
+            cleanup(root);
+            return;
+        };
+
+        let undeleted = empty_from(&home_trash).unwrap();
+        let left = list_from(&home_trash).unwrap();
+        make_deletable(&stuck);
+        assert_eq!(undeleted.len(), 1);
+        assert_eq!(undeleted[0].name, OsString::from("stuck"));
+        assert!(matches!(
+            undeleted[0].error,
+            VfsError::PermissionDenied { .. }
+        ));
+        // Only the stuck item is left, and it can still be restored.
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, stuck);
+        assert_eq!(restore(&stuck).as_ref(), Ok(&stuck_path));
+        assert_eq!(std::fs::read(stuck_path.join("kept.txt")).unwrap(), b"kept");
+        cleanup(root);
+    }
+
+    #[test]
+    fn an_item_trashed_while_emptying_is_left_alone() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let (old, new) = (root.join("old"), root.join("new"));
+        std::fs::write(&old, b"old").unwrap();
+        std::fs::write(&new, b"new").unwrap();
+        trash_into(&old, &home_trash).unwrap();
+
+        let listing = TrashListing::take(&home_trash).unwrap();
+        let id = trash_into(&new, &home_trash).unwrap();
+        assert_eq!(empty_listed(&home_trash, listing), Ok(Vec::new()));
+
+        let left = list_from(&home_trash).unwrap();
+        assert_eq!(left.len(), 1);
+        assert_eq!(left[0].id, id);
+        assert_eq!(restore(&id), Ok(new));
+        cleanup(root);
+    }
+
+    #[test]
+    fn an_item_that_took_a_listed_name_while_emptying_is_left_alone() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let (path, moved) = (root.join("name"), root.join("moved"));
+        std::fs::write(&path, b"first").unwrap();
+        let first = trash_into(&path, &home_trash).unwrap();
+
+        let listing = TrashListing::take(&home_trash).unwrap();
+        restore(&first).unwrap();
+        std::fs::rename(&path, &moved).unwrap();
+        std::fs::write(&path, b"second").unwrap();
+        let second = trash_into(&path, &home_trash).unwrap();
+        assert_eq!(first, second, "the same place in the trash");
+        assert_eq!(empty_listed(&home_trash, listing), Ok(Vec::new()));
+
+        assert_eq!(restore(&second).as_ref(), Ok(&path));
+        assert_eq!(std::fs::read(&path).unwrap(), b"second");
+        cleanup(root);
+    }
+
+    #[test]
+    fn a_record_without_an_item_goes_only_once_it_is_old() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let info_dir = home_trash.join(INFO);
+        std::fs::create_dir_all(home_trash.join(FILES)).unwrap();
+        std::fs::create_dir_all(&info_dir).unwrap();
+        // The new one: another program wrote it and is about to move its
+        // item in. The old one: left behind by something long over.
+        let (new, old) = (
+            info_dir.join("new.trashinfo"),
+            info_dir.join("old.trashinfo"),
+        );
+        std::fs::write(&new, "[Trash Info]\nPath=/new\n").unwrap();
+        std::fs::write(&old, "[Trash Info]\nPath=/old\n").unwrap();
+        let long_ago = std::time::SystemTime::now() - 2 * STALE_RECORD_AGE;
+        std::fs::File::options()
+            .write(true)
+            .open(&old)
+            .unwrap()
+            .set_modified(long_ago)
+            .unwrap();
+
+        assert_eq!(empty_from(&home_trash), Ok(Vec::new()));
+        assert!(new.exists());
+        assert!(!old.exists());
+        cleanup(root);
+    }
+
+    #[test]
+    fn a_trash_that_cannot_be_read_is_an_error_and_nothing_is_deleted() {
+        let root = tempdir();
+        let home_trash = root.join("Trash");
+        let path = root.join("name");
+        std::fs::write(&path, b"x").unwrap();
+        let id = trash_into(&path, &home_trash).unwrap();
+        // A plain file where the records belong can't be listed.
+        std::fs::remove_dir_all(home_trash.join(INFO)).unwrap();
+        std::fs::write(home_trash.join(INFO), b"").unwrap();
+
+        assert!(empty_from(&home_trash).is_err());
+        assert!(id.files_path().exists());
+        cleanup(root);
     }
 
     // ── delete_permanently ───────────────────────────────────────────────

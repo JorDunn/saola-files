@@ -207,6 +207,15 @@ impl App {
                     vec![Failure::new(OsString::new(), err.clone())],
                 );
             }
+            // The trash was emptied except for these items: each is named,
+            // as for any other permanent delete.
+            Trash::EmptyResult(incident, Ok(undeleted)) if !undeleted.is_empty() => {
+                let failures = undeleted
+                    .iter()
+                    .map(|item| Failure::new(item.name.clone(), item.error.clone()))
+                    .collect();
+                self.report_failures(*incident, Operation::Delete, failures);
+            }
             _ => {}
         }
     }
