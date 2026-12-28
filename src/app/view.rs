@@ -433,8 +433,8 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
-        /// A dialog that takes the focus to a field of its own (bulk
-        /// rename).
+        /// A dialog that takes the focus away (delete question) or to a
+        /// field of its own (bulk rename).
         Modal,
         /// A dialog after which the field under it has the keys again.
         ModalKeepingFocus,
@@ -461,9 +461,10 @@ mod tests {
     const LAYERS: &[Layer] = &[
         Layer {
             name: "delete question",
-            kind: Kind::ModalKeepingFocus,
+            kind: Kind::Modal,
             open: |screen| {
-                let _ = screen.app.ask_to_delete(vec![folder()]);
+                let task = screen.app.ask_to_delete(vec![folder()]);
+                screen.run(task);
                 draw(screen);
             },
             is_open: |app| app.pending_delete.is_some(),
@@ -797,7 +798,7 @@ mod tests {
                     draw(&mut screen);
                     assert_eq!(composing(&mut screen), None, "{name}: over the dialog");
                     // Bulk rename has a field of its own to compose in.
-                    if layer.kind == Kind::ModalKeepingFocus {
+                    if layer.name != "bulk rename" {
                         assert_eq!(screen.input_method(), InputMethod::Disabled, "{name}");
                     }
                     if says_so {
