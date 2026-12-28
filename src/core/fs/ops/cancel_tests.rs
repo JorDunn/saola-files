@@ -6,7 +6,7 @@
 
 use super::depth_tests::DeepDir;
 use super::*;
-use crate::core::vfs::{DirEvent, ReadStream, WriteSink};
+use crate::core::vfs::{DirEvent, LinkTarget, ReadStream, WriteSink};
 use crate::modules::local::LocalBackend;
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -104,6 +104,15 @@ impl Backend for Disk {
     async fn identity(&self, l: &Location) -> Result<Option<FileId>, VfsError> {
         self.check("identity", &l.path)?;
         LocalBackend::new().identity(l).await
+    }
+    async fn real_path(&self, l: &Location) -> Result<Location, VfsError> {
+        LocalBackend::new().real_path(l).await
+    }
+    async fn read_link(&self, l: &Location) -> Result<LinkTarget, VfsError> {
+        LocalBackend::new().read_link(l).await
+    }
+    async fn symlink(&self, target: &Path, link: &Location) -> Result<(), VfsError> {
+        LocalBackend::new().symlink(target, link).await
     }
     async fn mkdir(&self, l: &Location) -> Result<(), VfsError> {
         let done = LocalBackend::new().mkdir(l).await;

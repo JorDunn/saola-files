@@ -83,7 +83,7 @@ menu-no-known-app = No known app for this file type
 
 ## Conflict dialog
 
-conflict-title = "{ $name }" already exists
+conflict-title = “{ $name }” already exists
 conflict-body = { $dest } is already there. What should happen to { $source }?
 conflict-keep-both = Keep both
 conflict-overwrite = Overwrite

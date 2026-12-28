@@ -35,7 +35,7 @@
 //! (`core::fs::move_record`), so a merge into an existing folder takes back
 //! only what came with the Move, and a skipped item is not touched. What
 //! replaced another item, or was copied to another disk, can't be taken back:
-//! it stays, and the undo says so. A Move that copied something, or of which
+//! it stays, and the undo says so. A Move with any of those, or of which
 //! nothing can be taken back, is on the stack without a toast, so that Ctrl+Z
 //! says what stays instead of quietly undoing something older.
 //!
@@ -188,9 +188,9 @@ impl UndoEntry {
         found
     }
 
-    /// Whether to offer an undo. Not for a Move that copied something, to
-    /// another disk say, or that nothing of can be brought back: Ctrl+Z then
-    /// puts back what it can and says why the rest stays.
+    /// Whether to offer an undo. Not for a Move that an undo can't take back
+    /// all of, because something was copied or replaced another item: Ctrl+Z
+    /// then puts back what it can and says why the rest stays.
     pub fn can_be_undone(&self) -> bool {
         match self {
             UndoEntry::Move(record) => record.can_be_undone(),

@@ -189,7 +189,7 @@ async fn what_replaced_another_item_stays_and_the_rest_comes_back() {
         let (record, last) = move_on(disk(one_disk), request, ConflictChoice::Overwrite).await;
         assert_eq!(errors(&last), []);
         let record = record.unwrap();
-        assert_eq!(record.can_be_undone(), one_disk);
+        assert!(!record.can_be_undone(), "something stays on either");
         let applied = undo(record).await;
         let error = applied.result.expect_err("something stays");
         assert!(error.contains("“both” replaced another item"), "{error}");
@@ -424,4 +424,338 @@ async fn nothing_is_put_through_what_took_a_removed_folders_name() {
     assert!(undone.is_err());
     assert_eq!(read(&dir, "out/p/a").as_deref(), Some("new"));
     assert!(!exists(&dir, "elsewhere/a"));
+}
+
+// ── every kind of thing a Move can leave ────────────────────────────────
+
+/// Whether a toast offers the undo of a Move.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Offer {
+    Yes,
+    No,
+    /// Nothing was moved, so there is no undo step at all.
+    Nothing,
+}
+
+/// One thing that can happen to the picked item `src/x`.
+struct Case {
+    what: &'static str,
+    setup: fn(&DeepDir),
+    /// `src/x` is on another disk than the destination.
+    across: bool,
+    choice: ConflictChoice,
+    link: LinkChoice,
+    /// A file that can't be read.
+    unreadable: Option<&'static str>,
+    /// Cancel once the disk has done this to this path.
+    cancel: Option<(&'static str, &'static str)>,
+    /// The offer when `x` alone is picked.
+    alone: Offer,
+    /// The offer when `near`, which can always come back, is picked too.
+    beside: Offer,
+    /// Whether `x` is as it was after Ctrl+Z.
+    back: bool,
+    /// What Ctrl+Z says, alone and beside `near`; empty if all went well.
+    says: [&'static str; 2],
+}
+
+const CASE: Case = Case {
+    what: "",
+    setup: |dir| put(dir, "src/x", "new"),
+    across: false,
+    choice: SKIP,
+    link: LinkChoice::Cancel,
+    unreadable: None,
+    cancel: None,
+    alone: Offer::Yes,
+    beside: Offer::Yes,
+    back: true,
+    says: ["", ""],
+};
+
+/// Moved by copying: it stays, and no undo is offered.
+const COPIED: Case = Case {
+    across: true,
+    alone: Offer::No,
+    beside: Offer::No,
+    back: false,
+    says: ["copied", "copied"],
+    ..CASE
+};
+
+/// Took another item's place: it stays, and no undo is offered.
+const REPLACED: Case = Case {
+    choice: ConflictChoice::Overwrite,
+    alone: Offer::No,
+    beside: Offer::No,
+    back: false,
+    says: ["replaced another item", "replaced another item"],
+    ..CASE
+};
+
+fn link_at(dir: &DeepDir, path: &str, target: &str) {
+    std::os::unix::fs::symlink(target, dir.at(path)).unwrap();
+}
+
+fn a_taken_name(dir: &DeepDir) {
+    put(dir, "src/x", "new");
+    put(dir, "out/x", "old");
+}
+
+fn a_folder(dir: &DeepDir) {
+    put(dir, "src/x/a", "new");
+}
+
+fn a_merge(dir: &DeepDir) {
+    put(dir, "src/x/a", "new");
+    put(dir, "out/x/theirs", "old");
+}
+
+/// `src/x/a` meets a file of its name, `src/x/b` doesn't.
+fn a_merge_with_a_taken_name(dir: &DeepDir) {
+    put(dir, "src/x/a", "new");
+    put(dir, "src/x/b", "new");
+    put(dir, "out/x/a", "old");
+}
+
+fn a_folder_onto_a_link(dir: &DeepDir) {
+    a_folder(dir);
+    dir.dir("out/real");
+    link_at(dir, "out/x", "real");
+}
+
+fn a_dangling_link(dir: &DeepDir) {
+    link_at(dir, "src/x", "nowhere");
+}
+
+fn two_files(dir: &DeepDir) {
+    put(dir, "src/x/a", "new");
+    put(dir, "src/x/b", "new");
+}
+
+fn cases() -> Vec<Case> {
+    let renamed = |what, setup| Case {
+        what,
+        setup,
+        ..CASE
+    };
+    let copied = |what, setup| Case {
+        what,
+        setup,
+        ..COPIED
+    };
+    let replaced = |what, setup| Case {
+        what,
+        setup,
+        ..REPLACED
+    };
+    vec![
+        renamed("a file", CASE.setup),
+        renamed("a folder", a_folder),
+        renamed("a link", a_dangling_link),
+        renamed("a merged folder", a_merge),
+        renamed("a merged empty folder", |dir| {
+            dir.dir("src/x");
+            dir.dir("out/x");
+        }),
+        Case {
+            link: LinkChoice::Merge,
+            ..renamed("a folder merged through a link", a_folder_onto_a_link)
+        },
+        Case {
+            choice: ConflictChoice::RenameCopy,
+            ..renamed("kept both", a_taken_name)
+        },
+        Case {
+            across: true,
+            ..renamed("an empty folder from another disk", |dir| {
+                dir.dir("src/x");
+            })
+        },
+        copied("a copied file", CASE.setup),
+        copied("a copied folder", a_folder),
+        copied("a copied link", a_dangling_link),
+        copied("copied into a merged folder", a_merge),
+        Case {
+            choice: ConflictChoice::RenameCopy,
+            ..copied("kept both from another disk", a_taken_name)
+        },
+        replaced("replaced", a_taken_name),
+        Case {
+            across: true,
+            ..replaced("replaced from another disk", a_taken_name)
+        },
+        replaced("replaced in a merged folder", a_merge_with_a_taken_name),
+        Case {
+            across: true,
+            ..replaced(
+                "replaced in a folder from another disk",
+                a_merge_with_a_taken_name,
+            )
+        },
+        Case {
+            link: LinkChoice::Overwrite,
+            ..replaced("a folder over a link", a_folder_onto_a_link)
+        },
+        Case {
+            link: LinkChoice::Overwrite,
+            across: true,
+            ..replaced("a folder over a link, across disks", a_folder_onto_a_link)
+        },
+        Case {
+            alone: Offer::Nothing,
+            ..renamed("left out", a_taken_name)
+        },
+        renamed("left out of a merged folder", a_merge_with_a_taken_name),
+        Case {
+            across: true,
+            unreadable: Some("src/x"),
+            alone: Offer::Nothing,
+            ..renamed("failed", CASE.setup)
+        },
+        Case {
+            unreadable: Some("x/b"),
+            ..copied("failed part way, from another disk", two_files)
+        },
+        Case {
+            cancel: Some(("renamed", "x/a")),
+            ..renamed("cancelled part way", |dir| {
+                two_files(dir);
+                dir.dir("out/x");
+            })
+        },
+        // Nothing of `x` was removed. What had been copied by then stays at
+        // the destination, so its folder there can't be taken away.
+        Case {
+            across: true,
+            cancel: Some(("read", "x/a")),
+            alone: Offer::Nothing,
+            says: ["", "isn't empty"],
+            ..renamed("cancelled part way, from another disk", two_files)
+        },
+    ]
+}
+
+/// Runs `case` with `names` picked, and returns what was written down.
+async fn run_case(case: &Case, dir: &DeepDir, names: &[&str]) -> Option<MoveRecord> {
+    let request = request(dir, OpKind::Move, names);
+    let mut disk = match case.cancel {
+        Some((step, path)) => cancel_after(&request, true, step, path),
+        None => disk(true),
+    };
+    if case.across {
+        disk.broken.push(("cross", "src/x".to_owned()));
+    }
+    if let Some(path) = case.unreadable {
+        disk.broken.push(("read", path.to_owned()));
+    }
+    let resolve: Resolve = Arc::new(move |_| Some(Box::new(disk.clone())));
+    let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+    tokio::spawn(execute(request, tx, resolve));
+    let mut record = None;
+    while let Some(event) = rx.next().await {
+        match event {
+            OpEvent::Conflict { mut reply, .. } => reply
+                .try_send(ConflictDecision {
+                    choice: case.choice,
+                    apply_to_all: false,
+                })
+                .unwrap(),
+            OpEvent::LinkConflict { mut reply, .. } => reply
+                .try_send(LinkDecision {
+                    choice: case.link,
+                    apply_to_all: false,
+                })
+                .unwrap(),
+            OpEvent::Moved(moved) => record = Some(moved),
+            _ => {}
+        }
+    }
+    record
+}
+
+/// Everything at and under `path`, and what each file holds or link says.
+fn tree(dir: &DeepDir, path: &str) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut found = Vec::new();
+    let mut open = vec![dir.at(path)];
+    while let Some(path) = open.pop() {
+        let Ok(meta) = std::fs::symlink_metadata(&path) else {
+            continue;
+        };
+        let holds = if meta.is_symlink() {
+            std::fs::read_link(&path)
+                .unwrap()
+                .into_os_string()
+                .into_encoded_bytes()
+        } else if meta.is_dir() {
+            let inside = std::fs::read_dir(&path).unwrap();
+            open.extend(inside.map(|entry| entry.unwrap().path()));
+            Vec::new()
+        } else {
+            std::fs::read(&path).unwrap()
+        };
+        found.push((path, holds));
+    }
+    found.sort();
+    found
+}
+
+/// Which variant `step` is. A new one doesn't compile until it is added
+/// here, and then fails the test until a case leaves it behind.
+fn variant(step: &MoveStep) -> usize {
+    match step {
+        MoveStep::Renamed { .. } => 0,
+        MoveStep::Replaced { .. } => 1,
+        MoveStep::Copied { .. } => 2,
+        MoveStep::FolderMade { .. } => 3,
+        MoveStep::FolderRemoved(_) => 4,
+    }
+}
+
+/// An undo is offered only if it takes back all that was moved.
+#[tokio::test]
+async fn an_undo_is_offered_only_if_it_takes_back_everything() {
+    let mut seen = [false; 5];
+    for case in cases() {
+        for beside in [false, true] {
+            let what = format!("{}, beside another: {beside}", case.what);
+            let dir = fixture(&["near"]);
+            (case.setup)(&dir);
+            let (all, x) = ((tree(&dir, "src"), tree(&dir, "out")), tree(&dir, "src/x"));
+            let names: &[&str] = if beside { &["near", "x"] } else { &["x"] };
+            let record = run_case(&case, &dir, names).await;
+            let expected = if beside { case.beside } else { case.alone };
+            let Some(record) = record else {
+                assert_eq!(expected, Offer::Nothing, "{what}");
+                continue;
+            };
+            record.clone().respell(|step| seen[variant(step)] = true);
+            let offered = record.can_be_undone();
+            let offer = if offered { Offer::Yes } else { Offer::No };
+            assert_eq!(offer, expected, "{what}");
+            if offered {
+                let label = match (beside, record.items().len()) {
+                    (false, _) => "Moved “x”",
+                    (true, 1) => "Moved “near”",
+                    (true, _) => "Moved 2 items",
+                };
+                assert_eq!(UndoEntry::Move(record.clone()).label(), label, "{what}");
+            }
+            let result = undo(record).await.result;
+            match case.says[usize::from(beside)] {
+                "" => assert_eq!(result, Ok(Undone::Reverted), "{what}"),
+                says => {
+                    let error = result.expect_err(&what);
+                    assert!(error.contains(says), "{what}: {error}");
+                }
+            }
+            assert_eq!(tree(&dir, "src/x") == x, case.back, "{what}");
+            assert!(!beside || exists(&dir, "src/near"), "{what}");
+            // What was offered is carried out in full.
+            if offered && case.says[usize::from(beside)].is_empty() {
+                assert_eq!((tree(&dir, "src"), tree(&dir, "out")), all, "{what}");
+            }
+        }
+    }
+    assert_eq!(seen, [true; 5], "every variant of MoveStep was met");
 }

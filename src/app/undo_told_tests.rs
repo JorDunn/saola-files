@@ -209,6 +209,20 @@ async fn a_paste_through_a_link_names_the_folder_that_was_pasted_into() {
     }
 }
 
+/// The item was picked in the folder around the destination, reached through
+/// a link. The destination seen by way of that link is the destination.
+#[tokio::test]
+async fn a_destination_seen_through_the_link_the_item_came_by_goes_unsaid() {
+    let disk = Disk::new();
+    std::fs::write(disk.0.join("a"), b"").unwrap();
+    let link = disk.0.join("shortcut");
+    std::os::unix::fs::symlink(&disk.0, &link).unwrap();
+    let mut app = showing(&link);
+    paste_move(&mut app, &[link.join("a")], &disk.docs()).await;
+    app.views[0].1 = showing(&link.join("docs")).views.remove(0).1;
+    assert_eq!(told(&app).as_deref(), Some("Moved “a”"));
+}
+
 #[tokio::test]
 async fn the_drawn_notice_leaves_out_the_folder_on_screen() {
     let disk = Disk::new();

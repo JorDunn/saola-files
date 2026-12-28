@@ -27,9 +27,10 @@
 //! A folder that holds only such items isn't made again at its old place
 //! either: it would come back empty.
 //!
-//! **No toast offers an undo of a Move that copied something**
-//! ([`MoveRecord::can_be_undone`]): a button could take back only the rest.
-//! Ctrl+Z does that, and says what stayed.
+//! **A toast offers an undo only if it takes back all that was moved**
+//! ([`MoveRecord::can_be_undone`]). With one of these two kinds in the Move,
+//! a button could take back only the rest. Ctrl+Z does that, and says what
+//! stayed.
 
 use std::collections::HashSet;
 use std::time::SystemTime;
@@ -439,8 +440,8 @@ impl MoveRecord {
         })
     }
 
-    /// Whether to offer an undo: it would bring something back, and nothing
-    /// was copied that it would have to leave behind.
+    /// Whether to offer an undo: it would bring something back, and would
+    /// leave nothing where the Move put it.
     pub fn can_be_undone(&self) -> bool {
         self.offers_undo
             .unwrap_or_else(|| self.works_out_to_something())
@@ -448,7 +449,7 @@ impl MoveRecord {
 
     fn works_out_to_something(&self) -> bool {
         let plan = self.plan();
-        !plan.steps.is_empty() && plan.copied.is_empty()
+        !plan.steps.is_empty() && plan.copied.is_empty() && plan.replaced.is_empty()
     }
 }
 

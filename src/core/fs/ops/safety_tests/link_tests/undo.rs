@@ -79,7 +79,7 @@ async fn a_folder_in_the_place_of_a_link_stays_and_the_undo_says_so() {
             let after = all_items(&root);
             let record = went.record.expect("it moved something");
             // What came with it by a rename does come back.
-            assert_eq!(record.can_be_undone(), places == Places::OneDisk);
+            assert!(!record.can_be_undone(), "so no toast offers it");
             let undone = undo(record).await;
             let told = undone.result.expect_err("something stays");
             assert!(told.contains("“x” replaced another item"), "{told}");
