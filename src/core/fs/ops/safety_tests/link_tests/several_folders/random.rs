@@ -1,12 +1,14 @@
-//! Random Moves of items from several folders, compared with a model of the
-//! disk.
+//! Random Moves and Copies of items from several folders, compared with a
+//! model of the disk.
 //!
 //! The model holds the tree as nodes. A picked item is the node that its path
 //! led to at the start, and the folders that really held it then. At its turn
-//! it is moved only if it is still there, in real folders and under its name.
+//! it goes only if it is still there, in real folders and under its name. On a
+//! server that doesn't say where a link leads, an item picked through one is
+//! whatever its path leads to at its turn, unless something arrived on it.
 
 use std::cell::RefCell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet, VecDeque};
 
 use super::*;
 
@@ -20,67 +22,116 @@ enum Node {
     Link(PathBuf),
 }
 
-/// How a question about a name is answered. It depends on the seed and the
-/// place alone, so that the model and the engine are told the same whatever
-/// order they ask in.
-fn answer(seed: u64, at: &Path, root: &Path, sides: usize) -> usize {
-    let below = at.strip_prefix(root).unwrap().to_string_lossy();
-    let start = below.bytes().fold(seed, |sum, byte| {
-        sum.wrapping_mul(31).wrapping_add(u64::from(byte))
-    });
-    Dice(start).roll(sides)
+/// What one run does. All of it, and every answer, follows from the seed.
+#[derive(Clone, Copy, Debug)]
+struct Run {
+    seed: u64,
+    places: Places,
+    kind: OpKind,
+    /// The server doesn't say where a link leads.
+    blind: bool,
+    /// Some answers are for all that follow.
+    for_all: bool,
 }
 
-fn name_answer(seed: u64, at: &Path, root: &Path) -> ConflictChoice {
-    match answer(seed, at, root, 4) {
-        0 => ConflictChoice::Skip,
-        1 => ConflictChoice::RenameCopy,
-        _ => ConflictChoice::Overwrite,
+impl Run {
+    fn new(seed: u64, dice: &mut Dice) -> Self {
+        let places = [Places::OneDisk, Places::OneServer][(seed % 2) as usize];
+        Run {
+            seed,
+            places,
+            kind: match dice.roll(3) {
+                0 => OpKind::Copy,
+                _ => OpKind::Move,
+            },
+            blind: places == Places::OneServer && dice.roll(3) == 0,
+            for_all: dice.roll(3) == 0,
+        }
     }
-}
 
-fn link_answer(seed: u64, at: &Path, root: &Path, merge: bool) -> LinkChoice {
-    if merge && answer(seed, at, root, 2) == 0 {
-        LinkChoice::Merge
-    } else {
-        LinkChoice::Overwrite
+    /// A number that depends on the seed and the place alone, so that the
+    /// model and the engine are told the same whatever order they ask in.
+    /// `at` is the real place.
+    fn roll(&self, salt: u64, at: &Path, root: &Path, sides: usize) -> usize {
+        let below = at.strip_prefix(root).unwrap().to_string_lossy();
+        let start = below.bytes().fold(self.seed + salt, |sum, byte| {
+            sum.wrapping_mul(31).wrapping_add(u64::from(byte))
+        });
+        Dice(start).roll(sides)
+    }
+
+    fn name_answer(&self, at: &Path, root: &Path) -> (ConflictChoice, bool) {
+        let choice = match self.roll(0, at, root, 4) {
+            0 => ConflictChoice::Skip,
+            1 => ConflictChoice::RenameCopy,
+            _ => ConflictChoice::Overwrite,
+        };
+        (choice, self.for_all && self.roll(1, at, root, 3) == 0)
+    }
+
+    fn link_answer(&self, at: &Path, root: &Path, merge: bool) -> (LinkChoice, bool) {
+        let choice = match merge && self.roll(0, at, root, 2) == 0 {
+            true => LinkChoice::Merge,
+            false => LinkChoice::Overwrite,
+        };
+        (choice, self.for_all && self.roll(1, at, root, 3) == 0)
     }
 }
 
 /// One picked item as the model sees it.
 struct Pick {
-    /// Where it really was at the start.
-    real: PathBuf,
-    node: usize,
+    /// Where it really was at the start; as it was spelled where that can't
+    /// be told.
+    path: PathBuf,
+    /// What it is. `None` where the server can't say which.
+    node: Option<usize>,
 }
 
 struct Model {
     root: PathBuf,
     nodes: Vec<Node>,
-    seed: u64,
-    /// On a server a file takes another's place as a copy: a link to a file
-    /// becomes that file.
-    server: bool,
-    /// What waits for its turn.
-    waiting: Vec<Pick>,
+    run: Run,
+    /// Where something was put, for the picks that are only known by path.
+    arrived: HashSet<PathBuf>,
+    /// The answers that were for all.
+    for_names: Option<ConflictChoice>,
+    for_links: Option<LinkChoice>,
+    /// No link can be replaced: a path goes through one that can't be told.
+    keeps_links: bool,
+    /// How many picks are known by their paths alone.
+    untold: usize,
     /// Emptied folders of the item under way, innermost first.
     emptied: Vec<(usize, String)>,
+    /// What a server's Move copied inside that item, to remove after it.
+    copied: Vec<(usize, String, usize)>,
+    /// Links and folders that the spelled paths in use go through. Once one of
+    /// them is moved away, what the paths mean is not modelled.
+    needed: HashSet<usize>,
+    void: bool,
     left: usize,
+    refused: usize,
     overwritten: usize,
     kept_both: usize,
     skipped: usize,
 }
 
 impl Model {
-    fn new(root: &Path, seed: u64, server: bool) -> Self {
+    fn new(root: &Path, run: Run) -> Self {
         let mut model = Model {
             root: root.to_path_buf(),
             nodes: vec![Node::Folder(BTreeMap::new())],
-            seed,
-            server,
-            waiting: Vec::new(),
+            run,
+            arrived: HashSet::new(),
+            for_names: None,
+            for_links: None,
+            keeps_links: false,
+            untold: 0,
             emptied: Vec::new(),
+            copied: Vec::new(),
+            needed: HashSet::new(),
+            void: false,
             left: 0,
+            refused: 0,
             overwritten: 0,
             kept_both: 0,
             skipped: 0,
@@ -126,7 +177,8 @@ impl Model {
     }
 
     fn take(&mut self, folder: usize, name: &str) {
-        self.entries_mut(folder).remove(name);
+        let taken = self.entries_mut(folder).remove(name);
+        self.void |= taken.is_some_and(|node| self.needed.contains(&node));
     }
 
     /// The node at `path` and its real path. Links on the way are followed,
@@ -175,11 +227,39 @@ impl Model {
             .unwrap()
     }
 
+    /// What `path` goes through, the targets of links included: nothing of
+    /// it may be moved away.
+    fn needs(&mut self, path: &Path) {
+        let mut at = Some(path);
+        while let Some(part) = at.filter(|part| *part != self.root) {
+            if let Some((node, _)) = self.find(part, false)
+                && self.needed.insert(node)
+                && let Node::Link(target) = &self.nodes[node]
+            {
+                self.needs(&target.clone());
+            }
+            at = part.parent();
+        }
+    }
+
     /// The folder that holds `pick`, its name there and its node, if it is
-    /// still where it was: no link is followed.
+    /// still where it was: no link is followed. A pick known by its path alone
+    /// is what that leads to now.
     fn still_there(&self, pick: &Pick) -> Option<(usize, String, usize)> {
+        let name = name_of(&pick.path).to_owned();
+        if pick.node.is_none() {
+            if pick.path.ancestors().any(|at| self.arrived.contains(at)) {
+                return None;
+            }
+            let (folder, _) = self.find(pick.path.parent()?, true)?;
+            let Node::Folder(entries) = &self.nodes[folder] else {
+                return None;
+            };
+            let node = *entries.get(&name)?;
+            return Some((folder, name, node));
+        }
         let mut folder = 0;
-        let below = pick.real.parent()?.strip_prefix(&self.root).unwrap();
+        let below = pick.path.parent()?.strip_prefix(&self.root).unwrap();
         for part in below.iter() {
             let Node::Folder(entries) = &self.nodes[folder] else {
                 return None;
@@ -189,70 +269,147 @@ impl Model {
         let Node::Folder(entries) = &self.nodes[folder] else {
             return None;
         };
-        let name = name_of(&pick.real).to_owned();
         let node = *entries.get(&name)?;
-        (node == pick.node).then_some((folder, name, node))
+        (Some(node) == pick.node).then_some((folder, name, node))
     }
 
-    /// What the node `file` is once it has been moved over something.
-    fn as_placed(&mut self, file: usize) -> usize {
-        if self.server
-            && let Node::Link(target) = &self.nodes[file]
+    /// Whether `node` is the folder pasted into or holds it.
+    fn holds(&self, node: usize, into: usize) -> bool {
+        matches!(self.nodes[node], Node::Folder(_)) && (node == into || self.contains(node, into))
+    }
+
+    fn ask_name(&mut self, at: &Path) -> ConflictChoice {
+        if let Some(choice) = self.for_names {
+            return choice;
+        }
+        let (choice, for_all) = self.run.name_answer(at, &self.root);
+        self.for_names = for_all.then_some(choice);
+        choice
+    }
+
+    fn ask_link(&mut self, at: &Path, merge: bool) -> LinkChoice {
+        match self.for_links {
+            Some(LinkChoice::Merge) if !merge => {}
+            Some(choice) => return choice,
+            None => {}
+        }
+        let (choice, for_all) = self.run.link_answer(at, &self.root, merge);
+        if for_all {
+            self.for_links = Some(choice);
+        }
+        choice
+    }
+
+    /// A copy of the file or link `item`: a link to a file is copied as that
+    /// file.
+    fn copy_of(&mut self, item: usize) -> usize {
+        let mut node = self.nodes[item].clone();
+        if let Node::Link(target) = &node
             && let Some((behind, _)) = self.find(target, true)
             && let Node::File(contents) = &self.nodes[behind]
         {
-            let contents = contents.clone();
-            return self.add(Node::File(contents));
+            node = Node::File(contents.clone());
         }
-        file
+        self.add(node)
     }
 
-    /// Moves the item `name` of `from` into the folder `into`, which is at
-    /// `into_path`. `root` is the picked item being worked on.
-    fn transfer(&mut self, from: usize, name: &str, into: usize, into_path: &Path, root: usize) {
+    /// A copy of the folder `item` and everything in it, to be put at `at`.
+    fn copy_folder(&mut self, item: usize, at: &Path) -> usize {
+        let copy = self.add(Node::Folder(BTreeMap::new()));
+        let children: Vec<String> = self.entries(item).keys().cloned().collect();
+        for child in children {
+            let Some(inside) = self.child(item, &child) else {
+                continue;
+            };
+            let made = match self.nodes[inside] {
+                Node::Folder(_) => self.copy_folder(inside, &at.join(&child)),
+                _ => self.copy_of(inside),
+            };
+            self.arrived.insert(at.join(&child));
+            self.insert(copy, &child, made);
+        }
+        copy
+    }
+
+    /// Moves or copies `item`, the `name` of `from`, to the free name `free`
+    /// of the folder `into`.
+    fn place(&mut self, from: usize, name: &str, item: usize, into: usize, at: &Path) {
+        let free = name_of(at);
+        let placed = match (self.run.kind, &self.nodes[item]) {
+            (OpKind::Copy, Node::Folder(_)) => self.copy_folder(item, at),
+            (OpKind::Copy, _) => self.copy_of(item),
+            _ => {
+                self.take(from, name);
+                item
+            }
+        };
+        self.arrived.insert(at.to_path_buf());
+        self.insert(into, free, placed);
+    }
+
+    /// Moves or copies the item `name` of `from` into the folder `into`, which
+    /// is at `into_path`. `root` is the picked item being worked on, and
+    /// `nested` whether this is something inside it.
+    fn transfer(
+        &mut self,
+        from: usize,
+        name: &str,
+        into: usize,
+        into_path: &Path,
+        root: usize,
+        nested: bool,
+    ) {
         let Some(item) = self.child(from, name) else {
             return;
         };
+        let is_copy = self.run.kind == OpKind::Copy;
+        let server = self.run.places == Places::OneServer;
         let at = into_path.join(name);
         let is_folder = matches!(self.nodes[item], Node::Folder(_));
         let Some(there) = self.child(into, name) else {
-            self.take(from, name);
-            self.insert(into, name, item);
+            self.place(from, name, item, into, &at);
             return;
         };
         if is_folder {
             match &self.nodes[there] {
+                // A Copy of a picked folder onto itself goes beside it.
+                Node::Folder(_) if there == item && is_copy && item == root => {
+                    let free = self.free_name(into, name);
+                    self.place(from, name, item, into, &into_path.join(free));
+                }
                 Node::Folder(_) => {
                     // Not into the picked folder itself.
                     if there != item && (there == root || self.contains(root, there)) {
+                        self.refused += 1;
                         return;
                     }
-                    if there != item {
+                    if there != item || is_copy {
                         self.merge(from, name, item, there, &at, root);
                     }
                 }
                 Node::Link(target) => {
                     let place = self.find(&target.clone(), true).filter(|(place, _)| {
-                        matches!(self.nodes[*place], Node::Folder(_))
+                        !self.run.blind
+                            && matches!(self.nodes[*place], Node::Folder(_))
                             && *place != root
                             && !self.contains(root, *place)
                             && *place != item
                             && !self.contains(*place, item)
                     });
-                    match link_answer(self.seed, &at, &self.root, place.is_some()) {
+                    match self.ask_link(&at, place.is_some()) {
                         LinkChoice::Merge => {
                             let (place, place_path) = place.unwrap();
                             self.merge(from, name, item, place, &place_path, root);
                         }
+                        _ if self.keeps_links => {}
                         _ => {
                             self.overwritten += 1;
-                            self.take(from, name);
-                            self.insert(into, name, item);
+                            self.place(from, name, item, into, &at);
                         }
                     }
                 }
-                Node::File(_) => match name_answer(self.seed, &at, &self.root) {
-                    ConflictChoice::RenameCopy => self.keep_both(from, name, item, into),
+                Node::File(_) => match self.ask_name(&at) {
+                    ConflictChoice::RenameCopy => self.keep_both(from, name, item, into, into_path),
                     ConflictChoice::Skip => self.skipped += 1,
                     // A folder never replaces a file.
                     ConflictChoice::Overwrite => {}
@@ -261,27 +418,72 @@ impl Model {
             return;
         }
         let same = self.same_file(from, into, item, there);
-        match name_answer(self.seed, &at, &self.root) {
+        let choice = self.ask_name(&at);
+        // A Move doesn't go on where it can't tell whether the two are one: a
+        // file, or a link to one, meeting links that only lead to each other.
+        if !is_copy
+            && choice != ConflictChoice::Skip
+            && self.leads_to_a_file(item)
+            && self.goes_round(there)
+        {
+            return;
+        }
+        match choice {
             ConflictChoice::Skip => self.skipped += 1,
             ConflictChoice::RenameCopy if same => {
-                // A copy beside the original, which stays. A link to a file
-                // is copied as that file.
+                // A copy beside the original, which stays.
                 let copy = self.copy_of(item);
                 let free = self.free_name(into, name);
+                self.arrived.insert(into_path.join(&free));
                 self.insert(into, &free, copy);
                 self.kept_both += 1;
             }
-            ConflictChoice::RenameCopy => self.keep_both(from, name, item, into),
+            ConflictChoice::RenameCopy => self.keep_both(from, name, item, into, into_path),
             ConflictChoice::Overwrite if same => {}
-            ConflictChoice::Overwrite => {
-                if !matches!(self.nodes[there], Node::Folder(_)) {
-                    let placed = self.as_placed(item);
-                    self.take(from, name);
+            ConflictChoice::Overwrite => match self.nodes[there] {
+                Node::Folder(_) => {}
+                Node::Link(_) if self.keeps_links => {}
+                _ => {
+                    // By one rename on a disk. A server's never replaces, so
+                    // there it is copied, and removed after the folder that it
+                    // is in.
+                    let placed = match is_copy || server {
+                        true => self.copy_of(item),
+                        false => item,
+                    };
+                    match (is_copy, server && nested) {
+                        (true, _) => {}
+                        (false, true) => self.copied.push((from, name.to_owned(), item)),
+                        (false, false) => self.take(from, name),
+                    }
+                    self.arrived.insert(at);
                     self.insert(into, name, placed);
                     self.overwritten += 1;
                 }
-            }
+            },
         }
+    }
+
+    fn leads_to_a_file(&self, node: usize) -> bool {
+        let behind = match &self.nodes[node] {
+            Node::Link(target) => self.find(target, true).map(|(behind, _)| behind),
+            _ => Some(node),
+        };
+        behind.is_some_and(|behind| matches!(self.nodes[behind], Node::File(_)))
+    }
+
+    /// Whether following the link `node` never ends.
+    fn goes_round(&self, mut node: usize) -> bool {
+        for _ in 0..40 {
+            let Node::Link(target) = &self.nodes[node] else {
+                return false;
+            };
+            let Some((next, _)) = self.find(target, false) else {
+                return false;
+            };
+            node = next;
+        }
+        true
     }
 
     /// Whether the two are one and the same, so that neither a copy onto the
@@ -299,26 +501,13 @@ impl Model {
         }
     }
 
-    /// What a copy of the file or link `item` holds.
-    fn copy_of(&mut self, item: usize) -> usize {
-        let mut node = self.nodes[item].clone();
-        if let Node::Link(target) = &node
-            && let Some((behind, _)) = self.find(target, true)
-            && let Node::File(contents) = &self.nodes[behind]
-        {
-            node = Node::File(contents.clone());
-        }
-        self.add(node)
-    }
-
-    fn keep_both(&mut self, from: usize, name: &str, item: usize, into: usize) {
+    fn keep_both(&mut self, from: usize, name: &str, item: usize, into: usize, into_path: &Path) {
         let free = self.free_name(into, name);
-        self.take(from, name);
-        self.insert(into, &free, item);
         self.kept_both += 1;
+        self.place(from, name, item, into, &into_path.join(free));
     }
 
-    /// Moves what is in the folder `item` into `into`.
+    /// Moves or copies what is in the folder `item` into `into`.
     fn merge(
         &mut self,
         from: usize,
@@ -330,53 +519,96 @@ impl Model {
     ) {
         let children: Vec<String> = self.entries(item).keys().cloned().collect();
         for child in children {
-            self.transfer(item, &child, into, into_path, root);
+            self.transfer(item, &child, into, into_path, root, true);
         }
-        self.emptied.push((from, name.to_owned()));
+        if self.run.kind == OpKind::Move {
+            self.emptied.push((from, name.to_owned()));
+        }
     }
 
-    /// The Move of `picks` into the real folder `dest`.
+    /// The operation on `picks` into the folder spelled `dest`.
     fn run(&mut self, picks: &[PathBuf], dest: &Path) {
-        let (into, _) = self.find(dest, true).unwrap();
+        let (into, into_path) = self.find(dest, true).unwrap();
+        self.needs(dest);
+        self.needs(&into_path.clone());
+        let is_move = self.run.kind == OpKind::Move;
         let picks: Vec<Pick> = picks
             .iter()
-            .filter(|path| path.parent() != Some(dest))
+            .filter(|path| !is_move || path.parent() != Some(dest))
             .map(|path| {
                 let folder = self.find(path.parent().unwrap(), true).unwrap().1;
                 let real = folder.join(name_of(path));
+                if self.run.blind && folder != path.parent().unwrap() {
+                    self.keeps_links |= is_move;
+                    self.untold += 1;
+                    return Pick {
+                        path: path.clone(),
+                        node: None,
+                    };
+                }
                 let node = self.find(&real, false).expect("it was picked").0;
-                Pick { real, node }
+                Pick {
+                    path: real,
+                    node: Some(node),
+                }
             })
             .collect();
         // First all that one rename can move.
+        let mut waiting = Vec::new();
         for pick in picks {
+            if !is_move {
+                waiting.push(pick);
+                continue;
+            }
             match self.still_there(&pick) {
-                Some((from, name, node)) => {
-                    if self.child(into, &name).is_some() {
-                        self.waiting.push(pick);
-                    } else {
-                        self.take(from, &name);
-                        self.insert(into, &name, node);
-                    }
+                Some((from, name, node))
+                    if self.child(into, &name).is_none() && !self.holds(node, into) =>
+                {
+                    self.take(from, &name);
+                    self.insert(into, &name, node);
                 }
-                None => self.left += 1,
+                // A rename that fails is tried again at the item's turn.
+                _ => waiting.push(pick),
             }
         }
+        // Then what can't go at all is refused.
+        waiting.retain(|pick| {
+            let there = self.still_there(pick);
+            let goes = !there.is_some_and(|(_, _, node)| self.holds(node, into));
+            self.refused += usize::from(!goes);
+            goes
+        });
         // Then the rest, one after another, with questions.
-        for pick in std::mem::take(&mut self.waiting) {
+        let mut waiting = VecDeque::from(waiting);
+        while let Some(pick) = waiting.pop_front() {
+            // A Move keeps every link from the start; a Copy while a path that
+            // can't be told is under way or still to come.
+            if !is_move {
+                self.keeps_links = pick.node.is_none() || waiting.iter().any(|p| p.node.is_none());
+            }
             let Some((from, name, node)) = self.still_there(&pick) else {
                 self.left += 1;
                 continue;
             };
-            self.transfer(from, &name, into, dest, node);
+            let needed = self.needed.clone();
+            if pick.node.is_none() {
+                self.needs(pick.path.parent().unwrap());
+            }
+            self.transfer(from, &name, into, &into_path, node, false);
+            for (holder, name, node) in std::mem::take(&mut self.copied) {
+                if self.child(holder, &name) == Some(node) {
+                    self.take(holder, &name);
+                }
+            }
             for (holder, name) in std::mem::take(&mut self.emptied) {
-                let empty = self
-                    .child(holder, &name)
-                    .is_some_and(|folder| self.entries(folder).is_empty());
+                let empty = self.child(holder, &name).is_some_and(|folder| {
+                    matches!(&self.nodes[folder], Node::Folder(entries) if entries.is_empty())
+                });
                 if empty {
                     self.take(holder, &name);
                 }
             }
+            self.needed = needed;
         }
     }
 
@@ -457,54 +689,119 @@ fn some_folder(dice: &mut Dice, root: &Path) -> PathBuf {
     at
 }
 
+/// The destination, as spelled: a real folder, or one reached through links.
+fn some_destination(dice: &mut Dice, root: &Path) -> PathBuf {
+    match dice.roll(5) {
+        0 => std::fs::canonicalize(some_folder(dice, root)).unwrap(),
+        1 => some_folder(dice, root),
+        2 => root.join("way"),
+        _ => root.join("d"),
+    }
+}
+
+/// The paths to pick: any items, and more often than chance would have it,
+/// ones that meet: something in the destination and the same again by another
+/// spelling, or a folder around the destination by way of a picked link.
+fn some_picks(dice: &mut Dice, root: &Path, dest: &Path) -> Vec<PathBuf> {
+    let real_dest = std::fs::canonicalize(dest).unwrap();
+    let mut picks: Vec<PathBuf> = Vec::new();
+    let add = |picks: &mut Vec<PathBuf>, pick: PathBuf| {
+        if present(&pick) && picks.len() < 6 && !picks.contains(&pick) {
+            picks.push(pick);
+        }
+    };
+    let around: Vec<_> = real_dest
+        .ancestors()
+        .take_while(|folder| {
+            PICKED_FROM
+                .iter()
+                .any(|name| folder.starts_with(root.join(name)))
+        })
+        .collect();
+    if !around.is_empty() && dice.roll(5) == 0 {
+        let holder = dice.pick(&around);
+        let to = root.join("around");
+        link(holder.parent().unwrap(), &to);
+        add(&mut picks, to.join(name_of(holder)));
+        add(&mut picks, to);
+    }
+    for n in 0..8 {
+        let inside = match dice.roll(3) {
+            0 => real_dest.join(dice.pick(&NAMES)),
+            _ => some_folder(dice, root),
+        };
+        let pick = inside.join(dice.pick(&NAMES));
+        add(&mut picks, pick.clone());
+        if present(&pick) && pick.starts_with(&real_dest) && dice.roll(2) == 0 {
+            let to = root.join(format!("again{n}"));
+            link(pick.parent().unwrap(), &to);
+            add(&mut picks, to.join(name_of(&pick)));
+        }
+    }
+    // In any order.
+    for last in (1..picks.len()).rev() {
+        picks.swap(last, dice.roll(last + 1));
+    }
+    picks
+}
+
+/// Names the seed of a run that panics, also from inside the engine.
+struct Seed(Run);
+
+impl Drop for Seed {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            eprintln!("failed: {:?}", self.0);
+        }
+    }
+}
+
 /// Over a disk and over a simulated server, which has nothing but paths.
 #[tokio::test]
-async fn random_moves_from_several_folders_match_a_model_of_the_disk() {
+async fn random_operations_from_several_folders_match_a_model_of_the_disk() {
     let (mut left, mut overwritten, mut kept_both, mut skipped) = (0, 0, 0, 0);
-    for seed in 0..800 {
-        let places = [Places::OneDisk, Places::OneServer][(seed % 2) as usize];
+    let (mut refused, mut copies, mut blind, mut linked) = (0, 0, 0, 0);
+    for seed in 0..1200 {
         let mut dice = Dice(seed);
+        let run = Run::new(seed, &mut dice);
+        let _named = Seed(run);
         let root = tree(&mut dice);
-        // A real folder. Most often the first, which is picked from too.
-        let dest = match dice.roll(3) {
-            0 => std::fs::canonicalize(some_folder(&mut dice, &root)).unwrap(),
-            _ => root.join("d"),
+        link(root.join("d"), root.join("way"));
+        let dest = match run.blind {
+            // Such a server is pasted into by real paths here: what arrives by
+            // another one isn't seen, which is its documented limit.
+            true => std::fs::canonicalize(some_destination(&mut dice, &root)).unwrap(),
+            false => some_destination(&mut dice, &root),
         };
-        let mut picks: Vec<PathBuf> = Vec::new();
-        for _ in 0..20 {
-            let pick = some_folder(&mut dice, &root).join(dice.pick(&NAMES));
-            // Not the destination or a folder around it.
-            let real = real_entry(&pick).filter(|_| present(&pick));
-            if real.is_some_and(|real| !dest.starts_with(real))
-                && picks.len() < 5
-                && !picks.contains(&pick)
-            {
-                picks.push(pick);
-            }
-        }
+        let picks = some_picks(&mut dice, &root, &dest);
 
         let before = all_items(&root);
-        let mut model = Model::new(&root, seed, places == Places::OneServer);
-        assert_eq!(model.items(), before, "seed {seed}");
+        let mut model = Model::new(&root, run);
+        assert_eq!(model.items(), before, "{run:?}");
         model.run(&picks, &dest);
+        if model.void {
+            cleanup(root);
+            continue;
+        }
 
         let backend = Steps {
             // By name, as the model goes through a folder.
             listed_at: Some(("", 0)),
-            ..places.backend()
+            blind: run.blind,
+            ..run.places.backend()
         };
         let errors = RefCell::new(Vec::new());
         let went = paste_with(
-            places,
+            run.places,
             backend,
-            OpKind::Move,
+            run.kind,
             &picks,
             &dest,
             |asked| {
-                let merge = asked.merge == MergeOffer::Possible;
-                (link_answer(seed, &asked.dest.path, &root, merge), false)
+                let at = real_entry(&asked.dest.path).unwrap();
+                run.link_answer(&at, &root, asked.merge == MergeOffer::Possible)
             },
-            |asked| (name_answer(seed, &asked.dest.path, &root), false),
+            |asked| run.name_answer(&real_entry(&asked.dest.path).unwrap(), &root),
         )
         .await;
         errors.borrow_mut().extend(went.errors);
@@ -520,7 +817,7 @@ async fn random_moves_from_several_folders_match_a_model_of_the_disk() {
                     .collect::<Vec<_>>()
             };
             panic!(
-                "seed {seed}, {places:?} {:?} into {:?}\nerrors {errors:?}\n\
+                "{run:?}: {:?} into {:?}\nerrors {errors:?}\n\
                  on the disk only {:#?}\nin the model only {:#?}\nbefore {:#?}",
                 picks.iter().map(|at| short(at)).collect::<Vec<_>>(),
                 short(&dest),
@@ -533,8 +830,21 @@ async fn random_moves_from_several_folders_match_a_model_of_the_disk() {
         overwritten += model.overwritten;
         kept_both += model.kept_both;
         skipped += model.skipped;
+        refused += model.refused;
+        copies += usize::from(run.kind == OpKind::Copy);
+        blind += usize::from(model.untold > 0);
+        linked += usize::from(std::fs::canonicalize(&dest).is_ok_and(|real| real != dest));
         cleanup(root);
     }
-    let reached = [left, overwritten, kept_both, skipped];
+    let reached = [
+        left,
+        overwritten,
+        kept_both,
+        skipped,
+        refused,
+        copies,
+        blind,
+        linked,
+    ];
     assert!(reached.iter().all(|times| *times > 100), "{reached:?}");
 }

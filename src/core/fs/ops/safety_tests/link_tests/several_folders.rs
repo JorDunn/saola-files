@@ -5,6 +5,7 @@ use std::os::unix::fs::PermissionsExt;
 
 use super::*;
 
+mod guards;
 mod random;
 
 /// The only error is the one for `left`, which was left where it is because
@@ -49,37 +50,6 @@ async fn a_path_through_a_name_that_something_else_took_is_left_out() {
         assert!(!present(root.join("a/f")), "{what}");
         cleanup(root);
     }
-}
-
-/// The same on a server that doesn't say where a link leads. It can't be told
-/// that the name on the way is the one that was taken.
-#[tokio::test]
-async fn a_path_that_cannot_be_told_is_left_out_once_something_has_arrived() {
-    let root = new_root(&["a/x/z", "b/x", "c", "q"]);
-    put(root.join("a/x/z/f"), NEW);
-    put(root.join("q/f"), OLD);
-    link(root.join("q"), root.join("b/x/z"));
-    link(root.join("a/x/z"), root.join("c/l"));
-    let sources = [root.join("a/x/z"), root.join("b/x"), root.join("c/l/f")];
-    let places = Places::OneServer;
-    let backend = Steps {
-        blind: true,
-        ..places.backend()
-    };
-    let went = paste_with(
-        places,
-        backend,
-        OpKind::Move,
-        &sources,
-        &root.join("a"),
-        |_| (LinkChoice::Cancel, false),
-        |_| (ConflictChoice::Overwrite, false),
-    )
-    .await;
-    assert_left_out(&went, &sources[2], "blind");
-    assert_eq!(read(root.join("q/f")), OLD);
-    assert_eq!(read(root.join("a/z/f")), NEW);
-    cleanup(root);
 }
 
 /// `d/l/z` is `a/x/z`, by way of a link. That file is moved away and another
@@ -305,7 +275,13 @@ async fn a_folder_that_cannot_be_opened_refuses_only_its_own_item() {
 #[tokio::test]
 async fn an_old_file_left_aside_on_a_server_is_always_named() {
     for places in [Places::OneServer, Places::ToServer] {
-        for wrong in [Wrong::Fails, Wrong::AnswerLost, Wrong::Dead] {
+        let mut said_moved_aside = 0;
+        for wrong in [
+            Wrong::Fails,
+            Wrong::AnswerLost,
+            Wrong::Dead,
+            Wrong::LostThenDead,
+        ] {
             for at in 1.. {
                 let root = new_root(&["src", "dst"]);
                 put(root.join("src/f"), NEW);
@@ -330,6 +306,9 @@ async fn an_old_file_left_aside_on_a_server_is_always_named() {
                 for name in temporaries(&root.join("dst")) {
                     if name.starts_with(REPLACED_PREFIX) {
                         assert!(said.contains(&name), "{what}: {name}");
+                        let moved =
+                            crate::tr!("copy-replace-moved-aside", name = "f", old = name.as_str());
+                        said_moved_aside += usize::from(said.contains(&moved));
                     }
                 }
                 cleanup(root);
@@ -338,5 +317,8 @@ async fn an_old_file_left_aside_on_a_server_is_always_named() {
                 }
             }
         }
+        // The old file was moved, the answer got lost and it can't be put
+        // back: said in those words.
+        assert!(said_moved_aside > 0, "{places:?}");
     }
 }

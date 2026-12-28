@@ -572,6 +572,15 @@ impl ExecContext {
         if self.real_names.incomplete {
             return Err(path_unknown());
         }
+        // A Move has looked at this above. For a Copy it is only the items
+        // still to come that matter.
+        if self
+            .waiting
+            .iter()
+            .any(|source| self.picked.is_untold(source))
+        {
+            return Err(path_unknown());
+        }
         self.confirm_paths().await;
         let mut real = RealPaths::new(self.resolve.clone(), self.dest_dir.clone());
         let root = real.entry(&self.root).await?;
@@ -646,8 +655,7 @@ pub(super) struct RealNames {
     /// The picked items that could not be looked at, and why. They are left
     /// out.
     pub(super) lost: HashMap<Location, VfsError>,
-    /// The picked items that are reached through a link, where the backend
-    /// doesn't say where to.
+    /// The picked items that are there, but where can't be told.
     pub(super) untold: HashSet<Location>,
     /// Something couldn't be looked up, so no such link may be replaced.
     incomplete: bool,
@@ -689,11 +697,7 @@ impl RealNames {
                     }
                     // It is there, and only where it is can't be told.
                     None => {
-                        if !matches!(err, VfsError::Unsupported { .. })
-                            && is_through_link(resolve, source).await
-                        {
-                            names.untold.insert(source.clone());
-                        }
+                        names.untold.insert(source.clone());
                         names.miss(&err);
                     }
                 },
@@ -789,25 +793,6 @@ async fn item_error(resolve: &Resolve, at: &Location) -> Option<VfsError> {
     }
     // Again, so that one lost request leaves nothing out.
     backend.metadata(at).await.err()
-}
-
-/// Whether a folder on the way to `at` is a link.
-async fn is_through_link(resolve: &Resolve, at: &Location) -> bool {
-    let Some(backend) = resolve(at) else {
-        return false;
-    };
-    let mut above = at.parent();
-    while let Some(folder) = above {
-        if backend
-            .metadata(&folder)
-            .await
-            .is_ok_and(|entry| entry.is_symlink)
-        {
-            return true;
-        }
-        above = folder.parent();
-    }
-    false
 }
 
 async fn identity_of(resolve: &Resolve, at: &Location) -> Option<FileId> {

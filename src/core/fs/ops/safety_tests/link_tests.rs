@@ -50,6 +50,8 @@ enum Wrong {
     Dead,
     /// Cancel is pressed during the call.
     Cancel,
+    /// The answer gets lost, and every later call fails.
+    LostThenDead,
 }
 
 impl Trip {
@@ -89,6 +91,11 @@ impl Trip {
                 let _ = work.await;
                 Err(injected("answer"))
             }
+            Wrong::LostThenDead if hit => {
+                let _ = work.await;
+                Err(injected("answer"))
+            }
+            Wrong::LostThenDead if self.at > 0 && now > self.at => Err(injected("every")),
             Wrong::Cancel if hit => {
                 let done = work.await;
                 self.cancel.store(true, Ordering::Relaxed);
@@ -300,6 +307,8 @@ struct Went {
     errors: Vec<(Location, VfsError)>,
     cancelled: bool,
     cancel_requested: bool,
+    /// How many files were counted before anything was written.
+    files_total: usize,
     /// What a Move wrote down for its undo.
     record: Option<MoveRecord>,
 }
@@ -336,6 +345,7 @@ async fn paste_with(
         errors: Vec::new(),
         cancelled: false,
         cancel_requested: false,
+        files_total: 0,
         record: None,
     };
     let mut ended = false;
@@ -369,6 +379,7 @@ async fn paste_with(
             OpEvent::Cancelled => (went.cancelled, ended) = (true, true),
             OpEvent::CancelledWithErrors => went.cancelled = true,
             OpEvent::Moved(record) => went.record = Some(record),
+            OpEvent::Started { files_total, .. } => went.files_total = files_total,
             _ => {}
         }
     }

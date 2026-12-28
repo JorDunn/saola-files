@@ -6,6 +6,15 @@
 //! is moved or replaced. So where each picked item really is gets noted before
 //! anything changes, and the item is worked on there. One whose place was
 //! taken by the time of its turn is left out and named in the error.
+//!
+//! [`Picked::arrive`] has to hear of every new entry that can be at a picked
+//! item's place: every write inside a folder being filled. The first renames
+//! and a Copy's new folder beside its original only write to free names at the
+//! top of the folder pasted into. Nothing has been taken out of there, so no
+//! picked item can have had such a name.
+//!
+//! Where a server can't say where a link leads, an item is known only by the
+//! path it was picked with, and what arrives where the link leads isn't seen.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -21,7 +30,7 @@ pub(super) struct Picked {
     /// The real places where this operation has put something, all of them on
     /// the destination's backend.
     arrived: HashSet<PathBuf>,
-    /// The items whose real place isn't known, though a link leads to them.
+    /// The items whose real place can't be told.
     untold: HashSet<Location>,
     /// The destination folder, as it was asked for and as it really is.
     dest: Option<(Location, Location)>,
@@ -34,7 +43,7 @@ impl Picked {
             .map(|source| {
                 let noted = match names.lost.get(source) {
                     Some(err) => Err(err.clone()),
-                    // Spelled as it is where the backend can't say.
+                    // By its path as spelled where the backend can't say.
                     None => Ok(names.sources.get(source).unwrap_or(source).clone()),
                 };
                 (source.clone(), noted)
@@ -72,6 +81,11 @@ impl Picked {
         }
     }
 
+    /// Whether it can't be told where the item spelled `source` really is.
+    pub(super) fn is_untold(&self, source: &Location) -> bool {
+        self.untold.contains(source)
+    }
+
     /// Where to work from for the item spelled `source`: where it really was
     /// at the start, however its path leads by now. Fails if this operation
     /// has put something there since, which is then not what was picked. A
@@ -82,10 +96,6 @@ impl Picked {
             Some(Err(err)) => return Err(err.clone()),
             None => return Ok(source.clone()),
         };
-        // Where that isn't known, anything new may be on its way.
-        if self.untold.contains(source) && !self.arrived.is_empty() {
-            return Err(replaced());
-        }
         // Something new at the item's name, or at a name above it.
         if let Some((_, dest)) = &self.dest
             && same_backend(real, dest)
