@@ -13,8 +13,12 @@
 //! top of the folder pasted into. Nothing has been taken out of there, so no
 //! picked item can have had such a name.
 //!
-//! Where a server can't say where a link leads, an item is known only by the
-//! path it was picked with, and what arrives where the link leads isn't seen.
+//! Where a server can't say where a link leads, an item is taken by the path
+//! it was picked with, and only what arrives on that path as spelled is
+//! noticed. If the path goes through a link, and the operation moves that link
+//! or changes what is where it leads, then what is under the path by the
+//! item's turn is moved or copied. That can be something nobody picked, and no
+//! error says so.
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -111,5 +115,25 @@ impl Picked {
 fn replaced() -> VfsError {
     VfsError::Other {
         message: crate::tr!("error-picked-replaced"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An item that could not be looked at when the operation began may be
+    /// there by its turn. It is still not what was picked.
+    #[test]
+    fn an_item_that_could_not_be_looked_at_is_left_out() {
+        let source = Location::local("/later/f");
+        let dest = Location::local("/dst");
+        let why = VfsError::NotFound {
+            location: source.to_string(),
+        };
+        let mut names = RealNames::default();
+        names.lost.insert(source.clone(), why.clone());
+        let picked = Picked::new(std::slice::from_ref(&source), &dest, &names);
+        assert_eq!(picked.real(&source), Err(why));
     }
 }

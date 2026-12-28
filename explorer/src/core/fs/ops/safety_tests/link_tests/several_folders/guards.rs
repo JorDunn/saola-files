@@ -527,6 +527,8 @@ async fn a_file_that_overwrote_a_picked_one_is_not_moved_for_it() {
     }
 }
 
+/// The link replaced is on this computer and the items are on a server, so
+/// none of their paths can go through it, though the server doesn't say where
 /// its folders really are.
 #[tokio::test]
 async fn a_local_link_to_a_file_is_replaced_from_a_server_that_hides_its_links() {
@@ -553,6 +555,79 @@ async fn a_local_link_to_a_file_is_replaced_from_a_server_that_hides_its_links()
     }
 }
 
+/// The accepted limit: a server that doesn't say where a link leads has its
+/// items taken by the paths they were picked with. `c/l/f` then is whatever is
+/// under that path by its turn, and `q/f`, which nobody picked, is moved.
+#[tokio::test]
+async fn a_server_that_hides_its_links_has_an_item_taken_by_its_path() {
+    let root = new_root(&["a/x/z", "b/x", "c", "q"]);
+    put(root.join("a/x/z/f"), NEW);
+    put(root.join("q/f"), OLD);
+    link(root.join("q"), root.join("b/x/z"));
+    link(root.join("a/x/z"), root.join("c/l"));
+    let sources = [root.join("a/x/z"), root.join("b/x"), root.join("c/l/f")];
+    let places = Places::OneServer;
+    let backend = Steps {
+        blind: true,
+        ..places.backend()
+    };
+    let went = run(places, backend, OpKind::Move, &sources, &root.join("a")).await;
+    assert!(went.errors.is_empty(), "{:?}", went.errors);
+    assert_eq!(read(root.join("a/f")), OLD);
+    assert!(!present(root.join("q/f")));
+    assert_eq!(read(root.join("a/z/f")), NEW);
+    cleanup(root);
+}
+
+/// The names are free, so the link and the file behind it are both moved with
+/// one rename each. The second one can't go by its path any more.
+#[tokio::test]
+async fn an_item_behind_a_link_that_was_renamed_first_is_still_moved() {
+    for places in [Places::OneDisk, Places::OneServer] {
+        let root = new_root(&["p", "x"]);
+        put(root.join("p/f"), NEW);
+        link(root.join("p"), root.join("l"));
+        let sources = [root.join("l"), root.join("l/f")];
+        let went = run(
+            places,
+            places.backend(),
+            OpKind::Move,
+            &sources,
+            &root.join("x"),
+        )
+        .await;
+        let what = format!("{places:?}: {:?}", went.errors);
+        assert!(went.errors.is_empty(), "{what}");
+        assert_eq!(read(root.join("x/f")), NEW, "{what}");
+        assert!(!present(root.join("p/f")), "{what}");
+        assert_eq!(went.files_total, 0, "{what}");
+        cleanup(root);
+    }
+}
+
+/// The question about a taken name shows the path that was picked, as errors
+/// do.
+#[tokio::test]
+async fn a_question_names_the_source_as_it_was_picked() {
+    for places in TOGETHER {
+        for kind in KINDS {
+            let root = new_root(&["p/folder", "dst/folder"]);
+            put(root.join("p/folder/f"), NEW);
+            put(root.join("dst/folder/f"), OLD);
+            link(root.join("p"), root.join("via"));
+            let sources = [root.join("via/folder")];
+            let went = run(places, places.backend(), kind, &sources, &root.join("dst")).await;
+            let what = format!("{places:?} {kind:?}: {:?}", went.errors);
+            let asked: Vec<_> = went.names.iter().map(|c| c.source.clone()).collect();
+            let picked = places.at(&root.join("via/folder/f"), true);
+            assert_eq!(asked.last(), Some(&picked), "{what}");
+            cleanup(root);
+        }
+    }
+}
+
+/// The same server as the link: a path on it can go through what takes the
+/// link's place. The link led to a folder, another program put a file there
 /// while the question was open, and the link pasted leads to a folder again.
 #[tokio::test]
 async fn a_link_to_a_file_stays_while_a_path_on_its_server_may_go_through_the_new_one() {
@@ -595,6 +670,7 @@ async fn a_link_to_a_file_stays_while_a_path_on_its_server_may_go_through_the_ne
     }
 }
 
+/// A link to a folder stays, as before: such a server can be this computer,
 /// and then its paths do go through a link here.
 #[tokio::test]
 async fn a_local_link_to_a_folder_stays_under_a_file_from_such_a_server() {
@@ -620,26 +696,5 @@ async fn a_local_link_to_a_folder_stays_under_a_file_from_such_a_server() {
         assert_eq!(err, &unknown, "{what}");
         assert_eq!(target_of(root.join("dst/f")), root.join("home"), "{what}");
         cleanup(root);
-    }
-}
-
-/// The question about a taken name shows the path that was picked, as errors
-/// do.
-#[tokio::test]
-async fn a_question_names_the_source_as_it_was_picked() {
-    for places in TOGETHER {
-        for kind in KINDS {
-            let root = new_root(&["p/folder", "dst/folder"]);
-            put(root.join("p/folder/f"), NEW);
-            put(root.join("dst/folder/f"), OLD);
-            link(root.join("p"), root.join("via"));
-            let sources = [root.join("via/folder")];
-            let went = run(places, places.backend(), kind, &sources, &root.join("dst")).await;
-            let what = format!("{places:?} {kind:?}: {:?}", went.errors);
-            let asked: Vec<_> = went.names.iter().map(|c| c.source.clone()).collect();
-            let picked = places.at(&root.join("via/folder/f"), true);
-            assert_eq!(asked.last(), Some(&picked), "{what}");
-            cleanup(root);
-        }
     }
 }
