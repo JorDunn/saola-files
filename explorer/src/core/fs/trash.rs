@@ -2069,17 +2069,12 @@ mod tests {
     #[test]
     fn restore_onto_another_filesystem_is_refused_and_keeps_the_item() {
         // The original folder can end up on another disk than the trash (a
-        // disk mounted over it since). Needs a second filesystem: /dev/shm
-        // is one on an ordinary Linux machine.
+        // disk mounted over it since). Needs a second filesystem.
         let root = tempdir();
-        let away = Path::new("/dev/shm").join(root.file_name().unwrap());
-        let here = std::fs::metadata(&*root).unwrap().dev();
-        if !std::fs::metadata("/dev/shm").is_ok_and(|meta| meta.dev() != here)
-            || std::fs::create_dir(&away).is_err()
-        {
+        let Some(away) = TestDir::on_another_disk(&root, "trash-away") else {
             eprintln!("skipped: no second filesystem at /dev/shm");
             return;
-        }
+        };
         let path = root.join("name");
         std::fs::write(&path, b"old").unwrap();
         let id = trash_into(&path, &root.join("Trash")).unwrap();

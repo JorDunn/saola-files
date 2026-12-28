@@ -4831,19 +4831,13 @@ mod safety_tests {
 
     #[tokio::test]
     async fn an_overwriting_move_between_real_disks_never_moves_the_old_file_aside() {
-        use std::os::unix::fs::MetadataExt;
-        // Needs a second filesystem. /dev/shm is one on an ordinary Linux
-        // machine; where it isn't, the injected version below still runs.
-        let shm = Path::new("/dev/shm");
+        // Needs a second filesystem. Where there is none, the injected
+        // version below still runs.
         let (root, _, dest) = move_fixture();
-        let here = std::fs::metadata(&*root).unwrap().dev();
-        let away = shm.join(root.file_name().unwrap());
-        if !std::fs::metadata(shm).is_ok_and(|meta| meta.dev() != here)
-            || std::fs::create_dir(&away).is_err()
-        {
+        let Some(away) = TestDir::on_another_disk(&root, "ops-away") else {
             eprintln!("skipped: no second filesystem at /dev/shm");
             return;
-        }
+        };
         let source = away.join("f.txt");
         std::fs::write(&source, NEW).unwrap();
         let backend = FaultyBackend::new(Fault::None);

@@ -140,6 +140,26 @@ mod tests {
         assert_eq!(mode & 0o777, 0o500, "a link's target is left alone");
     }
 
+    #[test]
+    fn a_folder_on_another_disk_is_removed_when_a_test_panics() {
+        let here = TestDir::new("test-dir-here");
+        let mut made = PathBuf::new();
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let Some(away) = TestDir::on_another_disk(&here, "test-dir-away") else {
+                return;
+            };
+            made = away.to_path_buf();
+            fs::write(away.join("file"), b"x").unwrap();
+            panic!("the test fails");
+        }));
+        if made.as_os_str().is_empty() {
+            eprintln!("skipped: no second filesystem at /dev/shm");
+            return;
+        }
+        assert!(result.is_err());
+        assert!(made.starts_with("/dev/shm") && !made.exists());
+    }
+
     /// Files with temporary folders of their own, written beside this helper.
     /// Some remove them only when the test passes. No new ones.
     const OWN_TEMPORARY: &[&str] = &[
@@ -156,9 +176,14 @@ mod tests {
         "ui/dirview/left_out.rs",
         "ui/trashview.rs",
     ];
+    const OWN_SHARED_MEMORY: &[&str] = &[
+        "core/fs/ops/safety_tests/swap_tests.rs",
+        "core/fs/ops/safety_tests/unread_tests.rs",
+    ];
 
-    /// A folder named by hand under the temporary directory collides between
-    /// parallel tests and is left behind by a failing one.
+    /// A folder named by hand under the temporary directory, or in
+    /// `/dev/shm`, collides between parallel tests and is left behind by a
+    /// failing one.
     #[test]
     fn only_this_helper_names_a_temporary_folder() {
         fn visit(dir: &Path, found: &mut Vec<PathBuf>) {
@@ -167,12 +192,17 @@ mod tests {
                 if path.is_dir() {
                     visit(&path, found);
                 } else if path.file_name() != Some("test_dir.rs".as_ref())
-                    && !OWN_TEMPORARY.iter().any(|end| path.ends_with(end))
-                    && fs::read_to_string(&path).is_ok_and(|s| s.contains("env::temp_dir"))
+                    && fs::read_to_string(&path).is_ok_and(|source| names_one(&path, &source))
                 {
                     found.push(path);
                 }
             }
+        }
+        fn names_one(path: &Path, source: &str) -> bool {
+            let listed = |list: &[&str]| list.iter().any(|end| path.ends_with(end));
+            source.contains("env::temp_dir") && !listed(OWN_TEMPORARY)
+                // A test that makes a folder there asks for its path first.
+                || source.contains("Path::new(\"/dev/shm\")") && !listed(OWN_SHARED_MEMORY)
         }
         // This is compiled into both packages; the library's manifest is two
         // folders down.
