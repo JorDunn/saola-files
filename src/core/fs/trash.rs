@@ -5,7 +5,7 @@
 //! [`TrashId`]'s doc comment, which is also precisely what a future undo
 //! stack's "undo a trash-delete" must call. [`list_from`], [`list_disk`]
 //! and [`empty`] serve
-//! `ui::trashview`; [`delete_permanently`] is the local-only recursive
+//! `ui::trashview`; [`delete_permanently`] is the local-only
 //! "skip the trash entirely" path Shift+Delete and TRASH-incapable
 //! backends fall back to.
 //!
@@ -466,7 +466,7 @@ fn original_location(path: PathBuf, topdir: Option<&Path>) -> Option<PathBuf> {
     stays_below.then(|| topdir.join(path))
 }
 
-/// Recursively removes `path` without ever following a symlink — the
+/// Removes `path` and everything in it without ever following a symlink — the
 /// local-only "skip the trash" path for Shift+Delete and for any backend
 /// `Caps::TRASH` doesn't cover (today, only the local backend claims it —
 /// see the module doc comment).

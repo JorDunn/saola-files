@@ -38,6 +38,10 @@
 //! are notices too, but nothing failed. A newer one replaces an older one of
 //! its kind, so they don't pile up; neither ever replaces a failure.
 //!
+//! "Moved to the trash because it was no longer empty"
+//! ([`Operation::UndoKeptInTrash`]) is no failure either, but it stacks like
+//! one: each names a file the person may want back.
+//!
 //! # A click is only for what was there
 //!
 //! A notice can arrive under a pointer that is about to dismiss another one.
@@ -104,6 +108,9 @@ pub enum Message {
     Dismiss(NoticeId),
     /// A notice's Details / Hide details button.
     ToggleDetails(NoticeId),
+    /// The Details button of a notice that would have opened by itself,
+    /// had the window had room.
+    ShowDetails(NoticeId),
     /// Something failed: show it. This is the message other code sends;
     /// `App` has a helper that builds it.
     Report(Incident, Operation, Vec<Failure>),
@@ -120,6 +127,9 @@ pub struct Notice {
     /// How many failed in all, including those not stored.
     total: usize,
     expanded: bool,
+    /// Expanded without being asked, so the card keeps to the room that
+    /// leaves the file list in view.
+    unasked: bool,
     /// Nothing failed; the request was turned down (module docs).
     refusal: bool,
     /// Text for `failures`/`total`, rebuilt only when they change.
@@ -136,6 +146,7 @@ impl Notice {
             failures: Vec::new(),
             total: 0,
             expanded: false,
+            unasked: false,
             refusal: false,
             summary: Summary {
                 headline: String::new(),
@@ -146,7 +157,7 @@ impl Notice {
 
     /// Counts `failures`, keeps what fits, and rebuilds the text. When not
     /// all fit, some of both the stored and the new ones are kept, so what
-    /// has just failed is always named.
+    /// has just failed is always named; the oldest stored ones go first.
     fn add(&mut self, failures: Vec<Failure>, omitted: usize) {
         self.total = self
             .total
@@ -156,14 +167,17 @@ impl Notice {
             .saturating_sub(self.failures.len())
             .max(MAX_DETAIL_LINES / 2)
             .min(failures.len());
-        self.failures.truncate(MAX_DETAIL_LINES - room);
+        let kept = MAX_DETAIL_LINES - room;
+        self.failures
+            .drain(..self.failures.len().saturating_sub(kept));
         self.failures.extend(failures.into_iter().take(room));
         if let Some(summary) = failure::summarize(self.operation, &self.failures, self.total) {
             self.summary = summary;
         }
     }
 
-    /// Something really failed: neither a refusal nor a caveat.
+    /// Neither a refusal nor a caveat, so nothing replaces it. A file kept
+    /// in the trash by an undo counts too (module docs).
     fn is_failure(&self) -> bool {
         !self.refusal && self.operation != Operation::OpenedCopy
     }
@@ -252,6 +266,15 @@ impl Slot {
             None => Notice::new(incident, operation),
         };
         notice.add(failures, omitted);
+        // An address's server is in the Details card: open it, so which
+        // server this is about is on screen without a click.
+        if operation == Operation::OpenAddress {
+            for other in &mut self.notices {
+                other.expanded = false;
+            }
+            notice.expanded = true;
+            notice.unasked = true;
+        }
         self.push(notice);
     }
 
@@ -274,6 +297,13 @@ impl Slot {
         if !notice.is_failure() {
             self.notices
                 .retain(|other| other.is_failure() || other.refusal != notice.refusal);
+        }
+        // What opened by itself closes again under a newer notice.
+        for other in &mut self.notices {
+            if other.unasked {
+                other.expanded = false;
+                other.unasked = false;
+            }
         }
         notice.id = self.next_id();
         self.notices.push(notice);
@@ -328,11 +358,20 @@ impl Slot {
         self.notices.pop();
     }
 
+    /// Opens a notice's Details, closing any other.
+    fn show_details(&mut self, id: NoticeId) {
+        for notice in &mut self.notices {
+            notice.expanded = notice.id == id;
+            notice.unasked = false;
+        }
+    }
+
     /// Opens or closes a notice's Details. One list is open at a time, so
     /// the notices can't fill the window.
     pub fn toggle_details(&mut self, id: NoticeId) {
         for notice in &mut self.notices {
             notice.expanded = notice.id == id && !notice.expanded;
+            notice.unasked = false;
         }
     }
 }
@@ -342,6 +381,7 @@ pub fn update(slot: &mut Slot, message: Message) {
     match message {
         Message::Dismiss(id) => slot.dismiss(id),
         Message::ToggleDetails(id) => slot.toggle_details(id),
+        Message::ShowDetails(id) => slot.show_details(id),
         Message::Report(incident, operation, failures) => {
             slot.report(incident, operation, failures);
         }
@@ -369,23 +409,44 @@ fn shown_in(t: &Theme, height: f32) -> usize {
 /// and how tall an open Details list gets.
 pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
     responsive(move |size| {
-        let shown = shown_in(t, size.height).min(slot.notices.len());
-        let earlier = slot.notices.len() - shown;
         let font_size = t.typography.size.secondary;
+        let line_height = text::LineHeight::default().to_absolute(font_size.into()).0;
+        // Long sentences make tall strips. Together they leave the list's
+        // header and a row free, and scroll when that is not enough. An open
+        // Details list that was asked for may cover those too.
+        let kept_free =
+            (size.height - (BODY_STRIPS - 1) as f32 * t.sizes.ops_strip).max(t.sizes.ops_strip);
+
+        // A card nobody asked for opens only if it can show all of itself
+        // above its own strip: the first lines of a long host alone could
+        // pass for another server.
+        let older = slot.notices.len().saturating_sub(1);
+        let unasked_height =
+            kept_free - t.sizes.ops_strip - if older > 0 { line_height } else { 0.0 };
+        let opens_itself = slot.notice().is_some_and(|top| {
+            top.unasked && card_height(t, &top.summary.details, size.width) <= unasked_height
+        });
+        let open = |notice: &Notice| notice.expanded && (!notice.unasked || opens_itself);
+
+        // An open address notice on top takes the older strips' room, so
+        // its server is not squeezed out; they are counted below it.
+        let room = match slot.notice() {
+            Some(top) if top.operation == Operation::OpenAddress && open(top) => 1,
+            _ => shown_in(t, size.height),
+        };
+        let shown = room.min(slot.notices.len());
+        let earlier = slot.notices.len() - shown;
 
         // What the strips and the line leave for an open Details list.
-        let line_height = text::LineHeight::default().to_absolute(font_size.into()).0;
         let details_height = size.height
             - shown as f32 * t.sizes.ops_strip
             - if earlier > 0 { line_height } else { 0.0 };
         let details_height = details_height.max(0.0);
-        // Long sentences make tall strips. Together they leave the list's
-        // header and a row free, and scroll when that is not enough. An open
-        // Details list was asked for and may cover those too.
-        let most_height = if slot.notices.iter().any(|notice| notice.expanded) {
+        let asked = |notice: &Notice| notice.expanded && !notice.unasked;
+        let most_height = if slot.notices.iter().any(asked) {
             size.height
         } else {
-            (size.height - (BODY_STRIPS - 1) as f32 * t.sizes.ops_strip).max(t.sizes.ops_strip)
+            kept_free
         };
 
         // Keyed, so a notice keeps its button state (which one is pressed,
@@ -396,7 +457,13 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
                 .enumerate()
                 .map(|(index, notice)| {
                     let below = shown - 1 - index;
-                    (notice.id.0, notice_view(t, notice, below, details_height))
+                    let height = if notice.unasked {
+                        unasked_height.max(0.0)
+                    } else {
+                        details_height
+                    };
+                    let view = notice_view(t, notice, below, open(notice), height);
+                    (notice.id.0, view)
                 }),
         )
         .width(Fill);
@@ -428,6 +495,24 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
     .into()
 }
 
+/// An upper guess at the height of an open address card: its lines are in
+/// the monospace face, about 0.6 of the size wide per letter. A little more
+/// is assumed, for other faces.
+fn card_height(t: &Theme, lines: &[String], width: f32) -> f32 {
+    let size = t.typography.size.secondary;
+    let line_height = text::LineHeight::default().to_absolute(size.into()).0;
+    // The card's padding, and the room beside the lines for the scrollbar.
+    let inner = width - t.sizes.popover_padding - 2.0 * t.sizes.gap_tight;
+    let per_row = (inner / (0.65 * size)).max(1.0) as usize;
+    let rows: usize = lines
+        .iter()
+        .map(|line| line.chars().count().div_ceil(per_row).max(1))
+        .sum();
+    rows as f32 * line_height
+        + lines.len().saturating_sub(1) as f32 * t.sizes.gap_tight
+        + t.sizes.pill_gap
+}
+
 /// One notice: an optional Details card above a strip holding the glyph, the
 /// headline, a Details toggle (only when more than one thing failed) and the
 /// close button. `below` is how many notices are drawn under it. `height` is
@@ -439,6 +524,7 @@ fn notice_view<'a>(
     t: &'a Theme,
     notice: &'a Notice,
     below: usize,
+    open: bool,
     height: f32,
 ) -> Element<'a, Message> {
     let has_details = !notice.summary.details.is_empty();
@@ -477,16 +563,22 @@ fn notice_view<'a>(
     });
 
     if has_details {
-        let label = if notice.expanded {
+        let label = if open {
             tr!("error-notice-hide-details")
         } else {
             tr!("error-notice-details")
+        };
+        // Held back for lack of room: the press opens it, not closes it.
+        let press = if notice.expanded && !open {
+            Message::ShowDetails(notice.id)
+        } else {
+            Message::ToggleDetails(notice.id)
         };
         strip = strip.push(
             button(text(label).size(font_size).font(font))
                 .style(style::button::bare(t, Surface::Paper))
                 .padding(t.paddings.strip)
-                .on_press(Message::ToggleDetails(notice.id)),
+                .on_press(press),
         );
     }
 
@@ -511,19 +603,43 @@ fn notice_view<'a>(
         .width(Fill)
         .padding([edge, t.sizes.popover_padding / 2.0]);
 
-    if has_details && notice.expanded {
-        let mut lines: Vec<Element<'_, Message>> = notice
-            .failures
-            .iter()
-            .map(|failure| {
-                FittedSentence::new(
-                    move |cut| failure::describe_with(notice.operation, failure, cut),
-                    font_size,
-                    font,
-                )
-                .into()
-            })
-            .collect();
+    if has_details && open {
+        // Address lines are never cut: every one is wrapped by character,
+        // so a long host can be read to its end.
+        let mut lines: Vec<Element<'_, Message>> = if notice.operation == Operation::OpenAddress {
+            notice
+                .summary
+                .details
+                .iter()
+                .map(|line| {
+                    text(line.as_str())
+                        .size(font_size)
+                        .font(convert::mono_font(t))
+                        // Names have no spaces and break anywhere; the
+                        // reason's sentence breaks between words.
+                        .wrapping(if line.contains(' ') {
+                            Wrapping::WordOrGlyph
+                        } else {
+                            Wrapping::Glyph
+                        })
+                        .width(Fill)
+                        .into()
+                })
+                .collect()
+        } else {
+            notice
+                .failures
+                .iter()
+                .map(|failure| {
+                    FittedSentence::new(
+                        move |cut| failure::describe_with(notice.operation, failure, cut),
+                        font_size,
+                        font,
+                    )
+                    .into()
+                })
+                .collect()
+        };
         if notice.total > notice.failures.len() {
             lines.push(
                 text(tr!(
@@ -711,6 +827,44 @@ mod tests {
                 (Operation::Copy, 1)
             ]
         );
+    }
+
+    #[test]
+    fn a_file_kept_in_the_trash_stacks_like_a_failure() {
+        // Each names a file the person may want back, so none replaces
+        // another or is replaced by a caveat.
+        let mut slot = Slot::default();
+        report_new(&mut slot, Operation::UndoKeptInTrash, "a");
+        report_new(&mut slot, Operation::UndoKeptInTrash, "b");
+        report_new(&mut slot, Operation::OpenedCopy, "n");
+        assert_eq!(
+            shown(&slot),
+            [
+                (Operation::OpenedCopy, 1),
+                (Operation::UndoKeptInTrash, 1),
+                (Operation::UndoKeptInTrash, 1)
+            ]
+        );
+    }
+
+    #[test]
+    fn joining_drops_names_from_the_oldest_batch_first() {
+        let mut slot = Slot::default();
+        for batch in ["a", "b", "c"] {
+            let failures = (0..4).map(|i| failure(&format!("{batch}{i}"))).collect();
+            slot.report(Incident::mint(), Operation::Copy, failures);
+        }
+        for name in ["x", "y"] {
+            report_new(&mut slot, Operation::Copy, name);
+        }
+        let joined = slot.notices().last().expect("a notice");
+        assert_eq!(joined.total(), 12);
+        let named = &joined.summary().details;
+        let count = |batch: &str| {
+            let quoted = format!("“{batch}");
+            named.iter().filter(|line| line.contains(&quoted)).count()
+        };
+        assert_eq!((count("a"), count("b"), count("c")), (0, 4, 4), "{named:?}");
     }
 
     #[test]

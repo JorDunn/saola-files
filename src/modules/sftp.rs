@@ -54,14 +54,13 @@
 //!   (`[::1]:2222`) — a literal with a colon in it will misparse. Every
 //!   sibling Saola surface that types a URI by hand has the same gap
 //!   today; revisit if it ever matters in practice.
-//! - Every `russh_sftp::client::SftpSession` path method takes `impl
-//!   Into<String>`, not raw bytes — see the dated `russh-sftp` survey
-//!   comment in `Cargo.toml` for the non-UTF8-remote-filename gap this
-//!   implies, and why it's an acceptable, disclosed one rather than a
-//!   silent violation of CLAUDE.md's OsString discipline (which this
-//!   module still honors at its own boundary: [`wire_path`] is the *one*
-//!   place a `Location`'s `PathBuf` becomes a `String`, mirroring
-//!   `core::vfs::Location::Display`'s own single `to_string_lossy` site).
+//! - `russh-sftp` carries every name as a `String`, and turns bytes that
+//!   aren't UTF-8 into U+FFFD as it receives them, so the real name of such
+//!   an item is lost before this module sees it. The item is listed
+//!   ([`listed_names`]), but nothing can act on it: every path goes to the
+//!   server through [`wire_text`], which refuses any name it can't vouch
+//!   for. The dated survey comment in `Cargo.toml` says what the crate would
+//!   need.
 //!
 //! **No `Caps::WATCH`, `Caps::TRASH`, `Caps::LOCAL_PATH`, or
 //! `Caps::THUMBNAILS`** — see [`SftpBackend::caps`]'s own doc comment for
@@ -69,8 +68,10 @@
 //! `SSH_FXP_RENAME` is a real single server-side operation, not something
 //! this module fakes with a copy+delete.
 
+use std::collections::HashMap;
 use std::ffi::OsString;
 use std::future::Future;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, Mutex};
@@ -94,13 +95,14 @@ use tokio::task::JoinHandle;
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::remote::{AuthStage, ConnectEvent, ConnectRequest, HostKeyPrompt, PROMPT_TIMEOUT};
 use crate::core::vfs::{
-    Backend, Caps, DirEvent, FsStats, Location, ReadStream, VfsError, WriteOptions, WriteSink,
+    Backend, Caps, DirEvent, FsStats, LinkTarget, Location, ReadStream, SSH_PORT, VfsError,
+    WriteOptions, WriteSink, split_authority,
 };
 use crate::tr;
 
 /// Default SSH port when the URI/authority didn't specify one — the same
 /// default OpenSSH itself uses.
-const DEFAULT_PORT: u16 = 22;
+const DEFAULT_PORT: u16 = SSH_PORT;
 
 /// Bytes read/written per chunk on `read`/`write` — same value and
 /// reasoning as `modules::local::CHUNK_SIZE`.
@@ -186,27 +188,40 @@ impl Backend for SftpBackend {
     }
 
     async fn list(&self, location: &Location) -> Result<Vec<FileEntry>, VfsError> {
-        let path = wire_path(location);
+        Ok(self.list_reporting_gaps(location).await?.0)
+    }
+
+    async fn list_reporting_gaps(
+        &self,
+        location: &Location,
+    ) -> Result<(Vec<FileEntry>, bool), VfsError> {
+        let path = wire_path(location)?;
         let entries = self
             .sftp
             .read_dir(path)
             .await
             .map_err(|err| sftp_error(location, err))?;
-        Ok(entries
+        let mut name_of = listed_names();
+        let mut left_out = false;
+        let listed = entries
             .filter(|entry| {
-                // Drops ".", "..", empty names and names with a "/": none
-                // is a real child, and each is dangerous to join onto a
-                // path (see `core::fs::ops::is_unsafe_entry_name`).
-                !crate::core::fs::ops::is_unsafe_entry_name(std::ffi::OsStr::new(
+                // Drops empty names and names with a "/" (the crate has
+                // already dropped "." and ".."): none is a real child, and
+                // each is dangerous to join onto a path (see
+                // `core::fs::ops::is_unsafe_entry_name`).
+                let unsafe_name = crate::core::fs::ops::is_unsafe_entry_name(std::ffi::OsStr::new(
                     &entry.file_name(),
-                ))
+                ));
+                left_out |= unsafe_name;
+                !unsafe_name
             })
-            .map(|entry| entry_from_metadata(OsString::from(entry.file_name()), &entry.metadata()))
-            .collect())
+            .map(|entry| entry_from_metadata(name_of(entry.file_name()), &entry.metadata()))
+            .collect();
+        Ok((listed, left_out))
     }
 
     async fn metadata(&self, location: &Location) -> Result<FileEntry, VfsError> {
-        let path = wire_path(location);
+        let path = wire_path(location)?;
         let meta = self
             .sftp
             .symlink_metadata(path)
@@ -221,7 +236,7 @@ impl Backend for SftpBackend {
     }
 
     async fn read(&self, location: &Location) -> Result<ReadStream, VfsError> {
-        let path = wire_path(location);
+        let path = wire_path(location)?;
         let mut file = self
             .sftp
             .open(path)
@@ -270,7 +285,7 @@ impl Backend for SftpBackend {
         location: &Location,
         options: WriteOptions,
     ) -> Result<WriteSink, VfsError> {
-        let path = wire_path(location);
+        let path = wire_path(location)?;
         let opened = self
             .sftp
             .open_with_flags_and_attributes(path, open_flags(options), open_attrs(options))
@@ -314,6 +329,9 @@ impl Backend for SftpBackend {
     /// failure (a lost connection, permission denied) is the error, since
     /// it can't rule out the same file.
     async fn same_file(&self, a: &Location, b: &Location) -> Result<bool, VfsError> {
+        // Equal names say nothing when they aren't the real ones.
+        wire_path(a)?;
+        wire_path(b)?;
         if a == b {
             return Ok(true);
         }
@@ -330,8 +348,20 @@ impl Backend for SftpBackend {
         is_inside_remote(&self.sftp, location, folder).await
     }
 
+    async fn real_path(&self, location: &Location) -> Result<Location, VfsError> {
+        match canonical_path(&self.sftp, location).await? {
+            Some(path) => Ok(Location {
+                path: PathBuf::from(path),
+                ..location.clone()
+            }),
+            None => Err(VfsError::NotFound {
+                location: location.to_string(),
+            }),
+        }
+    }
+
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError> {
-        match self.sftp.create_dir(wire_path(location)).await {
+        match self.sftp.create_dir(wire_path(location)?).await {
             Ok(()) => Ok(()),
             Err(err) => Err(taken_or(&self.sftp, location, sftp_error(location, err)).await),
         }
@@ -350,7 +380,7 @@ impl Backend for SftpBackend {
     /// removes an empty directory or a single file/symlink, recursion is
     /// `core::fs::ops`'s job.
     async fn remove(&self, location: &Location) -> Result<(), VfsError> {
-        let path = wire_path(location);
+        let path = wire_path(location)?;
         let meta = self
             .sftp
             .symlink_metadata(&path)
@@ -370,7 +400,7 @@ impl Backend for SftpBackend {
         accessed: Option<SystemTime>,
         modified: Option<SystemTime>,
     ) -> Result<(), VfsError> {
-        let path = wire_path(location);
+        let path = wire_path(location)?;
         let attrs = FileAttributes {
             atime: accessed.and_then(system_time_to_u32),
             mtime: modified.and_then(system_time_to_u32),
@@ -385,16 +415,40 @@ impl Backend for SftpBackend {
     /// `target` is stored as written. The argument mapping, and why it
     /// looks reversed, is documented on [`sftp_symlink_args`].
     async fn symlink(&self, target: &Path, link: &Location) -> Result<(), VfsError> {
-        let (first, second) = sftp_symlink_args(target, link);
-        self.sftp
-            .symlink(first, second)
+        let (first, second) = sftp_symlink_args(target, link)?;
+        match self.sftp.symlink(first, second).await {
+            Ok(()) => Ok(()),
+            Err(err) => Err(taken_or(&self.sftp, link, sftp_error(link, err)).await),
+        }
+    }
+
+    /// `SSH_FXP_READLINK`, then `SSH_FXP_STAT`, which follows links. OpenSSH
+    /// answers "no such file" for a circle of links too.
+    async fn read_link(&self, link: &Location) -> Result<LinkTarget, VfsError> {
+        let path = wire_path(link)?;
+        let target = self
+            .sftp
+            .read_link(&path)
             .await
-            .map_err(|err| sftp_error(link, err))
+            .map_err(|err| sftp_error(link, err))?;
+        // Not the target as the server has it: a Move would lose the right one.
+        let target = exact(target)?;
+        let leads_to = match self.sftp.metadata(&path).await {
+            Ok(meta) => Some(entry_from_metadata(OsString::new(), &meta).kind),
+            Err(err) => match sftp_error(link, err) {
+                VfsError::NotFound { .. } => None,
+                other => return Err(other),
+            },
+        };
+        Ok(LinkTarget {
+            path: PathBuf::from(target),
+            leads_to,
+        })
     }
 
     async fn set_permissions(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
         self.sftp
-            .set_metadata(wire_path(location), permissions_attrs(mode))
+            .set_metadata(wire_path(location)?, permissions_attrs(mode))
             .await
             .map_err(|err| sftp_error(location, err))
     }
@@ -403,7 +457,7 @@ impl Backend for SftpBackend {
         if !self.statfs {
             return Err(unsupported(&tr!("vfs-operation-free-space")));
         }
-        match self.sftp.fs_info(wire_path(location)).await {
+        match self.sftp.fs_info(wire_path(location)?).await {
             Ok(Some(raw)) => Ok(fs_stats_from(&raw)),
             Ok(None) => Err(unsupported(&tr!("vfs-operation-free-space"))),
             Err(err) => Err(sftp_error(location, err)),
@@ -416,13 +470,77 @@ impl Backend for SftpBackend {
     }
 }
 
-/// `Location::path` -> the wire path string every `SftpSession` method
-/// wants — see the module doc comment's disclosed non-UTF8 gap. Named
-/// (not inlined) so every call site reads the same way `modules::local`'s
-/// blocking helpers do — one obvious conversion point, not scattered
-/// `.to_string_lossy()` calls.
-fn wire_path(location: &Location) -> String {
-    location.path.to_string_lossy().into_owned()
+/// The text to send for `path`, or an error when the server would not read
+/// it as exactly this path. The only way from a path to the wire, for link
+/// targets too.
+///
+/// Refused: bytes that aren't UTF-8 (the crate sends text only), and U+FFFD,
+/// which is what the crate puts in place of such bytes in a name it receives.
+/// A name can really hold that character, but the two can't be told apart,
+/// and acting on the wrong one of them would change another file. Asking the
+/// server doesn't settle it: it only says whether the name exists, not
+/// whether that is the item the person chose.
+fn wire_text(path: &Path) -> Result<String, VfsError> {
+    match path.to_str() {
+        Some(text) => exact(text.to_owned()),
+        None => Err(name_not_exact()),
+    }
+}
+
+/// [`wire_text`] for the path of `location`.
+fn wire_path(location: &Location) -> Result<String, VfsError> {
+    wire_text(&location.path)
+}
+
+/// `text` from or for the server, unless it may stand for other bytes.
+fn exact(text: String) -> Result<String, VfsError> {
+    if text.contains(char::REPLACEMENT_CHARACTER) {
+        Err(name_not_exact())
+    } else {
+        Ok(text)
+    }
+}
+
+fn name_not_exact() -> VfsError {
+    VfsError::Other {
+        message: tr!("sftp-name-not-exact"),
+    }
+}
+
+/// Names the items of one folder listing, in order.
+///
+/// Rows, the selection and undo know an item by its name, so items whose real
+/// names became the same text need different ones. The first keeps the text;
+/// for each later one a byte that is never UTF-8 takes the place of one
+/// U+FFFD. It reads the same on screen, and [`wire_text`] refuses it.
+fn listed_names() -> impl FnMut(String) -> OsString {
+    let mut seen: HashMap<String, usize> = HashMap::new();
+    move |text| {
+        if !text.contains(char::REPLACEMENT_CHARACTER) {
+            return OsString::from(text);
+        }
+        let earlier = seen.entry(text.clone()).or_default();
+        let name = earlier.checked_sub(1).and_then(|nth| stand_in(&text, nth));
+        *earlier += 1;
+        name.unwrap_or_else(|| OsString::from(text))
+    }
+}
+
+/// The `nth` name that reads as `text` but differs from it in one U+FFFD.
+/// `None` when they run out, after 64 for each U+FFFD: those rows then share
+/// a name, and are still refused.
+fn stand_in(text: &str, nth: usize) -> Option<OsString> {
+    // Bytes that only continue a character: with none to continue, each is
+    // shown as one U+FFFD.
+    const FIRST: u8 = 0x80;
+    const COUNT: usize = 0x40;
+    let (at, mark) = text
+        .match_indices(char::REPLACEMENT_CHARACTER)
+        .nth(nth / COUNT)?;
+    let byte = FIRST + u8::try_from(nth % COUNT).ok()?;
+    let mut bytes = text.as_bytes().to_vec();
+    bytes.splice(at..at + mark.len(), [byte]);
+    Some(OsString::from_vec(bytes))
 }
 
 /// Builds a [`FileEntry`] from an SFTP [`Metadata`] — the remote
@@ -474,8 +592,8 @@ fn caps_for(statfs: bool) -> Caps {
 ///
 /// Re-verify against the serializer on any russh-sftp upgrade; the test
 /// `symlink_target_string_precedes_the_link_string_on_the_wire` pins it.
-fn sftp_symlink_args(target: &Path, link: &Location) -> (String, String) {
-    (target.to_string_lossy().into_owned(), wire_path(link))
+fn sftp_symlink_args(target: &Path, link: &Location) -> Result<(String, String), VfsError> {
+    Ok((wire_text(target)?, wire_path(link)?))
 }
 
 fn unsupported(operation: &str) -> VfsError {
@@ -573,13 +691,15 @@ fn open_flags(options: WriteOptions) -> OpenFlags {
 }
 
 /// The server's canonical path for `location` (`SSH_FXP_REALPATH`), or
-/// `None` when the server says it doesn't exist; see `same_file`.
+/// `None` when the server says it doesn't exist; see `same_file`. An answer
+/// that isn't the exact path (a link may lead to one) is an error: two
+/// different ones could look equal.
 async fn canonical_path(
     sftp: &SftpSession,
     location: &Location,
 ) -> Result<Option<String>, VfsError> {
-    match sftp.canonicalize(wire_path(location)).await {
-        Ok(path) => Ok(Some(path)),
+    match sftp.canonicalize(wire_path(location)?).await {
+        Ok(path) => exact(path).map(Some),
         Err(err) => match sftp_error(location, err) {
             VfsError::NotFound { .. } => Ok(None),
             other => Err(other),
@@ -595,13 +715,13 @@ async fn canonical_path(
 /// [`VfsError::AlreadyExists`]. A refusal with a status of its own
 /// (permission denied) keeps it.
 async fn taken_or(sftp: &SftpSession, to: &Location, err: VfsError) -> VfsError {
-    match err {
-        VfsError::Other { .. } if sftp.symlink_metadata(wire_path(to)).await.is_ok() => {
+    match (err, wire_path(to)) {
+        (VfsError::Other { .. }, Ok(path)) if sftp.symlink_metadata(&path).await.is_ok() => {
             VfsError::AlreadyExists {
                 location: to.to_string(),
             }
         }
-        other => other,
+        (other, _) => other,
     }
 }
 
@@ -630,7 +750,7 @@ async fn is_inside_remote(
 /// "Failure" for a few other causes, a rename across its own filesystems
 /// among them, and with something at `to` those can't be told apart.
 async fn rename_remote(sftp: &SftpSession, from: &Location, to: &Location) -> Result<(), VfsError> {
-    match sftp.rename(wire_path(from), wire_path(to)).await {
+    match sftp.rename(wire_path(from)?, wire_path(to)?).await {
         Ok(()) => Ok(()),
         Err(err) => Err(taken_or(sftp, to, sftp_error(from, err)).await),
     }
@@ -657,7 +777,7 @@ async fn rename_remote_noreplace(
     from: &Location,
     to: &Location,
 ) -> Result<(), VfsError> {
-    match sftp.symlink_metadata(wire_path(to)).await {
+    match sftp.symlink_metadata(wire_path(to)?).await {
         Ok(_) => Err(VfsError::AlreadyExists {
             location: to.to_string(),
         }),
@@ -933,24 +1053,15 @@ async fn deliver(tx: &mut mpsc::Sender<ConnectEvent>, event: ConnectEvent) -> bo
 /// of that) into its three parts, defaulting the port to [`DEFAULT_PORT`]
 /// when absent. Pure and hand-testable (no environment/network reads) —
 /// see the module doc comment for the disclosed IPv6-literal gap.
-pub(crate) fn parse_authority(authority: &str) -> (Option<String>, String, u16) {
-    let (user, rest) = match authority.split_once('@') {
-        Some((user, rest)) if !user.is_empty() => (Some(user.to_owned()), rest),
-        // An `@` with nothing before it still splits off the (empty)
-        // user — `rest` is what's left, not the untouched original
-        // string with its leading `@` still attached.
-        Some((_, rest)) => (None, rest),
-        None => (None, authority),
-    };
-    match rest.rsplit_once(':') {
-        Some((host, port_str)) if !host.is_empty() => match port_str.parse::<u16>() {
-            Ok(port) => (user, host.to_owned(), port),
-            // Not a real port — keep the whole remainder as the host
-            // rather than guessing where the split should have gone.
-            Err(_) => (user, rest.to_owned(), DEFAULT_PORT),
-        },
-        _ => (user, rest.to_owned(), DEFAULT_PORT),
-    }
+/// Public so the prompts can be tested against what is dialled.
+pub fn parse_authority(authority: &str) -> (Option<String>, String, u16) {
+    // The same split the prompts show the server with.
+    let (user, host, port) = split_authority(authority);
+    (
+        user.map(str::to_owned),
+        host.to_owned(),
+        port.unwrap_or(DEFAULT_PORT),
+    )
 }
 
 fn default_user() -> String {
@@ -1190,6 +1301,9 @@ pub(crate) async fn connect(
 }
 
 #[cfg(test)]
+mod raw_name_tests;
+
+#[cfg(test)]
 mod wording_tests {
     use super::*;
     use russh_sftp::protocol::Status;
@@ -1311,7 +1425,7 @@ mod tests {
             authority: Some("jordan@host".to_owned()),
             path: PathBuf::from("/srv/data"),
         };
-        assert_eq!(wire_path(&location), "/srv/data");
+        assert_eq!(wire_path(&location), Ok("/srv/data".to_owned()));
     }
 
     // ── `sftp_error` ─────────────────────────────────────────────────────
@@ -1434,7 +1548,8 @@ mod tests {
         let (first, second) = sftp_symlink_args(
             Path::new("the-target"),
             &Location::parse("sftp://jordan@host/dir/the-link"),
-        );
+        )
+        .unwrap();
         // Built exactly as russh-sftp 2.4.0's `RawSftpSession::symlink`
         // does: first parameter -> `linkpath`, second -> `targetpath`.
         let packet = Symlink {
@@ -2094,5 +2209,119 @@ mod tests {
         // "Couldn't look" is not "outside".
         let answer = is_inside_remote(&sftp, &at("/denied"), &at("/a/foo")).await;
         assert!(matches!(answer, Err(VfsError::PermissionDenied { .. })));
+
+        let backend = SftpBackend {
+            _session: Arc::new(()),
+            sftp: Arc::new(sftp),
+            statfs: false,
+        };
+        let real = backend.real_path(&at("/in/deep")).await;
+        assert_eq!(real, Ok(at("/a/foo/sub/deep")));
+        let missing = backend.real_path(&at("/missing")).await;
+        assert!(matches!(missing, Err(VfsError::NotFound { .. })));
+    }
+
+    // ── links, against an in-process SFTP server ────────────────────────
+
+    /// `/l` links to the folder `/a`, `/broken` to nothing. Every link that
+    /// is made is refused, as OpenSSH refuses a taken name.
+    struct LinkServer;
+
+    impl russh_sftp::server::Handler for LinkServer {
+        type Error = StatusCode;
+
+        fn unimplemented(&self) -> StatusCode {
+            StatusCode::OpUnsupported
+        }
+
+        async fn readlink(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Name, StatusCode> {
+            let target = match path.as_str() {
+                "/l" => "../a",
+                "/broken" => "gone",
+                "/denied" => "secret",
+                "/lossy" => "a-\u{fffd}",
+                _ => return Err(StatusCode::NoSuchFile),
+            };
+            Ok(russh_sftp::protocol::Name {
+                id,
+                files: vec![russh_sftp::protocol::File::dummy(target)],
+            })
+        }
+
+        async fn stat(
+            &mut self,
+            id: u32,
+            path: String,
+        ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
+            if path == "/denied" {
+                return Err(StatusCode::PermissionDenied);
+            }
+            if path != "/l" {
+                return Err(StatusCode::NoSuchFile);
+            }
+            let mut attrs = FileAttributes::empty();
+            attrs.set_dir(true);
+            Ok(russh_sftp::protocol::Attrs { id, attrs })
+        }
+
+        async fn lstat(
+            &mut self,
+            id: u32,
+            _path: String,
+        ) -> Result<russh_sftp::protocol::Attrs, StatusCode> {
+            Ok(russh_sftp::protocol::Attrs {
+                id,
+                attrs: FileAttributes::empty(),
+            })
+        }
+
+        async fn symlink(
+            &mut self,
+            _id: u32,
+            _linkpath: String,
+            _targetpath: String,
+        ) -> Result<russh_sftp::protocol::Status, StatusCode> {
+            Err(StatusCode::Failure)
+        }
+    }
+
+    #[tokio::test]
+    async fn links_are_read_and_a_taken_name_or_bad_target_is_worded() {
+        use std::os::unix::ffi::OsStrExt;
+        let (ours, theirs) = tokio::io::duplex(64 * 1024);
+        russh_sftp::server::run(theirs, LinkServer).await;
+        let backend = SftpBackend {
+            _session: Arc::new(()),
+            sftp: Arc::new(SftpSession::new(ours).await.unwrap()),
+            statfs: false,
+        };
+        let at = |path: &str| Location {
+            scheme: SCHEME.to_owned(),
+            authority: Some("host".to_owned()),
+            path: PathBuf::from(path),
+        };
+        for (link, target, leads_to) in [
+            ("/l", "../a", Some(EntryKind::Directory)),
+            ("/broken", "gone", None),
+        ] {
+            let expected = LinkTarget {
+                path: PathBuf::from(target),
+                leads_to,
+            };
+            assert_eq!(backend.read_link(&at(link)).await, Ok(expected));
+        }
+        let denied = backend.read_link(&at("/denied")).await;
+        assert!(matches!(denied, Err(VfsError::PermissionDenied { .. })));
+        let lossy = backend.read_link(&at("/lossy")).await.unwrap_err();
+        assert_eq!(lossy.to_string(), tr!("sftp-name-not-exact"));
+        let taken = backend.symlink(Path::new("a"), &at("/l")).await;
+        assert!(matches!(taken, Err(VfsError::AlreadyExists { .. })));
+        let bytes = Path::new(std::ffi::OsStr::from_bytes(b"a-\xff"));
+        let refused = backend.symlink(bytes, &at("/new")).await.unwrap_err();
+        assert_eq!(refused.to_string(), tr!("sftp-name-not-exact"));
     }
 }

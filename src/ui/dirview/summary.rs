@@ -136,6 +136,7 @@ pub(super) fn is_refresh_signal(message: &Message) -> bool {
     matches!(
         message,
         Message::Listed(..)
+            | Message::Read(..)
             | Message::TargetResolved(..)
             | Message::Watch(..)
             | Message::WatchRefreshed(..)

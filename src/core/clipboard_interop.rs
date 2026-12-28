@@ -3,11 +3,25 @@
 //! best-effort read of what another app's Copy/Cut left behind for this
 //! app's Paste. This is deliberately **not** `core::fs::ops::Clipboard`
 //! (that stays "the internal `{op, locations}` model CLAUDE.md calls
-//! authoritative" — see that type's own doc comment): this module never
-//! stores anything, it only translates `Location`s to/from the two MIME
-//! payloads a real desktop clipboard understands.
+//! authoritative" — see that type's own doc comment): this module only
+//! translates `Location`s to/from the two MIME payloads a real desktop
+//! clipboard understands, and remembers which entry there is its own.
 //!
-//! **Two MIME types, one write.** [`write()`] offers both
+//! **Only local files are offered.** Other programs get `file://`
+//! addresses, which can only name a file on this computer. When any item
+//! is on a server, no address is offered at all: the same path here may be
+//! an unrelated file, and a Cut would make the other program move it. The
+//! entry then holds only the marker below, so that whatever was on the
+//! clipboard before does not pass for what was just copied.
+//!
+//! **Every entry carries a marker**, an extra MIME type that names this
+//! [`SystemClipboard`] and the entry's number. [`SystemClipboard::read`]
+//! skips its own entries (the internal clipboard is empty when it is asked,
+//! so such an entry is a Cut that was already pasted), and
+//! [`SystemClipboard::retire`] clears one without touching an entry another
+//! program has put there meanwhile.
+//!
+//! **Two MIME types, one write.** [`SystemClipboard::write`] offers both
 //! [`URI_LIST_MIME`] (`text/uri-list`, RFC 2483 — every clipboard consumer
 //! on Linux understands this one, including browsers/GTK/Qt apps with no
 //! notion of "file manager clipboard" at all) and
@@ -17,7 +31,7 @@
 //! Linux file manager also reads) in the same `copy_multi` call, so a
 //! paste into *any* of them sees a coherent, correctly-labeled file list.
 //!
-//! **Reading prefers the richer format.** [`read`] tries
+//! **Reading prefers the richer format.** [`SystemClipboard::read`] tries
 //! [`GNOME_COPIED_FILES_MIME`] first and only falls back to
 //! [`URI_LIST_MIME`] if that MIME type wasn't offered — a source that only
 //! ever writes a plain URI list (a browser's dragged-file clipboard entry,
@@ -28,7 +42,7 @@
 //! to copy.
 //!
 //! **Best-effort, always — never blocks, never panics, never surfaces a
-//! hard error to the caller of [`read`].** No Wayland compositor at all
+//! hard error to the caller of [`SystemClipboard::read`].** No Wayland compositor at all
 //! (`$WAYLAND_DISPLAY` unset — every headless CI sandbox this crate's own
 //! test suite runs in) is `wl_clipboard_rs`'s ordinary
 //! `ConnectError::NoCompositor`, not a panic; `read` turns *every* failure
@@ -37,7 +51,7 @@
 //! (`core::fs::ops::Clipboard`) always wins when it has contents, and a
 //! foreign-clipboard failure or empty result just means "nothing to
 //! paste", exactly like an empty internal clipboard already means today.
-//! [`write()`]'s failures *are* surfaced (as a `Result`) since a Copy/Cut is
+//! [`SystemClipboard::write`]'s failures *are* surfaced (as a `Result`) since a Copy/Cut is
 //! a deliberate, visible user action whose caller (`main.rs`) already
 //! words every other backend failure to stderr the same way.
 //!
@@ -52,25 +66,23 @@
 //! second" — this never spins up its own executor, it borrows a blocking-
 //! pool thread from the one iced already owns).
 
-use std::ffi::OsStr;
+use std::hash::{BuildHasher as _, RandomState};
 use std::io::Read as _;
-// Unconditional, not `#[cfg(unix)]` — this crate is Linux-only already
-// (niri is Wayland-only; see the top-level docs), the same posture
-// `core::fs::trash`/`core::places` already take importing this same path.
-use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError};
 
-use wl_clipboard_rs::copy::{MimeSource, MimeType as CopyMimeType, Options, Source};
+use futures::future::BoxFuture;
+use wl_clipboard_rs::copy::{self, MimeSource, MimeType as CopyMimeType, Options, Source};
 use wl_clipboard_rs::paste::{self, ClipboardType, MimeType as PasteMimeType, Seat};
 
 use crate::core::fs::ops::ClipboardOp;
-use crate::core::places::{decode_percent, encode_percent};
+use crate::core::places::{file_uri, parse_file_uri};
 use crate::core::vfs::Location;
 
 pub const URI_LIST_MIME: &str = "text/uri-list";
 pub const GNOME_COPIED_FILES_MIME: &str = "x-special/gnome-copied-files";
 
-/// What a best-effort foreign-clipboard [`read`] found: the copy/cut verb
+/// What a best-effort [`SystemClipboard::read`] found: the copy/cut verb
 /// (defaulted to `Copy` for a bare `text/uri-list` source — see the module
 /// doc comment) and every `file://` URI it could parse back into a
 /// `Location`. A line this app can't act on (a non-`file://` URI — an
@@ -84,45 +96,239 @@ pub struct ForeignClipboard {
     pub locations: Vec<Location>,
 }
 
-// ── Writing (Copy/Cut) ───────────────────────────────────────────────────
+// ── The desktop's clipboard ─────────────────────────────────────────────
 
-/// Writes `locations` to the Wayland clipboard under both
-/// [`URI_LIST_MIME`] and [`GNOME_COPIED_FILES_MIME`] — see the module doc
-/// comment's "Two MIME types, one write". An empty `locations` is a no-op
-/// (nothing to offer, and offering an empty file list would just clear
-/// whatever's already on the clipboard for no reason `main.rs`'s own
-/// Copy/Cut call sites — which already guard `selection_targets().is_empty()`
-/// before bubbling `Event::CopyRequested`/`CutRequested` — ever intend).
-pub async fn write(op: ClipboardOp, locations: Vec<Location>) -> Result<(), String> {
-    if locations.is_empty() {
-        return Ok(());
-    }
-    run_blocking(move || write_blocking(op, &locations)).await
+/// One clipboard entry: its contents under each MIME type it offers.
+pub type Entry = Vec<(String, Vec<u8>)>;
+
+/// The four things this module asks of the desktop's clipboard. A trait so
+/// tests can use [`MemoryDesktop`]: there is one real clipboard and it
+/// belongs to the person at the screen. Every call may block.
+pub trait Desktop: Send + Sync + 'static {
+    /// The MIME types of the current entry; empty when there is none.
+    fn types(&self) -> Result<Vec<String>, String>;
+    /// The current entry's contents as `mime`, if it is offered.
+    fn contents(&self, mime: &str) -> Option<Vec<u8>>;
+    /// Replaces the current entry with one offering all of `sources`.
+    fn offer(&self, sources: Entry) -> Result<(), String>;
+    fn clear(&self) -> Result<(), String>;
 }
 
-fn write_blocking(op: ClipboardOp, locations: &[Location]) -> Result<(), String> {
-    let sources = vec![
-        MimeSource {
-            source: Source::Bytes(uri_list_body(locations).into_boxed_slice()),
-            mime_type: CopyMimeType::Specific(URI_LIST_MIME.to_owned()),
-        },
-        MimeSource {
-            source: Source::Bytes(gnome_copied_files_body(op, locations).into_boxed_slice()),
-            mime_type: CopyMimeType::Specific(GNOME_COPIED_FILES_MIME.to_owned()),
-        },
-    ];
-    Options::new()
-        .copy_multi(sources)
-        .map_err(|err| err.to_string())
+/// The real thing, through `wl_clipboard_rs`.
+pub struct WaylandDesktop;
+
+impl Desktop for WaylandDesktop {
+    fn types(&self) -> Result<Vec<String>, String> {
+        match paste::get_mime_types_ordered(ClipboardType::Regular, Seat::Unspecified) {
+            Ok(types) => Ok(types),
+            Err(paste::Error::NoSeats | paste::Error::ClipboardEmpty) => Ok(Vec::new()),
+            Err(err) => Err(err.to_string()),
+        }
+    }
+
+    fn contents(&self, mime: &str) -> Option<Vec<u8>> {
+        let (mut pipe, _mime) = paste::get_contents(
+            ClipboardType::Regular,
+            Seat::Unspecified,
+            PasteMimeType::Specific(mime),
+        )
+        .ok()?;
+        let mut buf = Vec::new();
+        pipe.read_to_end(&mut buf).ok()?;
+        Some(buf)
+    }
+
+    fn offer(&self, sources: Entry) -> Result<(), String> {
+        let sources = sources
+            .into_iter()
+            .map(|(mime, bytes)| MimeSource {
+                source: Source::Bytes(bytes.into_boxed_slice()),
+                mime_type: CopyMimeType::Specific(mime),
+            })
+            .collect();
+        Options::new()
+            .copy_multi(sources)
+            .map_err(|err| err.to_string())
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        copy::clear(copy::ClipboardType::Regular, copy::Seat::All).map_err(|err| err.to_string())
+    }
+}
+
+/// A clipboard in memory, for tests (the app's too, which are in another
+/// crate and so can't reach a `#[cfg(test)]` item here). Clones share it.
+#[doc(hidden)]
+#[derive(Clone, Default)]
+pub struct MemoryDesktop(Arc<Mutex<Entry>>);
+
+impl Desktop for MemoryDesktop {
+    fn types(&self) -> Result<Vec<String>, String> {
+        let entry = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        Ok(entry.iter().map(|(mime, _)| mime.clone()).collect())
+    }
+
+    fn contents(&self, mime: &str) -> Option<Vec<u8>> {
+        let entry = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        let (_, bytes) = entry.iter().find(|(offered, _)| offered == mime)?;
+        Some(bytes.clone())
+    }
+
+    fn offer(&self, sources: Entry) -> Result<(), String> {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = sources;
+        Ok(())
+    }
+
+    fn clear(&self) -> Result<(), String> {
+        self.offer(Vec::new())
+    }
+}
+
+// ── This app's side of it ────────────────────────────────────────────────
+
+/// This app's access to the system clipboard; one per `App`.
+#[derive(Clone)]
+pub struct SystemClipboard(Arc<Shared>);
+
+struct Shared {
+    desktop: Box<dyn Desktop>,
+    /// The start of the marker type of every entry written through this;
+    /// the entry's number follows.
+    marker: String,
+    /// The number of the newest entry. Moved on by the calls themselves,
+    /// not by the blocking work they start, so work that runs late can tell
+    /// that it is out of date.
+    newest: AtomicU64,
+    /// Held while the clipboard is changed. `retire` looks before it
+    /// clears, and an entry of ours must not arrive in between.
+    changing: Mutex<()>,
+}
+
+impl SystemClipboard {
+    pub fn new(desktop: impl Desktop) -> Self {
+        // `RandomState` is seeded by the system, so no other copy of this
+        // app, running or closed, has the same marker.
+        let id = RandomState::new().hash_one(std::process::id());
+        SystemClipboard(Arc::new(Shared {
+            desktop: Box::new(desktop),
+            marker: format!("application/x-skidbladnir-entry-{id:016x}-"),
+            newest: AtomicU64::new(0),
+            changing: Mutex::new(()),
+        }))
+    }
+
+    /// Replaces the system clipboard's entry with `locations`; see the
+    /// module doc comment for what is offered. An empty `locations` is a
+    /// no-op.
+    ///
+    /// Not an `async fn`: the entry gets its number now, before the
+    /// returned future first runs, so entries are ordered by when the person
+    /// asked for them.
+    pub fn write(
+        &self,
+        op: ClipboardOp,
+        locations: Vec<Location>,
+    ) -> BoxFuture<'static, Result<(), String>> {
+        if locations.is_empty() {
+            return Box::pin(async { Ok(()) });
+        }
+        let shared = self.0.clone();
+        let number = shared.newest.fetch_add(1, Ordering::SeqCst) + 1;
+        Box::pin(run_blocking(move || {
+            let _changing = shared.lock();
+            // Replaced or retired before it got here.
+            if shared.newest.load(Ordering::SeqCst) != number {
+                return Ok(());
+            }
+            let mut sources = file_sources(op, &locations);
+            sources.push((format!("{}{number}", shared.marker), Vec::new()));
+            shared.desktop.offer(sources)
+        }))
+    }
+
+    /// Takes this app's newest entry off the system clipboard, after a Cut
+    /// was pasted: the files are no longer there, and a new file with the
+    /// same name is not what was cut. Leaves another program's entry alone.
+    /// (Wayland has no "clear if it is still mine", so an entry that arrives
+    /// between the look and the clear, a moment later, is lost.)
+    pub fn retire(&self) -> BoxFuture<'static, Result<(), String>> {
+        let shared = self.0.clone();
+        let retired = shared.newest.fetch_add(1, Ordering::SeqCst);
+        Box::pin(run_blocking(move || {
+            let _changing = shared.lock();
+            match shared.own_entry(&shared.desktop.types()?) {
+                Some(number) if number <= retired => shared.desktop.clear(),
+                _ => Ok(()),
+            }
+        }))
+    }
+
+    /// Best-effort read of what another program put on the clipboard, for
+    /// `App::start_paste` when the *internal* clipboard is empty. See the
+    /// module doc comment's "Best-effort, always" section for what degrades
+    /// to `None`.
+    pub fn read(&self) -> BoxFuture<'static, Option<ForeignClipboard>> {
+        let shared = self.0.clone();
+        Box::pin(async move {
+            run_blocking(move || Ok(shared.read_blocking()))
+                .await
+                .ok()
+                .flatten()
+        })
+    }
+}
+
+impl Shared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.changing.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The number of the entry offering `types`, if this app wrote it.
+    fn own_entry(&self, types: &[String]) -> Option<u64> {
+        types
+            .iter()
+            .find_map(|mime| mime.strip_prefix(&self.marker)?.parse().ok())
+    }
+
+    fn read_blocking(&self) -> Option<ForeignClipboard> {
+        if self.own_entry(&self.desktop.types().ok()?).is_some() {
+            return None;
+        }
+        if let Some(buf) = self.desktop.contents(GNOME_COPIED_FILES_MIME) {
+            return Some(parse_gnome_copied_files(&buf));
+        }
+        let buf = self.desktop.contents(URI_LIST_MIME)?;
+        Some(ForeignClipboard {
+            op: ClipboardOp::Copy,
+            locations: parse_uri_list(&buf),
+        })
+    }
+}
+
+// ── Writing (Copy/Cut) ───────────────────────────────────────────────────
+
+/// `locations` under both file-list types, or nothing when any of them is
+/// not a local file: part of a selection would pass for all of it.
+fn file_sources(op: ClipboardOp, locations: &[Location]) -> Entry {
+    let Some(uris) = locations.iter().map(file_uri).collect::<Option<Vec<_>>>() else {
+        return Vec::new();
+    };
+    vec![
+        (URI_LIST_MIME.to_owned(), uri_list_body(&uris)),
+        (
+            GNOME_COPIED_FILES_MIME.to_owned(),
+            gnome_copied_files_body(op, &uris),
+        ),
+    ]
 }
 
 /// The `text/uri-list` payload: one `file://` URI per line, **CRLF-joined
 /// with a trailing CRLF** — RFC 2483's own line ending, which every reader
 /// tested against this format tolerates (several *require* it).
-fn uri_list_body(locations: &[Location]) -> Vec<u8> {
+fn uri_list_body(uris: &[String]) -> Vec<u8> {
     let mut out = String::new();
-    for location in locations {
-        out.push_str(&file_uri(location));
+    for uri in uris {
+        out.push_str(uri);
         out.push_str("\r\n");
     }
     out.into_bytes()
@@ -136,112 +342,53 @@ fn uri_list_body(locations: &[Location]) -> Vec<u8> {
 /// (PCManFM) treats a trailing `\r` as part of the path rather than
 /// trimming it, so writing CRLF here would corrupt every pasted file name
 /// by one invisible character on that reader.
-fn gnome_copied_files_body(op: ClipboardOp, locations: &[Location]) -> Vec<u8> {
+fn gnome_copied_files_body(op: ClipboardOp, uris: &[String]) -> Vec<u8> {
     let verb = match op {
         ClipboardOp::Copy => "copy",
         ClipboardOp::Cut => "cut",
     };
     let mut out = String::from(verb);
-    for location in locations {
+    for uri in uris {
         out.push('\n');
-        out.push_str(&file_uri(location));
+        out.push_str(uri);
     }
     out.into_bytes()
 }
 
-/// Builds one `file://<percent-encoded-path>` URI. **Percent-encodes the
-/// location's raw path bytes (`OsStrExt::as_bytes`), never
-/// `to_string_lossy`** — a non-UTF-8 name (SFTP names are bytes too, per
-/// CLAUDE.md's OsString discipline) must round-trip through the clipboard
-/// exactly, not get mangled into `�` first. Reuses
-/// `core::places::encode_percent` — the same percent-encoding scheme this
-/// crate's `.trashinfo` `Path=` writer already uses (`core::fs::trash`),
-/// one scheme, not two.
-fn file_uri(location: &Location) -> String {
-    let bytes = location.path.as_os_str().as_bytes();
-    format!("file://{}", encode_percent(bytes))
-}
-
-/// The inverse of [`file_uri`]: `None` for anything that isn't a `file://`
-/// URI (a foreign clipboard offered a scheme this app can't act on) rather
-/// than a half-decoded garbage path.
-fn parse_file_uri(line: &str) -> Option<PathBuf> {
-    let rest = line.strip_prefix("file://")?;
-    let bytes = decode_percent(rest);
-    Some(PathBuf::from(OsStr::from_bytes(&bytes)))
-}
-
 // ── Reading (Paste) ──────────────────────────────────────────────────────
 
-/// Best-effort read of the foreign clipboard for `Event::PasteRequested`'s
-/// fallback path (`main.rs::App::start_paste`, only ever reached when the
-/// *internal* clipboard is empty). See the module doc comment's "Best-
-/// effort, always" section for exactly what degrades to `None` here and
-/// why nothing this function does can block the UI thread or panic.
-pub async fn read() -> Option<ForeignClipboard> {
-    run_blocking(read_blocking).await.ok().flatten()
+/// The lines of a file list, without their LF or CRLF. Bytes, not text: a
+/// name that another program did not escape keeps its exact bytes.
+fn lines(buf: &[u8]) -> impl Iterator<Item = &[u8]> {
+    buf.split(|&byte| byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
 }
 
-fn read_blocking() -> Result<Option<ForeignClipboard>, String> {
-    if let Ok((mut pipe, _mime)) = paste::get_contents(
-        ClipboardType::Regular,
-        Seat::Unspecified,
-        PasteMimeType::Specific(GNOME_COPIED_FILES_MIME),
-    ) {
-        let mut buf = Vec::new();
-        if pipe.read_to_end(&mut buf).is_ok() {
-            return Ok(Some(parse_gnome_copied_files(&buf)));
-        }
-    }
-
-    match paste::get_contents(
-        ClipboardType::Regular,
-        Seat::Unspecified,
-        PasteMimeType::Specific(URI_LIST_MIME),
-    ) {
-        Ok((mut pipe, _mime)) => {
-            let mut buf = Vec::new();
-            if pipe.read_to_end(&mut buf).is_err() {
-                return Ok(None);
-            }
-            Ok(Some(ForeignClipboard {
-                op: ClipboardOp::Copy,
-                locations: parse_uri_list(&buf),
-            }))
-        }
-        // Every failure here — no compositor, no seats, an empty
-        // clipboard, neither MIME type offered — is an ordinary "nothing
-        // to paste from outside", per the module doc comment; never
-        // propagated as an `Err` a caller might be tempted to surface.
-        Err(_) => Ok(None),
-    }
-}
-
-fn parse_uri_list(buf: &[u8]) -> Vec<Location> {
-    String::from_utf8_lossy(buf)
-        .lines()
-        .filter(|line| !line.is_empty())
+fn local_files<'a>(lines: impl Iterator<Item = &'a [u8]>) -> Vec<Location> {
+    // Blank lines and comments are not `file://` addresses.
+    lines
         .filter_map(parse_file_uri)
         .map(Location::local)
         .collect()
 }
 
+fn parse_uri_list(buf: &[u8]) -> Vec<Location> {
+    local_files(lines(buf))
+}
+
 fn parse_gnome_copied_files(buf: &[u8]) -> ForeignClipboard {
-    let text = String::from_utf8_lossy(buf);
-    let mut lines = text.lines();
+    let mut lines = lines(buf);
     let op = match lines.next() {
-        Some("cut") => ClipboardOp::Cut,
+        Some(b"cut") => ClipboardOp::Cut,
         // "copy", a missing first line, or anything else unrecognized —
         // the same conservative default the module doc comment explains
         // for a bare `text/uri-list` source.
         _ => ClipboardOp::Copy,
     };
-    let locations = lines
-        .filter(|line| !line.is_empty())
-        .filter_map(parse_file_uri)
-        .map(Location::local)
-        .collect();
-    ForeignClipboard { op, locations }
+    ForeignClipboard {
+        op,
+        locations: local_files(lines),
+    }
 }
 
 // ── spawn_blocking bridge ────────────────────────────────────────────────
@@ -262,42 +409,16 @@ where
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt as _;
+
     use super::*;
-
-    // ── file_uri / parse_file_uri round trip ────────────────────────────
-
-    #[test]
-    fn file_uri_round_trips_an_ordinary_path() {
-        let location = Location::local("/home/jordan/My File.txt");
-        let uri = file_uri(&location);
-        assert_eq!(uri, "file:///home/jordan/My%20File.txt");
-        assert_eq!(parse_file_uri(&uri), Some(location.path));
-    }
-
-    #[test]
-    fn file_uri_round_trips_a_non_utf8_name() {
-        let raw = OsStr::from_bytes(b"caf\xe9.txt");
-        let location = Location::local(PathBuf::from("/tmp").join(raw));
-        let uri = file_uri(&location);
-        let parsed = parse_file_uri(&uri).unwrap();
-        assert_eq!(parsed, location.path);
-        assert_eq!(
-            parsed.file_name().unwrap().as_bytes(),
-            raw.as_bytes(),
-            "the raw bytes survive the URI round trip untouched"
-        );
-    }
-
-    #[test]
-    fn parse_file_uri_rejects_a_non_file_scheme() {
-        assert_eq!(parse_file_uri("http://example.com/a.txt"), None);
-    }
 
     // ── uri_list_body / gnome_copied_files_body shape ───────────────────
 
     #[test]
     fn uri_list_body_is_crlf_joined_with_a_trailing_crlf() {
-        let body = uri_list_body(&[Location::local("/a"), Location::local("/b")]);
+        let body = uri_list_body(&["file:///a".to_owned(), "file:///b".to_owned()]);
         assert_eq!(body, b"file:///a\r\nfile:///b\r\n".to_vec());
     }
 
@@ -305,14 +426,14 @@ mod tests {
     fn gnome_copied_files_body_starts_with_the_verb_and_is_lf_joined() {
         let body = gnome_copied_files_body(
             ClipboardOp::Cut,
-            &[Location::local("/a"), Location::local("/b")],
+            &["file:///a".to_owned(), "file:///b".to_owned()],
         );
         assert_eq!(body, b"cut\nfile:///a\nfile:///b".to_vec());
     }
 
     #[test]
     fn gnome_copied_files_body_words_copy_correctly_too() {
-        let body = gnome_copied_files_body(ClipboardOp::Copy, &[Location::local("/a")]);
+        let body = gnome_copied_files_body(ClipboardOp::Copy, &["file:///a".to_owned()]);
         assert!(String::from_utf8(body).unwrap().starts_with("copy\n"));
     }
 
@@ -353,31 +474,209 @@ mod tests {
         );
     }
 
-    // ── write/read against a real environment: best-effort, never panics ─
-    //
-    // This crate's own test runs (and most CI) have no live Wayland
-    // compositor, so these can't assert a successful round trip the way
-    // `core::fs::ops`/`core::fs::trash`'s real-I/O tests do — what they
-    // verify instead is exactly the module doc comment's contract: no
-    // panic, no hang, and `read()` degrading to `None` rather than
-    // propagating an error. A live niri session is the manual-check item
-    // for the real round trip (see the handoff).
+    // ── SystemClipboard, on a clipboard in memory ───────────────────────
 
-    #[tokio::test]
-    async fn write_degrades_to_an_error_rather_than_panicking_with_no_compositor() {
-        // Whatever the sandbox's actual Wayland state is, this must return
-        // rather than hang or panic — the assertion is "it returned",
-        // deliberately not "it returned Ok" or "it returned Err".
-        let _ = write(ClipboardOp::Copy, vec![Location::local("/tmp/x")]).await;
+    fn clipboard() -> (SystemClipboard, MemoryDesktop) {
+        let desktop = MemoryDesktop::default();
+        (SystemClipboard::new(desktop.clone()), desktop)
+    }
+
+    fn server(path: &str) -> Location {
+        Location::parse(&format!("sftp://me@host{path}"))
+    }
+
+    /// What another file manager leaves after copying `/theirs`.
+    fn copy_elsewhere(desktop: &MemoryDesktop) {
+        let entry = (URI_LIST_MIME.to_owned(), b"file:///theirs\r\n".to_vec());
+        desktop.offer(vec![entry]).unwrap();
+    }
+
+    fn offers_files(desktop: &MemoryDesktop) -> bool {
+        [URI_LIST_MIME, GNOME_COPIED_FILES_MIME]
+            .iter()
+            .any(|mime| desktop.contents(mime).is_some())
     }
 
     #[tokio::test]
-    async fn write_with_no_locations_is_a_no_op_that_never_touches_the_compositor() {
-        assert_eq!(write(ClipboardOp::Copy, Vec::new()).await, Ok(()));
+    async fn local_files_are_offered_as_file_addresses() {
+        let (clipboard, desktop) = clipboard();
+        let files = vec![Location::local("/a b")];
+        clipboard.write(ClipboardOp::Cut, files).await.unwrap();
+        assert_eq!(
+            desktop.contents(URI_LIST_MIME).unwrap(),
+            b"file:///a%20b\r\n"
+        );
+        assert_eq!(
+            desktop.contents(GNOME_COPIED_FILES_MIME).unwrap(),
+            b"cut\nfile:///a%20b"
+        );
     }
 
     #[tokio::test]
-    async fn read_never_panics_and_always_returns_without_hanging() {
-        let _ = read().await;
+    async fn server_items_offer_no_address_and_replace_the_older_entry() {
+        let mixed = vec![Location::local("/a"), server("/srv/x")];
+        // How the app holds a server name it does not know exactly: a lone
+        // continuation byte. It is no real address anywhere.
+        let stand_in = server("/srv").join(OsStr::from_bytes(b"caf\x80.txt"));
+        for items in [vec![server("/srv/x")], mixed, vec![stand_in]] {
+            for op in [ClipboardOp::Copy, ClipboardOp::Cut] {
+                let (clipboard, desktop) = clipboard();
+                let older = vec![Location::local("/older")];
+                clipboard.write(ClipboardOp::Copy, older).await.unwrap();
+                clipboard.write(op, items.clone()).await.unwrap();
+                assert!(!offers_files(&desktop), "{op:?} {items:?}");
+                let types = desktop.types().unwrap();
+                assert_eq!(types.len(), 1, "only the marker: {types:?}");
+                assert_eq!(desktop.contents(&types[0]).unwrap(), b"");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn another_programs_entry_is_read_and_our_own_is_not() {
+        let (clipboard, desktop) = clipboard();
+        assert_eq!(clipboard.read().await, None, "nothing there");
+        let files = vec![Location::local("/a")];
+        clipboard.write(ClipboardOp::Cut, files).await.unwrap();
+        assert_eq!(clipboard.read().await, None);
+        let other_copy_of_the_app = SystemClipboard::new(desktop.clone());
+        let read = other_copy_of_the_app.read().await.unwrap();
+        assert_eq!(read.op, ClipboardOp::Cut);
+        assert_eq!(read.locations, [Location::local("/a")]);
+        copy_elsewhere(&desktop);
+        let read = clipboard.read().await.unwrap();
+        assert_eq!(read.locations, [Location::local("/theirs")]);
+    }
+
+    #[tokio::test]
+    async fn retiring_clears_our_entry_and_leaves_another_programs() {
+        let (clipboard, desktop) = clipboard();
+        let files = vec![Location::local("/a")];
+        clipboard
+            .write(ClipboardOp::Cut, files.clone())
+            .await
+            .unwrap();
+        clipboard.retire().await.unwrap();
+        assert_eq!(desktop.types().unwrap(), Vec::<String>::new());
+
+        clipboard.write(ClipboardOp::Cut, files).await.unwrap();
+        copy_elsewhere(&desktop);
+        clipboard.retire().await.unwrap();
+        assert!(offers_files(&desktop));
+    }
+
+    /// The blocking work may run in another order than the person asked.
+    #[tokio::test]
+    async fn late_work_does_not_undo_what_was_asked_after_it() {
+        let (clipboard, desktop) = clipboard();
+        let write = |path: &str| clipboard.write(ClipboardOp::Cut, vec![Location::local(path)]);
+        let (first, second) = (write("/first"), write("/second"));
+        second.await.unwrap();
+        first.await.unwrap();
+        assert_eq!(
+            desktop.contents(URI_LIST_MIME).unwrap(),
+            b"file:///second\r\n"
+        );
+
+        let retire = clipboard.retire();
+        write("/third").await.unwrap();
+        retire.await.unwrap();
+        assert_eq!(
+            desktop.contents(URI_LIST_MIME).unwrap(),
+            b"file:///third\r\n"
+        );
+
+        let (cut, retire) = (write("/pasted"), clipboard.retire());
+        retire.await.unwrap();
+        cut.await.unwrap();
+        assert!(
+            !offers_files(&desktop),
+            "it was pasted before it was written"
+        );
+    }
+
+    #[tokio::test]
+    async fn writing_nothing_leaves_the_clipboard_alone() {
+        let (clipboard, desktop) = clipboard();
+        copy_elsewhere(&desktop);
+        clipboard
+            .write(ClipboardOp::Copy, Vec::new())
+            .await
+            .unwrap();
+        assert!(offers_files(&desktop));
+    }
+
+    #[tokio::test]
+    async fn an_address_on_a_server_is_never_read_as_a_local_path() {
+        let (clipboard, desktop) = clipboard();
+        let list = "sftp://me@host/srv/x\nfile://host/srv/x\nfile://localhost/ok";
+        for (mime, body) in [
+            (GNOME_COPIED_FILES_MIME, format!("cut\n{list}")),
+            (URI_LIST_MIME, list.replace('\n', "\r\n")),
+        ] {
+            let entry = (mime.to_owned(), body.into_bytes());
+            desktop.offer(vec![entry]).unwrap();
+            let read = clipboard.read().await.unwrap();
+            assert_eq!(read.locations, [Location::local("/ok")], "{mime}");
+        }
+    }
+
+    // ── names that are not UTF-8, on real files ─────────────────────────
+
+    /// A new folder that holds one file whose name is not UTF-8.
+    fn odd_file(test: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-clipboard-{test}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join(OsStr::from_bytes(b"caf\xe9 \xff.txt"));
+        std::fs::write(&path, b"body").unwrap();
+        (root, path)
+    }
+
+    /// The path written as it is, without a single escape.
+    fn raw_uri(path: &std::path::Path) -> Vec<u8> {
+        [b"file://", path.as_os_str().as_bytes()].concat()
+    }
+
+    #[test]
+    fn unescaped_bytes_in_a_uri_list_are_kept() {
+        let (root, path) = odd_file("uri-list");
+        let buf = [raw_uri(&path), b"\r\n".to_vec()].concat();
+
+        let locations = parse_uri_list(&buf);
+
+        assert_eq!(locations, [Location::local(&path)]);
+        assert_eq!(std::fs::read(&locations[0].path).unwrap(), b"body");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unescaped_bytes_in_gnome_copied_files_are_kept() {
+        let (root, path) = odd_file("gnome");
+        let buf = [b"cut\n".to_vec(), raw_uri(&path)].concat();
+
+        let parsed = parse_gnome_copied_files(&buf);
+
+        assert_eq!(parsed.op, ClipboardOp::Cut);
+        assert_eq!(parsed.locations, [Location::local(&path)]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn another_programs_files_keep_their_bytes_escaped_or_not() {
+        let (root, path) = odd_file("foreign");
+        let escaped = file_uri(&Location::local(&path)).unwrap().into_bytes();
+        for body in [escaped, raw_uri(&path)] {
+            let (clipboard, desktop) = clipboard();
+            let entry = (URI_LIST_MIME.to_owned(), body);
+            desktop.offer(vec![entry]).unwrap();
+
+            let read = clipboard.read().await.unwrap();
+
+            assert_eq!(read.locations, [Location::local(&path)]);
+        }
+        let _ = std::fs::remove_dir_all(root);
     }
 }

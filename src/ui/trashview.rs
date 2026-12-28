@@ -425,14 +425,11 @@ impl TrashView {
     /// Puts [`Self::items`] together again. An item that two disks list is
     /// shown once: a disk can be mounted at two points, or part of it can be.
     fn merge(&mut self) {
-        let mut seen = HashSet::new();
-        self.items = self
-            .home_items
-            .iter()
-            .chain(self.disks.iter().flat_map(|disk| &disk.items))
-            .filter(|item| item.id.slot().is_none_or(|slot| seen.insert(slot)))
-            .cloned()
-            .collect();
+        // The home trash is one listing, so nothing is in it twice.
+        let mut seen: HashSet<_> = self.home_items.iter().filter_map(|i| i.id.slot()).collect();
+        let on_disks = self.disks.iter().flat_map(|disk| &disk.items);
+        let new = on_disks.filter(|item| item.id.slot().is_none_or(|slot| seen.insert(slot)));
+        self.items = self.home_items.iter().chain(new).cloned().collect();
     }
 
     /// Whether what was asked for is everything there is: all of the trash is
@@ -683,6 +680,12 @@ impl TrashView {
             })
             .into()
         };
+
+        // While "Empty the trash?" is asked, the list it is about takes no
+        // pointer. The stack is there either way, so that asking doesn't
+        // change the tree's shape and lose how far the list is scrolled.
+        let shield = self.confirming_empty.then(crate::ui::shield::clear);
+        let body = crate::ui::layers::over(body, shield);
 
         // `sizes.island_gap` between the toolbar island and the listing
         // below it — the identical seam `ui::explorer::view` puts between
@@ -1484,5 +1487,93 @@ mod tests {
             view.empty_question(),
             "Permanently delete 3 items in the trash? This includes the disk “D0” and 2 others."
         );
+    }
+
+    /// The "really empty the trash?" strip replaces the toolbar above the
+    /// list; the list keeps its place through asking and cancelling.
+    #[test]
+    fn asking_to_empty_and_cancelling_leaves_the_list_where_it_was() {
+        use iced::advanced::renderer::Headless;
+        use iced::advanced::widget::operation::{Operation, Scrollable};
+        use iced::futures::FutureExt;
+        use iced::{Event, Pixels, Point, Rectangle, Size, Vector, mouse};
+        use iced_test::runtime::user_interface::{Cache, UserInterface};
+
+        struct Offsets(Vec<f32>);
+        impl Operation for Offsets {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn scrollable(
+                &mut self,
+                _id: Option<&iced::advanced::widget::Id>,
+                _bounds: Rectangle,
+                _content_bounds: Rectangle,
+                translation: Vector,
+                _state: &mut dyn Scrollable,
+            ) {
+                self.0.push(translation.y);
+            }
+        }
+
+        // One real item, trashed into a folder of the test's own.
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-trashview-scroll-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).expect("a scratch folder");
+        std::fs::write(root.join("a.txt"), b"x").expect("a file");
+        let id = trash::trash_into(&root.join("a.txt"), &root.join("Trash")).expect("trashed");
+        let item = TrashedItem {
+            id,
+            original_path: root.join("a.txt"),
+            deletion_date: "2026-01-01T00:00:00".to_owned(),
+            kind: EntryKind::File,
+            is_symlink: false,
+            size: 1,
+        };
+        let mut view = TrashView::new(true);
+        let _ = view.update(Message::Loaded(Ok(vec![item; 100])));
+        let _ = std::fs::remove_dir_all(&root);
+
+        let theme = Theme::saola();
+        let font = saola_theme::convert::ui_font(&theme);
+        let mut renderer = <iced::Renderer as Headless>::new(font, Pixels(16.0), Some("tiny-skia"))
+            .now_or_never()
+            .flatten()
+            .expect("the software renderer needs no device");
+        let mut cache = Cache::new();
+        // Builds the view over the kept widget state, scrolls it by `wheel`
+        // and says where its scrollables are.
+        let mut frame = |view: &TrashView, wheel: f32| {
+            let mut ui = UserInterface::build(
+                view.view(&theme, Surface::Paper),
+                Size::new(800.0, 600.0),
+                std::mem::take(&mut cache),
+                &mut renderer,
+            );
+            let scroll = Event::Mouse(mouse::Event::WheelScrolled {
+                delta: mouse::ScrollDelta::Pixels { x: 0.0, y: wheel },
+            });
+            let _ = ui.update(
+                &[scroll],
+                mouse::Cursor::Available(Point::new(400.0, 300.0)),
+                &mut renderer,
+                &mut iced::advanced::clipboard::Null,
+                &mut Vec::new(),
+            );
+            let mut offsets = Offsets(Vec::new());
+            ui.operate(&renderer, &mut offsets);
+            cache = ui.into_cache();
+            offsets.0
+        };
+
+        let before = frame(&view, -500.0);
+        assert_eq!(before, [500.0]);
+        let _ = view.update(Message::EmptyRequested);
+        assert!(view.confirming_empty);
+        assert_eq!(frame(&view, 0.0), before, "while asking");
+        let _ = view.update(Message::EmptyCancelClicked);
+        assert_eq!(frame(&view, 0.0), before, "after Cancel");
     }
 }

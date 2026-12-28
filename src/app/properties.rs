@@ -4,10 +4,11 @@
 
 use iced::Task;
 
+use core::failure::Failure;
 use core::fs::entry::FileEntry;
 use core::fs::size;
-use core::vfs::Location;
-use skidbladnir::{core, modules, ui};
+use core::vfs::{Location, VfsError};
+use skidbladnir::{core, modules, tr, ui};
 
 use super::{App, Message};
 
@@ -69,8 +70,15 @@ impl App {
                 pending.properties.size_files = files;
                 pending.properties.size_bytes = bytes;
             }
-            size::SizeEvent::Finished { files, bytes }
+            size::SizeEvent::Finished { files, bytes, .. }
             | size::SizeEvent::Cancelled { files, bytes } => {
+                pending.properties.size_incomplete = matches!(
+                    event,
+                    size::SizeEvent::Finished {
+                        complete: false,
+                        ..
+                    }
+                );
                 pending.properties.size_files = files;
                 pending.properties.size_bytes = bytes;
                 pending.properties.size_done = true;
@@ -97,23 +105,61 @@ impl App {
 
 /// `Self::handle_dbus_event`'s `Event::Properties` async half (Stage 15):
 /// resolves every requested location's metadata, one
-/// `modules::resolve` + `Backend::metadata` per location. A
-/// location with no backend, or whose `metadata` call fails (removed
-/// between the D-Bus call and this resolving, permission denied, a
-/// dropped remote session), is simply omitted from the result rather than
-/// failing every other item in the same call — `Self::open_properties`
-/// already treats an empty list as a no-op, so a `ShowItemProperties` call
-/// naming only bad paths quietly does nothing instead of erroring.
+/// `modules::resolve` + `Backend::metadata` per location. A location that
+/// can't be read (gone, permission denied, a server not connected) comes back
+/// as a failure for the person to read, and the others are still shown.
 pub(super) async fn resolve_dbus_properties(
     locations: Vec<Location>,
-) -> Vec<(Location, FileEntry)> {
+) -> (Vec<(Location, FileEntry)>, Vec<Failure>) {
     let mut items = Vec::with_capacity(locations.len());
+    let mut failures = Vec::new();
     for location in locations {
-        if let Some(backend) = modules::resolve(&location)
-            && let Ok(entry) = backend.metadata(&location).await
-        {
-            items.push((location, entry));
+        let Some(backend) = modules::resolve(&location) else {
+            let message = tr!("show-reason-not-connected");
+            failures.push(Failure::at(&location, VfsError::Other { message }));
+            continue;
+        };
+        match backend.metadata(&location).await {
+            Ok(entry) => items.push((location, entry)),
+            Err(err) => failures.push(Failure::at(&location, err)),
         }
     }
-    items
+    (items, failures)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use skidbladnir::core::fs::entry::EntryKind;
+    use skidbladnir::{cli, config};
+
+    fn app() -> App {
+        let config = config::Config::parse("").expect("valid TOML");
+        App::new(config, cli::Cli::default(), core::state::Store::default()).0
+    }
+
+    #[test]
+    fn the_dialog_hears_whether_the_count_was_complete() {
+        for complete in [true, false] {
+            let mut app = app();
+            let folder = FileEntry {
+                name: "folder".into(),
+                kind: EntryKind::Directory,
+                size: 0,
+                modified: None,
+                is_symlink: false,
+                mode: None,
+            };
+            let _ = app.open_properties(vec![(Location::local("/folder"), folder)]);
+
+            let _ = app.handle_size_event(size::SizeEvent::Finished {
+                files: 1,
+                bytes: 5,
+                complete,
+            });
+
+            let pending = app.pending_properties.as_ref().unwrap();
+            assert_eq!(pending.properties.size_incomplete, !complete);
+        }
+    }
 }
