@@ -1401,6 +1401,18 @@ mod tests {
         assert_eq!(bench.app.trash_view.item_count(), 0);
     }
 
+    #[tokio::test]
+    async fn the_trash_is_watched_only_while_it_is_on_screen() {
+        use iced::advanced::subscription::into_recipes;
+        let mut bench = showing_the_trash().await;
+        let watches = |bench: &Bench| into_recipes(bench.app.trash_subscription()).len();
+        assert_eq!(watches(&bench), 2, "`files` and `info`");
+        let _ = bench.event(Event::OpenDirectory(bench.dir.clone()));
+        assert_eq!(watches(&bench), 0);
+        let ended = bench.app.update(Message::OpEvent(ops::OpEvent::Cancelled));
+        assert_eq!(ended.units(), 0, "nor read at the end of work");
+    }
+
     /// Nothing but the undo itself tells the Trash view about this disk.
     #[tokio::test]
     async fn what_an_undo_moves_to_the_trash_of_an_unreported_disk_is_listed() {

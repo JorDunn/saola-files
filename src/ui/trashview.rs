@@ -432,8 +432,6 @@ impl TrashView {
             let Some(home) = home else {
                 return Ok((Vec::new(), Ok(Vec::new())));
             };
-            // Looked up first, so that a folder which can't be listed is
-            // watched all the same.
             let folders = trash::folders_to_watch(&home);
             Ok((folders, trash::list_from(&home)))
         };
@@ -1773,8 +1771,13 @@ mod tests {
     #[tokio::test]
     async fn a_watched_folder_that_is_removed_is_reported_and_then_left_alone() {
         let (mut view, root, _, _) = with_disks("removed");
-        std::fs::write(root.0.join("h"), b"x").unwrap();
-        trash::trash_into(&root.0.join("h"), &root.0.join("Trash")).unwrap();
+        // Empty folders: removing them reports no file, only the end.
+        let make = || {
+            for half in ["files", "info"] {
+                std::fs::create_dir_all(root.0.join("Trash").join(half)).unwrap();
+            }
+        };
+        make();
         let task = view.load();
         run(&mut view, task).await;
         let watched = view.watched();
@@ -1792,6 +1795,13 @@ mod tests {
         let task = view.load();
         run(&mut view, task).await;
         assert_eq!(view.watched(), Vec::new(), "nothing is there to watch");
+
+        // Made again, they are other folders, so they get a new watch.
+        make();
+        let task = view.load();
+        run(&mut view, task).await;
+        assert_eq!(view.watched().len(), 2);
+        assert_ne!(view.watched(), watched);
     }
 
     #[test]
@@ -1818,6 +1828,22 @@ mod tests {
         let _ = view.update(Message::Changed(Some(usb.clone())));
         let _ = view.update(Message::PatienceOver(view.reads));
         assert_eq!(view.watched(), watched);
+    }
+
+    /// Or a disk that keeps changing would never be shown.
+    #[test]
+    fn what_a_read_of_a_disk_found_is_shown_although_it_changed_meanwhile() {
+        let (mut view, _root, usb, _) = with_disks("changing");
+        let _ = view.set_disks(&[mount(&usb, "USB")], true);
+        let changed = || Message::Changed(Some(usb.clone()));
+        assert_eq!(view.update(changed()).units(), 0, "one read at a time");
+        assert_eq!(view.update(changed()).units(), 0);
+        answer(&mut view, &usb, Ok(items_on(&usb, &["a"])));
+        assert_eq!(names(&view.items), ["a"]);
+        let newer = view.disks[0].reading.expect("it is read once more");
+        answer(&mut view, &usb, Ok(DiskTrash::default()));
+        assert!(view.items.is_empty());
+        assert_eq!(view.disks[0].reading, None, "{newer}: and only once");
     }
 
     #[test]
