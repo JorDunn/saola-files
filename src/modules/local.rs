@@ -73,9 +73,13 @@ use tokio::time::Instant as TokioInstant;
 
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::{
-    Backend, Caps, DirEvent, FileId, FsStats, LinkTarget, Location, ReadStream, VfsError,
+    Backend, Caps, DirEvent, FileId, Folder, FsStats, LinkTarget, Location, ReadStream, VfsError,
     WriteOptions, WriteSink,
 };
+
+pub(crate) mod folder;
+
+use folder::LocalFolder;
 
 /// Bytes read/written per chunk on `read`/`write` — big enough that a
 /// multi-gigabyte file doesn't produce an absurd number of channel sends,
@@ -572,15 +576,19 @@ fn same_inode(a: &Location, b: &Location) -> Result<bool, VfsError> {
 /// [`LocalBackend::identity`]'s look, at the entry itself
 /// (`symlink_metadata`).
 fn identity_blocking(location: &Location) -> Result<FileId, VfsError> {
-    use std::os::unix::fs::MetadataExt;
     let meta = fs::symlink_metadata(&location.path).map_err(|err| io_error(location, err))?;
-    Ok(FileId {
+    Ok(file_id(&meta))
+}
+
+fn file_id(meta: &fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    FileId {
         device: meta.dev(),
         inode: meta.ino(),
         created: meta.created().ok(),
         is_folder: meta.is_dir(),
         is_link: meta.is_symlink(),
-    })
+    }
 }
 
 /// [`LocalBackend::is_inside`]'s check: resolves `location` to its real path
@@ -891,6 +899,12 @@ impl Backend for LocalBackend {
     async fn remove(&self, location: &Location) -> Result<(), VfsError> {
         let loc = location.clone();
         run_blocking(location, move || remove_blocking(&loc)).await
+    }
+
+    async fn open_folder(&self, location: &Location) -> Result<Option<Box<dyn Folder>>, VfsError> {
+        let loc = location.clone();
+        let folder = run_blocking(location, move || LocalFolder::open(&loc.path)).await?;
+        Ok(Some(Box::new(folder)))
     }
 
     async fn set_times(

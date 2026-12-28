@@ -67,9 +67,29 @@
 //! failure is reported with both files untouched.
 //!
 //! **A Move removes only what it copied.** Each file is looked at just before
-//! it is read and again just before it is removed (`remove_unchanged`). One
-//! that changed or was replaced in between stays, and is reported. The look and
-//! the removal are two calls, so a change in between them is not seen.
+//! it is read and again just before it is removed
+//! (`ExecContext::remove_original`). One that changed or was replaced in
+//! between stays, and is reported. The look and the removal are two calls, so a
+//! change in between them is not seen. The copy reads by path, so right after
+//! it the path has to still lead to the file that was looked at; a folder on
+//! the way that is swapped for a link and back again within that time is not
+//! seen.
+//!
+//! **Removing from open folders.** Which folder each picked item is in is noted
+//! before a delete, a Move or a move to the trash changes anything, and the one
+//! of the current item is held open ([`chain`]). A delete and the removal of a
+//! Move's originals are made from it. An item whose path leads to another folder
+//! by its turn is refused.
+//!
+//! A Move reads and renames by path, so it first checks that the path of each
+//! item and the held folder show the same one (`ExecContext::check_held`), and
+//! again after a question was open. A swap between that check and the act is
+//! not seen. If a folder is swapped and swapped back while a file is copied,
+//! the original can be removed while the copy holds the other file's contents.
+//! The destination is written by path: a folder swapped for a link there is
+//! followed, by Overwrite too. A move to the trash checks the folder of each
+//! item and then goes by path. On a server there are no open folders, and
+//! everything goes by path.
 //!
 //! **A folder is never copied or moved into itself**, or into a folder inside
 //! it: the copy would keep finding, and copying, what it had just written.
@@ -125,6 +145,9 @@
 //!   with contents), and it is why progress can count items. A symlink is
 //!   an item: it is unlinked, never followed, so a link to a directory
 //!   deletes the link and leaves the directory alone.
+//!   Where the backend can hold folders open, each of those removals is made
+//!   in an open folder and not by a full path (see `remove_tree` for what that
+//!   does and doesn't stop).
 //! - A failing item is recorded and the walk carries on; a directory whose
 //!   contents did not all go is left alone (its error is already recorded).
 //!   Cancel stops before the next removal and reports nothing as failed.
@@ -155,8 +178,10 @@ use crate::core::fs::trash::{self, TrashId};
 use crate::core::fs::{MAX_WALK_DEPTH, PATH_MAX};
 use crate::core::vfs::{Backend, Caps, FileId, LinkTarget, Location, VfsError, WriteOptions};
 
+mod chain;
 mod links;
 
+use chain::{Chain, Holders, folder_moved};
 pub use links::{LinkChoice, LinkConflict, LinkDecision, MergeOffer};
 
 /// Chunk size the engine re-batches a backend's own read-stream chunks
@@ -539,7 +564,19 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
     let mut remaining: Vec<Location> = Vec::with_capacity(request.sources.len());
     let mut record = MoveRecord::default();
     let mut real_names = links::RealNames::default();
+    let mut errors = Vec::new();
+    // For a Move: which folder each picked item is in, before anything is
+    // changed ([`Holders`]).
+    let mut holders = Holders::default();
     if is_move {
+        for source in &request.sources {
+            if let Some(backend) = resolve(source)
+                && let Ok((parent, _)) = parent_and_name(source)
+            {
+                // A failure is kept and told when the item's turn comes.
+                let _ = holders.note(backend.as_ref(), &parent).await;
+            }
+        }
         real_names = links::RealNames::of(&request.sources, &request.dest_dir, &resolve).await;
         for source in request.sources {
             // Cut and pasted into the folder it is already in: it is where
@@ -559,6 +596,14 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
                 continue;
             };
             let dest = request.dest_dir.join(&name);
+            // The rename goes by path: not from a folder that was swapped
+            // for another since the start.
+            if let Some(parent) = source.parent()
+                && let Err(err) = holders.still_there(backend.as_ref(), &parent).await
+            {
+                errors.push((source, err));
+                continue;
+            }
             // Any failure — a taken name and cross-device EXDEV included —
             // falls through to the generic path below, which prompts for a
             // taken name; see the module doc comment.
@@ -578,14 +623,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
     if remaining.is_empty() {
         real_names.settle(&mut record, &resolve, false).await;
         send_record(&mut tx, record).await;
-        send_event(
-            &mut tx,
-            OpEvent::Finished {
-                errors: Vec::new(),
-                omitted: 0,
-            },
-        )
-        .await;
+        send_event(&mut tx, OpEvent::Finished { errors, omitted: 0 }).await;
         return;
     }
 
@@ -596,20 +634,13 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         };
         real_names.settle(&mut record, &resolve, false).await;
         send_record(&mut tx, record).await;
-        send_event(
-            &mut tx,
-            OpEvent::Finished {
-                errors: vec![(dest_dir.clone(), err)],
-                omitted: 0,
-            },
-        )
-        .await;
+        errors.push((dest_dir.clone(), err));
+        send_event(&mut tx, OpEvent::Finished { errors, omitted: 0 }).await;
         return;
     };
 
     // Before the first write: folders going into themselves, and trees
     // beyond what can be walked.
-    let mut errors = Vec::new();
     let (mut files_total, mut bytes_total) = (0, 0);
     let mut accepted = Vec::with_capacity(remaining.len());
     for source in remaining {
@@ -659,6 +690,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         landing: None,
         more_sources: false,
         before: None,
+        holders,
         contents_only: request.contents_only,
         errors,
         cancelled: false,
@@ -860,6 +892,17 @@ where
     // which only makes the bar read optimistic), and to refuse a tree beyond
     // the limits while it is still whole.
     let mut sources = request.sources;
+    // Which folder each picked item is in, noted before anything else is
+    // done, so that what happens to those paths meanwhile is seen.
+    let mut holders = Holders::default();
+    for source in &sources {
+        if let Some(backend) = resolve(source)
+            && let Ok((parent, _)) = parent_and_name(source)
+        {
+            // A failure is kept and told when the item's turn comes.
+            let _ = holders.note(backend.as_ref(), &parent).await;
+        }
+    }
     if request.kind == OpKind::Delete {
         let mut total = 0usize;
         let mut accepted = Vec::with_capacity(sources.len());
@@ -904,13 +947,28 @@ where
             OpKind::Trash => {
                 trash_source(
                     &mut state,
+                    &mut holders,
                     backend.as_ref(),
                     source,
                     request.trash_root.as_deref(),
                 )
                 .await
             }
-            _ => remove_tree(&mut state, backend.as_ref(), source).await,
+            _ => {
+                let held = match parent_and_name(&source) {
+                    Ok((parent, name)) => holders
+                        .hold(backend.as_ref(), &parent)
+                        .await
+                        .map(|chain| (chain, name)),
+                    Err(err) => Err(err),
+                };
+                match held {
+                    Ok((chain, name)) => {
+                        remove_tree(&mut state, backend.as_ref(), chain, name).await
+                    }
+                    Err(err) => state.fail(source, err),
+                }
+            }
         }
     }
 
@@ -931,6 +989,7 @@ where
 /// deleting.
 async fn trash_source(
     state: &mut RemovalState,
+    holders: &mut Holders,
     backend: &dyn Backend,
     source: Location,
     trash_root: Option<&Path>,
@@ -943,6 +1002,14 @@ async fn trash_source(
                 operation: crate::tr!("error-unsupported-trash"),
             },
         );
+        return;
+    }
+    // The trash code goes by path: not from a folder that was swapped for
+    // another since the start.
+    if let Ok((parent, _)) = parent_and_name(&source)
+        && let Err(err) = holders.still_there(backend, &parent).await
+    {
+        state.fail(source, err);
         return;
     }
     // The trash code is plain blocking filesystem work, so it runs on
@@ -984,44 +1051,71 @@ fn is_real_directory(entry: &crate::core::fs::entry::FileEntry) -> bool {
     entry.kind == EntryKind::Directory && !entry.is_symlink
 }
 
-/// Removes `source` and everything under it, depth first. What a parent's
-/// listing says about a child is only a hint. It is never trusted to
-/// descend, because a listing can be stale (the entry was swapped for a
-/// symlink since) or come from a server that reports followed attributes.
-/// Immediately before listing a directory, the walk
-/// asks `backend.metadata` (lstat) and descends **only if that says real
-/// directory, not symlink**; otherwise the entry is removed as a single
-/// item (unlinked, if it is a link). That check is the whole defence against
-/// following a link out of the tree.
+/// The folder `source` is in and its name there. The top of a filesystem has
+/// neither, and is never removed.
+fn parent_and_name(source: &Location) -> Result<(Location, OsString), VfsError> {
+    match (source.parent(), source.path.file_name()) {
+        (Some(parent), Some(name)) => Ok((parent, name.to_os_string())),
+        _ => Err(VfsError::PermissionDenied {
+            location: source.to_string(),
+        }),
+    }
+}
+
+/// Removes the item `top` in the first folder of `chain`, and everything under
+/// it, depth first. What a parent's listing says about a child is only a hint.
+/// It is never trusted to descend, because a listing can be stale (the entry
+/// was swapped for a symlink since) or come from a server that reports
+/// followed attributes. Immediately before listing a directory, the walk asks
+/// for its metadata (lstat) and descends **only if that says real directory,
+/// not symlink**; otherwise the entry is removed as a single item (unlinked,
+/// if it is a link). That check is the whole defence against following a link
+/// out of the tree.
 ///
-/// Residual risk, stated plainly: every location is a full path, so the
-/// check above protects only the instant it runs. If another process swaps
-/// *any* directory inside the tree (not just the one being examined) for a
-/// symlink while the walk is still working below it, every later lstat and
-/// unlink under that path resolves through the link, and files outside the
-/// tree can be removed. `main` had the same exposure before this engine
-/// (`trash::delete_permanently` walked paths the same way). Closing it needs
-/// fd-relative descent (`openat` / `unlinkat`), which the `Backend` trait
-/// does not offer.
-async fn remove_tree(state: &mut RemovalState, backend: &dyn Backend, source: Location) {
-    // The folders the walk is inside, outermost first. A list instead of a
-    // function that calls itself, so depth costs memory and not stack.
+/// **What another program can do meanwhile** depends on the backend ([`Chain`]).
+///
+/// With open folders (this computer), a folder is opened from the one that
+/// holds it and never through a link, and each removal is in an open folder.
+/// Swapping any part of the path for a link removes nothing behind the link.
+/// What remains: a swap made before the operation noted which folder `top` is
+/// in ([`Holders`]) is a different path from the start and is followed, as any
+/// path is. A folder that is moved elsewhere while it is being emptied is still
+/// emptied, being the folder that was picked; nothing else where it went is
+/// touched. The count before a delete reads by path, and removes nothing.
+///
+/// By path (a server, which has no calls for open folders), the check above
+/// protects only the instant it runs. If another process swaps *any* directory
+/// on the way for a symlink while the walk is still working below it, every
+/// later lstat and unlink under that path resolves through the link, and files
+/// outside the tree can be removed.
+async fn remove_tree(
+    state: &mut RemovalState,
+    backend: &dyn Backend,
+    chain: &mut Chain,
+    top: OsString,
+) {
+    chain.reset();
+    let source = chain.location().join(&top);
+    // The folders the walk is inside, outermost first, in step with the
+    // chain's. A list instead of a function that calls itself, so depth costs
+    // memory and not stack.
     let mut open: Vec<OpenRemoval> = Vec::new();
-    let mut next = Some((source.clone(), None));
+    let mut next = Some((top, None));
     // Cancel is looked at only where something is about to be done, so one
     // that arrives after the last removal changes nothing.
     loop {
-        if let Some((location, listed_as_dir)) = next.take() {
+        if let Some((name, listed_as_dir)) = next.take() {
             if state.is_cancelled() {
                 return;
             }
+            let location = chain.location().join(&name);
             // A parent that listed this as a non-directory needs no lookup:
             // it is removed as one item, and a backend's `remove` itself
             // refuses a non-empty directory rather than recursing.
             let descend = if listed_as_dir == Some(false) {
                 false
             } else {
-                match backend.metadata(&location).await {
+                match chain.metadata(backend, &name).await {
                     Ok(entry) => is_real_directory(&entry),
                     Err(err) => {
                         state.fail(location, err);
@@ -1030,7 +1124,7 @@ async fn remove_tree(state: &mut RemovalState, backend: &dyn Backend, source: Lo
                 }
             };
             if !descend {
-                remove_item(state, backend, location).await;
+                remove_item(state, backend, chain, &name).await;
                 continue;
             }
             if open.len() >= MAX_WALK_DEPTH {
@@ -1041,26 +1135,38 @@ async fn remove_tree(state: &mut RemovalState, backend: &dyn Backend, source: Lo
                 return;
             }
             let failures_before = state.failure_count();
-            match backend.list_reporting_gaps(&location).await {
-                // Nothing in a folder that wasn't read completely is removed.
-                // With nothing listed there may also be nothing in it: the
-                // folder alone is tried, and `remove` takes only an empty one.
-                Ok((children, true)) => {
-                    if state.is_cancelled() {
-                        return;
-                    }
-                    if children.is_empty() && backend.remove(&location).await.is_ok() {
-                        state.item_done();
-                    } else {
-                        state.fail(location, items_left_out(OpKind::Delete));
-                    }
-                }
+            if let Err(err) = chain.enter(&name).await {
+                state.fail(location, err);
+                continue;
+            }
+            match chain.list(backend).await {
                 Ok((children, false)) => open.push(OpenRemoval {
-                    location,
                     children: children.into_iter(),
                     failures_before,
                 }),
-                Err(err) => state.fail(location, err),
+                listed => {
+                    if let Err(err) = chain.leave().await {
+                        state.fail(location, err);
+                        return;
+                    }
+                    match listed {
+                        Err(err) => state.fail(location, err),
+                        // Nothing in a folder that wasn't read completely is
+                        // removed. With nothing listed there may also be
+                        // nothing in it: the folder alone is tried, and
+                        // `remove` takes only an empty one.
+                        Ok((children, _)) => {
+                            if state.is_cancelled() {
+                                return;
+                            }
+                            if children.is_empty() && chain.remove(backend, &name).await.is_ok() {
+                                state.item_done();
+                            } else {
+                                state.fail(location, items_left_out(OpKind::Delete));
+                            }
+                        }
+                    }
+                }
             }
             continue;
         }
@@ -1070,34 +1176,41 @@ async fn remove_tree(state: &mut RemovalState, backend: &dyn Backend, source: Lo
         };
         if let Some(child) = folder.children.next() {
             if is_unsafe_entry_name(&child.name) {
-                state.fail_unsafe_name(&folder.location);
+                state.fail_unsafe_name(chain.location());
             } else {
                 let as_dir = child.kind == EntryKind::Directory;
-                next = Some((folder.location.join(&child.name), Some(as_dir)));
+                next = Some((child.name, Some(as_dir)));
             }
-        } else if let Some(done) = open.pop()
+        } else if let Some(done) = open.pop() {
+            let location = chain.location().clone();
+            let name = match chain.leave().await {
+                Ok(name) => name,
+                Err(err) => {
+                    state.fail(location, err);
+                    return;
+                }
+            };
             // If something inside could not go, removing the directory
             // would only fail again with a misleading "not empty".
-            && state.failure_count() == done.failures_before
-            && !state.is_cancelled()
-        {
-            remove_item(state, backend, done.location).await;
+            if state.failure_count() == done.failures_before && !state.is_cancelled() {
+                remove_item(state, backend, chain, &name).await;
+            }
         }
     }
 }
 
 /// A folder [`remove_tree`] is inside.
 struct OpenRemoval {
-    location: Location,
     /// What is still to be removed from it.
     children: std::vec::IntoIter<FileEntry>,
     failures_before: usize,
 }
 
-/// Removes one file, link or empty folder.
-async fn remove_item(state: &mut RemovalState, backend: &dyn Backend, location: Location) {
+/// Removes one file, link or empty folder from the folder `chain` is in.
+async fn remove_item(state: &mut RemovalState, backend: &dyn Backend, chain: &Chain, name: &OsStr) {
+    let location = chain.location().join(name);
     state.started(&location);
-    match backend.remove(&location).await {
+    match chain.remove(backend, name).await {
         Ok(()) => state.item_done(),
         Err(err) => state.fail(location, err),
     }
@@ -1203,6 +1316,9 @@ struct ExecContext {
     more_sources: bool,
     /// The file being copied, as it was before it was read.
     before: Option<Seen>,
+    /// For a Move: the folders that the picked items are in. The one of the
+    /// current item is held, and its originals are removed from it.
+    holders: Holders,
     /// [`OpRequest::contents_only`].
     contents_only: bool,
     errors: Vec<(Location, VfsError)>,
@@ -1260,6 +1376,8 @@ struct Moved {
     source: Location,
     /// A file as it was before it was copied; `None` for a folder.
     before: Option<Seen>,
+    /// Why it is not to be removed, if that was plain right after the copy.
+    stays: Option<VfsError>,
     /// What to write down once it is removed.
     step: Option<MoveStep>,
 }
@@ -1283,6 +1401,13 @@ impl ExecContext {
     /// memory and not stack.
     async fn copy_item(&mut self, source: Location, dest: Location) {
         let errors_before = self.errors.len();
+        // Held before anything is read, or the item is left alone.
+        if self.is_move
+            && let Err(err) = self.hold_folder_of(&source).await
+        {
+            self.errors.push((source, err));
+            return;
+        }
         self.copy_one(source, dest).await;
         // `copy_one` looks at `cancel`, so it is seen only if something is
         // still to be copied.
@@ -1325,12 +1450,74 @@ impl ExecContext {
                 self.moved.push(Moved {
                     source: done.source,
                     before: None,
+                    stays: None,
                     step: Some(step),
                 });
             }
         }
         self.leave_open_folders().await;
         self.remove_moved(errors_before).await;
+    }
+
+    /// Holds the folder that the picked item `source` is in ([`Holders`]).
+    async fn hold_folder_of(&mut self, source: &Location) -> Result<(), VfsError> {
+        let backend = (self.resolve)(source).ok_or_else(|| no_backend(source))?;
+        let (parent, _) = parent_and_name(source)?;
+        self.holders.hold(backend.as_ref(), &parent).await?;
+        Ok(())
+    }
+
+    /// For a Move, fails unless the path of `source` and the folder held for
+    /// it show the same item. Everything that reads or renames goes by path, so
+    /// this is asked before that: a folder on the way that was swapped for
+    /// another, or for a link, would send it somewhere else. The two are still
+    /// two steps, and a swap in between is not seen here.
+    async fn check_held(&mut self, source: &Location) -> Result<(), VfsError> {
+        if !self.is_move {
+            return Ok(());
+        }
+        let backend = (self.resolve)(source).ok_or_else(|| no_backend(source))?;
+        let (parent, name) = parent_and_name(source)?;
+        // `copy_item` holds it; a test may call a step below that directly.
+        if self.holders.current().is_none() {
+            self.hold_folder_of(source).await?;
+        }
+        let chain = self.holders.current().ok_or_else(folder_moved)?;
+        if !chain.is_held() {
+            return Ok(()); // a server: there is only the path
+        }
+        chain.go_to(&parent).await?;
+        let held = chain.identity(backend.as_ref(), &name).await.ok().flatten();
+        if backend.identity(source).await.ok().flatten() != held {
+            return Err(folder_moved());
+        }
+        Ok(())
+    }
+
+    /// Removes the original `source` of a Move, unless it is no longer what
+    /// was copied ([`compare`]). It is looked at and removed in the folder
+    /// held since before the copy, and the folders below that are entered one
+    /// by one, never through a link. The removal follows the last look at
+    /// once.
+    async fn remove_original(
+        &mut self,
+        source: &Location,
+        before: Option<Seen>,
+    ) -> Result<(), VfsError> {
+        let backend = (self.resolve)(source).ok_or_else(|| no_backend(source))?;
+        let (parent, name) = parent_and_name(source)?;
+        if self.holders.current().is_none() {
+            self.hold_folder_of(source).await?;
+        }
+        let chain = self.holders.current().ok_or_else(folder_moved)?;
+        chain.go_to(&parent).await?;
+        let id = match before {
+            Some(_) => chain.identity(backend.as_ref(), &name).await.ok().flatten(),
+            None => None,
+        };
+        let now = chain.metadata(backend.as_ref(), &name).await?;
+        compare(before.as_ref(), id, &now)?;
+        chain.remove(backend.as_ref(), &name).await
     }
 
     /// Whether the walk is inside a folder that wasn't read completely.
@@ -1366,6 +1553,9 @@ impl ExecContext {
     /// while copying leaves it whole too. A Cancel from here on is not looked
     /// at: the copy is complete, and stopping would leave half of each.
     ///
+    /// Each is removed from an open folder where the backend has that
+    /// ([`Self::remove_original`]).
+    ///
     /// Only what was copied is removed. What is no longer that stays, and is
     /// reported. A folder in [`Self::kept`] stays without a word, because something in
     /// it was skipped, and so does the folder around it. `Backend::remove` on
@@ -1387,6 +1577,7 @@ impl ExecContext {
             let Moved {
                 source,
                 before,
+                stays,
                 step,
             } = moved;
             let more = self.more_sources;
@@ -1395,9 +1586,9 @@ impl ExecContext {
                 kept.extend(source.parent());
                 continue;
             }
-            let removed = match (self.resolve)(&source) {
-                Some(backend) => remove_unchanged(backend.as_ref(), &source, before).await,
-                None => Err(no_backend(&source)),
+            let removed = match stays {
+                Some(err) => Err(err),
+                None => self.remove_original(&source, before).await,
             };
             match removed {
                 Ok(()) => step.into_iter().for_each(|step| self.record.push(step)),
@@ -1426,6 +1617,11 @@ impl ExecContext {
                 return;
             }
         };
+
+        if let Err(err) = self.check_held(&source).await {
+            self.errors.push((source, err));
+            return;
+        }
 
         // Succeeds only when nothing holds the name; anything else is
         // for the conflict rules below.
@@ -1993,11 +2189,16 @@ impl ExecContext {
         }
         let step = self.landing.take();
         let before = self.before.take();
+        // Looked at by path, as the copy read it: if the path leads to another
+        // file by now (a folder on the way was swapped for a link, say), the
+        // copy may be of that one. The removal looks in the folder held open,
+        // where nothing shows this.
+        let by_path = check_unchanged(source_backend, &source, before.as_ref()).await;
         if self.in_partly_read() {
             // The original stays anyway, but a copy that is older than it
             // has to be said: not where the copy is about to be given up.
             if self.open.iter().all(|folder| folder.swap.is_none())
-                && let Err(err) = check_unchanged(source_backend, &source, before).await
+                && let Err(err) = by_path
             {
                 self.errors.push((source, err));
             }
@@ -2007,12 +2208,18 @@ impl ExecContext {
             self.moved.push(Moved {
                 source,
                 before,
+                stays: by_path.err(),
                 step,
             });
-        } else if let Err(err) = remove_unchanged(source_backend, &source, before).await {
-            self.errors.push((source, err));
-        } else {
-            step.into_iter().for_each(|step| self.record.push(step));
+            return;
+        }
+        let removed = match by_path {
+            Ok(()) => self.remove_original(&source, before).await,
+            Err(err) => Err(err),
+        };
+        match removed {
+            Ok(()) => step.into_iter().for_each(|step| self.record.push(step)),
+            Err(err) => self.errors.push((source, err)),
         }
     }
 
@@ -2078,6 +2285,11 @@ impl ExecContext {
                 }
             }
         };
+        // The question may have been open for a long time.
+        if let Err(err) = self.check_held(source).await {
+            self.errors.push((source.clone(), err));
+            return None;
+        }
         Some(choice)
     }
 
@@ -2092,37 +2304,33 @@ impl ExecContext {
     }
 }
 
-/// Removes `source` after it was copied, unless [`check_unchanged`] says it
-/// is no longer that. The removal follows the last look at once.
-async fn remove_unchanged(
-    backend: &dyn Backend,
-    source: &Location,
-    before: Option<Seen>,
-) -> Result<(), VfsError> {
-    check_unchanged(backend, source, before).await?;
-    backend.remove(source).await
-}
-
-/// Fails if `source` is no longer what was copied: a file that changed or was
-/// replaced since `before` was taken, or (with no `before`) a folder that
-/// something else has taken the place of. A file is told apart by kind, size,
-/// modification time and, where the backend has one, identity.
+/// Fails if `source` is no longer what was copied ([`compare`]).
 async fn check_unchanged(
     backend: &dyn Backend,
     source: &Location,
-    before: Option<Seen>,
+    before: Option<&Seen>,
 ) -> Result<(), VfsError> {
+    let id = match before {
+        Some(_) => backend.identity(source).await.ok().flatten(),
+        None => None,
+    };
+    compare(before, id, &backend.metadata(source).await?)
+}
+
+/// Fails if what is there now (`id` and `now`) is no longer what was copied: a
+/// file that changed or was replaced since `before` was taken, or (with no
+/// `before`) a folder that something else has taken the place of. A file is
+/// told apart by kind, size, modification time and, where the backend has one,
+/// identity.
+fn compare(before: Option<&Seen>, id: Option<FileId>, now: &FileEntry) -> Result<(), VfsError> {
     let changed = match before {
-        Some(Seen { entry, id }) => {
-            let same_id = backend.identity(source).await.ok().flatten() == id;
-            let now = backend.metadata(source).await?;
-            let same = same_id
+        Some(Seen { entry, id: then }) => {
+            let same = id == *then
                 && (now.kind, now.size, now.modified) == (entry.kind, entry.size, entry.modified);
             (!same).then(|| crate::tr!("move-file-changed"))
         }
         // `remove` takes a file or link as readily as an empty folder.
-        None => (!is_real_directory(&backend.metadata(source).await?))
-            .then(|| crate::tr!("move-source-changed")),
+        None => (!is_real_directory(now)).then(|| crate::tr!("move-source-changed")),
     };
     match changed {
         Some(message) => Err(VfsError::Other { message }),
@@ -2901,6 +3109,7 @@ mod undo_tests;
 #[cfg(test)]
 mod safety_tests {
     mod link_tests;
+    mod swap_tests;
     mod unread_tests;
 
     use super::*;
@@ -3335,6 +3544,7 @@ mod safety_tests {
             landing: None,
             more_sources: false,
             before: None,
+            holders: Holders::default(),
             contents_only: false,
             errors: Vec::new(),
             cancelled: false,

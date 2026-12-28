@@ -437,6 +437,39 @@ pub struct WriteOptions {
     pub owner_only: bool,
 }
 
+/// A folder held open, from [`Backend::open_folder`].
+///
+/// A path is looked up again on every call, so another program can swap a
+/// folder on the way for a link between two calls and send the second one
+/// somewhere else. These calls are about the folder that was opened, wherever
+/// its path leads by now, and every `name` is one entry directly in it. No
+/// call follows a link.
+#[async_trait]
+pub trait Folder: Send + Sync {
+    /// [`Backend::list_reporting_gaps`] for this folder.
+    async fn list(&self) -> Result<(Vec<FileEntry>, bool), VfsError>;
+
+    /// [`Backend::metadata`] for an entry.
+    async fn metadata(&self, name: &OsStr) -> Result<FileEntry, VfsError>;
+
+    /// [`Backend::identity`] for an entry.
+    async fn identity(&self, name: &OsStr) -> Result<FileId, VfsError>;
+
+    /// Which folder this one is.
+    async fn id(&self) -> Result<FileId, VfsError>;
+
+    /// Opens the folder `name`. Anything else is refused, a link to a folder
+    /// too.
+    async fn enter(&self, name: &OsStr) -> Result<Box<dyn Folder>, VfsError>;
+
+    /// Opens the folder that holds this one now, which is another than before
+    /// if this one was moved.
+    async fn parent(&self) -> Result<Box<dyn Folder>, VfsError>;
+
+    /// [`Backend::remove`] for an entry: a file, a link or an empty folder.
+    async fn remove(&self, name: &OsStr) -> Result<(), VfsError>;
+}
+
 /// Every protocol backend implements this. Object-safe (`Box<dyn Backend>`
 /// lives in the module registry, `src/modules/mod.rs`) via `async_trait`:
 /// native `async fn` in traits isn't dyn-compatible without boxing the
@@ -616,6 +649,18 @@ pub trait Backend: Send + Sync {
     /// holds anything is refused, which the removal walk relies on.
     async fn remove(&self, location: &Location) -> Result<(), VfsError>;
 
+    /// Opens the folder at `location`, following links as any path does. The
+    /// ops engine removes things from the folder it holds, not by their
+    /// paths: see [`Folder`].
+    ///
+    /// `Ok(None)`, the default, when this backend has no such calls. SFTP has
+    /// none: it names everything by path, so on a server a folder on the way
+    /// that is swapped for a link during a delete is followed. A backend that
+    /// has them must answer a failure with `Err`, never with `Ok(None)`.
+    async fn open_folder(&self, _location: &Location) -> Result<Option<Box<dyn Folder>>, VfsError> {
+        Ok(None)
+    }
+
     async fn set_times(
         &self,
         location: &Location,
@@ -755,6 +800,10 @@ impl Backend for std::sync::Arc<dyn Backend> {
 
     async fn remove(&self, location: &Location) -> Result<(), VfsError> {
         self.as_ref().remove(location).await
+    }
+
+    async fn open_folder(&self, location: &Location) -> Result<Option<Box<dyn Folder>>, VfsError> {
+        self.as_ref().open_folder(location).await
     }
 
     async fn set_times(
