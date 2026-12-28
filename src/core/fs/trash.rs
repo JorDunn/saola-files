@@ -502,7 +502,7 @@ fn try_restore(id: &TrashId) -> Result<PathBuf, Refusal> {
     move_noreplace(&id.files_path, &original).map_err(Refusal::Failed)?;
     // The item is safely back: an orphaned `.trashinfo` is cosmetic clutter,
     // not a lost file, so a failure here doesn't fail the restore.
-    remove_record(&id.info_path, info_folder);
+    remove_record(&id.info_path, info_folder, &mut |_| {});
     Ok(original)
 }
 
@@ -725,12 +725,31 @@ pub fn empty(home_trash: Option<&Path>, items: Vec<TrashedItem>) -> Vec<Undelete
     empty_watched(home_trash, items, &mut |_| {})
 }
 
-/// [`empty`], telling `removing` the path of each thing just before it goes,
-/// so that a test can change the disk in the middle of a removal.
+/// A point in the removal of a trashed item where [`empty_watched`] lets a
+/// test change the disk, or make a read fail.
+// Outside the tests nothing reads what the steps carry.
+#[cfg_attr(not(test), expect(dead_code))]
+enum Step<'a> {
+    /// The item at this path was looked at, and is the listed one. Its folder
+    /// is not held open yet.
+    Looked(&'a Path),
+    /// This file, link or emptied folder goes next.
+    Removing(&'a Path),
+    /// The folder at this path was read; the error, if it couldn't be read to
+    /// the end.
+    Listed(&'a Path, &'a mut Option<VfsError>),
+    /// The folder of this record is held open and is the listed one. The
+    /// record goes next.
+    Record(&'a Path),
+}
+
+type Watch<'w> = dyn FnMut(Step<'_>) + 'w;
+
+/// [`empty`], telling `watch` each [`Step`].
 fn empty_watched(
     home_trash: Option<&Path>,
     items: Vec<TrashedItem>,
-    removing: &mut dyn FnMut(&Path),
+    watch: &mut Watch<'_>,
 ) -> Vec<Undeleted> {
     let mut folders: Vec<(PathBuf, Halves)> = Vec::new();
     let mut undeleted = Vec::new();
@@ -739,7 +758,7 @@ fn empty_watched(
         if !folders.iter().any(|(known, _)| known == folder) {
             folders.push((folder.to_path_buf(), item.id.halves));
         }
-        if let Err(error) = delete_listed(&item.id, removing) {
+        if let Err(error) = delete_listed(&item.id, watch) {
             eprintln!(
                 "skidbladnir: couldn't remove {} while emptying the trash: {error}",
                 item.id.files_path.display()
@@ -768,8 +787,11 @@ fn empty_watched(
 ///
 /// Stricter than [`restore`]: a delete can't be taken back, so only the very
 /// same file will do, not one that agrees in everything that lasts.
-fn delete_listed(id: &TrashId, removing: &mut dyn FnMut(&Path)) -> Result<(), VfsError> {
+fn delete_listed(id: &TrashId, watch: &mut Watch<'_>) -> Result<(), VfsError> {
     let refused = |message| Err(VfsError::Other { message });
+    // It walks the whole item, so it comes before the look: little time should
+    // pass between that and the removal.
+    check_limits(&id.files_path)?;
     match look(id) {
         Ok(found) if found.is_identical(id) && found.has_same_date(id) => {}
         Ok(_) => return refused(tr!("trash-changed-since-listed")),
@@ -781,13 +803,12 @@ fn delete_listed(id: &TrashId, removing: &mut dyn FnMut(&Path)) -> Result<(), Vf
             });
         }
     }
+    watch(Step::Looked(&id.files_path));
     let removed = match hold_item(&id.files_path) {
         // The look above went by path. Only what is the listed item in the
         // folder now held open is removed.
         Ok((folder, name)) => match folder.stat(&name) {
-            Ok(meta) if id.item == Some(Identity::from(&meta)) => {
-                check_limits(&id.files_path).and_then(|()| remove_in(&folder, &name, removing))
-            }
+            Ok(meta) if id.item == Some(Identity::from(&meta)) => remove_in(&folder, &name, watch),
             Ok(_) => return refused(tr!("trash-changed-since-listed")),
             Err(err) => Err(err),
         },
@@ -800,7 +821,7 @@ fn delete_listed(id: &TrashId, removing: &mut dyn FnMut(&Path)) -> Result<(), Vf
         return Err(err);
     }
     if id.deletion_date.is_some() {
-        remove_record(&id.info_path, id.halves.info);
+        remove_record(&id.info_path, id.halves.info, watch);
     }
     Ok(())
 }
@@ -855,7 +876,7 @@ fn remove_leftover_records(trash: &Path, listed: Halves) {
         let item = files_dir.join(Path::new(&record).file_stem().unwrap_or(&record));
         // Looked at last: the whole disk can go away at any moment.
         if is_stale(&info_path) && is_absent(&item) && has_files() {
-            remove_record(&info_path, listed.info);
+            remove_record(&info_path, listed.info, &mut |_| {});
         }
     }
 }
@@ -864,7 +885,7 @@ fn remove_leftover_records(trash: &Path, listed: Halves) {
 /// real folder `info`; `None` is a link, and nothing behind one is removed.
 /// Nothing but a file named like a record is touched. The item is already
 /// gone, so a failure is only clutter and is logged, not reported.
-fn remove_record(info_path: &Path, info: Option<(u64, u64)>) {
+fn remove_record(info_path: &Path, info: Option<(u64, u64)>, watch: &mut Watch<'_>) {
     let is_record = info_path.extension() == Some(OsStr::new(TRASHINFO_SUFFIX));
     // Held open, so that the folder looked at is the one removed from.
     let folder = info_path
@@ -882,6 +903,7 @@ fn remove_record(info_path: &Path, info: Option<(u64, u64)>) {
         eprintln!("skidbladnir: left {} alone", info_path.display());
         return;
     }
+    watch(Step::Record(info_path));
     if let Err(err) = folder.remove_file(name) {
         eprintln!(
             "skidbladnir: couldn't remove the trash record {}: {err}",
@@ -1229,11 +1251,7 @@ struct Emptying {
 ///
 /// A list instead of a function that calls itself, so depth costs memory and
 /// not stack.
-fn remove_in(
-    base: &LocalFolder,
-    top: &OsStr,
-    removing: &mut dyn FnMut(&Path),
-) -> Result<(), VfsError> {
+fn remove_in(base: &LocalFolder, top: &OsStr, watch: &mut Watch<'_>) -> Result<(), VfsError> {
     let mut open: Vec<Emptying> = Vec::new();
     let mut next = Some(top.to_os_string());
     loop {
@@ -1243,14 +1261,15 @@ fn remove_in(
         };
         if let Some(name) = next.take() {
             if !holder.stat(&name)?.is_dir() {
-                removing(&holder.location().path.join(&name));
+                watch(Step::Removing(&holder.location().path.join(&name)));
                 holder.remove_file(&name)?;
             } else if open.len() >= MAX_WALK_DEPTH {
                 return Err(VfsError::TooDeep); // it grew since the check
             } else {
                 let folder = holder.enter(&name)?;
                 let id = folder.id()?;
-                let (rest, unread) = folder.names()?;
+                let (rest, mut unread) = folder.names()?;
+                watch(Step::Listed(&folder.location().path, &mut unread));
                 // Nothing in a folder that wasn't read completely is removed.
                 if let Some(err) = unread {
                     return Err(err);
@@ -1291,7 +1310,7 @@ fn remove_in(
                 }
                 None => base,
             };
-            removing(&holder.location().path.join(&done.name));
+            watch(Step::Removing(&holder.location().path.join(&done.name)));
             holder.remove(&done.name)?;
         }
     }

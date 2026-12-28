@@ -251,3 +251,34 @@ impl Folder for LocalFolder {
             .await
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A name that would lead out of the folder is refused by every call that
+    /// takes one.
+    #[test]
+    fn a_name_that_is_not_one_entry_of_the_folder_is_refused() {
+        let root =
+            std::env::temp_dir().join(format!("skidbladnir-folder-test-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("held/sub")).unwrap();
+        std::fs::write(root.join("kept"), b"contents").unwrap();
+        std::fs::write(root.join("held/sub/kept"), b"contents").unwrap();
+        let folder = LocalFolder::open(&root.join("held")).unwrap();
+        let refused = VfsError::Other {
+            message: crate::tr!("error-unsafe-entry-name"),
+        };
+
+        for name in ["..", ".", "", "../kept", "sub/kept"].map(OsStr::new) {
+            assert_eq!(folder.stat(name).map(|_| ()), Err(refused.clone()));
+            assert_eq!(folder.enter(name).map(|_| ()), Err(refused.clone()));
+            assert_eq!(folder.remove(name), Err(refused.clone()));
+            assert_eq!(folder.remove_file(name), Err(refused.clone()));
+        }
+
+        assert!(root.join("kept").exists());
+        assert!(root.join("held/sub/kept").exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
