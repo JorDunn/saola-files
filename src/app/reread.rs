@@ -8,6 +8,8 @@
 //! When the work has ended, the selection goes with every item that is known
 //! to have been renamed, before the new listing is there. A name whose item
 //! can't be known is dropped from it (`ui/dirview/reread.rs`).
+//! The names of a bulk rename, or of its undo, are not followed: nothing with
+//! such a name stays selected (`ui/dirview/batch.rs`).
 //!
 //! - Work that runs as a task carries its [`Changed`] in its
 //!   [`Held`](super::file_work::Held) ([`App::hold_changing`]).
@@ -241,6 +243,7 @@ mod tests {
     use iced::futures::{StreamExt, future};
     use iced_test::runtime::{Action as Work, task};
 
+    use super::super::test_support::Screen;
     use super::super::{App, Message, directory_message};
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
     use skidbladnir::core::fs::move_record::MoveRecord;
@@ -387,6 +390,15 @@ mod tests {
         dir: Location,
     }
 
+    fn new_app() -> App {
+        App::new(
+            config::Config::parse("").expect("valid TOML"),
+            cli::Cli::default(),
+            core::state::Store::default(),
+        )
+        .0
+    }
+
     /// Carries out `task` and everything that follows from it.
     async fn run(app: &mut App, task: Task<Message>) {
         let mut waiting = vec![task];
@@ -417,12 +429,7 @@ mod tests {
         async fn new() -> Bench {
             static NEXT: AtomicUsize = AtomicUsize::new(0);
             let n = NEXT.fetch_add(1, Ordering::Relaxed);
-            let app = App::new(
-                config::Config::parse("").expect("valid TOML"),
-                cli::Cli::default(),
-                core::state::Store::default(),
-            )
-            .0;
+            let app = new_app();
             let dir = Location::parse(&format!("sftp://reread{n}.invalid/srv"));
             let server = Arc::new(Server::default());
             server.put("/srv", true);
@@ -842,7 +849,16 @@ mod tests {
         let into = bench.at("/srv/sub");
         let task = bench.app.submit_paste_op(ops::OpKind::Copy, sources, into);
         drop(task);
-        bench.app.active_op_had_conflict = true;
+        let (reply, _answers) = iced::futures::channel::mpsc::channel(1);
+        let conflict = ops::Conflict {
+            source: bench.at("/srv/a"),
+            dest: bench.at("/srv/sub/a"),
+        };
+        deliver(
+            &mut bench,
+            Message::OpEvent(ops::OpEvent::Conflict { conflict, reply }),
+        )
+        .await;
         let end = ops::OpEvent::Finished {
             errors: Vec::new(),
             omitted: 0,
@@ -1087,6 +1103,231 @@ mod tests {
             run(&mut bench.app, task).await;
 
             assert_eq!(bench.listings(), before + reads, "{action:?}");
+        }
+    }
+
+    /// Presses Refresh and hands back the answer, not yet delivered.
+    async fn asked(bench: &mut Bench) -> Message {
+        let task = bench.view(dirview::Message::Action(Action::Refresh));
+        first(task).await
+    }
+
+    async fn deliver(bench: &mut Bench, message: Message) {
+        let task = bench.app.update(message);
+        run(&mut bench.app, task).await;
+    }
+
+    #[tokio::test]
+    async fn a_click_after_a_reading_during_the_work_does_not_move_to_another_file() {
+        let mut bench = Bench::new().await;
+        renamed(&bench, "/srv/a", "/srv/x");
+        bench.act(Action::Refresh).await;
+        let _ = bench.app.push_undo(rename_entry(&bench, "a", "x"));
+        let task = bench.event(Event::UndoRequested);
+        let result = first(task).await;
+        // The undo is done on the server, and another program has made a new
+        // `x` since. F5 shows both before the result is handled.
+        bench.server.put("/srv/x", false);
+        bench.act(Action::Refresh).await;
+        // Rows: sub, a, b, c, x.
+        bench.select(4).await;
+        assert_eq!(bench.selected(), ["x"]);
+        deliver(&mut bench, result).await;
+        assert!(bench.selected().is_empty(), "{:?}", bench.selected());
+    }
+
+    /// Shows `shown`, asks for `/srv/sub/a` before `a` is moved there, and
+    /// delivers that listing after the Move.
+    async fn shown_item_moved_in_meanwhile(bench: &mut Bench, shown: Location) {
+        bench.go(shown).await;
+        let reveal = bench
+            .app
+            .update(Message::Dbus(integration::dbus::Event::Reveal(
+                bench.at("/srv/sub/a"),
+            )));
+        let listing = reveal_listing(reveal).await;
+        let sources = vec![bench.at("/srv/a")];
+        let into = bench.at("/srv/sub");
+        drop(bench.app.submit_paste_op(ops::OpKind::Move, sources, into));
+        renamed(bench, "/srv/a", "/srv/sub/a");
+        let end = ops::OpEvent::Finished {
+            errors: Vec::new(),
+            omitted: 0,
+        };
+        deliver(bench, Message::OpEvent(end)).await;
+        deliver(bench, listing).await;
+
+        assert_eq!(bench.selected(), ["a"]);
+        assert!(!bench.app.error_notice.is_showing());
+    }
+
+    #[tokio::test]
+    async fn a_show_request_is_listed_again_while_an_untouched_folder_is_shown() {
+        let mut bench = Bench::new().await;
+        bench.server.put("/srv/other", true);
+        let other = bench.at("/srv/other");
+        shown_item_moved_in_meanwhile(&mut bench, other).await;
+    }
+
+    #[tokio::test]
+    async fn a_show_request_is_listed_again_while_a_watched_folder_is_shown() {
+        let scratch =
+            std::env::temp_dir().join(format!("skidbladnir-reread-shown-{}", std::process::id()));
+        std::fs::create_dir_all(&scratch).expect("scratch folder");
+        let mut bench = Bench::new().await;
+        shown_item_moved_in_meanwhile(&mut bench, Location::local(&scratch)).await;
+        let _ = std::fs::remove_dir_all(&scratch);
+    }
+
+    #[tokio::test]
+    async fn a_listing_from_before_a_rename_does_not_bring_the_old_name_back() {
+        // How many of the two answers land before the rename ends.
+        for early in [0, 1, 2] {
+            let mut bench = Bench::new().await;
+            bench.select(1).await;
+            let mut answers = vec![asked(&mut bench).await, asked(&mut bench).await];
+            let _ = bench.view(dirview::Message::Action(Action::Rename));
+            let _ = bench.view(dirview::Message::RenameChanged("x".to_owned()));
+            let task = bench.view(dirview::Message::RenameSubmitted);
+            let late = answers.split_off(early);
+            for answer in answers {
+                deliver(&mut bench, answer).await;
+            }
+            run(&mut bench.app, task).await;
+            for answer in late {
+                deliver(&mut bench, answer).await;
+            }
+            assert_eq!(bench.shown(), ["b", "c", "sub", "x"], "{early}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_old_answer_during_a_second_rename_does_not_bring_the_first_old_name_back() {
+        let mut bench = Bench::new().await;
+        bench.select(1).await;
+        let old = asked(&mut bench).await;
+        let _ = bench.view(dirview::Message::Action(Action::Rename));
+        let _ = bench.view(dirview::Message::RenameChanged("x".to_owned()));
+        let task = bench.view(dirview::Message::RenameSubmitted);
+        // The reading that the end of the rename asks for is not answered
+        // yet when the next one starts.
+        let reading = end_work(&mut bench, task).await;
+        // Rows: sub, b, c, x. Rename `b`.
+        bench.act(Action::MoveCursorHome).await;
+        bench.act(Action::MoveCursorDown).await;
+        let _ = bench.view(dirview::Message::Action(Action::Rename));
+        let _ = bench.view(dirview::Message::RenameChanged("y".to_owned()));
+        let second = bench.view(dirview::Message::RenameSubmitted);
+        deliver(&mut bench, old).await;
+        assert_eq!(bench.shown(), ["b", "c", "sub", "x"]);
+        run(&mut bench.app, reading).await;
+        run(&mut bench.app, second).await;
+        assert_eq!(bench.shown(), ["c", "sub", "x", "y"]);
+    }
+
+    #[tokio::test]
+    async fn a_passed_reading_from_before_a_rename_stays_ignored_during_the_next_one() {
+        let mut bench = Bench::new().await;
+        bench.select(1).await;
+        let passed = asked(&mut bench).await;
+        bench.act(Action::Refresh).await;
+        let _ = bench.view(dirview::Message::Action(Action::Rename));
+        let _ = bench.view(dirview::Message::RenameChanged("x".to_owned()));
+        let task = bench.view(dirview::Message::RenameSubmitted);
+        run(&mut bench.app, task).await;
+        bench.act(Action::MoveCursorHome).await;
+        bench.act(Action::MoveCursorDown).await;
+        let _ = bench.view(dirview::Message::Action(Action::Rename));
+        let _ = bench.view(dirview::Message::RenameChanged("y".to_owned()));
+        let _second = bench.view(dirview::Message::RenameSubmitted);
+        deliver(&mut bench, passed).await;
+        assert_eq!(bench.shown(), ["b", "c", "sub", "x"]);
+    }
+
+    #[tokio::test]
+    async fn a_rename_reads_again_what_the_readings_around_it_should_have_shown() {
+        // Both answers land during the rename, the older one last; or the
+        // newer one is still on the way when the rename ends.
+        for older_last in [true, false] {
+            let mut bench = Bench::new().await;
+            bench.select(1).await;
+            let older = asked(&mut bench).await;
+            bench.server.put("/srv/new", false);
+            let newer = asked(&mut bench).await;
+            let _ = bench.view(dirview::Message::Action(Action::Rename));
+            let _ = bench.view(dirview::Message::RenameChanged("x".to_owned()));
+            let task = bench.view(dirview::Message::RenameSubmitted);
+            let late = if older_last {
+                deliver(&mut bench, newer).await;
+                deliver(&mut bench, older).await;
+                None
+            } else {
+                deliver(&mut bench, older).await;
+                Some(newer)
+            };
+            run(&mut bench.app, task).await;
+            if let Some(late) = late {
+                deliver(&mut bench, late).await;
+            }
+            assert_eq!(bench.shown(), ["b", "c", "new", "sub", "x"], "{older_last}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_older_reading_does_not_replace_the_rows_of_a_show_request() {
+        let mut bench = Bench::new().await;
+        let old = asked(&mut bench).await;
+        bench.server.put("/srv/new", false);
+        let reveal = bench
+            .app
+            .update(Message::Dbus(integration::dbus::Event::Reveal(
+                bench.at("/srv/new"),
+            )));
+        let listing = reveal_listing(reveal).await;
+        deliver(&mut bench, listing).await;
+        deliver(&mut bench, old).await;
+        assert_eq!(bench.selected(), ["new"]);
+    }
+
+    #[tokio::test]
+    async fn an_undo_that_hides_the_file_closes_its_rename_field() {
+        let mut bench = Bench::new().await;
+        renamed(&bench, "/srv/a", "/srv/x");
+        bench.server.put("/srv/x", false);
+        bench.act(Action::Refresh).await;
+        bench.select(3).await;
+        let _ = bench.app.push_undo(rename_entry(&bench, ".a", "x"));
+        let _ = bench.view(dirview::Message::Action(Action::Rename));
+        let task = bench.event(Event::UndoRequested);
+        let _ = end_work(&mut bench, task).await;
+        let view = bench.app.focused_view().expect("a view");
+        assert!(view.rename_state().is_none());
+    }
+
+    /// An undo, or a reading after other work, can move the row of an open
+    /// rename field. Its focus has to come along.
+    #[tokio::test]
+    async fn typing_goes_on_when_an_undo_or_a_reading_moves_the_field() {
+        for moved_by in ["an undo", "a reading"] {
+            let mut bench = Bench::new().await;
+            bench.select(1).await;
+            let _ = bench.app.push_undo(rename_entry(&bench, "z", "a"));
+            let _ = bench.view(dirview::Message::Action(Action::Rename));
+            let _ = bench.view(dirview::Message::RenameChanged("typed".to_owned()));
+            let work = (moved_by == "an undo").then(|| bench.app.start_undo());
+            let result = match work {
+                Some(work) => first(work).await,
+                None => {
+                    bench.server.put("/srv/0", true);
+                    asked(&mut bench).await
+                }
+            };
+            let app = std::mem::replace(&mut bench.app, new_app());
+            let mut screen = Screen::new(app, 1100.0, 720.0);
+            screen.run(iced::widget::operation::focus(dirview::RENAME_INPUT_ID));
+            assert!(screen.focused_field().is_some(), "{moved_by}: before");
+            screen.update(result);
+            assert!(screen.focused_field().is_some(), "{moved_by}: after");
         }
     }
 }

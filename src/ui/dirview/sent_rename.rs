@@ -267,6 +267,13 @@ impl DirectoryView {
             Err(err) => err,
         };
         sent.log(&err);
+        // A reading from before others landed while the rename ran, and
+        // nothing has replaced it: read over it.
+        let again = if here && std::mem::take(&mut self.older_rows) {
+            self.load()
+        } else {
+            Task::none()
+        };
 
         if here && let Some(held) = self.selection.release(&sent.old_name) {
             // Nothing was renamed, so the old name is still the item's own,
@@ -299,11 +306,11 @@ impl DirectoryView {
                     VfsError::AlreadyExists { .. } => crate::tr!("dirview-rename-taken"),
                     other => other.to_string(),
                 });
-                return (Task::none(), None);
+                return (again, None);
             }
         }
         let on_screen = here && !self.covered;
-        (Task::none(), Some(sent.failed(err, on_screen)))
+        (again, Some(sent.failed(err, on_screen)))
     }
 
     /// The rename worked and its folder is the one shown.
@@ -317,10 +324,17 @@ impl DirectoryView {
         }
         let reported = known.heard == Heard::Report;
         let old_listed = !reported && self.has_entry(&sent.old_name);
-        // A listing on its way can be from before the rename. Rows that hold
-        // the old name and don't show which file has it are no better.
-        let out_of_date =
-            self.loading || (old_listed && (known.doubted || self.has_entry(&sent.new_name)));
+        // A listing on its way can be from before the rename. So is every
+        // one asked for until now, and one of those may be in the rows
+        // already. Rows that hold the old name and don't show which file has
+        // it are no better.
+        let unanswered = self.reading_unanswered();
+        self.ignore_readings(self.readings);
+        let older_rows = std::mem::take(&mut self.older_rows);
+        let out_of_date = self.loading
+            || unanswered
+            || older_rows
+            || (old_listed && (known.doubted || self.has_entry(&sent.new_name)));
         let mut task = Task::none();
         if !reported {
             // After lost reports, this one still comes if the rows are newer

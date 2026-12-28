@@ -103,6 +103,9 @@ impl DirectoryView {
             let _ = self.enter(location.clone());
             self.start_at_top = true;
         }
+        // These rows land like any other reading's: an older one that is
+        // answered later must not replace them.
+        self.newest_landed = self.newest_landed.max(self.target_reading);
         let Some(reveal) = reveal else {
             self.pending_select = select;
             return self.update(Message::Listed(location, result));

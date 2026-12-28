@@ -596,6 +596,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_requested_listing_from_before_lost_reports_does_not_keep_its_rows() {
+        let folder = Folder::new("target-overflow");
+        folder.write("a", 1);
+        let mut view = folder.view().await;
+
+        let shown = target(&mut view, &folder).await;
+        folder.write("a", 3);
+        let reload = view.update(Message::Watch(vec![DirEvent::Overflow])).0;
+        settle(&mut view, run(reload).await).await;
+        settle(&mut view, shown).await;
+
+        assert_eq!(size(&view, "a"), Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_listing_that_a_newer_one_has_passed_does_not_stop_reads() {
+        let folder = Folder::new("hanging");
+        folder.write("a", 1);
+        let mut view = folder.view().await;
+
+        // Never answers.
+        let _hanging = view.load();
+        let second = view.load();
+        settle(&mut view, run(second).await).await;
+        folder.write("a", 2);
+        let read = changed(&mut view, "a");
+        settle(&mut view, run(read).await).await;
+
+        assert_eq!(size(&view, "a"), Some(2));
+    }
+
+    #[tokio::test]
+    async fn a_request_met_from_newer_rows_lets_the_waiting_reads_start() {
+        let folder = Folder::new("target-waited");
+        folder.write("a", 1);
+        let mut view = folder.view().await;
+
+        let shown = target(&mut view, &folder).await;
+        let listing = view.load();
+        settle(&mut view, run(listing).await).await;
+        folder.write("a", 2);
+        let read = changed(&mut view, "a");
+        settle(&mut view, run(read).await).await;
+        settle(&mut view, shown).await;
+
+        assert_eq!(size(&view, "a"), Some(2));
+    }
+
+    #[tokio::test]
+    async fn an_old_listing_applied_during_a_refused_rename_is_read_over() {
+        let folder = Folder::new("left-refused");
+        folder.write("a", 1);
+        std::fs::create_dir(folder.0.join("taken")).expect("a folder");
+        let mut view = folder.view().await;
+
+        let before = view.load();
+        let before = run(before).await;
+        folder.write("a", 4);
+        let away = view.navigate(Location::local(folder.0.join("taken")));
+        drop(away);
+        let back = view.navigate(folder.location());
+        settle(&mut view, run(back).await).await;
+        let rename = refused_rename(&mut view, "a", "taken");
+        settle(&mut view, before).await;
+        settle(&mut view, run(rename).await).await;
+
+        assert_eq!(size(&view, "a"), Some(4));
+    }
+
+    #[tokio::test]
     async fn a_listing_that_is_dropped_is_not_waited_for() {
         let folder = Folder::new("dropped");
         folder.write("a", 1);
