@@ -70,7 +70,10 @@
 //! it is read and again just before it is removed
 //! (`ExecContext::remove_original`). One that changed or was replaced in
 //! between stays, and is reported. The look and the removal are two calls, so a
-//! change in between them is not seen.
+//! change in between them is not seen. The copy reads by path, so right after
+//! it the path has to still lead to the file that was looked at; a folder on
+//! the way that is swapped for a link and back again within that time is not
+//! seen.
 //!
 //! **Removing from open folders.** The originals of a Move are removed from the
 //! folder that held the source before the copy began, and a delete from the one
@@ -1352,6 +1355,8 @@ struct Moved {
     source: Location,
     /// A file as it was before it was copied; `None` for a folder.
     before: Option<Seen>,
+    /// Why it is not to be removed, if that was plain right after the copy.
+    stays: Option<VfsError>,
     /// What to write down once it is removed.
     step: Option<MoveStep>,
 }
@@ -1422,6 +1427,7 @@ impl ExecContext {
                 self.moved.push(Moved {
                     source: done.source,
                     before: None,
+                    stays: None,
                     step: Some(step),
                 });
             }
@@ -1461,7 +1467,7 @@ impl ExecContext {
             None => None,
         };
         let now = chain.metadata(backend.as_ref(), &name).await?;
-        compare(before, id, &now)?;
+        compare(before.as_ref(), id, &now)?;
         chain.remove(backend.as_ref(), &name).await
     }
 
@@ -1522,6 +1528,7 @@ impl ExecContext {
             let Moved {
                 source,
                 before,
+                stays,
                 step,
             } = moved;
             let more = self.more_sources;
@@ -1530,7 +1537,11 @@ impl ExecContext {
                 kept.extend(source.parent());
                 continue;
             }
-            match self.remove_original(&source, before).await {
+            let removed = match stays {
+                Some(err) => Err(err),
+                None => self.remove_original(&source, before).await,
+            };
+            match removed {
                 Ok(()) => step.into_iter().for_each(|step| self.record.push(step)),
                 Err(err) => self.errors.push((source, err)),
             }
@@ -2124,11 +2135,16 @@ impl ExecContext {
         }
         let step = self.landing.take();
         let before = self.before.take();
+        // Looked at by path, as the copy read it: if the path leads to another
+        // file by now (a folder on the way was swapped for a link, say), the
+        // copy may be of that one. The removal looks in the folder held open,
+        // where nothing shows this.
+        let by_path = check_unchanged(source_backend, &source, before.as_ref()).await;
         if self.in_partly_read() {
             // The original stays anyway, but a copy that is older than it
             // has to be said: not where the copy is about to be given up.
             if self.open.iter().all(|folder| folder.swap.is_none())
-                && let Err(err) = check_unchanged(source_backend, &source, before).await
+                && let Err(err) = by_path
             {
                 self.errors.push((source, err));
             }
@@ -2138,12 +2154,18 @@ impl ExecContext {
             self.moved.push(Moved {
                 source,
                 before,
+                stays: by_path.err(),
                 step,
             });
-        } else if let Err(err) = self.remove_original(&source, before).await {
-            self.errors.push((source, err));
-        } else {
-            step.into_iter().for_each(|step| self.record.push(step));
+            return;
+        }
+        let removed = match by_path {
+            Ok(()) => self.remove_original(&source, before).await,
+            Err(err) => Err(err),
+        };
+        match removed {
+            Ok(()) => step.into_iter().for_each(|step| self.record.push(step)),
+            Err(err) => self.errors.push((source, err)),
         }
     }
 
@@ -2227,7 +2249,7 @@ impl ExecContext {
 async fn check_unchanged(
     backend: &dyn Backend,
     source: &Location,
-    before: Option<Seen>,
+    before: Option<&Seen>,
 ) -> Result<(), VfsError> {
     let id = match before {
         Some(_) => backend.identity(source).await.ok().flatten(),
@@ -2241,10 +2263,10 @@ async fn check_unchanged(
 /// `before`) a folder that something else has taken the place of. A file is
 /// told apart by kind, size, modification time and, where the backend has one,
 /// identity.
-fn compare(before: Option<Seen>, id: Option<FileId>, now: &FileEntry) -> Result<(), VfsError> {
+fn compare(before: Option<&Seen>, id: Option<FileId>, now: &FileEntry) -> Result<(), VfsError> {
     let changed = match before {
         Some(Seen { entry, id: then }) => {
-            let same = id == then
+            let same = id == *then
                 && (now.kind, now.size, now.modified) == (entry.kind, entry.size, entry.modified);
             (!same).then(|| crate::tr!("move-file-changed"))
         }

@@ -93,6 +93,8 @@ enum At {
     /// Just before the first folder of the copy is made: the source has been
     /// picked, and nothing in it has been looked at.
     Copying,
+    /// Just before the first file is read, after it has been looked at.
+    Reading,
 }
 
 type Act = Box<dyn FnOnce() + Send>;
@@ -193,6 +195,7 @@ impl Backend for Meddler {
         LocalBackend::new().metadata(l).await
     }
     async fn read(&self, l: &Location) -> Result<ReadStream, VfsError> {
+        self.strike(|at| at == At::Reading);
         LocalBackend::new().read(l).await
     }
     async fn write(&self, l: &Location) -> Result<WriteSink, VfsError> {
@@ -374,6 +377,26 @@ async fn a_move_removes_nothing_behind_a_link_swapped_in_during_the_copy() {
 
     // What was read through the link is not what is in the folder held since
     // before the copy, so no file is taken from either.
+    assert_eq!(here.holds("outside"), before);
+    assert!(!errors.is_empty());
+    for name in ["aside/tree/a", "aside/tree/b", "aside/tree/sub/c"] {
+        assert!(here.path(name).exists(), "{name}");
+    }
+}
+
+#[tokio::test]
+async fn a_move_keeps_an_original_when_another_file_was_read_in_its_place() {
+    let here = twins();
+    let Some(away) = Scratch::on_another_disk(&here) else {
+        return;
+    };
+    let before = here.holds("outside");
+    let meddler = Meddler::new(At::Reading, here.swapper("p", "outside"));
+
+    let errors = run_meddled(&meddler, &[here.path("p/tree")], Some(&away.0)).await;
+
+    // The copy of the first file may be of the one behind the link, so the
+    // original that was looked at stays, like all the others.
     assert_eq!(here.holds("outside"), before);
     assert!(!errors.is_empty());
     for name in ["aside/tree/a", "aside/tree/b", "aside/tree/sub/c"] {
