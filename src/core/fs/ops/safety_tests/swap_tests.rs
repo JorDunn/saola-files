@@ -95,6 +95,18 @@ enum At {
     Copying,
     /// Just before the first file is read, after it has been looked at.
     Reading,
+    /// Just before a folder is listed by path, as the count before a delete
+    /// does.
+    Counting,
+    /// Just after an open folder has said what the entry of this name is.
+    Looked(&'static str),
+    /// Just after the first rename that worked.
+    Renamed,
+    /// When the backend is asked what it can do for the second time, which a
+    /// move to the trash does once for each item.
+    SecondTrash,
+    /// While the first question about a taken name is open.
+    Asking,
 }
 
 type Act = Box<dyn FnOnce() + Send>;
@@ -105,6 +117,7 @@ struct Meddler {
     /// Folders held open now, and the most there ever were.
     open: Arc<AtomicUsize>,
     most: Arc<AtomicUsize>,
+    asked: Arc<AtomicUsize>,
 }
 
 impl Meddler {
@@ -113,6 +126,7 @@ impl Meddler {
             act: Arc::new(Mutex::new(Some((at, Box::new(act))))),
             open: Arc::default(),
             most: Arc::default(),
+            asked: Arc::default(),
         }
     }
 
@@ -160,7 +174,10 @@ impl Folder for Watched {
         self.folder.list().await
     }
     async fn metadata(&self, name: &OsStr) -> Result<FileEntry, VfsError> {
-        self.folder.metadata(name).await
+        let entry = self.folder.metadata(name).await;
+        self.meddler
+            .strike(|at| matches!(at, At::Looked(what) if name == what));
+        entry
     }
     async fn identity(&self, name: &OsStr) -> Result<FileId, VfsError> {
         self.folder.identity(name).await
@@ -186,9 +203,13 @@ impl Backend for Meddler {
         LocalBackend::SCHEME
     }
     fn caps(&self) -> Caps {
+        if self.asked.fetch_add(1, Ordering::SeqCst) == 1 {
+            self.strike(|at| at == At::SecondTrash);
+        }
         LocalBackend::new().caps()
     }
     async fn list(&self, l: &Location) -> Result<Vec<FileEntry>, VfsError> {
+        self.strike(|at| at == At::Counting);
         LocalBackend::new().list(l).await
     }
     async fn metadata(&self, l: &Location) -> Result<FileEntry, VfsError> {
@@ -224,7 +245,11 @@ impl Backend for Meddler {
         LocalBackend::new().rename(from, to).await
     }
     async fn rename_noreplace(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
-        LocalBackend::new().rename_noreplace(from, to).await
+        let renamed = LocalBackend::new().rename_noreplace(from, to).await;
+        if renamed.is_ok() {
+            self.strike(|at| at == At::Renamed);
+        }
+        renamed
     }
     async fn remove(&self, l: &Location) -> Result<(), VfsError> {
         self.removing(l.path.file_name());
@@ -248,7 +273,8 @@ impl Backend for Meddler {
 }
 
 /// Deletes `sources`, or with `into` moves them there, and returns what
-/// couldn't be done.
+/// couldn't be done. A question about a taken name is answered with
+/// Overwrite.
 async fn run_meddled(
     meddler: &Meddler,
     sources: &[PathBuf],
@@ -260,17 +286,59 @@ async fn run_meddled(
         Some(into) => OpRequest::new(id, OpKind::Move, sources, Location::local(into)),
         None => OpRequest::removal(id, OpKind::Delete, sources),
     };
+    run_request(meddler, request).await
+}
+
+/// Moves `sources` to the trash at `trash`, never the real one.
+async fn trash_meddled(
+    meddler: &Meddler,
+    sources: &[PathBuf],
+    trash: PathBuf,
+) -> Vec<(Location, VfsError)> {
+    let id = OpIdSource::default().alloc();
+    let sources = sources.iter().map(Location::local).collect();
+    let mut request = OpRequest::removal(id, OpKind::Trash, sources);
+    request.trash_root = Some(trash);
+    run_request(meddler, request).await
+}
+
+async fn run_request(meddler: &Meddler, request: OpRequest) -> Vec<(Location, VfsError)> {
     let backend = meddler.clone();
     let mut events = run_with(&request, move |_| {
         Some(Box::new(backend.clone()) as Box<dyn Backend>)
     });
     while let Some(event) = events.next().await {
-        if let OpEvent::Finished { errors, .. } = event {
-            assert!(meddler.struck(), "the other program never got its turn");
-            return errors;
+        match event {
+            OpEvent::Conflict { mut reply, .. } => {
+                meddler.strike(|at| at == At::Asking);
+                let answer = ConflictDecision {
+                    choice: ConflictChoice::Overwrite,
+                    apply_to_all: true,
+                };
+                reply.try_send(answer).unwrap();
+            }
+            OpEvent::LinkConflict { mut reply, .. } => {
+                meddler.strike(|at| at == At::Asking);
+                let answer = LinkDecision {
+                    choice: LinkChoice::Overwrite,
+                    apply_to_all: true,
+                };
+                reply.try_send(answer).unwrap();
+            }
+            OpEvent::Finished { errors, .. } => {
+                assert!(meddler.struck(), "the other program never got its turn");
+                return errors;
+            }
+            _ => {}
         }
     }
     panic!("the operation never finished");
+}
+
+/// What an item is refused with when its path leads elsewhere by now.
+fn moved(path: PathBuf) -> (Location, VfsError) {
+    let message = tr!("error-folder-moved");
+    (Location::local(path), VfsError::Other { message })
 }
 
 const TREE: [&str; 4] = ["tree/a", "tree/b", "tree/empty/", "tree/sub/c"];
@@ -455,4 +523,191 @@ async fn a_delete_works_in_a_folder_that_cannot_be_listed() {
 
     assert_eq!(errors, []);
     assert_eq!(here.holds("p"), [""; 0]);
+}
+
+#[tokio::test]
+async fn a_move_of_several_items_takes_nothing_from_behind_a_link_swapped_in() {
+    let here = twins();
+    let Some(away) = Scratch::on_another_disk(&here) else {
+        return;
+    };
+    let before = here.holds("outside");
+    let meddler = Meddler::new(At::Removing(""), here.swapper("p", "outside"));
+    let picked = [here.path("p/tree"), here.path("p/loose")];
+
+    let errors = run_meddled(&meddler, &picked, Some(&away.0)).await;
+
+    assert_eq!(here.holds("outside"), before);
+    assert_eq!(errors, [moved(here.path("p/loose"))]);
+    assert_eq!(here.holds("aside"), ["loose"]);
+    assert_eq!(away.holds(""), TREE_HOLDS);
+}
+
+/// Two picked items from two folders, and behind the link a file with the
+/// name of the second.
+fn two_folders() -> Scratch {
+    let here = Scratch::new();
+    here.make(&["p/first", "q/second", "outside/second"]);
+    here
+}
+
+#[tokio::test]
+async fn a_move_from_several_folders_checks_each_one_before_using_it() {
+    let here = two_folders();
+    let Some(away) = Scratch::on_another_disk(&here) else {
+        return;
+    };
+    let meddler = Meddler::new(At::Removing(""), here.swapper("q", "outside"));
+    let picked = [here.path("p/first"), here.path("q/second")];
+
+    let errors = run_meddled(&meddler, &picked, Some(&away.0)).await;
+
+    assert_eq!(errors, [moved(here.path("q/second"))]);
+    assert_eq!(here.holds("outside"), ["second"]);
+    assert_eq!(here.holds("aside"), ["second"]);
+    assert_eq!(away.holds(""), ["first"]);
+}
+
+#[tokio::test]
+async fn a_delete_from_several_folders_checks_each_one_before_using_it() {
+    let here = two_folders();
+    let meddler = Meddler::new(At::Removing(""), here.swapper("q", "outside"));
+    let picked = [here.path("p/first"), here.path("q/second")];
+
+    let errors = run_meddled(&meddler, &picked, None).await;
+
+    assert_eq!(errors, [moved(here.path("q/second"))]);
+    assert_eq!(here.holds("outside"), ["second"]);
+    assert_eq!(here.holds("aside"), ["second"]);
+}
+
+#[tokio::test]
+async fn a_delete_holds_the_folder_of_the_items_before_it_counts_them() {
+    let here = twins();
+    let before = here.holds("outside");
+    let meddler = Meddler::new(At::Counting, here.swapper("p", "outside"));
+
+    let errors = run_meddled(&meddler, &[here.path("p/tree")], None).await;
+
+    assert_eq!(errors, []);
+    assert_eq!(here.holds("outside"), before);
+    assert_eq!(here.holds("aside"), ["loose"]);
+}
+
+#[tokio::test]
+async fn a_delete_does_not_enter_a_folder_that_became_a_link_after_the_look() {
+    let here = Scratch::new();
+    here.make(&["tree/sub/x", "outside/x"]);
+    let meddler = Meddler::new(At::Looked("sub"), here.swapper("tree/sub", "outside"));
+
+    let errors = run_meddled(&meddler, &[here.path("tree")], None).await;
+
+    assert_eq!(here.holds("outside"), ["x"]);
+    let location = Location::local(here.path("tree/sub")).to_string();
+    let refused = VfsError::NotADirectory { location };
+    assert_eq!(errors, [(Location::local(here.path("tree/sub")), refused)]);
+}
+
+#[tokio::test]
+async fn a_move_on_one_disk_renames_nothing_from_behind_a_link_swapped_in() {
+    let here = twins();
+    here.make(&["into/"]);
+    let before = here.holds("outside");
+    let meddler = Meddler::new(At::Renamed, here.swapper("p", "outside"));
+    let picked = [here.path("p/loose"), here.path("p/tree")];
+
+    let errors = run_meddled(&meddler, &picked, Some(&here.path("into"))).await;
+
+    assert_eq!(here.holds("outside"), before);
+    assert_eq!(errors, [moved(here.path("p/tree"))]);
+    assert_eq!(here.holds("into"), ["loose"]);
+}
+
+#[tokio::test]
+async fn a_merge_on_one_disk_renames_nothing_from_behind_a_link_swapped_in() {
+    let here = twins();
+    here.make(&["into/tree/"]);
+    let before = here.holds("outside");
+    let meddler = Meddler::new(At::Renamed, here.swapper("p", "outside"));
+
+    let errors = run_meddled(&meddler, &[here.path("p/tree")], Some(&here.path("into"))).await;
+
+    assert_eq!(here.holds("outside"), before);
+    assert!(!errors.is_empty());
+    // One item went before the swap.
+    assert_eq!(
+        std::fs::read_dir(here.path("into/tree")).unwrap().count(),
+        1
+    );
+}
+
+#[tokio::test]
+async fn an_overwrite_renames_nothing_from_behind_a_link_swapped_in_during_the_question() {
+    let here = twins();
+    here.make(&["into/loose"]);
+    let before = here.holds("outside");
+    let meddler = Meddler::new(At::Asking, here.swapper("p", "outside"));
+
+    let errors = run_meddled(&meddler, &[here.path("p/loose")], Some(&here.path("into"))).await;
+
+    assert_eq!(here.holds("outside"), before);
+    assert_eq!(errors, [moved(here.path("p/loose"))]);
+    assert!(here.path("aside/loose").exists());
+}
+
+#[tokio::test]
+async fn a_link_is_not_replaced_by_a_folder_from_behind_a_link_swapped_in() {
+    let here = twins();
+    here.make(&["into/", "kept/"]);
+    symlink(here.path("kept"), here.path("into/tree")).unwrap();
+    let before = here.holds("outside");
+    let meddler = Meddler::new(At::Asking, here.swapper("p", "outside"));
+
+    let errors = run_meddled(&meddler, &[here.path("p/tree")], Some(&here.path("into"))).await;
+
+    assert_eq!(here.holds("outside"), before);
+    assert_eq!(errors, [moved(here.path("p/tree"))]);
+    assert!(here.path("into/tree").is_symlink());
+}
+
+#[tokio::test]
+async fn a_move_to_the_trash_takes_nothing_from_behind_a_link_swapped_in() {
+    let here = twins();
+    let before = here.holds("outside");
+    let meddler = Meddler::new(At::SecondTrash, here.swapper("p", "outside"));
+    let picked = [here.path("p/tree"), here.path("p/loose")];
+
+    let errors = trash_meddled(&meddler, &picked, here.path("Trash")).await;
+
+    assert_eq!(here.holds("outside"), before);
+    assert_eq!(errors, [moved(here.path("p/loose"))]);
+}
+
+#[tokio::test]
+async fn many_picked_items_cost_no_more_open_folders_than_one() {
+    let here = Scratch::new();
+    let names: Vec<String> = (0..40).map(|n| format!("p/{}/f{n}", n % 8)).collect();
+    here.make(&names.iter().map(String::as_str).collect::<Vec<_>>());
+    let picked: Vec<PathBuf> = names.iter().map(|name| here.path(name)).collect();
+    let meddler = Meddler::new(At::Removing(""), || {});
+
+    let errors = run_meddled(&meddler, &picked, None).await;
+
+    assert_eq!(errors, []);
+    assert!(meddler.most.load(Ordering::SeqCst) <= 2);
+    assert_eq!(meddler.open.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn a_move_notes_every_folder_before_it_renames_the_first_item() {
+    let here = two_folders();
+    here.make(&["into/"]);
+    let meddler = Meddler::new(At::Renamed, here.swapper("q", "outside"));
+    let picked = [here.path("p/first"), here.path("q/second")];
+
+    let errors = run_meddled(&meddler, &picked, Some(&here.path("into"))).await;
+
+    assert_eq!(errors, [moved(here.path("q/second"))]);
+    assert_eq!(here.holds("outside"), ["second"]);
+    assert_eq!(here.holds("into"), ["first"]);
 }

@@ -75,11 +75,21 @@
 //! the way that is swapped for a link and back again within that time is not
 //! seen.
 //!
-//! **Removing from open folders.** The originals of a Move are removed from the
-//! folder that held the source before the copy began, and a delete from the one
-//! that holds the picked item, both kept open ([`chain`]). On a server there
-//! are no such calls and everything goes by path. The copy itself reads by
-//! path on every backend.
+//! **Removing from open folders.** Which folder each picked item is in is noted
+//! before a delete, a Move or a move to the trash changes anything, and the one
+//! of the current item is held open ([`chain`]). A delete and the removal of a
+//! Move's originals are made from it. An item whose path leads to another folder
+//! by its turn is refused.
+//!
+//! A Move reads and renames by path, so it first checks that the path of each
+//! item and the held folder show the same one (`ExecContext::check_held`), and
+//! again after a question was open. A swap between that check and the act is
+//! not seen. If a folder is swapped and swapped back while a file is copied,
+//! the original can be removed while the copy holds the other file's contents.
+//! The destination is written by path: a folder swapped for a link there is
+//! followed, by Overwrite too. A move to the trash checks the folder of each
+//! item and then goes by path. On a server there are no open folders, and
+//! everything goes by path.
 //!
 //! **A folder is never copied or moved into itself**, or into a folder inside
 //! it: the copy would keep finding, and copying, what it had just written.
@@ -152,7 +162,6 @@
 //! here is the internal `{op, locations}` model CLAUDE.md calls
 //! authoritative.
 
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
@@ -172,7 +181,7 @@ use crate::core::vfs::{Backend, Caps, FileId, LinkTarget, Location, VfsError, Wr
 mod chain;
 mod links;
 
-use chain::Chain;
+use chain::{Chain, Holders, folder_moved};
 pub use links::{LinkChoice, LinkConflict, LinkDecision, MergeOffer};
 
 /// Chunk size the engine re-batches a backend's own read-stream chunks
@@ -555,7 +564,19 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
     let mut remaining: Vec<Location> = Vec::with_capacity(request.sources.len());
     let mut record = MoveRecord::default();
     let mut real_names = links::RealNames::default();
+    let mut errors = Vec::new();
+    // For a Move: which folder each picked item is in, before anything is
+    // changed ([`Holders`]).
+    let mut holders = Holders::default();
     if is_move {
+        for source in &request.sources {
+            if let Some(backend) = resolve(source)
+                && let Ok((parent, _)) = parent_and_name(source)
+            {
+                // A failure is kept and told when the item's turn comes.
+                let _ = holders.note(backend.as_ref(), &parent).await;
+            }
+        }
         real_names = links::RealNames::of(&request.sources, &request.dest_dir, &resolve).await;
         for source in request.sources {
             // Cut and pasted into the folder it is already in: it is where
@@ -575,6 +596,14 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
                 continue;
             };
             let dest = request.dest_dir.join(&name);
+            // The rename goes by path: not from a folder that was swapped
+            // for another since the start.
+            if let Some(parent) = source.parent()
+                && let Err(err) = holders.still_there(backend.as_ref(), &parent).await
+            {
+                errors.push((source, err));
+                continue;
+            }
             // Any failure — a taken name and cross-device EXDEV included —
             // falls through to the generic path below, which prompts for a
             // taken name; see the module doc comment.
@@ -594,14 +623,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
     if remaining.is_empty() {
         real_names.settle(&mut record, &resolve, false).await;
         send_record(&mut tx, record).await;
-        send_event(
-            &mut tx,
-            OpEvent::Finished {
-                errors: Vec::new(),
-                omitted: 0,
-            },
-        )
-        .await;
+        send_event(&mut tx, OpEvent::Finished { errors, omitted: 0 }).await;
         return;
     }
 
@@ -612,20 +634,13 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         };
         real_names.settle(&mut record, &resolve, false).await;
         send_record(&mut tx, record).await;
-        send_event(
-            &mut tx,
-            OpEvent::Finished {
-                errors: vec![(dest_dir.clone(), err)],
-                omitted: 0,
-            },
-        )
-        .await;
+        errors.push((dest_dir.clone(), err));
+        send_event(&mut tx, OpEvent::Finished { errors, omitted: 0 }).await;
         return;
     };
 
     // Before the first write: folders going into themselves, and trees
     // beyond what can be walked.
-    let mut errors = Vec::new();
     let (mut files_total, mut bytes_total) = (0, 0);
     let mut accepted = Vec::with_capacity(remaining.len());
     for source in remaining {
@@ -675,7 +690,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         landing: None,
         more_sources: false,
         before: None,
-        base: None,
+        holders,
         contents_only: request.contents_only,
         errors,
         cancelled: false,
@@ -877,19 +892,22 @@ where
     // which only makes the bar read optimistic), and to refuse a tree beyond
     // the limits while it is still whole.
     let mut sources = request.sources;
-    // The folders that the picked items are in (one, from a folder view), by
-    // their paths. Opened before anything else is done, so that what happens
-    // to those paths during the delete changes nothing.
-    let mut bases: HashMap<Location, Chain> = HashMap::new();
+    // Which folder each picked item is in, noted before anything else is
+    // done, so that what happens to those paths meanwhile is seen.
+    let mut holders = Holders::default();
+    for source in &sources {
+        if let Some(backend) = resolve(source)
+            && let Ok((parent, _)) = parent_and_name(source)
+        {
+            // A failure is kept and told when the item's turn comes.
+            let _ = holders.note(backend.as_ref(), &parent).await;
+        }
+    }
     if request.kind == OpKind::Delete {
         let mut total = 0usize;
         let mut accepted = Vec::with_capacity(sources.len());
         for source in sources {
             if let Some(backend) = resolve(&source) {
-                if let Err(err) = hold_base(&mut bases, backend.as_ref(), &source).await {
-                    state.fail(source, err);
-                    continue;
-                }
                 match count_removal_items(backend.as_ref(), source.clone(), &request.cancel).await {
                     Ok(items) => total += items,
                     Err(err) => {
@@ -929,16 +947,28 @@ where
             OpKind::Trash => {
                 trash_source(
                     &mut state,
+                    &mut holders,
                     backend.as_ref(),
                     source,
                     request.trash_root.as_deref(),
                 )
                 .await
             }
-            _ => match hold_base(&mut bases, backend.as_ref(), &source).await {
-                Ok((chain, name)) => remove_tree(&mut state, backend.as_ref(), chain, name).await,
-                Err(err) => state.fail(source, err),
-            },
+            _ => {
+                let held = match parent_and_name(&source) {
+                    Ok((parent, name)) => holders
+                        .hold(backend.as_ref(), &parent)
+                        .await
+                        .map(|chain| (chain, name)),
+                    Err(err) => Err(err),
+                };
+                match held {
+                    Ok((chain, name)) => {
+                        remove_tree(&mut state, backend.as_ref(), chain, name).await
+                    }
+                    Err(err) => state.fail(source, err),
+                }
+            }
         }
     }
 
@@ -959,6 +989,7 @@ where
 /// deleting.
 async fn trash_source(
     state: &mut RemovalState,
+    holders: &mut Holders,
     backend: &dyn Backend,
     source: Location,
     trash_root: Option<&Path>,
@@ -971,6 +1002,14 @@ async fn trash_source(
                 operation: crate::tr!("error-unsupported-trash"),
             },
         );
+        return;
+    }
+    // The trash code goes by path: not from a folder that was swapped for
+    // another since the start.
+    if let Ok((parent, _)) = parent_and_name(&source)
+        && let Err(err) = holders.still_there(backend, &parent).await
+    {
+        state.fail(source, err);
         return;
     }
     // The trash code is plain blocking filesystem work, so it runs on
@@ -1012,24 +1051,6 @@ fn is_real_directory(entry: &crate::core::fs::entry::FileEntry) -> bool {
     entry.kind == EntryKind::Directory && !entry.is_symlink
 }
 
-/// The folder that holds `source`, opened unless it is already in `bases`, and
-/// the name of `source` in it.
-async fn hold_base<'a>(
-    bases: &'a mut HashMap<Location, Chain>,
-    backend: &dyn Backend,
-    source: &Location,
-) -> Result<(&'a mut Chain, OsString), VfsError> {
-    let (parent, name) = parent_and_name(source)?;
-    let chain = match bases.entry(parent) {
-        Entry::Occupied(held) => held.into_mut(),
-        Entry::Vacant(free) => {
-            let chain = Chain::open(backend, free.key().clone()).await?;
-            free.insert(chain)
-        }
-    };
-    Ok((chain, name))
-}
-
 /// The folder `source` is in and its name there. The top of a filesystem has
 /// neither, and is never removed.
 fn parent_and_name(source: &Location) -> Result<(Location, OsString), VfsError> {
@@ -1056,11 +1077,11 @@ fn parent_and_name(source: &Location) -> Result<(Location, OsString), VfsError> 
 /// With open folders (this computer), a folder is opened from the one that
 /// holds it and never through a link, and each removal is in an open folder.
 /// Swapping any part of the path for a link removes nothing behind the link.
-/// What remains: a swap before the first folder is opened (the one `top` is
-/// in) is a different path from the start and is followed, as any path is. A
-/// folder that is moved elsewhere while it is being emptied is still emptied,
-/// being the folder that was picked; nothing else where it went is touched.
-/// The count before a delete reads by path, and removes nothing.
+/// What remains: a swap made before the operation noted which folder `top` is
+/// in ([`Holders`]) is a different path from the start and is followed, as any
+/// path is. A folder that is moved elsewhere while it is being emptied is still
+/// emptied, being the folder that was picked; nothing else where it went is
+/// touched. The count before a delete reads by path, and removes nothing.
 ///
 /// By path (a server, which has no calls for open folders), the check above
 /// protects only the instant it runs. If another process swaps *any* directory
@@ -1295,9 +1316,9 @@ struct ExecContext {
     more_sources: bool,
     /// The file being copied, as it was before it was read.
     before: Option<Seen>,
-    /// For a Move: the folder that the top-level source is in, opened before
-    /// anything was read. The originals are removed from it ([`Chain`]).
-    base: Option<Result<Chain, VfsError>>,
+    /// For a Move: the folders that the picked items are in. The one of the
+    /// current item is held, and its originals are removed from it.
+    holders: Holders,
     /// [`OpRequest::contents_only`].
     contents_only: bool,
     errors: Vec<(Location, VfsError)>,
@@ -1380,11 +1401,13 @@ impl ExecContext {
     /// memory and not stack.
     async fn copy_item(&mut self, source: Location, dest: Location) {
         let errors_before = self.errors.len();
-        self.base = if self.is_move {
-            Some(self.hold_source_folder(&source).await)
-        } else {
-            None
-        };
+        // Held before anything is read, or the item is left alone.
+        if self.is_move
+            && let Err(err) = self.hold_folder_of(&source).await
+        {
+            self.errors.push((source, err));
+            return;
+        }
         self.copy_one(source, dest).await;
         // `copy_one` looks at `cancel`, so it is seen only if something is
         // still to be copied.
@@ -1436,11 +1459,39 @@ impl ExecContext {
         self.remove_moved(errors_before).await;
     }
 
-    /// Opens the folder that `source` is in, for the removal of its originals.
-    async fn hold_source_folder(&self, source: &Location) -> Result<Chain, VfsError> {
+    /// Holds the folder that the picked item `source` is in ([`Holders`]).
+    async fn hold_folder_of(&mut self, source: &Location) -> Result<(), VfsError> {
         let backend = (self.resolve)(source).ok_or_else(|| no_backend(source))?;
         let (parent, _) = parent_and_name(source)?;
-        Chain::open(backend.as_ref(), parent).await
+        self.holders.hold(backend.as_ref(), &parent).await?;
+        Ok(())
+    }
+
+    /// For a Move, fails unless the path of `source` and the folder held for
+    /// it show the same item. Everything that reads or renames goes by path, so
+    /// this is asked before that: a folder on the way that was swapped for
+    /// another, or for a link, would send it somewhere else. The two are still
+    /// two steps, and a swap in between is not seen here.
+    async fn check_held(&mut self, source: &Location) -> Result<(), VfsError> {
+        if !self.is_move {
+            return Ok(());
+        }
+        let backend = (self.resolve)(source).ok_or_else(|| no_backend(source))?;
+        let (parent, name) = parent_and_name(source)?;
+        // `copy_item` holds it; a test may call a step below that directly.
+        if self.holders.current().is_none() {
+            self.hold_folder_of(source).await?;
+        }
+        let chain = self.holders.current().ok_or_else(folder_moved)?;
+        if !chain.is_held() {
+            return Ok(()); // a server: there is only the path
+        }
+        chain.go_to(&parent).await?;
+        let held = chain.identity(backend.as_ref(), &name).await.ok().flatten();
+        if backend.identity(source).await.ok().flatten() != held {
+            return Err(folder_moved());
+        }
+        Ok(())
     }
 
     /// Removes the original `source` of a Move, unless it is no longer what
@@ -1455,12 +1506,10 @@ impl ExecContext {
     ) -> Result<(), VfsError> {
         let backend = (self.resolve)(source).ok_or_else(|| no_backend(source))?;
         let (parent, name) = parent_and_name(source)?;
-        // `copy_item` has opened it, before the copy.
-        let held = match self.base.take() {
-            Some(held) => held,
-            None => self.hold_source_folder(source).await,
-        };
-        let chain = self.base.insert(held).as_mut().map_err(|err| err.clone())?;
+        if self.holders.current().is_none() {
+            self.hold_folder_of(source).await?;
+        }
+        let chain = self.holders.current().ok_or_else(folder_moved)?;
         chain.go_to(&parent).await?;
         let id = match before {
             Some(_) => chain.identity(backend.as_ref(), &name).await.ok().flatten(),
@@ -1568,6 +1617,11 @@ impl ExecContext {
                 return;
             }
         };
+
+        if let Err(err) = self.check_held(&source).await {
+            self.errors.push((source, err));
+            return;
+        }
 
         // Succeeds only when nothing holds the name; anything else is
         // for the conflict rules below.
@@ -2231,6 +2285,11 @@ impl ExecContext {
                 }
             }
         };
+        // The question may have been open for a long time.
+        if let Err(err) = self.check_held(source).await {
+            self.errors.push((source.clone(), err));
+            return None;
+        }
         Some(choice)
     }
 
@@ -3485,7 +3544,7 @@ mod safety_tests {
             landing: None,
             more_sources: false,
             before: None,
-            base: None,
+            holders: Holders::default(),
             contents_only: false,
             errors: Vec::new(),
             cancelled: false,

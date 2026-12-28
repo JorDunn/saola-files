@@ -138,6 +138,13 @@ impl ExecContext {
         if self.is_cancelled() {
             return;
         }
+        // The question may have been open for a long time.
+        if choice != LinkChoice::Cancel
+            && let Err(err) = self.check_held(&source).await
+        {
+            self.errors.push((source, err));
+            return;
+        }
         let begun = match choice {
             LinkChoice::Merge => {
                 self.merge_through(&source, &dest, before, place, source_backend)
@@ -415,8 +422,14 @@ impl ExecContext {
             cancelled: false,
         };
         let backend = self.dest_backend.as_ref();
-        match hold_base(&mut HashMap::new(), backend, &folder.dest).await {
-            Ok((chain, name)) => remove_tree(&mut removal, backend, chain, name).await,
+        let held = match parent_and_name(&folder.dest) {
+            Ok((parent, name)) => Chain::open(backend, parent)
+                .await
+                .map(|chain| (chain, name)),
+            Err(err) => Err(err),
+        };
+        match held {
+            Ok((mut chain, name)) => remove_tree(&mut removal, backend, &mut chain, name).await,
             Err(err) => removal.fail(folder.dest.clone(), err),
         }
         if removal.failure_count() > 0 {
@@ -574,9 +587,14 @@ impl ExecContext {
         let dest_dir = real.folder(&self.dest_dir).await?;
         let mut waiting = VecDeque::with_capacity(self.waiting.len());
         let mut gone = Vec::new();
+        // Folders noted under one spelling and used under another from here on.
+        let mut respelled = vec![(self.root.clone(), root.clone())];
         for source in &self.waiting {
             match real.entry(source).await {
-                Ok(source) => waiting.push_back(source),
+                Ok(real) => {
+                    respelled.push((source.clone(), real.clone()));
+                    waiting.push_back(real);
+                }
                 Err(err @ (VfsError::NotFound { .. } | VfsError::NotADirectory { .. })) => {
                     gone.push((source.clone(), err));
                 }
@@ -590,6 +608,11 @@ impl ExecContext {
 
         // The walk never follows a link in the source, so all it holds is
         // spelled as the top-level folder plus real folders.
+        for (old, new) in respelled {
+            if let (Some(old), Some(new)) = (old.parent(), new.parent()) {
+                self.holders.respell(&old, &new);
+            }
+        }
         let old_root = std::mem::replace(&mut self.root, root);
         let rebase = |at: &Location| match at.path.strip_prefix(&old_root.path) {
             Ok(rest) if rest.as_os_str().is_empty() => self.root.clone(),
@@ -597,11 +620,6 @@ impl ExecContext {
             Err(_) => at.clone(),
         };
         let new_source = rebase(source);
-        if let Some(Ok(base)) = &mut self.base
-            && let Some(parent) = self.root.parent()
-        {
-            base.respell(parent);
-        }
         for (folder, dest) in self.open.iter_mut().zip(open_dests) {
             folder.source = rebase(&folder.source);
             folder.dest = dest;

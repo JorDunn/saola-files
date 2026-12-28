@@ -1,5 +1,6 @@
 //! Where a removal is: the folders from one that holds a picked item down to
-//! the one it is working in ([`Chain`]).
+//! the one it is working in ([`Chain`]), and which folder holds each picked
+//! item ([`Holders`]).
 //!
 //! With a backend that can hold a folder open ([`Backend::open_folder`]),
 //! everything is looked up in the open folder, so another program that swaps a
@@ -13,6 +14,7 @@
 //! entered from. It is not when another program moved the folder away, and
 //! then the walk stops there: it no longer knows where it is.
 
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::path::Component;
 
@@ -45,6 +47,19 @@ impl Chain {
             held,
             levels: Vec::new(),
         })
+    }
+
+    /// Whether this works from open folders.
+    pub(super) fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Which folder the first one is; `None` for a backend that works by path.
+    async fn base_id(&self) -> Result<Option<FileId>, VfsError> {
+        match &self.held {
+            Some(folder) => folder.id().await.map(Some),
+            None => Ok(None),
+        }
     }
 
     /// The folder being worked in, by its path.
@@ -201,7 +216,107 @@ impl Chain {
     }
 }
 
-fn folder_moved() -> VfsError {
+/// The folders that the picked items of one operation are in.
+///
+/// Which folder is at each of those paths is noted before anything is changed
+/// ([`Self::note`]), so that a path that leads elsewhere by the time its turn
+/// comes is seen. Only one of them is held open at a time: the number of items
+/// and of folders they are in costs no descriptors, and 10,000 items from one
+/// folder are served by the one that was opened first. A folder that can't be
+/// opened refuses its items with the reason; nothing is done by path instead.
+#[derive(Default)]
+pub(super) struct Holders {
+    noted: HashMap<Location, Result<Option<FileId>, VfsError>>,
+    current: Option<Chain>,
+}
+
+impl Holders {
+    /// Looks up the folder at `parent`, once.
+    pub(super) async fn note(
+        &mut self,
+        backend: &dyn Backend,
+        parent: &Location,
+    ) -> Result<Option<FileId>, VfsError> {
+        if let Some(noted) = self.noted.get(parent) {
+            return noted.clone();
+        }
+        let noted = match Chain::open(backend, parent.clone()).await {
+            Ok(chain) => {
+                let id = chain.base_id().await;
+                // The first one stays open from here on.
+                if self.current.is_none() && id.is_ok() {
+                    self.current = Some(chain);
+                }
+                id
+            }
+            Err(err) => Err(err),
+        };
+        self.noted.insert(parent.clone(), noted.clone());
+        noted
+    }
+
+    /// The folder noted at `parent`, held open. The one already held is kept,
+    /// wherever its path leads by now; another is opened by its path and
+    /// refused unless it is the one noted.
+    pub(super) async fn hold(
+        &mut self,
+        backend: &dyn Backend,
+        parent: &Location,
+    ) -> Result<&mut Chain, VfsError> {
+        let noted = self.note(backend, parent).await?;
+        let held = match self.current.take() {
+            Some(chain) if chain.base == *parent => chain,
+            _ => {
+                let chain = Chain::open(backend, parent.clone()).await?;
+                if chain.base_id().await? != noted {
+                    return Err(folder_moved());
+                }
+                chain
+            }
+        };
+        Ok(self.current.insert(held))
+    }
+
+    /// The folder held last, for the item that it was held for.
+    pub(super) fn current(&mut self) -> Option<&mut Chain> {
+        self.current.as_mut()
+    }
+
+    /// Fails unless the path `parent` still leads to the folder noted there,
+    /// for what goes by path and not through a held folder.
+    pub(super) async fn still_there(
+        &mut self,
+        backend: &dyn Backend,
+        parent: &Location,
+    ) -> Result<(), VfsError> {
+        let noted = self.note(backend, parent).await?;
+        if noted.is_none() {
+            return Ok(()); // a backend that can't say
+        }
+        let now = Chain::open(backend, parent.clone()).await?;
+        if now.base_id().await? != noted {
+            return Err(folder_moved());
+        }
+        Ok(())
+    }
+
+    /// The folder noted at `old` is spelled `new` from here on.
+    pub(super) fn respell(&mut self, old: &Location, new: &Location) {
+        if old == new {
+            return;
+        }
+        if let Some(noted) = self.noted.get(old).cloned() {
+            self.noted.entry(new.clone()).or_insert(noted);
+        }
+        if let Some(chain) = &mut self.current
+            && chain.base == *old
+        {
+            chain.respell(new.clone());
+        }
+    }
+}
+
+pub(super) fn folder_moved() -> VfsError {
     VfsError::Other {
         message: crate::tr!("error-folder-moved"),
     }
