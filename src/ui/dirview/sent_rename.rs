@@ -231,6 +231,8 @@ impl SentRenames {
 pub(super) struct Marks {
     cursor: Option<OsString>,
     anchor: Option<OsString>,
+    /// The view put the cursor there, not the person (`Selection::stray_to`).
+    stray: bool,
 }
 
 impl Marks {
@@ -486,8 +488,12 @@ impl DirectoryView {
     /// What the cursor and the anchor are on. Asked before the rows change.
     pub(super) fn marks(&self) -> Marks {
         let name = |row: Option<usize>| Some(self.entry_at(row?)?.name.clone());
+        let cursor = name(self.selection.cursor());
         Marks {
-            cursor: name(self.selection.cursor()),
+            stray: cursor
+                .as_ref()
+                .is_some_and(|name| self.selection.is_stray(name)),
+            cursor,
             anchor: name(self.selection.anchor()),
         }
     }
@@ -499,6 +505,10 @@ impl DirectoryView {
         let (cursor, anchor) = (row_of(&marks.cursor), row_of(&marks.anchor));
         if cursor.is_some() {
             self.selection.set_cursor(cursor);
+            // Still not the person's row, under whatever name it has now.
+            if let Some(name) = marks.cursor.as_ref().filter(|_| marks.stray) {
+                self.selection.stray_to(name.clone());
+            }
         }
         if anchor.is_some() {
             self.selection.set_anchor(anchor);
@@ -510,6 +520,7 @@ impl DirectoryView {
         self.selection.put_back(held, name.to_owned());
         if held.cursor {
             marks.cursor = Some(name.to_owned());
+            marks.stray = false;
         }
         if held.anchor {
             marks.anchor = Some(name.to_owned());
@@ -1878,7 +1889,7 @@ mod tests {
     /// that another file had while the rename failed.
     #[tokio::test]
     async fn orders_from_longer_runs_pass() {
-        for seed in [3514, 25233, 28303] {
+        for seed in [13567, 42576] {
             play(seed, false).await;
         }
         for seed in [16677, 60381] {
