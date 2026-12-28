@@ -612,6 +612,8 @@ pub trait Backend: Send + Sync {
         }
     }
 
+    /// Removes a file, a link or an empty folder. Never more: a folder that
+    /// holds anything is refused, which the removal walk relies on.
     async fn remove(&self, location: &Location) -> Result<(), VfsError>;
 
     async fn set_times(

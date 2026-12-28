@@ -33,6 +33,7 @@ sidebar-connect = Connect to Server…
 ## Directory view
 
 dirview-empty = This folder is empty
+dirview-left-out = Some items in this folder could not be read, so they are not shown.
 dirview-column-name = Name
 dirview-column-size = Size
 dirview-column-modified = Date modified
@@ -55,6 +56,9 @@ error-create-left = { $reason }, and a file may be left under that name
 error-trash-internal = internal error talking to the trash: { $detail }
 error-op-busy = another file operation is still running
 error-unsafe-entry-name = a folder entry has a name that cannot be used safely, so it was skipped
+items-left-out-copy = some items in it could not be read, so they were not copied
+items-left-out-move = some items in it could not be read, so it was not removed from here, and what was copied from it is now in both places
+items-left-out-delete = some items in it could not be read, so nothing in it was deleted, but items beside it may have been
 error-unsupported-trash = moving items to the trash
 
 ## Context menu
@@ -673,7 +677,7 @@ remote-not-compiled = no backend for scheme "{ $scheme }" (this build was compil
 sftp-connection-lost = { $location }: the connection to the server was lost
 # Finishes "Couldn't copy “x”: ...", and stands alone when a folder can't open.
 # At most 115 characters, so that it is whole in a small window.
-sftp-name-not-exact = a name isn’t UTF-8 or has “�”, so it can’t be matched. Rename it there with another program, or here to upload
+sftp-name-not-exact = a name isn’t UTF-8 or has “�”, so it can’t be used. Rename it on the server with another program, or here to upload
 sftp-unreachable = could not reach { $host }:{ $port }: { $detail }
 sftp-timed-out = timed out connecting to { $host }:{ $port }
 sftp-subsystem-failed = sftp subsystem on { $host } failed to start: { $detail }

@@ -53,10 +53,13 @@ impl Backend for Disk {
         }
     }
     async fn list(&self, l: &Location) -> Result<Vec<FileEntry>, VfsError> {
+        Ok(self.list_reporting_gaps(l).await?.0)
+    }
+    async fn list_reporting_gaps(&self, l: &Location) -> Result<(Vec<FileEntry>, bool), VfsError> {
         (self.hook)("list", &l.path);
-        let mut entries = LocalBackend::new().list(l).await?;
+        let (mut entries, left_out) = LocalBackend::new().list_reporting_gaps(l).await?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
-        Ok(entries)
+        Ok((entries, left_out))
     }
     async fn metadata(&self, l: &Location) -> Result<FileEntry, VfsError> {
         LocalBackend::new().metadata(l).await

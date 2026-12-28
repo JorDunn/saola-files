@@ -13,6 +13,7 @@ use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::{Location, VfsError};
 use crate::tr;
 
+use super::left_out::{list_marking, marked};
 use super::old_rows::AwaitedTarget;
 use super::{DirectoryView, Event, Message};
 
@@ -31,6 +32,8 @@ impl DirectoryView {
         self.old_rows = None;
         self.rows_ready = result.is_ok();
         let to_top = std::mem::take(&mut self.start_at_top);
+        // Set again by `Message::LeftOut`, after these rows are applied.
+        self.left_out = false;
         match result {
             Ok(mut entries) => {
                 self.drop_removed_from(&mut entries);
@@ -188,21 +191,23 @@ impl DirectoryView {
                 };
                 match backend.metadata(&probed).await {
                     Ok(entry) if entry.kind == EntryKind::Directory => {
-                        let listing = backend.list(&probed).await;
+                        let listing = list_marking(backend.as_ref(), &probed).await;
                         (probed, None, listing)
                     }
                     Ok(entry) => {
                         let parent = probed.parent().unwrap_or_else(|| probed.clone());
-                        let listing = backend.list(&parent).await;
+                        let listing = list_marking(backend.as_ref(), &parent).await;
                         (parent, Some(entry.name), listing)
                     }
                     Err(_) => {
-                        let listing = backend.list(&fallback).await;
+                        let listing = list_marking(backend.as_ref(), &fallback).await;
                         (fallback, None, listing)
                     }
                 }
             },
-            |(location, select, result)| Message::TargetResolved(location, select, result),
+            |(location, select, (result, left_out))| {
+                marked(Message::TargetResolved(location, select, result), left_out)
+            },
         );
 
         (view, task)
@@ -330,16 +335,20 @@ impl DirectoryView {
             async move {
                 let backend = crate::modules::resolve(&location_for_task);
                 match backend {
-                    Some(backend) => backend.list(&location_for_task).await,
-                    None => Err(VfsError::Other {
-                        message: tr!(
+                    Some(backend) => list_marking(backend.as_ref(), &location_for_task).await,
+                    None => {
+                        let message = tr!(
                             "error-no-backend",
                             scheme = location_for_task.scheme.as_str()
-                        ),
-                    }),
+                        );
+                        (Err(VfsError::Other { message }), false)
+                    }
                 }
             },
-            move |result| Message::Read(number, location_for_message, result),
+            move |(result, left_out)| {
+                let read = Message::Read(number, location_for_message, result);
+                marked(read, left_out)
+            },
         )
     }
 
@@ -376,12 +385,13 @@ impl DirectoryView {
 
 /// `open_target`'s "no backend for this scheme" fallback path: list
 /// `fallback` directly rather than leaving the view permanently empty.
-async fn list_with_fallback(fallback: &Location) -> Result<Vec<FileEntry>, VfsError> {
+async fn list_with_fallback(fallback: &Location) -> (Result<Vec<FileEntry>, VfsError>, bool) {
     match crate::modules::resolve(fallback) {
-        Some(backend) => backend.list(fallback).await,
-        None => Err(VfsError::Other {
-            message: tr!("error-no-backend", scheme = fallback.scheme.as_str()),
-        }),
+        Some(backend) => list_marking(backend.as_ref(), fallback).await,
+        None => {
+            let message = tr!("error-no-backend", scheme = fallback.scheme.as_str());
+            (Err(VfsError::Other { message }), false)
+        }
     }
 }
 

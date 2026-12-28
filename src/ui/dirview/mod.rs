@@ -59,6 +59,7 @@ mod cursor;
 mod details;
 mod grid;
 mod keys;
+mod left_out;
 mod list;
 mod listing;
 pub mod menu;
@@ -90,7 +91,7 @@ use std::ffi::OsString;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
-use iced::widget::{Id, scrollable};
+use iced::widget::{Id, Space, column, container, scrollable};
 use iced::{Element, Size, Subscription, Task, keyboard};
 use saola_theme::{Surface, Theme};
 
@@ -103,6 +104,7 @@ use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::core::vfs::{Caps, DirEvent, Location, VfsError};
 use crate::keymap::{Action, AppAction, Keymap};
+use crate::tr;
 use crate::ui::menus;
 use crate::ui::right_click::RightClick;
 // `row_icon`/`thumbnail_for` moved to `thumbs.rs`; re-exported here so
@@ -110,6 +112,7 @@ use crate::ui::right_click::RightClick;
 pub(super) use thumbs::{row_icon, thumbnail_for};
 // The bulk-rename dialog is opened with this payload (`Event::BulkRenameRequested`).
 pub use bulk_rename::BulkRenameRequest;
+pub use left_out::{list_marking, marked};
 pub use note::NOTE_ID;
 pub use rename::{RENAME_INPUT_ID, event_without_view};
 pub use sent_rename::SentRename;
@@ -222,6 +225,10 @@ pub enum Message {
     /// A hold with this number has lasted long enough to be said
     /// (`sent_rename.rs`).
     HoldLasted(u64),
+    /// A [`Message::Listed`], [`Message::Read`] or
+    /// [`Message::TargetResolved`] whose listing left items out
+    /// (`left_out.rs`).
+    LeftOut(Box<Message>),
     /// The answer to the reading with this number: a [`Message::Listed`]
     /// that is ignored when it is out of date (`reread.rs`).
     Read(Arc<u64>, Location, Result<Vec<FileEntry>, VfsError>),
@@ -479,6 +486,9 @@ pub struct DirectoryView {
     /// The resolved shortcut table (`files.toml`'s `[keys]` over the
     /// defaults), shared with every other view through one `Arc`.
     keymap: Arc<Keymap>,
+    /// Whether the rows shown are not all there is: the listing left out
+    /// items that could not be read.
+    left_out: bool,
     /// Whether the current location has listed successfully (session
     /// state records a folder as "last location" only once this is true).
     /// Cleared whenever a new listing starts (`load`).
@@ -585,6 +595,7 @@ impl DirectoryView {
             hold_timed: 0,
             hold_noticed: 0,
             keymap: Arc::clone(&config.keys),
+            left_out: false,
             listed: false,
             menu_anchor: None,
             menu_items: None,
@@ -819,6 +830,15 @@ impl DirectoryView {
                 self.hold_noticed = hold;
                 (Task::none(), None)
             }
+            Message::LeftOut(reading) => {
+                // Marked only if these rows were applied.
+                let landed = self.landed;
+                let done = self.dispatch(*reading);
+                if self.landed != landed {
+                    self.left_out = true;
+                }
+                done
+            }
             Message::ListingResized(size) => self.on_listing_resized(size),
             Message::ListingShown(size) => self.on_listing_shown(size),
             Message::Read(number, location, result) => self.on_read(number, location, result),
@@ -865,14 +885,25 @@ impl DirectoryView {
             Message::Context(context::Message::EmptyPressed),
         )
         .into();
-        menus::overlay(
+        let listing = menus::overlay(
             theme,
             self,
             mime_db,
             apps_db,
             clipboard_has_contents,
             content,
-        )
+        );
+        // Always a column of two, so that the listing keeps its scroll
+        // position when the line comes or goes. An empty listing says it
+        // in its middle instead (`list.rs`, `grid.rs`).
+        let line: Element<'a, Message> =
+            if self.left_out && self.error.is_none() && !self.drawn().entries.is_empty() {
+                let words = saola_theme::widget::text::meta(theme, s, tr!("dirview-left-out"));
+                container(words).padding(theme.sizes.pill_gap).into()
+            } else {
+                Space::new().into()
+            };
+        column![listing, line].into()
     }
 }
 

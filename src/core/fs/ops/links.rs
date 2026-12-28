@@ -217,7 +217,7 @@ impl ExecContext {
         place: Option<Location>,
         source_backend: &dyn Backend,
     ) -> Result<(), VfsError> {
-        let children = source_backend.list(source).await?;
+        let (children, partly_read) = source_backend.list_reporting_gaps(source).await?;
         let now = self.merge_place(source, dest).await?;
         if place.as_ref() != Some(&now) {
             return Err(link_changed(dest));
@@ -228,7 +228,11 @@ impl ExecContext {
             before,
             children: children.into_iter(),
             swap: None,
+            partly_read,
         });
+        if partly_read {
+            self.fail_partly_read(source);
+        }
         Ok(())
     }
 
@@ -254,7 +258,7 @@ impl ExecContext {
         let Some(parent) = dest.parent() else {
             return Err(link_changed(&dest));
         };
-        let children = source_backend.list(&source).await?;
+        let (children, partly_read) = source_backend.list_reporting_gaps(&source).await?;
         let replaced = MoveStep::Replaced {
             from: source.clone(),
             to: dest.clone(),
@@ -289,6 +293,7 @@ impl ExecContext {
                     return Err(err);
                 }
             }
+            let unread = source.clone();
             self.open.push(OpenFolder {
                 source,
                 dest: temp,
@@ -301,7 +306,13 @@ impl ExecContext {
                     errors_before: self.errors.len(),
                     recorded_before: self.record.step_count(),
                 }),
+                partly_read,
             });
+            // After `errors_before`, so that the unfinished copy never takes
+            // the link's place.
+            if partly_read {
+                self.fail_partly_read(&unread);
+            }
             return Ok(());
         }
         Err(VfsError::AlreadyExists {
@@ -321,9 +332,14 @@ impl ExecContext {
 
     /// Whether items may be moved by renaming them now. Not into a folder
     /// that is still being built: if that is given up, the originals must
-    /// still be where they were.
+    /// still be where they were. Nor out of a folder that wasn't read
+    /// completely, which keeps everything it holds.
     pub(super) fn may_rename(&self) -> bool {
-        self.rename_moves && self.open.iter().all(|folder| folder.swap.is_none())
+        self.rename_moves
+            && self
+                .open
+                .iter()
+                .all(|folder| folder.swap.is_none() && !folder.partly_read)
     }
 
     /// Everything in `folder` was dealt with. One that was built beside a
