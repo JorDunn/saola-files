@@ -5,11 +5,15 @@ use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 
-use iced::{Rectangle, mouse};
+use iced::advanced::renderer::Headless;
+use iced::advanced::text::{self as core_text, Paragraph as _};
+use iced::futures::FutureExt;
+use iced::widget::text::{LineHeight, Shaping, Wrapping};
+use iced::{Color, Font, Pixels, Point, Rectangle, Size};
 
-use midgard::convert;
+use midgard::{Chrome, ColorExt, convert};
 use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
-use skidbladnir::core::fs::trash::{self, TrashedItem};
+use skidbladnir::core::fs::trash::{self, TrashId, TrashedItem};
 use skidbladnir::core::vfs::Location;
 use skidbladnir::keymap::Action as Key;
 use skidbladnir::ui::fitted_line::natural_width;
@@ -57,7 +61,8 @@ fn app(view: &str) -> App {
 
 /// The old paths of the items in the trash of these tests: a usual one, one on
 /// another disk, one whose old path no record says, wide letters,
-/// right-to-left letters, a name that is not text and a line break.
+/// right-to-left letters (Hebrew, Arabic and both directions mixed), a name
+/// that is not text and a line break.
 fn old_paths() -> Vec<PathBuf> {
     vec![
         "/home/someone/Documents/notes.txt".into(),
@@ -67,6 +72,8 @@ fn old_paths() -> Vec<PathBuf> {
         "/home/someone/מסמכים/דוח רבעוני סופי לשנת הכספים.txt".into(),
         PathBuf::from(OsString::from_vec(b"/home/someone/broken-\xff\xfe-name".to_vec())),
         "/home/someone/first line\nsecond line".into(),
+        "/home/someone/صور العائلة/رحلة الصيف إلى الجبال الشمالية.jpg".into(),
+        "/home/someone/projects/דוח summary 2026 סופי לבדיקה.txt".into(),
     ]
 }
 
@@ -100,34 +107,37 @@ fn assert_unsqueezed(app: &App, texts: &[(Rectangle, String)], when: &str) {
 }
 
 fn trash_screen(folder: &Path, width: f32) -> Screen {
-    // One item of a trash of the test's own lends its id to all of them.
+    trash_with_ids(folder, width).0
+}
+
+/// The Trash view with an item for each of [`old_paths`], and their ids in
+/// the order of the rows.
+fn trash_with_ids(folder: &Path, width: f32) -> (Screen, Vec<TrashId>) {
+    // Items of a trash of the test's own lend their ids, one each.
     let home = folder.join("Trash");
     for dir in ["files", "info"] {
         std::fs::create_dir_all(home.join(dir)).expect("a trash folder");
     }
-    std::fs::write(home.join("files/a.txt"), b"x").expect("a file");
-    std::fs::write(
-        home.join("info/a.txt.trashinfo"),
-        "[Trash Info]\nPath=/a.txt\nDeletionDate=2026-12-28T10:30:00\n",
-    )
-    .expect("its record");
-    let id = trash::list_from(&home).expect("listed").remove(0).id;
-    let items: Vec<TrashedItem> = old_paths()
-        .into_iter()
-        .map(|original_path| TrashedItem {
-            id: id.clone(),
-            original_path,
-            deletion_date: "2026-12-28T10:30:00".to_owned(),
-            kind: EntryKind::File,
-            is_symlink: false,
-            size: 1,
-        })
-        .collect();
+    let paths = old_paths();
+    for n in 0..paths.len() {
+        std::fs::write(home.join(format!("files/{n:02}")), b"x").expect("a file");
+        std::fs::write(
+            home.join(format!("info/{n:02}.trashinfo")),
+            "[Trash Info]\nPath=/a\nDeletionDate=2026-12-28T10:30:00\n",
+        )
+        .expect("its record");
+    }
+    let mut items: Vec<TrashedItem> = trash::list_from(&home).expect("listed");
+    assert_eq!(items.len(), paths.len());
+    for (item, path) in items.iter_mut().zip(paths) {
+        item.original_path = path;
+    }
+    let ids = items.iter().map(|item| item.id.clone()).collect();
     let mut app = app("list");
     app.trash_active = true;
     let _ = app.update(Message::Trash(trashview::Message::Loaded(Ok(items))));
     // Tall enough that every item is laid out on screen.
-    Screen::new(app, width, 2400.0)
+    (Screen::new(app, width, 3000.0), ids)
 }
 
 fn overlap(a: Rectangle, b: Rectangle) -> bool {
@@ -196,23 +206,213 @@ fn a_narrow_trash_shows_every_name_path_date_and_restore_whole() {
 }
 
 #[test]
-fn restore_can_be_clicked_in_a_narrow_trash() {
+fn each_restore_in_a_narrow_trash_is_for_its_own_item() {
+    for width in [360.0, NARROW, MIDDLE] {
+        let folder = Scratch::new();
+        let (mut screen, ids) = trash_with_ids(&folder.0, width);
+        let (_, texts) = listed_texts(&mut screen);
+        let restores: Vec<_> = texts
+            .iter()
+            .filter(|(_, text)| *text == tr!("trash-restore"))
+            .collect();
+        assert_eq!(restores.len(), ids.len(), "{width}");
+        for ((bounds, _), id) in restores.into_iter().zip(&ids) {
+            screen.move_to(bounds.center());
+            let sent = screen.messages_of_a_click();
+            assert!(
+                matches!(
+                    &sent[..],
+                    [Message::Trash(trashview::Message::RestoreRequested(restored))]
+                        if restored == id
+                ),
+                "{width}: {sent:?} for {id:?}"
+            );
+        }
+    }
+}
+
+// ── what is drawn ────────────────────────────────────────────────────────
+
+/// Which pixels of `area`, in a picture `width` wide, are not the ground.
+fn ink(pixels: &[u8], ground: Color) -> Vec<bool> {
+    let [r, g, b, _] = ground.into_rgba8();
+    pixels
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|p| p[0].abs_diff(r).max(p[1].abs_diff(g)).max(p[2].abs_diff(b)) > 24)
+        .collect()
+}
+
+/// The pixels of `area` (as [`Screen::pixels`] takes them) when `content` is
+/// drawn at the corner of `bounds`, with nothing to cut it off: wrapped to
+/// the width of `bounds`, or on one line.
+#[allow(clippy::too_many_arguments)]
+fn drawn_alone(
+    content: &str,
+    size: f32,
+    font: Font,
+    color: Color,
+    ground: Color,
+    bounds: Rectangle,
+    wrapping: Wrapping,
+    area: Rectangle,
+    window: Size<u32>,
+) -> Vec<u8> {
+    type Paragraph = <iced::Renderer as core_text::Renderer>::Paragraph;
+    let mut renderer = <iced::Renderer as Headless>::new(font, Pixels(16.0), Some("tiny-skia"))
+        .now_or_never()
+        .flatten()
+        .expect("the software renderer needs no device");
+    let room = if wrapping == Wrapping::None {
+        f32::INFINITY
+    } else {
+        bounds.width
+    };
+    let paragraph = Paragraph::with_text(core_text::Text {
+        content,
+        bounds: Size::new(room, f32::INFINITY),
+        size: Pixels(size),
+        line_height: LineHeight::default(),
+        font,
+        align_x: core_text::Alignment::Default,
+        align_y: iced::alignment::Vertical::Top,
+        shaping: Shaping::default(),
+        wrapping,
+    });
+    core_text::Renderer::fill_paragraph(
+        &mut renderer,
+        &paragraph,
+        Point::new(bounds.x, bounds.y),
+        color,
+        Rectangle::with_size(Size::new(window.width as f32, window.height as f32)),
+    );
+    let picture = renderer.screenshot(window, 1.0, ground);
+    let row = window.width as usize * 4;
+    let (left, right) = (area.x.ceil() as usize, (area.x + area.width) as usize);
+    (area.y.ceil() as usize..(area.y + area.height) as usize)
+        .flat_map(|y| picture[y * row + left * 4..y * row + right * 4].to_vec())
+        .collect()
+}
+
+/// Every name and old path of the Trash view is on screen as it is when
+/// nothing cuts it off, and none has ink beside its own box.
+fn assert_drawn_whole(width: f32) {
     let folder = Scratch::new();
-    let mut screen = trash_screen(&folder.0, NARROW);
+    let mut screen = trash_screen(&folder.0, width);
     let (_, texts) = listed_texts(&mut screen);
-    for (bounds, _) in texts.iter().filter(|(_, t)| *t == tr!("trash-restore")) {
-        screen.move_to(bounds.center());
-        let sent = screen.messages_of_a_click();
-        assert!(
-            matches!(
-                sent[..],
-                [Message::Trash(trashview::Message::RestoreRequested(_))]
-            ),
-            "{sent:?}"
+    let t = screen.app.theme.clone();
+    let ground = t.ground(Chrome::Window);
+    let (base, primary, secondary) = (
+        ground.surface.base.into_iced(),
+        ground.text.primary.into_iced(),
+        ground.text.secondary.into_iced(),
+    );
+    let window = Size::new(width as u32, 3000);
+    // Each row is its name, its path, the date and the button, in that order.
+    let rows = texts.as_chunks::<4>().0;
+    assert_eq!(rows.len(), old_paths().len(), "{width}: {texts:?}");
+    for (row, path) in rows.iter().zip(old_paths()) {
+        let (name, whole) = labels(&path);
+        let body = (t.typography.roles.body.size, convert::ui_font(&t), primary);
+        let small = (
+            t.typography.roles.secondary.size,
+            convert::mono_font(&t),
+            secondary,
         );
-        screen.event(iced::Event::Mouse(mouse::Event::ButtonReleased(
-            mouse::Button::Left,
-        )));
+        for ((bounds, shown), wanted, (size, font, color)) in
+            [(&row[0], name, body), (&row[1], whole, small)]
+                .map(|(text, wanted, style)| (text, wanted, style))
+        {
+            let when = format!("{width}: {wanted:?} shown as {shown:?} in {bounds:?}");
+            // In columns a line may be cut, and then says so.
+            let columns = width >= 758.0;
+            if columns && *shown != wanted {
+                let kept = shown.strip_suffix('…').expect(&when);
+                assert!(wanted.starts_with(kept), "{when}");
+            } else {
+                assert_eq!(*shown, wanted, "{when}");
+            }
+            // Wrapped one way or the other, or on one line: what is on
+            // screen must be one of these as drawn with nothing to cut it,
+            // and that one must stay in its box, give or take the padding
+            // beside it (a letter's overhang or the space that ends a
+            // right-to-left line), and so short of the list's edge.
+            let ways: &[Wrapping] = if columns {
+                &[Wrapping::None]
+            } else {
+                &[Wrapping::WordOrGlyph, Wrapping::Glyph]
+            };
+            let alone = |way: Wrapping, area: Rectangle| {
+                let pixels =
+                    drawn_alone(shown, size, font, color, base, *bounds, way, area, window);
+                ink(&pixels, base)
+            };
+            // Short of the glyph before, the column after and the list's edge.
+            let margin = t.sizes.pill_gap - 1.0;
+            let stays_in = |way: Wrapping| {
+                // Far to each side, to see ink that would be cut off.
+                let far = Rectangle {
+                    x: bounds.x - 100.0,
+                    width: (bounds.width + 200.0).min(width - bounds.x + 100.0),
+                    ..*bounds
+                };
+                let columns_of_far = (far.x + far.width) as usize - far.x.ceil() as usize;
+                alone(way, far).iter().enumerate().all(|(n, inked)| {
+                    let x = (far.x.ceil() as usize + n % columns_of_far) as f32;
+                    !inked || (x >= bounds.x - margin && x <= bounds.x + bounds.width + margin)
+                })
+            };
+            let area = Rectangle {
+                x: bounds.x - margin,
+                width: bounds.width + 2.0 * margin,
+                ..*bounds
+            };
+            let on_screen = ink(&screen.pixels(area), base);
+            let differ: Vec<_> = ways
+                .iter()
+                .map(|&way| {
+                    let pixels = alone(way, area);
+                    let differ = pixels.iter().zip(&on_screen).filter(|(a, b)| a != b);
+                    (way, differ.count(), stays_in(way))
+                })
+                .collect();
+            assert!(
+                differ
+                    .iter()
+                    .any(|&(_, differ, stays)| differ <= 2 && stays),
+                "{when}: not drawn whole inside its box: {differ:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_trash_360_wide_draws_every_name_and_path_whole() {
+    assert_drawn_whole(360.0);
+}
+
+#[test]
+fn a_trash_420_wide_draws_every_name_and_path_whole() {
+    assert_drawn_whole(NARROW);
+}
+
+#[test]
+fn a_trash_450_to_520_wide_draws_every_name_and_path_whole() {
+    for width in [450.0, 480.0, 520.0] {
+        assert_drawn_whole(width);
+    }
+}
+
+#[test]
+fn a_trash_640_wide_draws_every_name_and_path_whole() {
+    assert_drawn_whole(MIDDLE);
+}
+
+#[test]
+fn a_wide_trash_draws_every_line_inside_its_column() {
+    for width in [760.0, WIDE] {
+        assert_drawn_whole(width);
     }
 }
 
@@ -248,16 +448,18 @@ fn a_long_path_stays_off_the_date_in_a_wide_trash() {
     }
 }
 
-/// One pixel at a time through both changes of the row's layout: nothing
-/// runs into its neighbour and every item keeps its Restore.
+/// One pixel at a time through both changes of the row's layout, wider and
+/// back: nothing runs into its neighbour, a cut line is cut anew for its new
+/// room and every item keeps its Restore.
 #[test]
 fn a_trash_row_holds_together_at_every_width() {
     let folder = Scratch::new();
     let mut screen = trash_screen(&folder.0, 360.0);
-    for width in 360..=900 {
-        screen.resize(width as f32, 2400.0);
+    for width in (360..=900).chain((360..900).rev()) {
+        screen.resize(width as f32, 3000.0);
         assert_apart(&mut screen, &width.to_string());
         let (_, texts) = listed_texts(&mut screen);
+        assert_unsqueezed(&screen.app, &texts, &width.to_string());
         let restores = texts.iter().filter(|(_, t)| *t == tr!("trash-restore"));
         assert_eq!(restores.count(), old_paths().len(), "{width}");
     }
@@ -405,6 +607,7 @@ fn widening_a_list_never_narrows_the_name_or_takes_a_column_back() {
         (field, shown) = (now, columns);
     }
     assert_eq!(shown, (true, true));
+    let long = screen.texts_starting("mmm").remove(0).1;
     // As wide windows were: the whole row less the two fixed columns.
     let list = listing(&mut screen);
     let taken = 8.0 + 16.0 + 8.0 + 84.0 + 168.0 + 8.0;
@@ -412,4 +615,13 @@ fn widening_a_list_never_narrows_the_name_or_takes_a_column_back() {
         (field - (list.width - taken)).abs() < 0.5,
         "{field} in {list:?}"
     );
+    // And back: the other name is cut again for every width, never left as
+    // it was for a wider one.
+    for width in (360..1200).rev() {
+        screen.resize(width as f32, HEIGHT);
+        let names = screen.texts_starting("mmm");
+        assert_unsqueezed(&screen.app, &names, &width.to_string());
+    }
+    let short = screen.texts_starting("mmm").remove(0).1;
+    assert!(short.len() < long.len(), "{short:?} after {long:?}");
 }

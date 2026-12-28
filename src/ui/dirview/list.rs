@@ -134,9 +134,10 @@ fn columns(list_width: f32, sizes: &Sizes, needs: (f32, f32)) -> Columns {
 /// Nothing is subtracted for the scrollbar, deliberately: iced's default
 /// `Scrollable` reserves no layout width for its bar (this file never sets
 /// `.spacing()` on the scrollable, which is what would turn the overlay into
-/// a reserved gutter), so the bar floats over the tail of the date column
-/// and never over the name. Subtracting a guessed scrollbar width here would
-/// be a magic number paying for space that was never taken.
+/// a reserved gutter), so the bar floats over the end of the row: over the
+/// tail of the date column, or, with the columns hidden, over the last pixels
+/// of the name column. Subtracting a guessed scrollbar width here would be a
+/// magic number paying for space that was never taken.
 ///
 /// Squeezing the window narrower than the rest of the row makes
 /// `available` negative. That is fine and upstream-documented: `unit_budget`

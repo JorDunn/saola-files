@@ -176,6 +176,23 @@ fn row_layout(list_width: f32, pill_gap: f32, icon_row: f32, name_min: f32) -> R
     }
 }
 
+/// How a name or path that is shown whole wraps. Between words, except where
+/// there are right-to-left letters: a word that mixes them with others, as a
+/// path often does, is then drawn wider than its line and loses letters at the
+/// edge of the list. Between letters it stays inside.
+fn whole_wrapping(line: &str) -> text::Wrapping {
+    let right_to_left = |c| {
+        matches!(c, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFC}' | '\u{10800}'..='\u{10FFF}'
+            | '\u{1E800}'..='\u{1EFFF}')
+    };
+    if line.chars().any(right_to_left) {
+        text::Wrapping::Glyph
+    } else {
+        text::Wrapping::WordOrGlyph
+    }
+}
+
 /// How long a disk may take to answer before the view says that its trash is
 /// not shown.
 const PATIENCE: Duration = Duration::from_secs(3);
@@ -1064,7 +1081,8 @@ fn item_row<'a>(
     // mono face above all, so [`FittedLine`] also measures the line and cuts
     // it again where it would run into the date.
     //
-    // In the narrower layouts both are whole, wrapped as far as it takes.
+    // In the narrower layouts both are whole, wrapped as far as it takes
+    // (see [`whole_wrapping`]).
     //
     // Only the *rendering* is changed. `item.original_path` and `item.id`
     // are untouched, so Restore still keys off the real path.
@@ -1082,17 +1100,19 @@ fn item_row<'a>(
             );
             (name.into(), path.color(secondary).into())
         } else {
+            let wrapping = whole_wrapping(&name);
             let name = text(name)
                 .size(t.typography.roles.body.size)
                 .font(convert::ui_font(t))
                 .width(Fill)
-                .wrapping(text::Wrapping::WordOrGlyph);
+                .wrapping(wrapping);
+            let wrapping = whole_wrapping(&path);
             let path = text(path)
                 .size(t.typography.roles.secondary.size)
                 .font(convert::mono_font(t))
                 .color(secondary)
                 .width(Fill)
-                .wrapping(text::Wrapping::WordOrGlyph);
+                .wrapping(wrapping);
             (name.into(), path.into())
         };
 
