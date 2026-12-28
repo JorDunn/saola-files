@@ -154,8 +154,10 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedLine {
         _renderer: &iced::Renderer,
         operation: &mut dyn widget::Operation,
     ) {
-        let bounds = layout.bounds();
+        let mut bounds = layout.bounds();
         let drawn = self.fitted(tree, bounds.width);
+        // Where the words are, as a `text` reports it, not the whole room.
+        bounds.width = bounds.width.min(drawn.paragraph.min_bounds().width);
         operation.text(None, bounds, &drawn.shown);
     }
 
