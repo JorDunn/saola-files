@@ -281,4 +281,26 @@ mod tests {
         let progress = Progress::started(OpKind::Copy, 0, 0);
         assert_eq!(progress.percent(), 100.0);
     }
+
+    /// What clicking everywhere on the strip sends.
+    fn clicked_all_over(progress: &Progress) -> Vec<Message> {
+        let theme = Theme::saola();
+        let mut ui = iced_test::simulator(view(&theme, progress));
+        for x in (4..1024).step_by(8) {
+            for y in (4..100).step_by(8) {
+                ui.point_at(iced::Point::new(x as f32, y as f32));
+                ui.simulate(iced_test::simulator::click());
+            }
+        }
+        ui.into_messages().collect()
+    }
+
+    #[test]
+    fn the_cancel_button_does_nothing_once_nothing_can_be_cancelled() {
+        let mut progress = Progress::started(OpKind::Move, 2, 100);
+        progress.removing = Some((1, 4, true));
+        assert!(!clicked_all_over(&progress).is_empty());
+        progress.removing = Some((1, 4, false));
+        assert!(clicked_all_over(&progress).is_empty());
+    }
 }

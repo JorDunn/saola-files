@@ -671,7 +671,7 @@ fn group_headline(operation: Operation, count: usize) -> String {
         | Operation::UndoPartly
         | Operation::EmptyTrash
         | Operation::Clipboard
-        // Seen only if many such lines are joined into one notice.
+        // Never seen for `Cancelled`, whose notice holds one line.
         | Operation::Cancelled(_) => tr!("failure-summary-other", count = count),
         Operation::OpenedCopy => tr!("notice-opened-copy-many", count = count),
         Operation::PastesHereOnly => tr!("notice-pastes-here-only-many", count = count),

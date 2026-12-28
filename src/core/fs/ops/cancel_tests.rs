@@ -11,7 +11,7 @@ use crate::modules::local::LocalBackend;
 use std::sync::Mutex;
 use std::time::SystemTime;
 
-/// Called with what the backend is about to do ("open", "remove") or just did
+/// Called with what the backend is about to do ("open", "list", "remove") or just did
 /// ("read", "renamed", "removed", "mkdir", "caps"), and to which path.
 pub(super) type Hook = Arc<dyn Fn(&str, &Path) + Send + Sync>;
 
@@ -53,6 +53,7 @@ impl Backend for Disk {
         }
     }
     async fn list(&self, l: &Location) -> Result<Vec<FileEntry>, VfsError> {
+        (self.hook)("list", &l.path);
         let mut entries = LocalBackend::new().list(l).await?;
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(entries)
@@ -83,6 +84,11 @@ impl Backend for Disk {
     }
     async fn is_inside(&self, l: &Location, folder: &Location) -> Result<bool, VfsError> {
         LocalBackend::new().is_inside(l, folder).await
+    }
+    /// A `broken` "identity" step stands for a server, which has none.
+    async fn identity(&self, l: &Location) -> Result<Option<FileId>, VfsError> {
+        self.check("identity", &l.path)?;
+        LocalBackend::new().identity(l).await
     }
     async fn mkdir(&self, l: &Location) -> Result<(), VfsError> {
         let done = LocalBackend::new().mkdir(l).await;
@@ -674,4 +680,19 @@ async fn removing_the_originals_says_whether_anything_waits_behind() {
         })
         .collect();
     assert_eq!(more, [true, true, false, false]);
+}
+
+#[tokio::test]
+async fn a_cancel_while_the_delete_is_counted_sends_no_second_total() {
+    let dir = fixture(&["t/a", "t/b"]);
+    let request = request(&dir, OpKind::Delete, &["t"]);
+    let disk = cancel_after(&request, false, "list", "src/t");
+    let events = run_on(disk, request, ANY).await;
+    let totals = events
+        .iter()
+        .filter(|event| matches!(event, OpEvent::Started { .. }))
+        .count();
+    assert_eq!(totals, 1, "{events:?}");
+    assert_cancelled(&events, "scan");
+    assert_eq!(read(&dir, "src/t/a").as_deref(), Some("new"));
 }
