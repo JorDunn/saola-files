@@ -37,7 +37,7 @@ mod tests {
     use iced::Task;
     use iced_test::runtime::{Action, task};
 
-    use saola_theme::{Surface, Theme};
+    use midgard::Theme;
 
     use super::super::DirectoryView;
     use super::super::test_support::{config, file};
@@ -58,10 +58,10 @@ mod tests {
     }
 
     fn says_it(view: &DirectoryView) -> bool {
-        let theme = Theme::saola();
+        let theme = Theme::classic(midgard::theme::Mode::Light);
         let (mime, apps) = (MimeDb::default(), AppsDb::build(&[], &[]));
         let thumbs = ThumbCache::new(1);
-        let drawn = view.view(&theme, Surface::Paper, &mime, &thumbs, &apps, false);
+        let drawn = view.view(&theme, &mime, &thumbs, &apps, false);
         iced_test::simulator(drawn)
             .find(tr!("dirview-left-out").as_str())
             .is_ok()

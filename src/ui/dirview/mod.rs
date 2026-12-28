@@ -93,7 +93,7 @@ use std::time::{Duration, SystemTime};
 
 use iced::widget::{Id, Space, column, container, scrollable};
 use iced::{Element, Size, Subscription, Task, keyboard};
-use saola_theme::{Surface, Theme};
+use midgard::{Chrome, Theme};
 
 use crate::config::{Config, CustomAction, SortKey, View};
 use crate::core::apps::AppsDb;
@@ -859,22 +859,17 @@ impl DirectoryView {
         }
     }
 
-    /// `s` is the window's ground (`files.toml`'s `surface` knob), threaded
-    /// in from `ui::explorer`. It reaches the listing only: `menus::overlay`
-    /// deliberately never sees it, because a popover is always ink by the
-    /// style guide no matter what the window under it is drawn on.
     pub fn view<'a>(
         &'a self,
         theme: &'a Theme,
-        s: Surface,
         mime_db: &'a MimeDb,
         thumb_cache: &'a ThumbCache,
         apps_db: &'a AppsDb,
         clipboard_has_contents: bool,
     ) -> Element<'a, Message> {
         let content = match self.view_mode {
-            View::List => list::view(self, theme, s, mime_db, thumb_cache),
-            View::Grid => grid::view(self, theme, s, mime_db, thumb_cache),
+            View::List => list::view(self, theme, mime_db, thumb_cache),
+            View::Grid => grid::view(self, theme, mime_db, thumb_cache),
         };
         // Report right-clicks with their position (see `context.rs`); the
         // popover overlay is stacked over this same area, so both share one
@@ -898,7 +893,8 @@ impl DirectoryView {
         // in its middle instead (`list.rs`, `grid.rs`).
         let line: Element<'a, Message> =
             if self.left_out && self.error.is_none() && !self.drawn().entries.is_empty() {
-                let words = saola_theme::widget::text::meta(theme, s, tr!("dirview-left-out"));
+                let words =
+                    midgard::widget::text::meta(theme, Chrome::Window, tr!("dirview-left-out"));
                 container(words).padding(theme.sizes.pill_gap).into()
             } else {
                 Space::new().into()

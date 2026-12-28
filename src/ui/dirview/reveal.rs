@@ -15,7 +15,7 @@ use iced::advanced::widget::operation::{Operation, Scrollable};
 use iced::widget::Id;
 use iced::widget::scrollable::AbsoluteOffset;
 use iced::{Rectangle, Task, Vector};
-use saola_theme::tokens::Sizes;
+use midgard::theme::{SIZES, Sizes};
 
 use crate::config::View;
 
@@ -79,7 +79,7 @@ impl<T> Operation<T> for Reveal {
         }
         // `update()` has no `Theme`; these are the tokens `view` draws with
         // (see `grid::columns_for_width`).
-        let (top, height) = item_span(self.mode, self.index, bounds.width, &Sizes::default());
+        let (top, height) = item_span(self.mode, self.index, bounds.width, &SIZES);
         if let Some(y) = reveal_offset(top, height, translation.y, bounds.height) {
             state.scroll_to(AbsoluteOffset {
                 x: None,
@@ -139,7 +139,7 @@ mod tests {
 
     #[test]
     fn grid_items_share_the_span_of_their_row() {
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let width = 3.0 * (sizes.grid_tile + sizes.grid_tile_gap) + sizes.grid_tile_gap;
         let span = |index| item_span(View::Grid, index, width, &sizes);
         assert_eq!(span(0), span(2));

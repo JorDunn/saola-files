@@ -58,17 +58,13 @@ use crate::keymap::Keymap;
 /// Default cap on the size of files we'll generate thumbnails for, in MiB.
 const DEFAULT_THUMBNAIL_MAX_MB: u64 = 64;
 
-/// Which of the design language's two grounds the *window* is drawn on:
-/// ivory paper (the default) or ink. A local enum rather than
-/// `saola_theme::Surface` on purpose — this module stays std+toml-only, so
-/// the theme crate never leaks into config parsing; `main.rs` converts it
-/// to a `Surface` once at startup.
+/// Whether the window is drawn light (`"paper"`, the default) or dark
+/// (`"ink"`). A local enum rather than the theme's mode on purpose: this
+/// module stays std+toml-only, so the theme crate never leaks into config
+/// parsing; `App::new` converts it to a theme once at startup.
 ///
-/// The knob moves the window chrome and everything anchored to it (header,
-/// sidebar, toolbar, listing). It deliberately does **not** move the
-/// popovers/context menus (always ink), the undo toast (always ink) or the
-/// modal dialog cards (always ivory) — those surfaces are pinned by
-/// the style guide, not by taste.
+/// The whole window follows it, popovers/context menus, the undo toast and
+/// the modal dialog cards included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WindowSurface {
     #[default]

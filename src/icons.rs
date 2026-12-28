@@ -5,7 +5,7 @@
 //! **Stage 12 (saola-theme 0.7 adoption):** every glyph this crate used to
 //! embed locally — the panel/file-manager Lucide set (`Icon`, `icon()`,
 //! `include_bytes!` assets, the stroke-width/viewBox asset tests) — now
-//! lives upstream in [`saola_theme::icon`] (76 variants, including the whole
+//! lives upstream in [`midgard::icon`] (76 variants, including the whole
 //! file-manager set this crate used). What's left here is *only* the
 //! file-manager-specific mapping from domain types (`EntryKind`,
 //! `mime::Category`, `PlaceKind`, mount removability) to an upstream
@@ -14,11 +14,11 @@
 //!
 //! These were inherent methods on a locally-defined `Icon` (`Icon::for_entry`
 //! etc.) before this stage; now that `Icon` is a foreign type
-//! (`saola_theme::icon::Icon`), Rust's orphan rule forbids an inherent `impl`
+//! (`midgard::icon::Icon`), Rust's orphan rule forbids an inherent `impl`
 //! block on it, so they are free functions instead — call sites read
 //! `crate::icons::for_entry(...)` rather than `Icon::for_entry(...)`.
 
-use saola_theme::icon::Icon;
+use midgard::icon::Icon;
 
 use crate::core::fs::entry::EntryKind;
 use crate::core::mime::Category;

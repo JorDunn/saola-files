@@ -80,15 +80,16 @@ legacy mode).
 
 ### Theme requests
 
-When a task needs something the theme crate (`saola-theme`, now
+When a task needs something the theme crate (`libmidgard`,
 `MidgardDesktop/libmidgard`) does not have (token, style, glyph, style-guide
-exception):
+exception; see the
+[style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.6.0/design/MIDGARD-STYLE-GUIDE.md)):
 
 1.  File an issue in `MidgardDesktop/libmidgard`, label `theme-request`, and add it
     to the board.
 2.  Link it as a blocker of the task here (`Blocked by:` body line if the
     native link fails).
-3.  Send one message to the session named `saola-theme` naming the issue.
+3.  Send one message to the session named `libmidgard` naming the issue.
 4.  Unassign the blocked task and carry on with other ready tasks.
 
 Never style locally instead. A new style-guide exception is also the
@@ -109,7 +110,7 @@ dependency rule in `AGENTS.md`):
 
 | Repo                 | Path                      | Worked by     |
 | -------------------- | ------------------------- | ------------- |
-| `MidgardDesktop/libmidgard` | `~/Developer/saola-theme` | `saola-theme` |
+| `MidgardDesktop/libmidgard` | `~/Developer/libmidgard` | `libmidgard` |
 
 ## Release notes
 

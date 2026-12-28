@@ -70,10 +70,9 @@ impl App {
         let body: Element<'_, Message> = if self.trash_active {
             let sidebar_view: Element<'_, Message> = self
                 .sidebar
-                .view(t, self.surface, &core::places::trash_location())
+                .view(t, &core::places::trash_location())
                 .map(|m| Message::Explorer(ui::explorer::Message::Sidebar(m)));
-            let trash_column: Element<'_, Message> =
-                self.trash_view.view(t, self.surface).map(Message::Trash);
+            let trash_column: Element<'_, Message> = self.trash_view.view(t).map(Message::Trash);
             // Same region geometry `ui::explorer::view` applies to the
             // ordinary composition (see its comment on `sizes.island_gap`):
             // the sidebar is an inset chrome island either way, so the
@@ -88,7 +87,6 @@ impl App {
             match self.focused_view() {
                 Some(view) => ui::explorer::view(
                     t,
-                    self.surface,
                     &self.sidebar,
                     self.focused,
                     view,
@@ -147,13 +145,7 @@ impl App {
             ui::layers::modal(below, self.modal_layer(modal))
         });
 
-        ui::window::view(
-            t,
-            self.surface,
-            tr_static!("window-title"),
-            with_dialogs,
-            Message::Window,
-        )
+        ui::window::view(t, tr_static!("window-title"), with_dialogs, Message::Window)
     }
 
     /// What the dialog `modal` draws: nothing while it is closed.
@@ -246,7 +238,7 @@ mod tests {
     use iced::advanced::input_method::{self, InputMethod};
     use iced::keyboard::{self, Modifiers, key::Named};
     use iced::{Event, Point, Rectangle, futures, mouse};
-    use saola_theme::tokens::Sizes;
+    use midgard::theme::SIZES;
     use skidbladnir::core::failure::{Failure, Operation};
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
     use skidbladnir::core::fs::ops;
@@ -933,8 +925,8 @@ mod tests {
         let mut screen = scrolled(false);
         let task = screen.app.open_connect_dialog(None, false);
         screen.run(task);
-        // The dialog does not focus its field itself; do what Tab does.
-        screen.run(iced::widget::operation::focus_next());
+        // The dialog does not focus its field itself; do what Tab would.
+        screen.focus_first_field();
         let typed = |screen: &mut Screen| {
             type_char(screen, "x");
             let pending = screen.app.pending_connect.as_ref().expect("the dialog");
@@ -965,7 +957,7 @@ mod tests {
             &mut screen,
             dirview::Message::Action(Action::OpenContextMenu),
         );
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let name = view_of(&screen)
             .selected_entries()
             .first()

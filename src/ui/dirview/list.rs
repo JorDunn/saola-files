@@ -6,17 +6,18 @@
 //! directory must still only ever construct a screenful.
 //!
 //! Column headers (name/size/date) set sort on click; size/date use the
-//! mono face, which is tabular by construction (see saola-theme's
-//! `ui_font` docs) — the style guide's "tabular numerals on size and date
+//! mono face (`midgard::convert::mono_font`), which is tabular by
+//! construction — the style guide's "tabular numerals on size and date
 //! columns" rule.
 
 use iced::widget::{
     Space, button, column, container, mouse_area, row, scrollable, sensor, text, text_input,
 };
 use iced::{Element, Fill, Length};
-use saola_theme::icon::{self, Icon};
-use saola_theme::tokens::Sizes;
-use saola_theme::{ColorExt, Surface, Theme, convert, style};
+use midgard::icon::{self, Icon};
+use midgard::style::pane_grid::PaneTheme;
+use midgard::theme::Sizes;
+use midgard::{Chrome, ColorExt, Theme, convert, style};
 
 use crate::config::SortKey;
 use crate::core::fs::entry::{EntryKind, FileEntry};
@@ -40,7 +41,7 @@ const OVERSCAN_ROWS: usize = 4;
 const INITIAL_ROWS: usize = 64;
 
 /// Column widths. Layout-specific to this file manager's row shape, not a
-/// saola-theme design-system size — same distinction `window.rs` draws
+/// midgard design-system size — same distinction `window.rs` draws
 /// for `RESIZE_EDGE`/`RESIZE_CORNER`. The name column has no fixed width;
 /// it's the `Fill` column.
 const SIZE_COLUMN: f32 = 84.0;
@@ -90,13 +91,12 @@ fn size_cell_inset(pill_gap: f32) -> f32 {
 /// without a `Theme` or a renderer — the same posture `grid.rs` takes.
 fn name_unit_budget(list_width: f32, font: f32, pill_gap: f32, icon_row: f32) -> usize {
     let available = list_width - 2.0 * pill_gap - SIZE_COLUMN - DATE_COLUMN - icon_row - pill_gap;
-    saola_theme::overflow::unit_budget(available, font)
+    midgard::overflow::unit_budget(available, font)
 }
 
 pub(super) fn view<'a>(
     state: &'a DirectoryView,
     t: &'a Theme,
-    s: Surface,
     mime_db: &'a MimeDb,
     thumb_cache: &'a ThumbCache,
 ) -> Element<'a, Message> {
@@ -105,7 +105,7 @@ pub(super) fn view<'a>(
         // can consume into a `text` widget directly — a `&str` borrowing
         // this temporary can't outlive this function, but the returned
         // `Element<'a, _>` must.
-        return empty_state_owned(t, s, err.to_string());
+        return empty_state_owned(t, err.to_string());
     }
     let drawn = state.drawn();
     if drawn.entries.is_empty() {
@@ -116,7 +116,7 @@ pub(super) fn view<'a>(
         } else {
             tr_static!("dirview-empty")
         };
-        return empty_state(t, s, message);
+        return empty_state(t, message);
     }
 
     // `responsive` is how a widget learns its own width in iced 0.14: the
@@ -129,7 +129,7 @@ pub(super) fn view<'a>(
     // re-runs it on every relayout — so everything it captures is captured
     // by value, which is free here: `&DirectoryView`, `&Theme`, `&MimeDb`
     // and `&ThumbCache` are all shared references, and shared references are
-    // `Copy`; `Surface` is a `Copy` enum for the same reason. And it must
+    // `Copy`. And it must
     // return the *same tree shape* every run
     // (`column![header, scrollable]`, always): `Responsive::diff` defers to
     // the ordinary `diff_children`, so a stable shape means the scrollable's
@@ -138,7 +138,7 @@ pub(super) fn view<'a>(
     iced::widget::responsive(move |size| {
         let units = name_unit_budget(
             size.width,
-            t.typography.size.body,
+            t.typography.roles.body.size,
             t.sizes.pill_gap,
             t.sizes.icon_row,
         );
@@ -163,16 +163,7 @@ pub(super) fn view<'a>(
             .enumerate()
             .filter_map(|(offset, &entry_index)| {
                 drawn.entries.get(entry_index).map(|entry| {
-                    entry_row(
-                        state,
-                        t,
-                        s,
-                        mime_db,
-                        thumb_cache,
-                        first + offset,
-                        entry,
-                        units,
-                    )
+                    entry_row(state, t, mime_db, thumb_cache, first + offset, entry, units)
                 })
             });
 
@@ -186,7 +177,7 @@ pub(super) fn view<'a>(
         let body = scrollable(body_column)
             .id(state.scroll_id.clone())
             .on_scroll(Message::Scrolled)
-            .style(style::scrollable::rest(t, s))
+            .style(style::scrollable::rest(t, Chrome::Window))
             .width(Fill)
             .height(Fill);
 
@@ -194,7 +185,7 @@ pub(super) fn view<'a>(
             .on_show(Message::ListingShown)
             .on_resize(Message::ListingResized);
 
-        column![header_row(state, t, s), body]
+        column![header_row(state, t), body]
             .width(Fill)
             .height(Fill)
             .into()
@@ -220,7 +211,7 @@ pub(super) fn drawn_items(
     )
 }
 
-fn header_row<'a>(state: &'a DirectoryView, t: &'a Theme, s: Surface) -> Element<'a, Message> {
+fn header_row<'a>(state: &'a DirectoryView, t: &'a Theme) -> Element<'a, Message> {
     use iced::alignment::Horizontal;
 
     // Each header is aligned the way its own column's values are (see
@@ -228,7 +219,6 @@ fn header_row<'a>(state: &'a DirectoryView, t: &'a Theme, s: Surface) -> Element
     // so the digits line up under each other.
     let name = header_cell(
         t,
-        s,
         tr_static!("dirview-column-name"),
         SortKey::Name,
         state,
@@ -237,7 +227,6 @@ fn header_row<'a>(state: &'a DirectoryView, t: &'a Theme, s: Surface) -> Element
     );
     let size = header_cell(
         t,
-        s,
         tr_static!("dirview-column-size"),
         SortKey::Size,
         state,
@@ -246,7 +235,6 @@ fn header_row<'a>(state: &'a DirectoryView, t: &'a Theme, s: Surface) -> Element
     );
     let date = header_cell(
         t,
-        s,
         tr_static!("dirview-column-modified"),
         SortKey::Modified,
         state,
@@ -269,7 +257,6 @@ fn header_row<'a>(state: &'a DirectoryView, t: &'a Theme, s: Surface) -> Element
 
 fn header_cell<'a>(
     t: &'a Theme,
-    s: Surface,
     label: &'a str,
     key: SortKey,
     state: &DirectoryView,
@@ -277,7 +264,7 @@ fn header_cell<'a>(
     align: iced::alignment::Horizontal,
 ) -> Element<'a, Message> {
     let name = text(label)
-        .size(t.typography.size.label)
+        .size(t.typography.roles.label.size)
         .font(convert::mono_font_medium(t));
 
     // `arrow-down-a-z`/`arrow-up-a-z` (style guide's sort-direction pair)
@@ -292,7 +279,12 @@ fn header_cell<'a>(
         };
         row![
             name,
-            icon::icon(glyph, t.sizes.icon_row, t.on(s).secondary.into_iced()),
+            icon::icon(
+                t,
+                glyph,
+                t.sizes.icon_row,
+                t.ground(Chrome::Window).text.secondary.into_iced()
+            ),
         ]
         .spacing(t.sizes.gap_tight)
         .align_y(iced::Center)
@@ -321,14 +313,14 @@ fn header_cell<'a>(
             bottom: t.sizes.gap_tight,
             left: 0.0,
         })
-        .style(style::button::bare(t, s))
+        .style(style::button::bare(t, Chrome::Window))
         .on_press(Message::HeaderClicked(key))
         .width(width)
         .into()
 }
 
-// The `surface` knob pushes this from 7 params to 8, one past clippy's
-// default threshold. `t` and `s` together are "how to draw", the two
+// One past clippy's default threshold of 7 parameters. `t` is "how to
+// draw", the two
 // caches are "what to draw from", and the last three are this row's own
 // coordinates — no two of them are the same kind of thing, so a bundling
 // struct would be indirection for its own sake (CLAUDE.md: "prefer
@@ -338,7 +330,6 @@ fn header_cell<'a>(
 fn entry_row<'a>(
     state: &'a DirectoryView,
     t: &'a Theme,
-    s: Surface,
     mime_db: &'a MimeDb,
     thumb_cache: &'a ThumbCache,
     visible_index: usize,
@@ -353,7 +344,7 @@ fn entry_row<'a>(
     if let Some(rename) = state.rename_state()
         && rename.original == entry.name
     {
-        return renaming_row(t, s, state, mime_db, entry, rename);
+        return renaming_row(t, state, mime_db, entry, rename);
     }
 
     let selected = state.selection.is_selected(&entry.name);
@@ -364,13 +355,13 @@ fn entry_row<'a>(
     // split `row_style` below draws the row background/text from); unlike
     // the row's own button chrome it can't also brighten on hover, since
     // an `svg::Style` closure is fixed at build time, not re-evaluated
-    // per `button::Status`. The selected arm is `palette.paper` rather than
-    // a role read on either ground: a selected row is filled terracotta, and
-    // terracotta's foreground is ivory whatever the window is drawn on.
+    // per `button::Status`. On a selected row it takes the color the
+    // row's own style gives its text.
+    let pane = PaneTheme::new(t, Chrome::Window, true);
     let icon_color = if selected {
-        t.palette.paper
+        pane.selected_text()
     } else {
-        t.on(s).primary
+        t.ground(Chrome::Window).text.primary
     };
     // Stage 11: a cached thumbnail (regular files only — see
     // `DirectoryView::thumbnail_candidates`, the only producer of what
@@ -386,6 +377,7 @@ fn entry_row<'a>(
             .height(t.sizes.icon_row)
             .into(),
         None => icon::icon(
+            t,
             row_icon(state.drawn().location, entry, mime_db),
             t.sizes.icon_row,
             icon_color.into_iced(),
@@ -417,24 +409,21 @@ fn entry_row<'a>(
     // Only the *rendering* is shortened: `entry.name` is untouched, so
     // selection, the rename target match, and the sort all still key off
     // the real `OsString`. Nothing downstream ever sees the elided string.
-    let name = text(saola_theme::overflow::truncate(
-        &entry.display_name(),
-        units,
-    ))
-    .size(t.typography.size.body)
-    .font(convert::ui_font(t))
-    .wrapping(iced::widget::text::Wrapping::None);
+    let name = text(midgard::overflow::truncate(&entry.display_name(), units))
+        .size(t.typography.roles.body.size)
+        .font(convert::ui_font(t))
+        .wrapping(iced::widget::text::Wrapping::None);
 
     let name_row = row![icon, name]
         .spacing(t.sizes.pill_gap)
         .align_y(iced::Center);
 
     let size = text(size_text(entry))
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .font(convert::mono_font(t));
 
     let date = text(date_text(entry))
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .font(convert::mono_font(t));
 
     // `.height(Fill)` is what actually centres this row's cells inside the
@@ -469,7 +458,7 @@ fn entry_row<'a>(
     // (position first, from `RightClick` further out) — see `context.rs`.
     mouse_area(
         button(content)
-            .style(style::button::list_row(t, s, selected, has_cursor))
+            .style(pane.list_row(selected, has_cursor))
             .width(Fill)
             .height(t.sizes.list_row)
             .padding(0)
@@ -490,25 +479,25 @@ fn entry_row<'a>(
 /// field itself no width to go by.
 fn renaming_row<'a>(
     t: &'a Theme,
-    s: Surface,
     state: &'a DirectoryView,
     mime_db: &'a MimeDb,
     entry: &'a FileEntry,
     rename: &'a super::rename::RenameState,
 ) -> Element<'a, Message> {
     let icon = icon::icon(
+        t,
         row_icon(state.location(), entry, mime_db),
         t.sizes.icon_row,
-        t.on(s).primary.into_iced(),
+        t.ground(Chrome::Window).text.primary.into_iced(),
     );
 
     let field = text_input(tr_static!("dirview-rename-placeholder"), &rename.buffer)
         .id(RENAME_INPUT_ID)
         .on_input(Message::RenameChanged)
         .on_submit(Message::RenameSubmitted)
-        .style(style::text_input::rest(t, s))
+        .style(style::text_input::rest(t, Chrome::Window))
         .font(convert::ui_font(t))
-        .size(t.typography.size.body)
+        .size(t.typography.roles.body.size)
         .width(Fill);
 
     let name_row = row![icon, field]
@@ -516,10 +505,10 @@ fn renaming_row<'a>(
         .align_y(iced::Center);
 
     let date = text(date_text(entry))
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .font(convert::mono_font(t));
     let size = text(size_text(entry))
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .font(convert::mono_font(t));
 
     let content = row![
@@ -551,16 +540,16 @@ fn renaming_row<'a>(
         .into()
 }
 
-fn empty_state<'a>(t: &'a Theme, s: Surface, message: &'a str) -> Element<'a, Message> {
-    saola_theme::widget::empty_state(t, s, message)
+fn empty_state<'a>(t: &'a Theme, message: &'a str) -> Element<'a, Message> {
+    midgard::widget::empty_state(t, Chrome::Window, message)
 }
 
-fn empty_state_owned<'a>(t: &'a Theme, s: Surface, message: String) -> Element<'a, Message> {
+fn empty_state_owned<'a>(t: &'a Theme, message: String) -> Element<'a, Message> {
     container(
         text(message)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font_regular(t))
-            .color(t.on(s).tertiary.into_iced()),
+            .color(t.ground(Chrome::Window).text.tertiary.into_iced()),
     )
     .width(Fill)
     .height(Fill)
@@ -588,7 +577,7 @@ fn date_text(entry: &FileEntry) -> String {
 mod tests {
     use super::*;
 
-    /// Today's tokens, spelled out once: `typography.size.body` 13.5,
+    /// Today's tokens, spelled out once: `typography.roles.body.size` 13.5,
     /// `sizes.pill_gap` 8, `sizes.icon_row` 16.
     fn budget(width: f32) -> usize {
         name_unit_budget(width, 13.5, 8.0, 16.0)
@@ -606,7 +595,7 @@ mod tests {
         //
         // available = 866 − 2×8 − 84 − 168 − 16 − 8 = 574
         // 574 / (13.5 × 0.55) = 77.3, floored to 77 — the value pinned
-        // upstream in saola-theme 0.11.0's own tests, so the two agree.
+        // upstream in midgard's own tests, so the two agree.
         assert_eq!(budget(866.0), 77);
     }
 
@@ -662,7 +651,7 @@ mod tests {
         // assertions here and the screenshots claim the same strings.
         let narrow = budget(435.0);
         assert_eq!(narrow, 19);
-        let cut = |s: &str| saola_theme::overflow::truncate(s, narrow);
+        let cut = |s: &str| midgard::overflow::truncate(s, narrow);
 
         // Long ASCII: 18 characters of prefix plus the single `…`.
         assert_eq!(

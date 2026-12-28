@@ -11,8 +11,9 @@
 
 use iced::widget::{button, checkbox, column, container, row, scrollable, text};
 use iced::{Center, Element, Fill, Length};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style};
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, style};
 
 use crate::core::fs::ops::{Conflict, ConflictChoice};
 use crate::{tr, tr_static};
@@ -40,18 +41,18 @@ pub fn view<'a>(t: &'a Theme, conflict: &'a Conflict, apply_to_all: bool) -> Ele
         .unwrap_or_else(|| conflict.dest.to_string());
 
     let title = text(tr!("conflict-title", name = dest_name.as_str()))
-        .size(t.typography.size.dialog_title)
+        .size(t.typography.roles.dialog_title.size)
         .font(convert::display_font(t))
-        .color(t.on_paper.primary.into_iced());
+        .color(t.ground(Chrome::Window).text.primary.into_iced());
 
     let body = text(tr!(
         "conflict-body",
         dest = conflict.dest.to_string(),
         source = conflict.source.to_string()
     ))
-    .size(t.typography.size.secondary)
+    .size(t.typography.roles.secondary.size)
     .font(convert::ui_font_regular(t))
-    .color(t.on_paper.secondary.into_iced());
+    .color(t.ground(Chrome::Window).text.secondary.into_iced());
 
     let buttons = column![
         choice_button(
@@ -78,8 +79,8 @@ pub fn view<'a>(t: &'a Theme, conflict: &'a Conflict, apply_to_all: bool) -> Ele
     let apply_all = checkbox(apply_to_all)
         .label(tr_static!("conflict-apply-to-all"))
         .on_toggle(Message::ApplyToAllToggled)
-        .style(style::toggles::checkbox(t, Surface::Paper))
-        .text_size(t.typography.size.secondary)
+        .style(style::toggles::checkbox(t, Chrome::Window))
+        .text_size(t.typography.roles.secondary.size)
         .font(convert::ui_font_regular(t));
 
     let content = column![title, body, buttons, apply_all]
@@ -89,14 +90,14 @@ pub fn view<'a>(t: &'a Theme, conflict: &'a Conflict, apply_to_all: bool) -> Ele
     // Scrolls when the window is too short for it, so every answer and the
     // checkbox stay reachable.
     let content = scrollable(container(content).padding(t.sizes.popover_padding))
-        .style(style::scrollable::rest(t, Surface::Paper))
+        .style(style::scrollable::rest(t, Chrome::Window))
         .height(Length::Shrink);
 
-    // Stage 12: `style::dialog::surface` — the dialog kit's card recipe
-    // (paper-surface card at `radii.card` with the popover shadow; always
-    // this recipe, never a `Surface`-dependent one, since a dialog is a
-    // light window by definition — see that helper's doc comment).
-    container(content).style(style::dialog::surface(t)).into()
+    // `style::dialog::surface`: the dialog kit's card, on the window's
+    // ground, so it is light or dark as the window is.
+    container(content)
+        .style(style::dialog::surface(t, Chrome::Window))
+        .into()
 }
 
 fn choice_button<'a>(
@@ -106,9 +107,14 @@ fn choice_button<'a>(
     choice: ConflictChoice,
 ) -> Element<'a, Message> {
     let content = row![
-        icon::icon(glyph, t.sizes.icon_row, t.on_paper.primary.into_iced()),
+        icon::icon(
+            t,
+            glyph,
+            t.sizes.icon_row,
+            t.ground(Chrome::Window).text.primary.into_iced()
+        ),
         text(label)
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     ]
     .spacing(t.sizes.pill_gap)
@@ -121,8 +127,8 @@ fn choice_button<'a>(
     // wrapping `container` (which does align its child) every label would
     // sit hard against the button's left edge.
     button(container(content).center_x(Fill))
-        .style(style::button::rest(t, Surface::Paper, Chrome::Window))
-        .padding(t.paddings.dialog_button)
+        .style(style::button::rest(t, Chrome::Window))
+        .padding(PADDINGS.dialog_button)
         .width(Fill)
         .on_press(Message::ChoiceSelected(choice))
         .into()

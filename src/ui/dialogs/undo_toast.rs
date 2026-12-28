@@ -32,8 +32,9 @@ use std::time::{Duration, Instant};
 
 use iced::widget::{button, container, progress_bar, row, text};
 use iced::{Center, Element, Fill, Subscription};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{ColorExt, Surface, Theme, convert, motion, style};
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, motion, style};
 
 use crate::tr;
 use crate::ui::fitted_sentence::FittedSentence;
@@ -75,11 +76,11 @@ impl Toast {
         }
     }
 
-    /// True once the toast has fully lived out `motion.toast_total` —
+    /// True once the toast has fully lived out `motion::toast_total` —
     /// `main.rs`'s `Message::Tick` handling clears `App::undo_toast` the
     /// moment this flips.
     pub fn expired(&self, theme: &Theme, now: Instant) -> bool {
-        let total = Duration::from_millis(theme.motion.toast_total.into());
+        let total = Duration::from_millis(motion::toast_total(theme).into());
         now.saturating_duration_since(self.shown_at) >= total
     }
 }
@@ -108,10 +109,8 @@ pub fn subscription(has_toast: bool) -> Subscription<Message> {
 /// `style::notification::{life_rule, icon_tile}` +
 /// `motion::{toast_alpha, life_fraction}` — the exact upstream recipe those
 /// helpers' own doc comments describe as "saola-capture's toast derived
-/// exactly this card locally". `notification_card` is ink-only (a toast is
-/// shell-layer chrome per the style guide, regardless of the paper window
-/// it floats over), so this toast now reads as an ink card rather than a
-/// paper one — a deliberate part of adopting the shared recipe, not a bug.
+/// exactly this card locally". The card is part of
+/// the window, so it follows the window's mode.
 ///
 /// saola-theme 0.14.0 made the rest of the notification card kit
 /// alpha-aware too: `icon_tile` and `life_rule` now take the same `alpha`
@@ -126,11 +125,15 @@ pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Mes
     let alpha = motion::toast_alpha(t, elapsed);
     let life = motion::life_fraction(t, elapsed);
 
-    let icon_color = t.on_ink.primary.with_opacity(alpha);
-    let accent_text = t.palette.accent.with_opacity(alpha);
+    let icon_color = t.ground(Chrome::Window).text.primary.with_opacity(alpha);
+    let accent_text = t
+        .ground(Chrome::Window)
+        .interaction
+        .accent_text
+        .with_opacity(alpha);
 
-    let icon_tile = container(icon::icon(Icon::RotateCcw, t.sizes.icon_row, icon_color))
-        .style(style::notification::icon_tile(t, alpha))
+    let icon_tile = container(icon::icon(t, Icon::RotateCcw, t.sizes.icon_row, icon_color))
+        .style(style::notification::icon_tile(t, Chrome::Window, alpha))
         .width(t.sizes.icon_tile)
         .height(t.sizes.icon_tile)
         .align_x(Center)
@@ -140,19 +143,19 @@ pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Mes
     // until the whole label keeps to them. The card gives the text its colour.
     let label = FittedSentence::new(
         |cut| cut(&toast.label),
-        t.typography.size.secondary,
+        t.typography.roles.secondary.size,
         convert::ui_font(t),
     )
     .lines(2);
 
     let undo = button(
         text(tr!("undo-button"))
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font(t))
             .color(accent_text),
     )
-    .style(style::button::bare(t, Surface::Ink))
-    .padding(t.paddings.strip)
+    .style(style::button::bare(t, Chrome::Window))
+    .padding(PADDINGS.strip)
     .on_press(Message::UndoClicked);
 
     // The label takes what the button leaves, so it can't push the button
@@ -165,14 +168,18 @@ pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Mes
     let life_rule = progress_bar(0.0..=1.0, life)
         .length(Fill)
         .girth(t.sizes.life_rule)
-        .style(style::notification::life_rule(t, alpha));
+        .style(style::notification::life_rule(t, Chrome::Window, alpha));
 
     container(
         iced::widget::column![body, life_rule]
             .spacing(t.sizes.pill_gap / 2.0)
             .width(Fill),
     )
-    .style(style::container::notification_card(t, alpha))
+    .style(style::container::notification_card(
+        t,
+        Chrome::Window,
+        alpha,
+    ))
     .width(Fill)
     .height(t.sizes.ops_strip)
     .padding([t.sizes.pill_gap / 2.0, t.sizes.popover_padding / 2.0])
@@ -188,7 +195,7 @@ mod tests {
     use super::*;
 
     fn theme() -> Theme {
-        Theme::saola()
+        Theme::classic(midgard::theme::Mode::Light)
     }
 
     #[test]
@@ -203,13 +210,13 @@ mod tests {
         let theme = theme();
         let now = Instant::now();
         let toast = Toast::new("Moved \"a.txt\"".to_owned(), now);
-        let total = Duration::from_millis(theme.motion.toast_total.into());
+        let total = Duration::from_millis(motion::toast_total(&theme).into());
         assert!(toast.expired(&theme, now + total));
         assert!(!toast.expired(&theme, now + total / 2));
     }
 
     // The fade-envelope math itself (`alpha_for`/`fraction`) moved upstream
-    // to `saola_theme::motion::toast_alpha`/`fraction` in Stage 12 — that
+    // to `midgard::motion::toast_alpha`/`fraction` in Stage 12 — that
     // crate's own `motion` test module covers the three-phase envelope now;
     // this module has no local math left to re-test. Same story for the
     // `icon_tile`/`life_rule` alpha wiring added in saola-theme 0.14.0: we

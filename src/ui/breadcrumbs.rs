@@ -12,8 +12,8 @@ use std::path::{Component, PathBuf};
 
 use iced::widget::{container, row, text_input};
 use iced::{Center, Element, Fill};
-use saola_theme::icon::Icon;
-use saola_theme::{ColorExt, Surface, Theme, convert, style, widget};
+use midgard::icon::Icon;
+use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
 use crate::core::vfs::Location;
 use crate::keymap::Action;
@@ -30,25 +30,21 @@ pub const PATH_INPUT_ID: &str = "skidbladnir-breadcrumb-path-input";
 
 /// Renders either the breadcrumb pill trail or (while `state.path_edit()`
 /// is `Some`) the editable field it swaps for.
-pub fn view<'a>(
-    t: &'a Theme,
-    s: Surface,
-    state: &'a DirectoryView,
-) -> Element<'a, dirview::Message> {
+pub fn view<'a>(t: &'a Theme, state: &'a DirectoryView) -> Element<'a, dirview::Message> {
     match state.path_edit() {
-        Some(buffer) => editor(t, s, buffer),
-        None => pills(t, s, state.location()),
+        Some(buffer) => editor(t, buffer),
+        None => pills(t, state.location()),
     }
 }
 
-fn editor<'a>(t: &'a Theme, s: Surface, buffer: &'a str) -> Element<'a, dirview::Message> {
+fn editor<'a>(t: &'a Theme, buffer: &'a str) -> Element<'a, dirview::Message> {
     text_input(tr_static!("breadcrumb-path-placeholder"), buffer)
         .id(PATH_INPUT_ID)
         .on_input(dirview::Message::PathInputChanged)
         .on_submit(dirview::Message::PathSubmitted)
-        .style(style::text_input::rest(t, s))
+        .style(style::text_input::rest(t, Chrome::Window))
         .font(convert::mono_font(t))
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .width(Fill)
         .into()
 }
@@ -61,7 +57,7 @@ fn editor<'a>(t: &'a Theme, s: Surface, buffer: &'a str) -> Element<'a, dirview:
 /// The constructor's contract for the current crumb is `on_press: None`
 /// ("the crumb already standing in should do nothing"), so the last crumb
 /// is no longer clickable — previously it re-navigated to itself.
-fn pills<'a>(t: &'a Theme, s: Surface, location: &'a Location) -> Element<'a, dirview::Message> {
+fn pills<'a>(t: &'a Theme, location: &'a Location) -> Element<'a, dirview::Message> {
     let mut crumbs: Vec<(String, Option<dirview::Message>)> = Vec::new();
 
     let root = Location {
@@ -122,17 +118,17 @@ fn pills<'a>(t: &'a Theme, s: Surface, location: &'a Location) -> Element<'a, di
     // stopgap wrapper this replaced — the trailing crumb is always the one
     // in view without a manual scroll. This toolbar shares its row with the
     // nav buttons/edit-pencil/view-switcher, so it passes `Fill`.
-    let trail = widget::breadcrumb(t, s, crumbs, Fill);
+    let trail = widget::breadcrumb(t, Chrome::Window, crumbs, Fill);
 
     // The edit-pencil gives a mouse-only path into `Action::EditPath` —
     // Ctrl+L is the primary trigger, this is parity for anyone not
     // driving the keyboard.
     let edit = widget::icon_button(
         t,
-        s,
+        Chrome::Window,
         Icon::Pencil,
         None,
-        t.on(s).primary.into_iced(),
+        t.ground(Chrome::Window).text.primary.into_iced(),
         Some(dirview::Message::Action(Action::EditPath)),
     );
 

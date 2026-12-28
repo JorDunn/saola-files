@@ -46,7 +46,7 @@ impl Screen {
     pub(super) fn new(app: App, width: f32, height: f32) -> Self {
         // The software renderer by name, so a machine with a GPU and one
         // without run the same code.
-        let font = saola_theme::convert::ui_font(&app.theme);
+        let font = midgard::convert::ui_font(&app.theme);
         let renderer = <iced::Renderer as Headless>::new(font, Pixels(16.0), Some("tiny-skia"))
             .now_or_never()
             .flatten()
@@ -340,9 +340,9 @@ impl Screen {
         <iced::Renderer as Renderer>::Paragraph::with_text(Text {
             content: text,
             bounds: Size::new(width, f32::INFINITY),
-            size: Pixels(self.app.theme.typography.size.secondary),
+            size: Pixels(self.app.theme.typography.roles.secondary.size),
             line_height: Default::default(),
-            font: saola_theme::convert::mono_font(&self.app.theme),
+            font: midgard::convert::mono_font(&self.app.theme),
             align_x: Default::default(),
             align_y: iced::alignment::Vertical::Top,
             shaping: Default::default(),
@@ -466,6 +466,14 @@ impl Screen {
             Outcome::Some(id) => Some(id),
             _ => None,
         }
+    }
+
+    /// Gives the first field of an open dialog the keyboard focus, as two
+    /// presses of Tab would: the window header's close button is the first
+    /// stop.
+    pub(super) fn focus_first_field(&mut self) {
+        self.run(iced::widget::operation::focus_next());
+        self.run(iced::widget::operation::focus_next());
     }
 
     /// Where the focused text field is, in layout coordinates.
@@ -605,6 +613,17 @@ impl Screen {
                 .max_by(|a, b| a.y.total_cmp(&b.y)),
             _ => None,
         }
+    }
+
+    /// True if any pixel of the window as drawn is exactly `color`.
+    pub(super) fn draws_color(&mut self, color: iced::Color) -> bool {
+        let wanted = color.into_rgba8();
+        self.picture()
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[..3] == wanted[..3])
     }
 
     /// The window as drawn: rows of red, green, blue, alpha.

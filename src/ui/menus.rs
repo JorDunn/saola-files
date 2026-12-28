@@ -1,6 +1,6 @@
 //! Context menu (the header's overflow button) and Open-with popover.
 //!
-//! Both render as an ink popover stacked over the directory view's content
+//! Both render as a popover stacked over the directory view's content
 //! via `ui::layers`, with a full-bleed scrim `mouse_area` behind
 //! it that closes the menu on any outside click — the style guide's §6
 //! Popover rule ("only one popover open at a time… anchored… must never
@@ -59,9 +59,9 @@
 
 use iced::widget::{Space, column, container, mouse_area, text};
 use iced::{Element, Fill, Rectangle};
-use saola_theme::icon::Icon;
-use saola_theme::widget::{self as saola_widget, Emphasis};
-use saola_theme::{ColorExt, Surface, Theme, convert, style};
+use midgard::icon::Icon;
+use midgard::widget::{self as saola_widget, Emphasis};
+use midgard::{Chrome, ColorExt, Theme, convert, style};
 
 use crate::config::CustomAction;
 use crate::core::apps::{AppsDb, DesktopEntry};
@@ -307,7 +307,7 @@ fn entry_mimetype(dir: &Location, entry: &FileEntry, mime_db: &MimeDb) -> String
     }
 }
 
-/// Stage 12: delegates to `saola_theme::widget::menu_row` — the exact
+/// Stage 12: delegates to `midgard::widget::menu_row` — the exact
 /// upstream promotion of this crate's own local derivation (`style::
 /// button::menu_row` + this constructor were "promoted from saola-files
 /// `menus.rs`, two near-identical clones", per that helper's own doc
@@ -320,8 +320,8 @@ fn menu_row<'a>(
     label: &'a str,
     message: Message,
 ) -> Element<'a, Message> {
-    let tint = saola_widget::role(t, Surface::Ink, Emphasis::Quiet);
-    saola_widget::menu_row(t, Surface::Ink, Some(glyph), label, tint, Some(message))
+    let tint = saola_widget::role(t, Chrome::Window, Emphasis::Quiet);
+    saola_widget::menu_row(t, Chrome::Window, Some(glyph), label, tint, Some(message))
 }
 
 fn open_with_row<'a>(
@@ -330,16 +330,19 @@ fn open_with_row<'a>(
     is_default: bool,
 ) -> Element<'a, Message> {
     let (glyph, tint) = if is_default {
-        (Icon::Check, t.palette.accent.into_iced())
+        (
+            Icon::Check,
+            t.ground(Chrome::Window).interaction.accent_text.into_iced(),
+        )
     } else {
         (
             Icon::ExternalLink,
-            saola_widget::role(t, Surface::Ink, Emphasis::Quiet),
+            saola_widget::role(t, Chrome::Window, Emphasis::Quiet),
         )
     };
     saola_widget::menu_row(
         t,
-        Surface::Ink,
+        Chrome::Window,
         Some(glyph),
         &entry.name,
         tint,
@@ -352,9 +355,9 @@ fn open_with_row<'a>(
 fn empty_note<'a>(t: &'a Theme, message: &'a str) -> Element<'a, Message> {
     container(
         text(message)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font_regular(t))
-            .color(t.on_ink.tertiary.into_iced()),
+            .color(t.ground(Chrome::Window).text.tertiary.into_iced()),
     )
     .padding(t.sizes.popover_padding / 2.0)
     .into()
@@ -365,7 +368,7 @@ fn popover_container<'a>(
     content: impl Into<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     container(content)
-        .style(style::container::popover(t))
+        .style(style::container::popover(t, Chrome::Window))
         .padding(t.sizes.popover_padding / 2.0)
         .into()
 }

@@ -105,33 +105,41 @@ documented exception).
 
 ## Design language (binding)
 
-- `saola-theme` is a git dependency **pinned to a release tag**, never
-  `branch = "main"`. `tag` and `version` move together. Bumping the tag is a
-  deliberate, reviewed change.
-- **Zero hardcoded colors or sizes.** Every value from `saola_theme::tokens`,
-  every widget style from `saola_theme::style`. If a style is missing, add it
-  to saola-theme (and note the pending tag bump at the definition site) —
-  never restyle locally.
-- Three colors, never a fourth: ink `#0C0A00`, paper `#FFFFF0`, terracotta
-  `#C67139`. No danger/success/warning color — severity is carried by
-  wording. Mimetype differentiation is **glyph shape only, never hue**.
-- This app is a window: `container::window(t, s)` (24 px radius, 2 px
-  border, window shadow), self-drawn 46 px header (`sizes.window_header`).
-  The surface is the `surface` config knob (default `Surface::Paper`),
-  threaded from `App` through every view. **No minimise button** — niri has
-  no taskbar.
-- Icons are Lucide outline, 24×24 viewBox, `stroke-width="2.75"` baked into
-  the asset, tinted at draw time. The assets and the `Icon` enum live in
-  `saola_theme::icon`; `src/icons.rs` here only maps domain types onto it.
-- Tabular numerals on size and date columns. Only sanctioned animations:
-  hover, popover, notification, breathe. No spinners.
-- `docs/SAOLA-STYLE-GUIDE.md` is a verbatim copy of the spec and wins over
-  any implementation; run every new surface through its §11 checklist.
-- **One planned exception, pending on saola-theme:** the embedded terminal's
-  viewport may render a full ANSI palette once saola-theme ships the
-  style-guide exception and its tokens. Until that release exists it is not
-  available — don't hardcode a palette. All chrome around the viewport stays
-  three-colour.
+The source of truth is the [Midgard style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.6.0/design/MIDGARD-STYLE-GUIDE.md), at the tag the app
+pins. It wins over any implementation. Move the link when you move the pin.
+
+- `libmidgard` (imported as `midgard`) is a git dependency **pinned to a
+  release tag**, never `branch = "main"`. `tag` and `version` move together.
+  Bumping the tag is a deliberate, reviewed change. The `live` feature is off:
+  the app draws the built-in Classic theme and does not follow `theme.toml`.
+- **Zero hardcoded colors or sizes.** Every color is a theme role
+  (`theme.ground(Chrome::Window)`), every radius and stroke comes from
+  `theme.geometry`, layout sizes from `theme.sizes`, paddings from
+  `midgard::theme::PADDINGS`, text sizes from `theme.typography.roles`, and
+  every widget style from `midgard::style`. Never name a color of the theme.
+  If something is missing, request it in libmidgard (`docs/DISPATCH.md`,
+  "Theme requests") — never restyle locally.
+- Every style helper and widget takes `Chrome::Window`: this app is a window.
+  Popovers, menus, dialogs and the undo toast are part of it and follow the
+  window's mode.
+- The mode is the `surface` config knob: `paper` (the default) is Classic
+  light and `ink` is Classic dark. It is resolved once, into the `Theme` that
+  `App` owns, so no view takes a parameter for it.
+- Selected rows and tiles are styled with `style::pane_grid::PaneTheme`
+  (`list_row`, `selection_tile`, `selected_text`), which the split view will
+  need for an unfocused pane.
+- Mimetype differentiation is **glyph shape only, never hue**, and severity is
+  carried by wording: no view uses a status or category color.
+- The window is `chrome::window_frame` with `chrome::window_header`
+  (`sizes.window_header`). **No minimise button** — niri has no taskbar.
+- Icons are Lucide outline, tinted at draw time. The assets and the `Icon`
+  enum live in `midgard::icon`; `src/icons.rs` here only maps domain types
+  onto it.
+- Tabular numerals on size and date columns. Only the animations the style
+  guide allows. No spinners.
+- The embedded terminal's grid draws the theme's terminal palette
+  (`midgard::terminal_palette`); the style guide allows that inside the grid
+  only. All chrome around it takes the ordinary roles.
 
 ## Conventions
 
@@ -148,9 +156,9 @@ documented exception).
   env vars count as unset). No file → silent defaults; unparseable → one
   warning + defaults, still start; one bad knob → warn on that knob only.
   The window's ground is one of those knobs — `surface = "paper"|"ink"`,
-  default paper, resolved to a `saola_theme::Surface` once on `App` and
-  threaded through window/explorer; popovers, the undo toast and the
-  modal dialogs never follow it (their surfaces are spec-pinned).
+  default paper, resolved once on `App` to Classic light or dark; the whole
+  window follows it, popovers, the undo toast and the modal dialogs
+  included.
 - **Signal, never poll:** inotify for local watching; backends that can't
   signal declare it via `Caps` and the UI refreshes on navigate instead.
   Nothing ticks without a documented exception.
@@ -171,7 +179,7 @@ documented exception).
   `src/ui/`, `src/app/`, `src/core/` or `src/modules/` is a message in
   `i18n/en-US/files.ftl`, looked up with `tr!("id")` /
   `tr!("id", name = value)` (owned `String`) or `tr_static!("id")`
-  (`&'static str`, for `saola-theme` widgets that borrow their label).
+  (`&'static str`, for `midgard` widgets that borrow their label).
   Plurals are Fluent selectors in the catalogue, never `if n == 1` in code.
   Filenames and paths are arguments (`name.to_string_lossy()` at the call
   site), never part of a message.
@@ -234,12 +242,12 @@ merge cleanly. These are in force: the code is laid out this way.
   `dirview::menu::Message` variant.
 
 Already true today, independent of the split: every new icon glyph is a
-saola-theme release (`src/icons.rs` only maps onto `saola_theme::icon::Icon`).
+libmidgard release (`src/icons.rs` only maps onto `midgard::icon::Icon`).
 Request it there; never inline an asset.
 
 ## iced 0.14 gotchas (verified — don't re-derive)
 
-The full list lives in saola-theme's CLAUDE.md; the ones that bite here:
+The full list lives in libmidgard's CLAUDE.md; the ones that bite here:
 
 - Copy token values into locals *before* a `move` style closure (E0700).
 - `Element` is not `Clone`; consume `Vec<Element>` with `.into_iter()`.

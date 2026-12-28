@@ -285,7 +285,7 @@ mod tests {
 
     use iced::keyboard::{self, Modifiers, key::Named};
     use iced::{Event, Point, Rectangle, mouse};
-    use saola_theme::tokens::Sizes;
+    use midgard::theme::SIZES;
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
     use skidbladnir::core::vfs::Location;
     use skidbladnir::keymap::Action;
@@ -464,7 +464,7 @@ mod tests {
 
     #[test]
     fn clicking_a_partly_hidden_item_does_not_move_the_list() {
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let tile = sizes.grid_tile + sizes.grid_tile_label;
         let gap = sizes.grid_tile_gap;
         // How far to scroll so that only 8 px of one item show at the top.
@@ -538,7 +538,7 @@ mod tests {
     fn walk(grid: bool, width: f32, window_height: f32) {
         // A prime count, so the last grid row is partly filled.
         const COUNT: usize = 97;
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let height = if grid {
             sizes.grid_tile + sizes.grid_tile_label
         } else {
@@ -588,7 +588,7 @@ mod tests {
 
     #[test]
     fn a_window_shorter_than_one_item_shows_its_top() {
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let tile = sizes.grid_tile + sizes.grid_tile_label;
         for (grid, item) in [(true, tile), (false, sizes.list_row)] {
             // What the window spends around the listing.

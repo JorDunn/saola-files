@@ -1,7 +1,7 @@
 //! The window's status bar: counts and selection size on the left, free
 //! space and a capacity meter on the right.
 //!
-//! The band itself is `saola_theme::widget::status_bar` (hairline top edge,
+//! The band itself is `midgard::widget::status_bar` (hairline top edge,
 //! no fill) and the text is `widget::text::meta`; nothing here styles
 //! anything. This module decides *what the words are*, and keeps that
 //! decision in plain functions over plain numbers so every state is a unit
@@ -31,7 +31,7 @@
 
 use iced::widget::{container, row};
 use iced::{Alignment, Element, Length};
-use saola_theme::{Surface, Theme, widget};
+use midgard::{Chrome, Theme, widget};
 
 use crate::core::fs::format::human_size;
 use crate::core::vfs::FsStats;
@@ -117,42 +117,25 @@ pub fn used_fraction(stats: &FsStats) -> Option<f32> {
     Some((used as f64 / denominator as f64) as f32)
 }
 
-/// Width of the capacity meter. The theme's meter fills whatever width it is
-/// given, so the bar must bound it.
-///
-/// PENDING TOKEN: this is a size derived from an unrelated token
-/// (`menu_width / 3.0`), not a real one. saola-theme#45 ("Token: width for
-/// the inline capacity meter") asks for the proper token. When that request
-/// closes, bump the saola-theme pin to the release that ships it and replace
-/// this function's body with the token.
-fn meter_width(t: &Theme) -> f32 {
-    t.sizes.menu_width / 3.0
-}
-
 /// The bar. `start` is the left text (from [`start_text`] or
 /// [`trash_text`]); `free` is the right side, `None` to omit it.
-///
-/// `s` is the window's ground: the bar paints nothing of its own, so its
-/// text sits on whatever the window is, and follows the `surface` knob.
-pub fn view<'a, M: 'a>(
-    t: &Theme,
-    s: Surface,
-    start: String,
-    free: Option<&FsStats>,
-) -> Element<'a, M> {
+pub fn view<'a, M: 'a>(t: &Theme, start: String, free: Option<&FsStats>) -> Element<'a, M> {
     let end: Element<'a, M> = match free.and_then(|stats| used_fraction(stats).map(|f| (stats, f)))
     {
         Some((stats, fraction)) => {
-            let meter = container(widget::capacity_meter(t, s, fraction))
-                .width(Length::Fixed(meter_width(t)));
-            row![meter, widget::text::meta(t, s, free_text(stats))]
-                .spacing(t.sizes.pill_gap)
-                .align_y(Alignment::Center)
-                .into()
+            let meter = container(widget::capacity_meter(t, Chrome::Window, fraction))
+                .width(Length::Fixed(t.sizes.meter_width));
+            row![
+                meter,
+                widget::text::meta(t, Chrome::Window, free_text(stats))
+            ]
+            .spacing(t.sizes.pill_gap)
+            .align_y(Alignment::Center)
+            .into()
         }
         None => row![].into(),
     };
-    widget::status_bar(t, s, widget::text::meta(t, s, start), end)
+    widget::status_bar(t, Chrome::Window, start, end)
 }
 
 #[cfg(test)]
@@ -313,13 +296,13 @@ mod tests {
 
     #[test]
     fn the_bar_builds_with_and_without_free_space() {
-        let t = Theme::saola();
+        let t = Theme::classic(midgard::theme::Mode::Light);
         let stats = FsStats {
             total: 100,
             free: 50,
             available: 50,
         };
-        let _with: Element<'_, ()> = view(&t, Surface::Paper, "42 items".into(), Some(&stats));
-        let _without: Element<'_, ()> = view(&t, Surface::Ink, "42 items".into(), None);
+        let _with: Element<'_, ()> = view(&t, "42 items".into(), Some(&stats));
+        let _without: Element<'_, ()> = view(&t, "42 items".into(), None);
     }
 }

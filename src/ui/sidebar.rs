@@ -27,8 +27,9 @@
 
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Center, Element, Fill, Subscription};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{ColorExt, Surface, Theme, convert, style, widget};
+use midgard::icon::{self, Icon};
+use midgard::style::pane_grid::PaneTheme;
+use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
 use crate::core::places::Place;
 use crate::core::udisks::{Mount, MountsSource, UdisksMounts};
@@ -96,25 +97,24 @@ impl Sidebar {
     }
 
     /// `current` is the active `DirectoryView`'s location — the row (place
-    /// or mount) that matches it draws selected, the same terracotta §6
+    /// or mount) that matches it draws selected, the same selection fill §6
     /// list-row treatment `ui::dirview::list`'s selected rows use.
-    pub fn view<'a>(
-        &'a self,
-        t: &'a Theme,
-        s: Surface,
-        current: &Location,
-    ) -> Element<'a, Message> {
+    pub fn view<'a>(&'a self, t: &'a Theme, current: &Location) -> Element<'a, Message> {
         let mut rows: Vec<Element<'a, Message>> = self
             .places
             .iter()
-            .map(|place| place_row(t, s, place, place.location == *current))
+            .map(|place| place_row(t, place, place.location == *current))
             .collect();
 
         if !self.mounts.is_empty() {
-            rows.push(widget::section_label(t, s, tr_static!("sidebar-removable")));
+            rows.push(widget::section_label(
+                t,
+                Chrome::Window,
+                tr_static!("sidebar-removable"),
+            ));
             rows.extend(self.mounts.iter().map(|mount| {
                 let location = Location::local(mount.mount_point.clone());
-                mount_row(t, s, mount, location == *current)
+                mount_row(t, mount, location == *current)
             }));
         }
 
@@ -122,7 +122,7 @@ impl Sidebar {
         // only renders when there's live mount data) — this is how a human
         // reaches `ui::dialogs::connect`'s URI entry in the first place,
         // not a live feed with a "nothing to show" empty case.
-        rows.push(connect_row(t, s));
+        rows.push(connect_row(t));
 
         let content = column(rows).width(Fill);
 
@@ -136,9 +136,8 @@ impl Sidebar {
         // tiles, one size class down from a window-scale panel like this
         // one). The places column sits one alpha step below the file
         // listing's plain ground, the same way the quick-settings popover's
-        // media row sits below its popover — keeping the three-colour rule
-        // intact (a step of the ground's own foreground, not a fourth hue)
-        // while making "sidebar"
+        // media row sits below its popover — using a step of the
+        // ground's own foreground, not another hue, while making "sidebar"
         // and "files" read as two zones rather than one continuous sheet.
         //
         // `ui::explorer` (and `main.rs`'s trash composition) is what insets
@@ -149,11 +148,11 @@ impl Sidebar {
         // `SIDEBAR_WIDTH` local constant.
         container(
             scrollable(content)
-                .style(style::scrollable::rest(t, s))
+                .style(style::scrollable::rest(t, Chrome::Window))
                 .width(Fill)
                 .height(Fill),
         )
-        .style(style::container::inset(t, s))
+        .style(style::container::inset(t, Chrome::Window))
         .padding(t.sizes.pill_gap)
         .width(t.sizes.window_sidebar)
         .height(Fill)
@@ -185,15 +184,9 @@ fn mounts_stream() -> impl iced::futures::Stream<Item = Message> {
     UdisksMounts.watch().map(Message::MountsUpdated)
 }
 
-fn place_row<'a>(
-    t: &'a Theme,
-    s: Surface,
-    place: &'a Place,
-    selected: bool,
-) -> Element<'a, Message> {
+fn place_row<'a>(t: &'a Theme, place: &'a Place, selected: bool) -> Element<'a, Message> {
     row_button(
         t,
-        s,
         crate::icons::for_place(place.kind),
         &place.label,
         selected,
@@ -205,10 +198,9 @@ fn place_row<'a>(
 /// every place/mount row, but never draws selected (there is no
 /// `Location` for it to match `current` against) and its `on_press`
 /// carries no location at all.
-fn connect_row<'a>(t: &'a Theme, s: Surface) -> Element<'a, Message> {
+fn connect_row<'a>(t: &'a Theme) -> Element<'a, Message> {
     row_button(
         t,
-        s,
         Icon::Globe,
         tr_static!("sidebar-connect"),
         false,
@@ -216,15 +208,9 @@ fn connect_row<'a>(t: &'a Theme, s: Surface) -> Element<'a, Message> {
     )
 }
 
-fn mount_row<'a>(
-    t: &'a Theme,
-    s: Surface,
-    mount: &'a Mount,
-    selected: bool,
-) -> Element<'a, Message> {
+fn mount_row<'a>(t: &'a Theme, mount: &'a Mount, selected: bool) -> Element<'a, Message> {
     row_button(
         t,
-        s,
         crate::icons::for_mount(mount.removable),
         &mount.label,
         selected,
@@ -234,7 +220,6 @@ fn mount_row<'a>(
 
 fn row_button<'a>(
     t: &'a Theme,
-    s: Surface,
     glyph: Icon,
     label: &'a str,
     selected: bool,
@@ -245,12 +230,13 @@ fn row_button<'a>(
     // not re-evaluated per `button::Status`, so the selected/unselected
     // split has to be decided by the caller rather than left to hover
     // state.
-    // Selected means a terracotta-filled row, whose foreground is ivory on
-    // either ground — so that arm is `palette.paper`, not a role read.
+    // On a selected row it takes the color the row's own style gives its
+    // text.
+    let pane = PaneTheme::new(t, Chrome::Window, true);
     let icon_color = if selected {
-        t.palette.paper
+        pane.selected_text()
     } else {
-        t.on(s).primary
+        t.ground(Chrome::Window).text.primary
     };
     // `.height(Fill)` is load-bearing, not decoration. An iced `button`
     // lays its content out at the padding's top-left corner and never
@@ -263,9 +249,9 @@ fn row_button<'a>(
     // button's full `list_row` height, and *then* `align_y(Center)` puts
     // the glyph and label on the row's centre line.
     let content = row![
-        icon::icon(glyph, t.sizes.icon_row, icon_color.into_iced()),
+        icon::icon(t, glyph, t.sizes.icon_row, icon_color.into_iced()),
         text(label)
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     ]
     .spacing(t.sizes.pill_gap)
@@ -275,12 +261,12 @@ fn row_button<'a>(
     // Stage 12: `style::button::list_row` — the upstreamed promotion of
     // this function's own hand-rolled recipe (§6 "List row": height
     // `sizes.list_row`, `radii.pill`, transparent at rest, `fill_subtle`
-    // hover, terracotta selected with ivory text). The sidebar has no
+    // hover, the selection fill when selected). The sidebar has no
     // keyboard cursor this stage (only mouse selection-by-current-location),
     // so `focused` is always `false` — `list_row`'s fourth parameter, which
     // draws the keyboard-focus ring `ui::dirview::list`'s own rows use.
     button(content)
-        .style(style::button::list_row(t, s, selected, false))
+        .style(pane.list_row(selected, false))
         .width(Fill)
         .height(t.sizes.list_row)
         .padding([0.0, t.sizes.pill_gap])

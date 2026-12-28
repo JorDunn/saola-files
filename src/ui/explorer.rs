@@ -31,7 +31,7 @@
 
 use iced::widget::{column, row};
 use iced::{Element, Fill};
-use saola_theme::{Surface, Theme};
+use midgard::Theme;
 
 use crate::core::apps::AppsDb;
 use crate::core::mime::MimeDb;
@@ -105,11 +105,8 @@ pub fn find_mut<V>(views: &mut [(ViewId, V)], id: ViewId) -> Option<&mut V> {
 /// `DirectoryView`, whose id is `active_id`) with its toolbar, lifting
 /// messages into the caller's `M` via `map`.
 ///
-/// `s` is the window's ground (`files.toml`'s `surface` knob, resolved on
-/// `App` at startup): every region composed here — sidebar, toolbar,
-/// listing — is anchored to the window frame, so all three follow it
-/// together. It is render context, not state: a portal embedding this seam
-/// passes whatever surface *its* own window is drawn on.
+/// `theme` carries the mode (light or dark), so a portal embedding this seam
+/// passes the theme its own window is drawn with.
 ///
 /// `mime_db`/`thumb_cache`/`apps_db` are the App-level shared caches
 /// (CLAUDE.md: "Shared caches (thumbs, mime, apps, …) live on the App,
@@ -129,11 +126,10 @@ pub fn find_mut<V>(views: &mut [(ViewId, V)], id: ViewId) -> Option<&mut V> {
 /// `Message::Directory` constructors used per-subtree are plain `Fn`s and
 /// have no such restriction.
 // Stage 11 pushed this from 7 params to 8 (`thumb_cache` joined the other
-// App-owned shared caches this seam threads straight through), and the
-// `surface` knob makes 9 (`s`, the window's ground — see the doc comment
-// above), and `active_id` makes 10. `clippy::too_many_arguments`'s default threshold is 7;
+// App-owned shared caches this seam threads straight through), and
+// `active_id` makes 9. `clippy::too_many_arguments`'s default threshold is 7;
 // every one of these is a distinct, differently-typed shared cache or
-// piece of render context — `theme` and `s` together are *how to draw*,
+// piece of render context — `theme` is *how to draw*,
 // the caches are *what to draw from* — and this function's own doc
 // comment already explains the purpose of each, so bundling them into a
 // single "context" struct would be indirection for its own sake
@@ -143,7 +139,6 @@ pub fn find_mut<V>(views: &mut [(ViewId, V)], id: ViewId) -> Option<&mut V> {
 #[allow(clippy::too_many_arguments)]
 pub fn view<'a, M: 'a>(
     theme: &'a Theme,
-    s: Surface,
     sidebar: &'a Sidebar,
     active_id: ViewId,
     active: &'a DirectoryView,
@@ -153,9 +148,8 @@ pub fn view<'a, M: 'a>(
     clipboard_has_contents: bool,
     map: impl Fn(Message) -> M + 'a,
 ) -> Element<'a, M> {
-    let sidebar_view: Element<'a, Message> = sidebar
-        .view(theme, s, active.location())
-        .map(Message::Sidebar);
+    let sidebar_view: Element<'a, Message> =
+        sidebar.view(theme, active.location()).map(Message::Sidebar);
 
     // Region geometry lives here, in the one place that knows all three
     // regions exist. `sizes.island_gap` ("gap between islands") is the gap
@@ -169,15 +163,8 @@ pub fn view<'a, M: 'a>(
     let gap = theme.sizes.island_gap;
 
     let directory: Element<'a, dirview::Message> = column![
-        header::view(theme, s, active),
-        active.view(
-            theme,
-            s,
-            mime_db,
-            thumb_cache,
-            apps_db,
-            clipboard_has_contents
-        )
+        header::view(theme, active),
+        active.view(theme, mime_db, thumb_cache, apps_db, clipboard_has_contents)
     ]
     .spacing(gap)
     .width(Fill)

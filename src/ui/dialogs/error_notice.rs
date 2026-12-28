@@ -82,8 +82,9 @@ use iced::widget::{
     Space, button, column, container, keyed_column, responsive, row, scrollable, text,
 };
 use iced::{Center, Element, Fill, Padding, Shrink};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{ColorExt, Surface, Theme, convert, style};
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, style};
 
 use crate::core::failure::{self, Failure, Incident, Operation, Summary};
 use crate::tr;
@@ -425,7 +426,7 @@ fn shown_in(t: &Theme, height: f32) -> usize {
 /// and how tall an open Details list gets.
 pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
     responsive(move |size| {
-        let font_size = t.typography.size.secondary;
+        let font_size = t.typography.roles.secondary.size;
         let line_height = text::LineHeight::default().to_absolute(font_size.into()).0;
         // Long sentences make tall strips. Together they leave the list's
         // header and a row free, and scroll when that is not enough. An open
@@ -485,7 +486,7 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
         .width(Fill);
         let strips = container(
             scrollable(strips)
-                .style(style::scrollable::rest(t, Surface::Paper))
+                .style(style::scrollable::rest(t, Chrome::Window))
                 .spacing(t.sizes.gap_tight)
                 .width(Fill),
         )
@@ -500,7 +501,7 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
                 .font(convert::ui_font(t))
                 .wrapping(Wrapping::None),
         )
-        .style(style::container::card(t, Surface::Paper))
+        .style(style::container::card(t, Chrome::Window))
         .width(Fill)
         // No vertical padding: in a short window it would cut the file row.
         .padding([0.0, t.sizes.popover_padding / 2.0]);
@@ -515,7 +516,7 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
 /// the monospace face, about 0.6 of the size wide per letter. A little more
 /// is assumed, for other faces.
 fn card_height(t: &Theme, lines: &[String], width: f32) -> f32 {
-    let size = t.typography.size.secondary;
+    let size = t.typography.roles.secondary.size;
     let line_height = text::LineHeight::default().to_absolute(size.into()).0;
     // The card's padding, and the room beside the lines for the scrollbar.
     let inner = width - t.sizes.popover_padding - 2.0 * t.sizes.gap_tight;
@@ -545,8 +546,13 @@ fn notice_view<'a>(
 ) -> Element<'a, Message> {
     let has_details = !notice.summary.details.is_empty();
     let font = convert::ui_font(t);
-    let font_size = t.typography.size.secondary;
-    let glyph = icon::icon(Icon::Info, t.sizes.icon_row, t.on_paper.primary.into_iced());
+    let font_size = t.typography.roles.secondary.size;
+    let glyph = icon::icon(
+        t,
+        Icon::Info,
+        t.sizes.icon_row,
+        t.ground(Chrome::Window).text.primary.into_iced(),
+    );
 
     // One failure's sentence names things, so it is built from the failure;
     // the count headline of several names nothing.
@@ -592,8 +598,8 @@ fn notice_view<'a>(
         };
         strip = strip.push(
             button(text(label).size(font_size).font(font))
-                .style(style::button::bare(t, Surface::Paper))
-                .padding(t.paddings.strip)
+                .style(style::button::bare(t, Chrome::Window))
+                .padding(PADDINGS.strip)
                 .on_press(press),
         );
     }
@@ -601,12 +607,13 @@ fn notice_view<'a>(
     strip = strip.push(
         FreshPointer::new(
             button(icon::icon(
+                t,
                 Icon::X,
                 t.sizes.icon_row,
-                t.on_paper.primary.into_iced(),
+                t.ground(Chrome::Window).text.primary.into_iced(),
             ))
-            .style(style::button::bare(t, Surface::Paper))
-            .padding(t.paddings.strip)
+            .style(style::button::bare(t, Chrome::Window))
+            .padding(PADDINGS.strip)
             .on_press(Message::Dismiss(notice.id)),
         )
         // With its place: when a notice below goes, this button can land under
@@ -615,7 +622,7 @@ fn notice_view<'a>(
     );
 
     let strip = container(strip)
-        .style(style::container::card(t, Surface::Paper))
+        .style(style::container::card(t, Chrome::Window))
         .width(Fill)
         .padding([edge, t.sizes.popover_padding / 2.0]);
 
@@ -669,12 +676,12 @@ fn notice_view<'a>(
         }
         let card = container(
             scrollable(column(lines).spacing(t.sizes.gap_tight).width(Fill))
-                .style(style::scrollable::rest(t, Surface::Paper))
+                .style(style::scrollable::rest(t, Chrome::Window))
                 // Beside the lines, not over their ends.
                 .spacing(t.sizes.gap_tight)
                 .width(Fill),
         )
-        .style(style::container::card(t, Surface::Paper))
+        .style(style::container::card(t, Chrome::Window))
         .width(Fill)
         .max_height(height)
         .padding([t.sizes.pill_gap / 2.0, t.sizes.popover_padding / 2.0]);
@@ -1119,7 +1126,7 @@ mod tests {
 
     #[test]
     fn a_small_window_draws_fewer_notices_but_never_none() {
-        let t = Theme::saola();
+        let t = Theme::classic(midgard::theme::Mode::Light);
         let strips = |count: f32| shown_in(&t, count * t.sizes.ops_strip);
         assert_eq!(strips(100.0), MAX_NOTICES);
         assert_eq!(strips(6.0), 3);
@@ -1133,7 +1140,7 @@ mod tests {
     fn the_view_builds_for_every_state() {
         // Smoke test: building the widget tree must not panic in any state
         // (single, collapsed group, expanded group, more than the cap).
-        let theme = Theme::saola();
+        let theme = Theme::classic(midgard::theme::Mode::Light);
         let (first, _) = two_incidents();
         for count in [1, 3, MAX_DETAIL_LINES + 3] {
             for expanded in [false, true] {

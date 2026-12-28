@@ -17,7 +17,7 @@ use iced::advanced::widget::{self, Tree, Widget};
 use iced::advanced::{Clipboard, Shell, overlay};
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
 use iced::{Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector, mouse};
-use saola_theme::{Theme, convert, style};
+use midgard::{Chrome, Theme, convert, style};
 
 use crate::ui::display_name;
 
@@ -143,7 +143,7 @@ impl<'a, Message> NoteBeside<'a, Message> {
         core_text::Text {
             content,
             bounds: Size::new(width, f32::INFINITY),
-            size: Pixels(self.theme.typography.size.secondary),
+            size: Pixels(self.theme.typography.roles.secondary.size),
             line_height: LineHeight::default(),
             font: convert::ui_font_regular(self.theme),
             align_x: core_text::Alignment::Default,
@@ -327,7 +327,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for NoteBeside<'_, Me
         let pad = self.padding();
         let width = card.width - 2.0 * pad.width;
         let at = Point::new(card.x + pad.width, card.y + pad.height);
-        let looks = style::container::tooltip(self.theme)(theme);
+        let looks = style::container::tooltip(self.theme, Chrome::Window)(theme);
         let color = looks.text_color.unwrap_or(defaults.text_color);
         // A layer of its own: above the rest of the listing, and below what
         // the window stacks over the listing (menus, dialogs).

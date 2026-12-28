@@ -27,7 +27,7 @@ use iced::advanced::widget::{self, Tree, Widget};
 use iced::advanced::{Clipboard, Shell, overlay};
 use iced::widget::{Space, container, mouse_area, opaque};
 use iced::{Center, Element, Event, Fill, Length, Rectangle, Size, Vector, mouse, touch};
-use saola_theme::{Theme, style};
+use midgard::{Chrome, Theme, style};
 
 /// The layers of a modal dialog, for [`super::layers::modal`]: the dimmed
 /// backdrop, and `card` in the middle of the window. A left press or a tap on
@@ -49,6 +49,7 @@ fn scrim<'a, M: Clone + 'a>(theme: &Theme, on_press: Option<M>) -> Element<'a, M
     let backdrop = container(Space::new())
         .style(style::container::scrim(
             theme,
+            Chrome::Window,
             style::container::ScrimKind::Modal,
         ))
         .width(Fill)
