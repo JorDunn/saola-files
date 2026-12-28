@@ -8,6 +8,7 @@
 //! iced's widget-state cache between steps, so it can.
 
 use iced::advanced::clipboard;
+use iced::advanced::input_method::InputMethod;
 use iced::advanced::renderer::Headless;
 use iced::advanced::widget::Id;
 use iced::advanced::widget::operation::{Focusable, Operation, Outcome, Scrollable, black_box};
@@ -176,6 +177,26 @@ impl Screen {
                     mouse_interaction, ..
                 } => mouse_interaction,
                 State::Outdated => mouse::Interaction::None,
+            }
+        })
+    }
+
+    /// What a frame drawn now asks of the input method, the composing text
+    /// it would draw over the window included.
+    pub(super) fn input_method(&mut self) -> InputMethod {
+        let cursor = self.cursor;
+        let event = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+        self.with_ui(|ui, renderer| {
+            let (state, _) = ui.update(
+                std::slice::from_ref(&event),
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            match state {
+                State::Updated { input_method, .. } => input_method,
+                State::Outdated => InputMethod::Disabled,
             }
         })
     }

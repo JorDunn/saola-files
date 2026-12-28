@@ -276,7 +276,7 @@ mod tests {
     use std::path::{Path, PathBuf};
     use std::time::Instant;
 
-    use iced::advanced::input_method;
+    use iced::advanced::input_method::{self, InputMethod};
     use iced::keyboard::{self, Modifiers, key::Named};
     use iced::{Event, Point, Rectangle, futures, mouse};
     use saola_theme::tokens::Sizes;
@@ -755,6 +755,70 @@ mod tests {
                 let after = field_text(&screen).expect("still open");
                 let has_the_keys = layer.kind == Kind::ModalKeepingFocus;
                 assert_eq!(after != typed, has_the_keys, "{name}: {after:?}");
+            }
+        }
+    }
+
+    /// The composing text the window would draw, above any dialog.
+    fn composing(screen: &mut Screen) -> Option<String> {
+        match screen.input_method() {
+            InputMethod::Enabled {
+                preedit: Some(preedit),
+                ..
+            } if !preedit.content.is_empty() => Some(preedit.content),
+            _ => None,
+        }
+    }
+
+    fn input(screen: &mut Screen, event: input_method::Event) {
+        screen.event(Event::InputMethod(event));
+    }
+
+    fn compose(screen: &mut Screen, text: &str) {
+        input(screen, input_method::Event::Opened);
+        input(screen, input_method::Event::Preedit(text.into(), None));
+    }
+
+    #[test]
+    fn a_composition_running_when_a_dialog_opens_is_cleared() {
+        for layer in LAYERS.iter().filter(|layer| layer.kind != Kind::Other) {
+            for edit in [Action::Rename, Action::EditPath] {
+                // The input method may or may not say that it has ended.
+                for says_so in [false, true] {
+                    let name = format!("{} over {edit:?}, says so: {says_so}", layer.name);
+                    let mut screen = scrolled(false);
+                    screen.click_here(mouse::Button::Left);
+                    in_view(&mut screen, dirview::Message::Action(edit));
+                    compose(&mut screen, "kana");
+                    assert_eq!(composing(&mut screen).as_deref(), Some("kana"), "{name}");
+                    let typed = field_text(&screen);
+
+                    (layer.open)(&mut screen);
+                    draw(&mut screen);
+                    assert_eq!(composing(&mut screen), None, "{name}: over the dialog");
+                    // Bulk rename has a field of its own to compose in.
+                    if layer.kind == Kind::ModalKeepingFocus {
+                        assert_eq!(screen.input_method(), InputMethod::Disabled, "{name}");
+                    }
+                    if says_so {
+                        input(
+                            &mut screen,
+                            input_method::Event::Preedit(String::new(), None),
+                        );
+                        input(&mut screen, input_method::Event::Commit("kana".into()));
+                        input(&mut screen, input_method::Event::Closed);
+                    }
+
+                    (layer.close)(&mut screen);
+                    draw(&mut screen);
+                    assert_eq!(composing(&mut screen), None, "{name}: afterwards");
+                    assert_eq!(field_text(&screen), typed, "{name}");
+                    if layer.kind == Kind::ModalKeepingFocus {
+                        compose(&mut screen, "next");
+                        let next = composing(&mut screen);
+                        assert_eq!(next.as_deref(), Some("next"), "{name}");
+                    }
+                }
             }
         }
     }

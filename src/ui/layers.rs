@@ -14,9 +14,9 @@
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
 use iced::advanced::widget::{self, Tree, Widget};
-use iced::advanced::{Clipboard, Shell, overlay};
+use iced::advanced::{Clipboard, Shell, input_method, overlay};
 use iced::widget::{Column, Stack, column};
-use iced::{Element, Event, Fill, Length, Rectangle, Size, Vector, keyboard, mouse};
+use iced::{Element, Event, Fill, Length, Rectangle, Size, Vector, keyboard, mouse, window};
 
 /// `below` with `layers` drawn over it, lowest first: a scrim and a card, or
 /// nothing at all while closed. A stack of `below` alone draws and handles
@@ -36,8 +36,10 @@ pub fn under<'a, M: 'a>(body: Element<'a, M>, strip: Option<Element<'a, M>>) -> 
 }
 
 /// [`over`] for a dialog: while `layer` is not empty, no key press and no
-/// input method text reaches `below`. A focused field there keeps its focus
-/// and what was typed, and has the keys again once the layer is gone.
+/// input method text reaches `below`, nothing there asks for the input
+/// method, and a composition that was running is dropped. A focused field
+/// there keeps its focus and what was typed, and has the keys again once the
+/// layer is gone.
 ///
 /// Every modal is stacked with this, so a dialog needs no guard of its own.
 /// Keys the dialog's own widgets don't take go on to the app's key routing,
@@ -54,8 +56,9 @@ pub fn modal<'a, M: 'a>(
     over(Element::new(below), layer)
 }
 
-/// Is the content, except that while `blocked` it hears no typing. It adds no
-/// node to the widget tree or the layout, so blocking changes neither.
+/// Is the content, except that while `blocked` it hears no typing and has no
+/// use of the input method. It adds no node to the widget tree or the layout,
+/// so blocking changes neither.
 struct Behind<'a, M> {
     content: Element<'a, M>,
     blocked: bool,
@@ -63,12 +66,16 @@ struct Behind<'a, M> {
 
 /// Whether `event` puts something into a focused field or acts on it. A
 /// released key and a changed modifier do neither, and are let through so
-/// that nothing below believes Ctrl is still held.
+/// that nothing below believes Ctrl is still held. So are the input method
+/// events that begin or end a composition without adding text: a field that
+/// missed the end would go on showing the unfinished text.
 fn is_typing(event: &Event) -> bool {
-    matches!(
-        event,
-        Event::Keyboard(keyboard::Event::KeyPressed { .. }) | Event::InputMethod(_)
-    )
+    match event {
+        Event::Keyboard(keyboard::Event::KeyPressed { .. })
+        | Event::InputMethod(input_method::Event::Commit(_)) => true,
+        Event::InputMethod(input_method::Event::Preedit(content, _)) => !content.is_empty(),
+        _ => false,
+    }
 }
 
 impl<M> Widget<M, iced::Theme, iced::Renderer> for Behind<'_, M> {
@@ -131,9 +138,33 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for Behind<'_, M> {
         if self.blocked && is_typing(event) {
             return;
         }
+        // A field draws its unfinished composition above everything, the
+        // dialog included, until it hears that the input method has closed.
+        // Nothing sends that just because a dialog appeared, so say it here,
+        // before each frame is drawn. A shell of its own, so that the field
+        // asking for a redraw in answer does not ask on every frame.
+        if self.blocked && matches!(event, Event::Window(window::Event::RedrawRequested(_))) {
+            let mut unsent = Vec::new();
+            self.content.as_widget_mut().update(
+                tree,
+                &Event::InputMethod(input_method::Event::Closed),
+                layout,
+                cursor,
+                renderer,
+                clipboard,
+                &mut Shell::new(&mut unsent),
+                viewport,
+            );
+        }
+        // What the layers above have asked of the input method.
+        let above = self.blocked.then(|| shell.input_method().clone());
         self.content.as_widget_mut().update(
             tree, event, layout, cursor, renderer, clipboard, shell, viewport,
         );
+        // Take back what was asked from behind the dialog.
+        if let Some(above) = above {
+            *shell.input_method_mut() = above;
+        }
     }
 
     fn mouse_interaction(
@@ -179,5 +210,21 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for Behind<'_, M> {
         self.content
             .as_widget_mut()
             .overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_input_method_events_that_add_text_count_as_typing() {
+        let typing = |event| is_typing(&Event::InputMethod(event));
+        let preedit = |text: &str| input_method::Event::Preedit(text.into(), None);
+        assert!(typing(input_method::Event::Commit("a".into())));
+        assert!(typing(preedit("a")));
+        assert!(!typing(preedit("")));
+        assert!(!typing(input_method::Event::Opened));
+        assert!(!typing(input_method::Event::Closed));
     }
 }
