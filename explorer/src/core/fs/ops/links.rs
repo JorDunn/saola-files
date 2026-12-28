@@ -534,12 +534,38 @@ impl ExecContext {
         source: &Location,
         dest: &Location,
     ) -> Result<(Location, Location), VfsError> {
+        let unchanged = (source.clone(), dest.clone());
         // Looked at now: the question may have been open for a while.
         match self.dest_backend.metadata(dest).await {
-            Ok(entry) if entry.is_symlink => self.settle_paths(source, dest).await,
-            Ok(_) | Err(VfsError::NotFound { .. }) => Ok((source.clone(), dest.clone())),
-            Err(err) => Err(err),
+            Ok(entry) if entry.is_symlink => {}
+            Ok(_) | Err(VfsError::NotFound { .. }) => return Ok(unchanged),
+            Err(err) => return Err(err),
         }
+        match self.settle_paths(source, dest).await {
+            // No item to be read is where the link is, so none of their paths
+            // goes through it: a link to a file can go without real paths.
+            Err(_) if !self.reads_from(dest) && self.leads_to_no_folder(dest).await => {
+                Ok(unchanged)
+            }
+            settled => settled,
+        }
+    }
+
+    /// Whether any item still to be read is on the backend of `at`.
+    fn reads_from(&self, at: &Location) -> bool {
+        std::iter::once(&self.root)
+            .chain(&self.waiting)
+            .any(|source| same_backend(source, at))
+    }
+
+    /// Whether the link at `at` is known to lead to something else than a
+    /// folder.
+    async fn leads_to_no_folder(&self, at: &Location) -> bool {
+        let link = self.dest_backend.read_link(at).await;
+        link.is_ok_and(|link| {
+            link.leads_to
+                .is_some_and(|kind| kind != EntryKind::Directory)
+        })
     }
 
     /// Looks whether the paths of a Move still lead where they did, after a

@@ -526,3 +526,99 @@ async fn a_file_that_overwrote_a_picked_one_is_not_moved_for_it() {
         }
     }
 }
+
+/// its folders really are.
+#[tokio::test]
+async fn a_local_link_to_a_file_is_replaced_from_a_server_that_hides_its_links() {
+    for kind in KINDS {
+        let root = new_root(&["d", "dst", "home"]);
+        put(root.join("d/f"), NEW);
+        put(root.join("home/z"), OLD);
+        link(root.join("home/z"), root.join("dst/f"));
+        link(root.join("d"), root.join("via"));
+        let places = Places::FromServer;
+        let backend = Steps {
+            blind: true,
+            ..places.backend()
+        };
+        let sources = [root.join("via/f")];
+        let went = run(places, backend, kind, &sources, &root.join("dst")).await;
+        let what = format!("{kind:?}: {:?}", went.errors);
+        assert!(went.errors.is_empty(), "{what}");
+        let replaced = std::fs::symlink_metadata(root.join("dst/f")).unwrap();
+        assert!(replaced.is_file(), "{what}");
+        assert_eq!(read(root.join("dst/f")), NEW, "{what}");
+        assert_eq!(read(root.join("home/z")), OLD, "{what}");
+        cleanup(root);
+    }
+}
+
+/// while the question was open, and the link pasted leads to a folder again.
+#[tokio::test]
+async fn a_link_to_a_file_stays_while_a_path_on_its_server_may_go_through_the_new_one() {
+    for kind in KINDS {
+        let root = new_root(&["dst", "behind", "other", "src"]);
+        put(root.join("behind/z"), NEW);
+        put(root.join("other/z"), OLD);
+        put(root.join("dst/z"), b"theirs");
+        link(root.join("behind"), root.join("dst/l"));
+        link(root.join("other"), root.join("src/l"));
+        link(root.join("dst"), root.join("via"));
+        let sources = [root.join("src/l"), root.join("via/l/z")];
+        let places = Places::OneServer;
+        let backend = Steps {
+            blind: true,
+            ..places.backend()
+        };
+        let behind = root.join("behind");
+        let went = paste_with(
+            places,
+            backend,
+            kind,
+            &sources,
+            &root.join("dst"),
+            |_| (LinkChoice::Overwrite, false),
+            |_| {
+                if behind.is_dir() {
+                    std::fs::remove_dir_all(&behind).unwrap();
+                    put(&behind, NEW);
+                }
+                (ConflictChoice::Overwrite, false)
+            },
+        )
+        .await;
+        let what = format!("{kind:?}: {:?}", went.errors);
+        assert_eq!(target_of(root.join("dst/l")), behind, "{what}");
+        assert_eq!(read(root.join("other/z")), OLD, "{what}");
+        assert_eq!(read(root.join("dst/z")), b"theirs", "{what}");
+        cleanup(root);
+    }
+}
+
+/// and then its paths do go through a link here.
+#[tokio::test]
+async fn a_local_link_to_a_folder_stays_under_a_file_from_such_a_server() {
+    for kind in KINDS {
+        let root = new_root(&["d", "dst", "home"]);
+        put(root.join("d/f"), NEW);
+        link(root.join("home"), root.join("dst/f"));
+        link(root.join("d"), root.join("via"));
+        let places = Places::FromServer;
+        let backend = Steps {
+            blind: true,
+            ..places.backend()
+        };
+        let sources = [root.join("via/f")];
+        let went = run(places, backend, kind, &sources, &root.join("dst")).await;
+        let what = format!("{kind:?}: {:?}", went.errors);
+        let unknown = VfsError::Other {
+            message: crate::tr!("link-overwrite-path-unknown"),
+        };
+        let [(_, err)] = &went.errors[..] else {
+            panic!("{what}");
+        };
+        assert_eq!(err, &unknown, "{what}");
+        assert_eq!(target_of(root.join("dst/f")), root.join("home"), "{what}");
+        cleanup(root);
+    }
+}
