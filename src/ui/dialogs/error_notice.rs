@@ -35,8 +35,9 @@
 //! # Refusals and caveats
 //!
 //! "Another file operation is still running" and "opened a read-only copy"
-//! are notices too, but nothing failed. A newer one replaces an older one of
-//! its kind, so they don't pile up; neither ever replaces a failure.
+//! are notices too, as is "can only be pasted in this window", but nothing
+//! failed. A newer one replaces an older one of its kind, so they don't pile
+//! up; none ever replaces a failure.
 //!
 //! "Moved to the trash because it was no longer empty"
 //! ([`Operation::UndoKeptInTrash`]) is no failure either, but it stacks like
@@ -63,7 +64,7 @@
 //! add up and some failures of each stay listed. The newest notice is never
 //! joined, so what just failed is always named. That leaves at most
 //! `MAX_NOTICES` notices or, if that is more, one per kind of operation, a
-//! refusal, a caveat and the newest.
+//! refusal, the caveats and the newest.
 //!
 //! # Severity is wording
 //!
@@ -179,7 +180,11 @@ impl Notice {
     /// Neither a refusal nor a caveat, so nothing replaces it. A file kept
     /// in the trash by an undo counts too (module docs).
     fn is_failure(&self) -> bool {
-        !self.refusal && self.operation != Operation::OpenedCopy
+        !self.refusal
+            && !matches!(
+                self.operation,
+                Operation::OpenedCopy | Operation::PastesHereOnly
+            )
     }
 
     pub fn id(&self) -> NoticeId {
@@ -295,8 +300,13 @@ impl Slot {
     /// Puts `notice` on top under a new id and keeps the list short.
     fn push(&mut self, mut notice: Notice) {
         if !notice.is_failure() {
-            self.notices
-                .retain(|other| other.is_failure() || other.refusal != notice.refusal);
+            // A refusal replaces the last refusal; a caveat only one that
+            // says the same kind of thing.
+            self.notices.retain(|other| {
+                other.is_failure()
+                    || other.refusal != notice.refusal
+                    || (!notice.refusal && other.operation != notice.operation)
+            });
         }
         // What opened by itself closes again under a newer notice.
         for other in &mut self.notices {
@@ -826,6 +836,18 @@ mod tests {
                 (Operation::OpenedCopy, 1),
                 (Operation::Copy, 1)
             ]
+        );
+    }
+
+    #[test]
+    fn a_caveat_leaves_a_caveat_about_something_else() {
+        let mut slot = Slot::default();
+        report_new(&mut slot, Operation::OpenedCopy, "n");
+        report_new(&mut slot, Operation::PastesHereOnly, "a");
+        report_new(&mut slot, Operation::PastesHereOnly, "b");
+        assert_eq!(
+            shown(&slot),
+            [(Operation::PastesHereOnly, 1), (Operation::OpenedCopy, 1)]
         );
     }
 

@@ -105,10 +105,9 @@ pub(crate) enum Message {
     /// A best-effort foreign-clipboard read (`core::clipboard_interop::
     /// read`) came back with something to paste — `Event::PasteRequested`'s
     /// fallback path when the internal clipboard is empty (Stage 10). Carries
-    /// the same `(op, locations, dest_dir)` shape `Self::start_paste`
-    /// already builds an `ops::OpRequest` from for the internal-clipboard
-    /// case; see `Self::submit_paste_op`, which both paths funnel through.
-    ForeignPasteReady(ops::ClipboardOp, Vec<Location>, Location),
+    /// what was read and `dest_dir`; see `Self::paste_foreign`, which ends
+    /// in `Self::submit_paste_op` like the internal-clipboard case.
+    ForeignPasteReady(core::clipboard_interop::ForeignClipboard, Location),
     /// A background thumbnail generation (`core::thumbs::thumbnail_for`)
     /// finished (Stage 11) — `location`/`modified` identify exactly which
     /// request this answers (mirrors `Message::RenameResult`'s staleness-
@@ -168,6 +167,11 @@ pub(crate) enum Message {
     ),
     /// The permanent-delete question's buttons (`app::confirm_delete`).
     ConfirmDelete(ui::dialogs::confirm_delete::Message),
+    /// What is left of the cut that had this serial, before it is pasted
+    /// into the folder (`app::file_ops`).
+    CutChecked(u64, Vec<Location>, Location),
+    /// Which files the cut that had this serial named.
+    CutIdentified(u64, HashMap<Location, core::vfs::FileId>),
     /// The error notice's buttons, and the way anything reports a failure
     /// into it (`error_notice::Message::Report`; see `failures::failed`).
     ErrorNotice(ui::dialogs::error_notice::Message),
@@ -772,13 +776,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ForeignPasteReady(op, locations, dest_dir) => {
-                let kind = match op {
-                    ops::ClipboardOp::Copy => ops::OpKind::Copy,
-                    ops::ClipboardOp::Cut => ops::OpKind::Move,
-                };
-                self.submit_paste_op(kind, locations, dest_dir)
-            }
+            Message::ForeignPasteReady(foreign, dest_dir) => self.paste_foreign(foreign, dest_dir),
             Message::ThumbnailReady(location, stamp, made) => {
                 self.handle_thumbnail_ready(location, stamp, made)
             }
@@ -806,6 +804,13 @@ impl App {
                 self.handle_bulk_rename_done(incident, dir, report)
             }
             Message::ConfirmDelete(inner) => self.handle_confirm_delete(inner),
+            Message::CutChecked(serial, left, dest_dir) => {
+                self.handle_cut_checked(serial, left, dest_dir)
+            }
+            Message::CutIdentified(serial, found) => {
+                self.clipboard.identified(serial, found);
+                Task::none()
+            }
             Message::ErrorNotice(inner) => self.handle_error_notice(inner),
             Message::FileWorkEnded(held, result) => self.handle_file_work_ended(held, *result),
             Message::FreeSpace(id, location, result) => self.on_free_space(id, location, result),

@@ -226,6 +226,13 @@ open-truncated = the download did not come out complete
 open-no-space = there is not enough free space to download it
 open-duplicate-name = another file with the same name is being opened with it
 open-conflict = a file with that name was already downloaded
+# After a Copy or Cut of something on a server.
+notice-pastes-here-only = “{ $name }” can only be pasted in this window: other windows and programs can't reach a server's items.
+notice-pastes-here-only-many =
+    { $count ->
+        [one] { $count } item can only be pasted in this window, because of what is on a server.
+       *[other] { $count } items can only be pasted in this window, because of what is on a server.
+    }
 
 ## Properties dialog
 

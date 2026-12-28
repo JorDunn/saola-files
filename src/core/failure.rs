@@ -115,6 +115,10 @@ pub enum Operation {
     /// Only a newer caveat replaces it. The target is the file's name; the
     /// cause is unused.
     OpenedCopy,
+    /// Not a failure either: something on a server was copied or cut, so no
+    /// other window or program gets an address to paste. Only a newer one
+    /// replaces it. The target is an item's name; the cause is unused.
+    PastesHereOnly,
     /// Not a failure either: undoing New File found contents in the file,
     /// so it went to the trash instead of just disappearing. Its notices
     /// stack like failures, so no file goes unmentioned. The target is
@@ -558,6 +562,7 @@ pub fn describe_with(
         (Operation::EmptyTrash, _) => tr!("failure-empty-trash", reason = reason),
         (Operation::Clipboard, _) => tr!("failure-clipboard", reason = reason),
         (Operation::OpenedCopy, _) => tr!("notice-opened-copy", name = name),
+        (Operation::PastesHereOnly, _) => tr!("notice-pastes-here-only", name = name),
         (Operation::UndoKeptInTrash, _) => tr!("notice-undo-kept-in-trash", name = name),
         (Operation::OpenAddress, _) => tr!("failure-address-reason", reason = reason),
         (Operation::Show, _) if name.is_empty() => tr!("failure-show-unnamed", reason = reason),
@@ -650,6 +655,7 @@ fn group_headline(operation: Operation, count: usize) -> String {
         // Seen only if many such lines are joined into one notice.
         | Operation::Cancelled(_) => tr!("failure-summary-other", count = count),
         Operation::OpenedCopy => tr!("notice-opened-copy-many", count = count),
+        Operation::PastesHereOnly => tr!("notice-pastes-here-only-many", count = count),
         Operation::UndoKeptInTrash => tr!("notice-undo-kept-in-trash-many", count = count),
         Operation::OpenAddress => tr!("failure-summary-address", count = count),
     }

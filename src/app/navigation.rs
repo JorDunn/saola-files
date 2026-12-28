@@ -13,7 +13,6 @@ use core::vfs::{Location, VfsError};
 use skidbladnir::{core, tr, ui};
 use ui::explorer::ViewId;
 
-use super::file_ops::write_foreign_clipboard;
 use super::remote_open::Launch;
 use super::sniff::has_local_path;
 use super::{App, Message, directory_task, trash_task};
@@ -195,23 +194,11 @@ impl App {
             }
             ui::dirview::Event::CopyRequested(locations) => {
                 self.clipboard.set_copy(locations.clone());
-                let incident = self.new_incident();
-                write_foreign_clipboard(
-                    &self.system_clipboard,
-                    incident,
-                    ops::ClipboardOp::Copy,
-                    locations,
-                )
+                self.share_clipboard(ops::ClipboardOp::Copy, locations)
             }
             ui::dirview::Event::CutRequested(locations) => {
                 self.clipboard.set_cut(locations.clone());
-                let incident = self.new_incident();
-                write_foreign_clipboard(
-                    &self.system_clipboard,
-                    incident,
-                    ops::ClipboardOp::Cut,
-                    locations,
-                )
+                self.share_clipboard(ops::ClipboardOp::Cut, locations)
             }
             ui::dirview::Event::PasteRequested(dest_dir) => self.start_paste(dest_dir),
             ui::dirview::Event::DeleteRequested(locations, mode) => {

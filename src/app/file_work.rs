@@ -243,6 +243,7 @@ mod tests {
 
     use super::super::test_support::{Screen, other_work};
     use super::super::{App, Message, directory_message};
+    use skidbladnir::core::clipboard_interop::ForeignClipboard;
     use skidbladnir::core::failure::Operation;
     use skidbladnir::core::fs::create::NewKind;
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
@@ -585,10 +586,18 @@ mod tests {
             confirm_delete::Message::DeleteRequested,
         ))
     };
+    /// What a read of another program's clipboard entry brings.
+    fn foreign(op: ops::ClipboardOp) -> ForeignClipboard {
+        ForeignClipboard {
+            op,
+            locations: vec![Location::local("/nonexistent/foreign")],
+            seen: Default::default(),
+        }
+    }
+
     const PASTE_FOREIGN: Start = |bench| {
         bench.app.update(Message::ForeignPasteReady(
-            ops::ClipboardOp::Copy,
-            vec![Location::local("/nonexistent/foreign")],
+            foreign(ops::ClipboardOp::Copy),
             bench.dir.clone(),
         ))
     };
@@ -665,8 +674,7 @@ mod tests {
         ("paste from another app", Operation::Copy, PASTE_FOREIGN),
         ("cut in another app", Operation::Move, |bench| {
             bench.app.update(Message::ForeignPasteReady(
-                ops::ClipboardOp::Cut,
-                vec![Location::local("/nonexistent/foreign")],
+                foreign(ops::ClipboardOp::Cut),
                 bench.dir.clone(),
             ))
         }),
@@ -887,7 +895,10 @@ mod tests {
         // Nothing of our own to paste: the system clipboard is still read.
         bench.app.clipboard.clear();
         assert!(bench.event(Event::PasteRequested(elsewhere)).units() > 0);
-        assert!(!bench.app.error_notice.is_showing());
+        // Only that the copied item, on a server, pastes nowhere else.
+        let notices = bench.app.error_notice.notices();
+        let told: Vec<_> = notices.map(|notice| notice.operation()).collect();
+        assert_eq!(told, [Operation::PastesHereOnly]);
     }
 
     // --- questions already open ---
