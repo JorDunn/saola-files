@@ -509,6 +509,9 @@ pub struct DirectoryView {
     /// The listing's scrollable, so `reveal.rs` can scroll this view's and
     /// no other.
     scroll_id: Id,
+    /// Set on going to a new folder: scroll to the top once it has listed.
+    /// Not before, so that the old rows don't jump while they are still up.
+    start_at_top: bool,
     /// The inline renames that will still be heard of; see
     /// `sent_rename.rs`.
     sent_renames: sent_rename::SentRenames,
@@ -565,6 +568,7 @@ impl DirectoryView {
             refocus_on_scroll: false,
             summary: summary::Cache::default(),
             scroll_id: Id::unique(),
+            start_at_top: false,
             sent_renames: sent_rename::SentRenames::default(),
         }
     }

@@ -32,8 +32,7 @@
 //! pane's `ViewId`, `summary()` and [`FreeSpace::stats`]; nothing else here
 //! assumes a single view.
 
-use iced::widget::column;
-use iced::{Element, Fill, Task};
+use iced::{Element, Task};
 
 use skidbladnir::core::fs::ops;
 use skidbladnir::core::vfs::{Caps, FsStats, Location, VfsError};
@@ -247,10 +246,10 @@ impl App {
                     ui::statusbar::start_text(&view.summary()),
                     self.free_space.stats(self.focused, view.location()),
                 ),
-                None => return body,
+                None => return ui::layers::under(body, None),
             }
         };
-        column![body, bar].width(Fill).height(Fill).into()
+        ui::layers::under(body, Some(bar))
     }
 }
 

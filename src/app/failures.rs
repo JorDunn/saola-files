@@ -48,8 +48,7 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 
 use iced::keyboard;
-use iced::widget::column;
-use iced::{Element, Fill, Task};
+use iced::{Element, Task};
 
 use skidbladnir::core::failure::{Failure, Incident, Operation};
 use skidbladnir::core::fs::ops::{self, OpKind};
@@ -244,14 +243,11 @@ impl App {
         &'a self,
         body: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        // A column with or without a notice: iced keeps what it knows about
-        // a widget (a text field's focus) only while the tree above it keeps
-        // its shape, and a notice can arrive while a name is being typed.
         let notice = self
             .error_notice
             .is_showing()
             .then(|| error_notice::view(&self.theme, &self.error_notice).map(Message::ErrorNotice));
-        column![body].extend(notice).width(Fill).height(Fill).into()
+        ui::layers::under(body, notice)
     }
 }
 
