@@ -25,6 +25,7 @@ pub mod size;
 pub mod sort;
 pub mod trash;
 pub mod undo;
+pub mod undo_told;
 
 /// How many folders inside one another any walk here goes into: the scan
 /// before a copy, move or delete, those three themselves, Empty Trash and the
