@@ -615,6 +615,14 @@ impl Screen {
         }
     }
 
+    /// Whether text comes out at all. On a machine without fonts most of it
+    /// is laid out but drawn blank, the window's title included.
+    pub(super) fn draws_text(&mut self) -> bool {
+        let title = self.find("Files").expect("the window's title");
+        let (darkest, lightest) = self.picture().extremes(title);
+        darkest < lightest / 3
+    }
+
     /// True if any pixel of the window as drawn is exactly `color`.
     pub(super) fn draws_color(&mut self, color: iced::Color) -> bool {
         let wanted = color.into_rgba8();
@@ -669,12 +677,8 @@ impl Screen {
         self.resize(size.width, size.height);
         assert_eq!(needed, Some(bounds.height), "{when}: lines are missing");
 
+        let draws_text = self.draws_text();
         let picture = self.picture();
-        // On a machine without fonts most text is laid out but comes out
-        // blank, the window's title included. Then only the rest is checked.
-        let title = self.find("Files").expect("the window's title");
-        let (darkest, lightest) = picture.extremes(title);
-        let draws_text = darkest < lightest / 3;
         let line = 16.0_f32.min(bounds.height);
         let last_line = Rectangle {
             y: bounds.y + bounds.height - line,

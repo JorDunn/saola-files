@@ -57,6 +57,7 @@ error-trash-internal = internal error talking to the trash: { $detail }
 error-op-busy = another file operation is still running
 error-unsafe-entry-name = a folder entry has a name that cannot be used safely, so it was skipped
 error-folder-moved = a folder on the way to it was moved or replaced while this was running, so it was left
+error-picked-replaced = its path leads to something else now than what was picked, so it was left
 items-left-out-copy = some items in it could not be read, so they were not copied
 items-left-out-move = some items in it could not be read, so it was not removed from here, and what was copied from it is now in both places
 items-left-out-delete = some items in it could not be read, so nothing in it was deleted, but items beside it may have been
@@ -168,6 +169,7 @@ progress-downloading-named = Downloading { $name }… { $done } of { $total }
 # step (src/core/fs/ops.rs, `place_over`). `$new` and `$old` are temporary
 # file names in the destination folder.
 copy-replace-stranded = the new copy couldn't be put in place; it is saved as “{ $new }”, and the file it was replacing as “{ $old }”
+copy-replace-moved-aside = “{ $name }” couldn't be replaced, and what was there may now be under the name “{ $old }”
 # A Move that can't tell whether the source is the destination file itself
 # (src/core/fs/ops.rs); `$reason` is why the check failed.
 copy-identity-unknown = it couldn't be checked whether this is the same file as the one already there, so it was left where it is ({ $reason })

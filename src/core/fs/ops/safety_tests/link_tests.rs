@@ -4,6 +4,7 @@
 use super::*;
 use crate::core::vfs::FileId;
 
+mod several_folders;
 mod undo;
 
 /// The local backend, playing a disk or a server, whose every call can be
