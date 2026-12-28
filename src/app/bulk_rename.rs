@@ -511,6 +511,7 @@ mod tests {
         let _ = batch.app.start_undo();
         assert!(batch.selected().is_empty(), "the names are changing");
         let applied = undo::Applied {
+            log: None,
             result: Ok(undo::Undone::Reverted),
             retry: None,
             unsettled: Vec::new(),
