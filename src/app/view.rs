@@ -174,97 +174,64 @@ impl App {
     /// conflict dialog — has a sane dismiss default (there's no decision
     /// to force), so a press on its scrim closes it.
     fn properties_layer(&self) -> Vec<Element<'_, Message>> {
-        let t = &self.theme;
-        match &self.pending_properties {
-            Some(pending) => {
-                let scrim = ui::shield::scrim(
-                    t,
-                    Some(Message::Properties(
-                        ui::dialogs::properties::Message::CloseRequested,
-                    )),
-                );
-                let dialog = iced::widget::container(
-                    ui::dialogs::properties::view(t, &self.mime_db, &pending.properties)
-                        .map(Message::Properties),
-                )
-                .width(Fill)
-                .height(Fill)
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Center);
-                vec![scrim, dialog.into()]
-            }
-            None => Vec::new(),
-        }
+        let Some(pending) = &self.pending_properties else {
+            return Vec::new();
+        };
+        ui::shield::dialog(
+            &self.theme,
+            Some(Message::Properties(
+                ui::dialogs::properties::Message::CloseRequested,
+            )),
+            ui::dialogs::properties::view(&self.theme, &self.mime_db, &pending.properties)
+                .map(Message::Properties),
+        )
     }
 
-    /// The connect dialog (Stage 14) is a modal with the same "sane
-    /// dismiss default" posture as properties: its scrim closes it
-    /// (`Self::close_connect_dialog`'s cancel-and-clear) — there's always a reasonable "never mind" for a
-    /// connect attempt, unlike the conflict dialog's forced decision.
+    /// The connect dialog (Stage 14) is a modal with the same "sane dismiss
+    /// default" posture as properties: its scrim closes it
+    /// (`Self::close_connect_dialog`'s cancel-and-clear). There's always a
+    /// reasonable "never mind" for a connect attempt, unlike the conflict
+    /// dialog's forced decision.
     fn connect_layer(&self) -> Vec<Element<'_, Message>> {
-        let t = &self.theme;
-        match &self.pending_connect {
-            Some(pending) => {
-                let scrim = ui::shield::scrim(
-                    t,
-                    Some(Message::Connect(
-                        ui::dialogs::connect::Message::CancelRequested,
-                    )),
-                );
-                let dialog = iced::widget::container(
-                    ui::dialogs::connect::view(t, &pending.connect).map(Message::Connect),
-                )
-                .width(Fill)
-                .height(Fill)
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Center);
-                vec![scrim, dialog.into()]
-            }
-            None => Vec::new(),
-        }
+        let Some(pending) = &self.pending_connect else {
+            return Vec::new();
+        };
+        ui::shield::dialog(
+            &self.theme,
+            Some(Message::Connect(
+                ui::dialogs::connect::Message::CancelRequested,
+            )),
+            ui::dialogs::connect::view(&self.theme, &pending.connect).map(Message::Connect),
+        )
     }
 
     /// The question about a folder that meets a link. A press on its scrim
     /// does nothing, like the conflict dialog's.
     fn link_conflict_layer(&self) -> Vec<Element<'_, Message>> {
-        let t = &self.theme;
-        match &self.pending_link_conflict {
-            Some(pending) => {
-                let scrim = ui::shield::scrim(t, None);
-                let dialog = iced::widget::container(
-                    ui::dialogs::link_conflict::view(t, &pending.conflict, pending.apply_to_all)
-                        .map(Message::LinkConflict),
-                )
-                .width(Fill)
-                .height(Fill)
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Center);
-                vec![scrim, dialog.into()]
-            }
-            None => Vec::new(),
-        }
+        let Some(pending) = &self.pending_link_conflict else {
+            return Vec::new();
+        };
+        ui::shield::dialog(
+            &self.theme,
+            None,
+            ui::dialogs::link_conflict::view(&self.theme, &pending.conflict, pending.apply_to_all)
+                .map(Message::LinkConflict),
+        )
     }
 
     /// The conflict dialog is a true modal: a press on its scrim does
     /// nothing, rather than closing it, since there is no sane default
     /// resolution to fall back to.
     fn conflict_layer(&self) -> Vec<Element<'_, Message>> {
-        let t = &self.theme;
-        match &self.pending_conflict {
-            Some(pending) => {
-                let scrim = ui::shield::scrim(t, None);
-                let dialog = iced::widget::container(
-                    ui::dialogs::conflict::view(t, &pending.conflict, pending.apply_to_all)
-                        .map(Message::Conflict),
-                )
-                .width(Fill)
-                .height(Fill)
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Center);
-                vec![scrim, dialog.into()]
-            }
-            None => Vec::new(),
-        }
+        let Some(pending) = &self.pending_conflict else {
+            return Vec::new();
+        };
+        ui::shield::dialog(
+            &self.theme,
+            None,
+            ui::dialogs::conflict::view(&self.theme, &pending.conflict, pending.apply_to_all)
+                .map(Message::Conflict),
+        )
     }
 }
 
