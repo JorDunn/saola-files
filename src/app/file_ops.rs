@@ -486,9 +486,12 @@ impl App {
             }
             None => Task::none(),
         };
-        let undo = Task::perform(undo::apply_step(step), move |applied| {
-            Message::UndoFinished(incident, Box::new(applied))
-        });
+        // Owned, because the future outlives this call.
+        let trash = self.home_trash.clone();
+        let undo = Task::perform(
+            async move { undo::apply_step_in(step, trash.as_deref()).await },
+            move |applied| Message::UndoFinished(incident, Box::new(applied)),
+        );
         // `told` is apart: what is held must be the undo's own result.
         (changed, told, undo)
     }
@@ -633,7 +636,13 @@ impl App {
         self.note_work_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
-        self.active_op = Some(ops::OpRequest::removal(id, kind, locations));
+        let mut request = ops::OpRequest::removal(id, kind, locations);
+        // `None` leaves the choice to the engine, which then finds that
+        // there is no home folder and says so.
+        if let Some(dir) = &self.home_trash {
+            request = request.with_trash_root(dir.clone());
+        }
+        self.active_op = Some(request);
     }
 }
 

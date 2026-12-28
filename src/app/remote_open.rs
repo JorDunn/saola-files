@@ -179,7 +179,7 @@ impl App {
             launch,
             sources: sources.clone(),
         };
-        let root = open_copy::open_root_from_env();
+        let root = self.open_copy_root.clone();
         // `Task::perform(future, to_message)`: runs `future` on iced's
         // runtime and turns its output into a `Message` for `update`.
         let task = Task::perform(prepare(sources, root, modules::resolve), move |result| {

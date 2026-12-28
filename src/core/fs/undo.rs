@@ -514,7 +514,9 @@ pub async fn apply_step(step: UndoStep) -> Applied {
     apply_step_in(step, None).await
 }
 
-async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
+/// [`apply_step`] with the trash directory as a parameter: `None` is the real
+/// one.
+pub async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
     let names = step.entry.names();
     let known = &step.known;
     let mut trashed = None;

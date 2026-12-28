@@ -879,7 +879,7 @@ mod tests {
     /// (file suffix, literal, reason). Adding to this list needs a reason a
     /// translator would agree with.
     const ALLOWED_LITERALS: &[(&str, &str, &str)] = &[(
-        "src/app/mod.rs",
+        "src/app/folders.rs",
         "HOME",
         "environment variable name, not text shown to a user",
     )];
