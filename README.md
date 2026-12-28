@@ -272,6 +272,14 @@ it and says why. A server's own limit on paths isn't known in advance: there, an
 server refuses is reported and the rest is deleted. An item in the trash that
 is nested too deeply can be restored but not emptied from the app.
 
+On this computer, a permanent delete, Empty Trash and the removal of the
+originals after a move work from folders they hold open. If another program
+swaps a folder on the way for a link while one of them runs, nothing behind the
+link is removed. A folder that another program moves elsewhere while it is being
+emptied is still emptied. A server offers no such calls (SFTP names everything
+by its path), so there a folder swapped for a link during a delete is followed,
+and files outside the folder you picked can be removed.
+
 Cancel stops a copy, or a move that has to copy, at once: the partial copy of
 the file in progress is discarded. A delete, or a move to the trash, stops
 before its next item. A Cancel that arrives while the last file is being

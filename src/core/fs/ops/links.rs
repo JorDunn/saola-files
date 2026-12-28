@@ -414,12 +414,11 @@ impl ExecContext {
             omitted: 0,
             cancelled: false,
         };
-        remove_tree(
-            &mut removal,
-            self.dest_backend.as_ref(),
-            folder.dest.clone(),
-        )
-        .await;
+        let backend = self.dest_backend.as_ref();
+        match hold_base(&mut HashMap::new(), backend, &folder.dest).await {
+            Ok((chain, name)) => remove_tree(&mut removal, backend, chain, name).await,
+            Err(err) => removal.fail(folder.dest.clone(), err),
+        }
         if removal.failure_count() > 0 {
             let message = crate::tr!("cancel-partial-left", name = file_name_of(&folder.dest));
             self.errors
@@ -598,6 +597,11 @@ impl ExecContext {
             Err(_) => at.clone(),
         };
         let new_source = rebase(source);
+        if let Some(Ok(base)) = &mut self.base
+            && let Some(parent) = self.root.parent()
+        {
+            base.respell(parent);
+        }
         for (folder, dest) in self.open.iter_mut().zip(open_dests) {
             folder.source = rebase(&folder.source);
             folder.dest = dest;
