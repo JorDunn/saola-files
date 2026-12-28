@@ -12,7 +12,8 @@
 //!    so everything that fails in the batch is one notice.
 //! 3. [`App::handle_bulk_rename_done`] reports failures, pushes ONE
 //!    `UndoEntry::BulkRename` for whatever changed, tells the views of the
-//!    folder what was renamed and re-lists them.
+//!    folder what was renamed and re-lists them. Views on a backend without
+//!    `Caps::WATCH` also follow the renames at once (`reread.rs`).
 //!
 //! The dialog is a modal: it is listed in `App::keyboard_target`, so keys
 //! don't reach the directory behind it.
@@ -30,6 +31,7 @@ use skidbladnir::ui::dialogs::bulk_rename as dialog;
 use skidbladnir::ui::dirview::BulkRenameRequest;
 use skidbladnir::{modules, tr, ui};
 
+use super::reread::Changed;
 use super::{App, Message};
 
 /// The open dialog. A wrapper rather than the bare dialog state so a later
@@ -128,21 +130,24 @@ impl App {
         }
     }
 
-    /// Runs `moves` in `dir`.
-    fn start_bulk_rename(
+    /// Runs `moves` in `dir`; the caller has checked that nothing else is
+    /// changing files.
+    pub(super) fn start_bulk_rename(
         &mut self,
         dir: Location,
         moves: Vec<(OsString, OsString)>,
     ) -> Task<Message> {
         // One incident for the whole batch, minted as it starts.
         let incident = self.new_incident();
+        let names = moves.iter().flat_map(|(old, new)| [old, new]);
+        let changed = Changed::items(names.map(|name| dir.join(name)));
         // Views of the folder stop trusting the names until it has ended.
         let started = ui::dirview::Message::BulkRenameStarted(dir.clone(), moves.clone());
         let told = self.tell_all_views(started);
         let batch = Task::perform(run(dir.clone(), moves), move |report| {
             Message::BulkRenameDone(incident, dir.clone(), report)
         });
-        Task::batch([told, self.hold(batch)])
+        Task::batch([told, self.hold_changing(changed, batch)])
     }
 
     /// `Message::BulkRenameDone`: the batch finished (or stopped).
@@ -489,6 +494,7 @@ mod tests {
             trashed: None,
             partly: false,
             made_again: Vec::new(),
+            renamed: Vec::new(),
         };
         let incident = batch.app.new_incident();
         let _ = batch
