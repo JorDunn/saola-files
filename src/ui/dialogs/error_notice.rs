@@ -35,8 +35,8 @@
 //! # Refusals and caveats
 //!
 //! "Another file operation is still running" and "opened a read-only copy"
-//! are notices too, as is "can only be pasted in this window", but nothing
-//! failed. A newer one replaces an older one of its kind, so they don't pile
+//! are notices too, as are those about what a Copy, Cut or Paste left alone,
+//! but nothing failed. A newer one replaces an older one of its kind, so they don't pile
 //! up; none ever replaces a failure.
 //!
 //! "Moved to the trash because it was no longer empty"
@@ -183,7 +183,11 @@ impl Notice {
         !self.refusal
             && !matches!(
                 self.operation,
-                Operation::OpenedCopy | Operation::PastesHereOnly
+                Operation::OpenedCopy
+                    | Operation::PastesHereOnly
+                    | Operation::CutDropped
+                    | Operation::CutUnchecked
+                    | Operation::NotPasted
             )
     }
 

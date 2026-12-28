@@ -167,11 +167,9 @@ pub(crate) enum Message {
     ),
     /// The permanent-delete question's buttons (`app::confirm_delete`).
     ConfirmDelete(ui::dialogs::confirm_delete::Message),
-    /// What is left of the cut that had this serial, before it is pasted
-    /// into the folder (`app::file_ops`).
-    CutChecked(u64, Vec<Location>, Location),
-    /// Which files the cut that had this serial named.
-    CutIdentified(u64, HashMap<Location, core::vfs::FileId>),
+    /// Whether the cut that had this serial is still on the system
+    /// clipboard, asked before it is pasted into the folder (`app::file_ops`).
+    CutChecked(u64, core::clipboard_interop::Held, Location),
     /// The error notice's buttons, and the way anything reports a failure
     /// into it (`error_notice::Message::Report`; see `failures::failed`).
     ErrorNotice(ui::dialogs::error_notice::Message),
@@ -804,12 +802,8 @@ impl App {
                 self.handle_bulk_rename_done(incident, dir, report)
             }
             Message::ConfirmDelete(inner) => self.handle_confirm_delete(inner),
-            Message::CutChecked(serial, left, dest_dir) => {
-                self.handle_cut_checked(serial, left, dest_dir)
-            }
-            Message::CutIdentified(serial, found) => {
-                self.clipboard.identified(serial, found);
-                Task::none()
+            Message::CutChecked(serial, held, dest_dir) => {
+                self.handle_cut_checked(serial, held, dest_dir)
             }
             Message::ErrorNotice(inner) => self.handle_error_notice(inner),
             Message::FileWorkEnded(held, result) => self.handle_file_work_ended(held, *result),

@@ -591,6 +591,7 @@ mod tests {
         ForeignClipboard {
             op,
             locations: vec![Location::local("/nonexistent/foreign")],
+            others: 0,
             seen: Default::default(),
         }
     }

@@ -222,7 +222,7 @@ impl App {
     /// whether there is anything to refuse.
     ///
     /// Cut files that were also offered to others are first checked: another
-    /// window or program may have moved them since (`Self::check_cut`).
+    /// window or program may have taken them since (`Self::check_cut`).
     pub(super) fn start_paste(&mut self, dest_dir: Location) -> Task<Message> {
         if self.clipboard.op().is_some() && !self.clipboard.locations().is_empty() {
             if self.clipboard.op() == Some(ops::ClipboardOp::Cut)
@@ -234,52 +234,60 @@ impl App {
         }
 
         Task::perform(self.system_clipboard.read(), move |foreign| match foreign {
-            Some(foreign) if !foreign.locations.is_empty() => {
+            Some(foreign) if !foreign.locations.is_empty() || foreign.others > 0 => {
                 Message::ForeignPasteReady(foreign, dest_dir)
             }
             _ => Message::Noop,
         })
     }
 
-    /// Looks what is left of the internal cut, whose system clipboard entry
-    /// is `entry`, and reports it as [`Message::CutChecked`]. While the entry
-    /// is still there nothing has pasted it; once the clipboard was cleared
-    /// something has; after another entry replaced it, only the files can say.
+    /// Asks whether the internal cut's system clipboard entry, `entry`, is
+    /// still there, and reports it as [`Message::CutChecked`].
     fn check_cut(&self, entry: u64, dest_dir: Location) -> Task<Message> {
         let serial = self.clipboard.serial();
-        let locations = self.clipboard.locations().to_vec();
-        let identities = self.clipboard.identities().clone();
-        let held = self.system_clipboard.holds(entry);
-        Task::perform(
-            async move {
-                match held.await {
-                    Held::Yes => locations,
-                    Held::Cleared => Vec::new(),
-                    Held::Replaced => ops::unmoved(locations, identities).await,
-                }
-            },
-            move |left| Message::CutChecked(serial, left, dest_dir),
-        )
+        Task::perform(self.system_clipboard.holds(entry), move |held| {
+            Message::CutChecked(serial, held, dest_dir)
+        })
     }
 
-    /// [`Self::check_cut`]'s answer. With nothing left, the paste is of
-    /// whatever another program has on the clipboard now.
+    /// [`Self::check_cut`]'s answer. Nothing is moved unless our entry is
+    /// still there, which says that no one else has taken the Cut
+    /// (`core::clipboard_interop`'s module doc comment).
     pub(super) fn handle_cut_checked(
         &mut self,
         serial: u64,
-        left: Vec<Location>,
+        held: Held,
         dest_dir: Location,
     ) -> Task<Message> {
         // Pasted, cut or copied again while the check ran.
         if serial != self.clipboard.serial() {
             return Task::none();
         }
-        if left.is_empty() {
-            self.clipboard.clear();
-            return self.start_paste(dest_dir);
+        match held {
+            Held::Yes => self.paste_own(dest_dir),
+            // The Cut stays, for a paste that can be checked.
+            Held::Unknown => {
+                self.report_cut(Operation::CutUnchecked);
+                Task::none()
+            }
+            // The paste is then of whatever is on the clipboard now.
+            Held::Gone => {
+                self.report_cut(Operation::CutDropped);
+                self.clipboard.clear();
+                self.start_paste(dest_dir)
+            }
         }
-        self.clipboard.retain(&left);
-        self.paste_own(dest_dir)
+    }
+
+    /// Says why the internal cut was not moved.
+    fn report_cut(&mut self, operation: Operation) {
+        let told = self
+            .clipboard
+            .locations()
+            .iter()
+            .map(|location| Failure::at(location, String::new()))
+            .collect();
+        self.report_new(operation, told);
     }
 
     /// Pastes the internal clipboard.
@@ -309,8 +317,14 @@ impl App {
         let clipboard_interop::ForeignClipboard {
             op,
             locations,
+            others,
             seen,
         } = foreign;
+        // Nothing to take: the entry stays for a program that can use it.
+        if locations.is_empty() {
+            self.report_not_pasted(others);
+            return Task::none();
+        }
         let mut retired = Task::none();
         if op == ops::ClipboardOp::Cut {
             if self.system_clipboard.pasted_since(&seen) {
@@ -320,8 +334,22 @@ impl App {
                 retired = log_clipboard_error(self.system_clipboard.retire_pasted(seen));
             }
         }
+        if !self.file_work_busy() {
+            self.report_not_pasted(others);
+        }
         let pasted = self.submit_paste_op(op_kind(op), locations, dest_dir);
         Task::batch([pasted, retired])
+    }
+
+    /// Says that `count` addresses on the clipboard were left out of a paste
+    /// because they are not local files. They have no name to show.
+    fn report_not_pasted(&mut self, count: usize) {
+        if count == 0 {
+            return;
+        }
+        let one = Failure::new(OsString::new(), String::new());
+        let incident = self.new_incident();
+        self.report_failures_omitting(incident, Operation::NotPasted, vec![one], count - 1);
     }
 
     /// Cut files are pasted once: takes them off the system clipboard too,
@@ -332,31 +360,23 @@ impl App {
     }
 
     /// `Event::CopyRequested`/`CutRequested`: offers `locations` to other
-    /// programs, and notes which files a Cut named. Items on a server can't
-    /// be offered, which a paste elsewhere would not explain, so say it now.
+    /// programs. Items on a server can't be offered, which a paste elsewhere
+    /// would not explain, so say it now.
     pub(super) fn share_clipboard(
         &mut self,
         op: ops::ClipboardOp,
         locations: Vec<Location>,
     ) -> Task<Message> {
-        if locations.iter().any(|location| !location.is_local()) {
-            let told = locations
-                .iter()
-                .map(|location| Failure::at(location, String::new()))
-                .collect();
-            self.report_new(Operation::PastesHereOnly, told);
+        let on_server: Vec<Failure> = locations
+            .iter()
+            .filter(|location| !location.is_local())
+            .map(|location| Failure::at(location, String::new()))
+            .collect();
+        if !on_server.is_empty() {
+            self.report_new(Operation::PastesHereOnly, on_server);
         }
-        let identified = if op == ops::ClipboardOp::Cut {
-            let serial = self.clipboard.serial();
-            Task::perform(ops::identify_items(locations.clone()), move |found| {
-                Message::CutIdentified(serial, found)
-            })
-        } else {
-            Task::none()
-        };
         let incident = self.new_incident();
-        let written = write_foreign_clipboard(&self.system_clipboard, incident, op, locations);
-        Task::batch([written, identified])
+        write_foreign_clipboard(&self.system_clipboard, incident, op, locations)
     }
 
     /// Builds and submits the actual [`ops::OpRequest`] — the tail end
@@ -746,6 +766,12 @@ mod tests {
             }
         }
 
+        /// The newest notice, if any.
+        fn told(&self) -> String {
+            let notice = self.app.error_notice.notice();
+            notice.map_or_else(String::new, |notice| notice.summary().headline.clone())
+        }
+
         /// Pastes and returns the sources of the op that started, if any,
         /// as if it had finished.
         async fn paste(&mut self) -> Option<Vec<Location>> {
@@ -774,14 +800,14 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pasting_cut_items_keeps_what_another_program_copied_meanwhile() {
+    async fn a_cut_replaced_on_the_clipboard_is_dropped_and_theirs_is_pasted() {
         let mut bench = Bench::new();
         let items = vec![Location::local("/nonexistent/x")];
-        bench.event(Event::CutRequested(items.clone())).await;
-        let theirs = (URI_LIST_MIME.to_owned(), b"file:///theirs".to_vec());
-        bench.desktop.offer(vec![theirs]).unwrap();
-        assert_eq!(bench.paste().await, Some(items));
+        bench.event(Event::CutRequested(items)).await;
+        copy_elsewhere(&bench.desktop);
         let theirs = vec![Location::local("/theirs")];
+        assert_eq!(bench.paste().await, Some(theirs.clone()));
+        assert!(bench.told().contains("wasn’t moved"), "{}", bench.told());
         assert_eq!(bench.paste().await, Some(theirs));
     }
 
@@ -876,13 +902,113 @@ mod tests {
         assert_eq!(a.paste().await, None);
     }
 
+    /// The other window's move may still be running, or waiting at a
+    /// question, so the files being in place proves nothing.
     #[tokio::test]
-    async fn a_cut_nobody_pasted_survives_copying_something_else() {
-        let source = Source::new("survives");
-        let mut a = Bench::new();
-        a.event(Event::CutRequested(source.items())).await;
+    async fn a_cut_another_window_is_still_moving_is_not_moved_too() {
+        let source = Source::new("still-moving");
+        let (mut a, mut b) = cut_in_one_of_two_windows(&source).await;
+        assert_eq!(b.paste().await, Some(source.items()));
         copy_elsewhere(&a.desktop);
-        assert_eq!(a.paste().await, Some(source.items()));
+        let theirs = vec![Location::local("/theirs")];
+        assert_eq!(a.paste().await, Some(theirs));
+    }
+
+    /// An undo puts the very same file back.
+    #[tokio::test]
+    async fn a_cut_whose_move_was_undone_is_not_moved_again() {
+        let source = Source::new("undone");
+        let (mut a, mut b) = cut_in_one_of_two_windows(&source).await;
+        assert_eq!(b.paste().await, Some(source.items()));
+        source.moved_away();
+        std::fs::rename(source.0.join("moved"), source.0.join("a")).unwrap();
+        a.desktop.clear().unwrap();
+        assert_eq!(a.paste().await, None);
+        assert!(a.told().contains("wasn’t moved"), "{}", a.told());
+    }
+
+    /// A clipboard that can be made unreadable.
+    #[derive(Clone, Default)]
+    struct Flaky(MemoryDesktop, std::sync::Arc<std::sync::atomic::AtomicBool>);
+
+    impl Desktop for Flaky {
+        fn types(&self) -> Result<Vec<String>, String> {
+            if self.1.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err("no answer".to_owned());
+            }
+            self.0.types()
+        }
+
+        fn contents(&self, mime: &str) -> Option<Vec<u8>> {
+            self.0.contents(mime)
+        }
+
+        fn offer(&self, sources: clipboard_interop::Entry) -> Result<(), String> {
+            self.0.offer(sources)
+        }
+
+        fn clear(&self) -> Result<(), String> {
+            self.0.clear()
+        }
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_clipboard_moves_nothing_and_keeps_the_cut() {
+        let desktop = Flaky::default();
+        let mut bench = Bench::new();
+        bench.app.system_clipboard = SystemClipboard::new(desktop.clone());
+        let items = vec![Location::local("/nonexistent/x")];
+        bench.event(Event::CutRequested(items.clone())).await;
+
+        desktop.1.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(bench.paste().await, None);
+        assert!(bench.told().contains("can’t be read"), "{}", bench.told());
+
+        desktop.1.store(false, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(bench.paste().await, Some(items));
+    }
+
+    #[tokio::test]
+    async fn an_answer_about_an_older_cut_is_dropped() {
+        let mut bench = Bench::new();
+        let dest = Location::local("/nonexistent/dest");
+        bench
+            .event(Event::CutRequested(vec![Location::local("/nonexistent/x")]))
+            .await;
+        let checking = bench.app.start_paste(dest);
+        let mut actions = task::into_stream(checking).expect("a check");
+        let Some(Action::Output(answer)) = actions.next().await else {
+            panic!("no answer");
+        };
+        let newer = vec![Location::local("/nonexistent/y")];
+        bench.event(Event::CutRequested(newer.clone())).await;
+
+        let task = bench.app.update(answer);
+
+        assert!(bench.app.active_op.is_none());
+        bench.follow(task).await;
+        assert!(bench.app.active_op.is_none());
+        assert_eq!(bench.app.clipboard.locations(), newer);
+    }
+
+    fn cut_elsewhere(desktop: &MemoryDesktop, uris: &str) {
+        let body = format!("cut\n{uris}").into_bytes();
+        let mime = clipboard_interop::GNOME_COPIED_FILES_MIME.to_owned();
+        desktop.offer(vec![(mime, body)]).unwrap();
+    }
+
+    #[tokio::test]
+    async fn addresses_that_are_not_local_files_are_reported_not_dropped() {
+        let mut bench = Bench::new();
+        cut_elsewhere(&bench.desktop, "file:///a\nsftp://h/b\nsftp://h/c");
+        assert_eq!(bench.paste().await, Some(vec![Location::local("/a")]));
+        assert!(bench.told().contains("2 items"), "{}", bench.told());
+
+        let mut bench = Bench::new();
+        cut_elsewhere(&bench.desktop, "sftp://h/b");
+        assert_eq!(bench.paste().await, None);
+        assert!(bench.told().contains("wasn’t pasted"), "{}", bench.told());
+        assert!(!bench.desktop.types().unwrap().is_empty(), "nothing taken");
     }
 
     #[tokio::test]

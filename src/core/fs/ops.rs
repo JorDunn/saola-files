@@ -149,7 +149,6 @@ use crate::core::fs::move_record::{MoveRecord, MoveStep, RemovedFolder};
 use crate::core::fs::trash::{self, TrashId};
 use crate::core::fs::{MAX_WALK_DEPTH, PATH_MAX};
 use crate::core::vfs::{Backend, Caps, FileId, LinkTarget, Location, VfsError, WriteOptions};
-use crate::modules;
 
 mod links;
 
@@ -461,9 +460,6 @@ pub struct Clipboard {
     /// Moves on with every new content, so that work which looked at older
     /// content can tell.
     serial: u64,
-    /// Which files the content named when it was cut; empty until looked up,
-    /// and for backends that can't tell.
-    identities: HashMap<Location, FileId>,
 }
 
 impl Clipboard {
@@ -512,70 +508,9 @@ impl Clipboard {
         self.serial
     }
 
-    /// Takes what [`identify_items`] found for the content that had `serial`.
-    pub fn identified(&mut self, serial: u64, identities: HashMap<Location, FileId>) {
-        if serial == self.serial {
-            self.identities = identities;
-        }
-    }
-
-    pub fn identities(&self) -> &HashMap<Location, FileId> {
-        &self.identities
-    }
-
-    /// Drops the items that are not in `left`; the content stays the same one.
-    pub fn retain(&mut self, left: &[Location]) {
-        self.locations.retain(|location| left.contains(location));
-    }
-
     fn renew(&mut self) {
         self.serial += 1;
-        self.identities.clear();
     }
-}
-
-/// Looks up which files `locations` are now. One that can't be looked at, or
-/// whose backend can't tell, is left out.
-pub async fn identify_items(locations: Vec<Location>) -> HashMap<Location, FileId> {
-    let mut found = HashMap::new();
-    for location in locations {
-        if let Some(backend) = modules::resolve(&location)
-            && let Ok(Some(id)) = backend.identity(&location).await
-        {
-            found.insert(location, id);
-        }
-    }
-    found
-}
-
-/// What is left to paste of a cut that something else may have pasted
-/// already. An item whose name now belongs to another file is left out. When
-/// no item is known or thought to be where it was, nothing is left: the cut
-/// was pasted. An item that is merely gone stays in otherwise, so that the
-/// paste says what it could not move.
-pub async fn unmoved(
-    locations: Vec<Location>,
-    identities: HashMap<Location, FileId>,
-) -> Vec<Location> {
-    let mut left = Vec::new();
-    let mut any_there = false;
-    for location in locations {
-        let was = identities.get(&location);
-        let now = match modules::resolve(&location) {
-            Some(backend) => backend.identity(&location).await,
-            None => Ok(None),
-        };
-        match (was, now) {
-            (Some(was), Ok(Some(now))) if *was != now => continue,
-            (Some(_), Err(VfsError::NotFound { .. })) => {}
-            _ => any_there = true,
-        }
-        left.push(location);
-    }
-    if !any_there {
-        left.clear();
-    }
-    left
 }
 
 // ── Engine internals ────────────────────────────────────────────────────
@@ -5363,29 +5298,6 @@ mod safety_tests {
 mod tests {
     use super::*;
     use crate::core::vfs::Location;
-
-    #[tokio::test]
-    async fn a_cut_is_what_is_still_the_same_file_or_merely_gone() {
-        let root = std::env::temp_dir().join(format!("skidbladnir-unmoved-{}", std::process::id()));
-        std::fs::create_dir_all(&root).unwrap();
-        let paths = ["kept", "replaced", "gone"].map(|name| root.join(name));
-        for path in &paths {
-            std::fs::write(path, b"old").unwrap();
-        }
-        let [kept, replaced, gone] = paths.clone().map(Location::local);
-        let all = vec![kept.clone(), replaced.clone(), gone.clone()];
-        let ids = identify_items(all.clone()).await;
-
-        // Renamed over, so the old file still holds its inode meanwhile.
-        std::fs::write(root.join("new"), b"new").unwrap();
-        std::fs::rename(root.join("new"), &paths[1]).unwrap();
-        std::fs::remove_file(&paths[2]).unwrap();
-        assert_eq!(unmoved(all, ids.clone()).await, [kept, gone.clone()]);
-
-        // Nothing is where it was: it was all pasted.
-        assert_eq!(unmoved(vec![replaced, gone], ids).await, []);
-        let _ = std::fs::remove_dir_all(root);
-    }
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
 

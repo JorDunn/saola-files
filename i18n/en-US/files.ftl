@@ -226,12 +226,32 @@ open-truncated = the download did not come out complete
 open-no-space = there is not enough free space to download it
 open-duplicate-name = another file with the same name is being opened with it
 open-conflict = a file with that name was already downloaded
-# After a Copy or Cut of something on a server.
-notice-pastes-here-only = “{ $name }” can only be pasted in this window: other windows and programs can't reach a server's items.
+# After a Copy or Cut of something on a server; `{ $name }` is an item there.
+notice-pastes-here-only = “{ $name }” is on a server, so what you copied or cut can only be pasted in this window.
 notice-pastes-here-only-many =
     { $count ->
-        [one] { $count } item can only be pasted in this window, because of what is on a server.
-       *[other] { $count } items can only be pasted in this window, because of what is on a server.
+        [one] { $count } item is on a server, so what you copied or cut can only be pasted in this window.
+       *[other] { $count } items are on a server, so what you copied or cut can only be pasted in this window.
+    }
+# A paste of cut items after the clipboard stopped holding the Cut.
+notice-cut-dropped = “{ $name }” wasn’t moved: the clipboard no longer holds the cut, so it may have been pasted already. Cut it again to move it.
+notice-cut-dropped-many =
+    { $count ->
+        [one] { $count } item wasn’t moved: the clipboard no longer holds the cut, so it may have been pasted already. Cut it again to move it.
+       *[other] { $count } items weren’t moved: the clipboard no longer holds the cut, so they may have been pasted already. Cut them again to move them.
+    }
+notice-cut-unchecked = “{ $name }” wasn’t moved: the clipboard can’t be read, so it may have been pasted already. Try pasting again.
+notice-cut-unchecked-many =
+    { $count ->
+        [one] { $count } item wasn’t moved: the clipboard can’t be read, so it may have been pasted already. Try pasting again.
+       *[other] { $count } items weren’t moved: the clipboard can’t be read, so they may have been pasted already. Try pasting again.
+    }
+# Addresses another program put on the clipboard that aren't local files.
+notice-not-pasted = An item on the clipboard isn’t a file on this computer, so it wasn’t pasted.
+notice-not-pasted-many =
+    { $count ->
+        [one] { $count } item on the clipboard isn’t a file on this computer, so it wasn’t pasted.
+       *[other] { $count } items on the clipboard aren’t files on this computer, so they weren’t pasted.
     }
 
 ## Properties dialog
