@@ -246,7 +246,7 @@ mod tests {
     use super::super::test_support::Screen;
     use super::super::{App, Message, directory_message};
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
-    use skidbladnir::core::fs::move_record::MoveRecord;
+    use skidbladnir::core::fs::move_record::{MoveRecord, MoveStep, RemovedFolder};
     use skidbladnir::core::fs::{ops, undo};
     use skidbladnir::core::vfs::{
         Backend, Caps, DirEvent, Location, ReadStream, VfsError, WriteSink,
@@ -925,6 +925,42 @@ mod tests {
                 .await;
 
             assert_eq!(bench.listings(), before + 1, "{shown}");
+            assert_eq!(bench.shown(), expected, "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_undone_move_reads_the_folders_it_makes_again_and_takes_away() {
+        // Moving `d` into `sub` made a folder there and emptied the old one.
+        for (shown, expected) in [
+            ("/srv", vec!["a", "b", "c", "d", "sub"]),
+            ("/srv/sub", vec![]),
+        ] {
+            let mut bench = Bench::new().await;
+            bench.server.put("/srv/sub/d", true);
+            bench.server.put("/srv/sub/d/x", false);
+            bench.go(bench.at(shown)).await;
+            let mut record = MoveRecord::default();
+            record.push(MoveStep::FolderMade {
+                from: bench.at("/srv/d"),
+                to: bench.at("/srv/sub/d"),
+                id: None,
+            });
+            record.push(MoveStep::Renamed {
+                from: bench.at("/srv/d/x"),
+                to: bench.at("/srv/sub/d/x"),
+                id: None,
+            });
+            record.push(MoveStep::FolderRemoved(RemovedFolder {
+                at: bench.at("/srv/d"),
+                mode: None,
+                modified: None,
+                id: None,
+            }));
+            record.end_item(bench.at("/srv/d"));
+
+            bench.undo(undo::UndoEntry::Move(record)).await;
+
             assert_eq!(bench.shown(), expected, "{shown}");
         }
     }
