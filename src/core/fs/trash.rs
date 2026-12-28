@@ -107,6 +107,9 @@ pub struct TrashId {
     deletion_date: Option<String>,
     /// Device and inode of the trash folder it is in; see [`Self::slot`].
     folder: Option<(u64, u64)>,
+    /// Which folder `files` led to, through any link: only when that one can
+    /// be read again is an item missing from it gone.
+    items_folder: Option<Identity>,
     halves: Halves,
 }
 
@@ -156,6 +159,11 @@ impl From<&fs::Metadata> for Lasting {
     }
 }
 
+/// Which folder `path` leads to, through any link.
+fn followed(path: &Path) -> Option<Identity> {
+    fs::metadata(path).ok().map(|meta| Identity::from(&meta))
+}
+
 /// Which folders `files` and `info` of a trash are; `None` for one that is a
 /// link or missing. Records are only removed from the same real folders that
 /// were listed, because a link can lead to files that are no trash at all.
@@ -193,6 +201,17 @@ impl TrashId {
     /// can be mounted at two points. `None` if that can't be told.
     pub fn slot(&self) -> Option<((u64, u64), &OsStr)> {
         Some((self.folder?, self.files_path.file_name()?))
+    }
+
+    /// Whether the folder the item was in can be read now. Another disk may
+    /// be mounted at the same place, or the one it was on not at all.
+    fn can_read_its_folder(&self) -> bool {
+        let Some(folder) = self.files_path.parent() else {
+            return false;
+        };
+        self.items_folder.is_some()
+            && followed(folder) == self.items_folder
+            && fs::read_dir(folder).is_ok()
     }
 
     /// The folder that holds `files` and `info`.
@@ -296,6 +315,9 @@ enum Refusal {
     Gone,
     /// The trash folder itself is not there: its disk was unplugged.
     DiskAway,
+    /// The folder it was in can't be read, or another one has its place, so
+    /// it can't be told whether the item is gone.
+    NotThere,
     /// Another item is certainly in its place.
     Replaced,
     /// Something is in its place, and nothing proves which item it is.
@@ -316,6 +338,7 @@ impl Refusal {
         let reason = match self {
             Refusal::Gone => return tr!("trash-item-gone"),
             Refusal::DiskAway => return tr!("trash-disk-away"),
+            Refusal::NotThere => return tr!("trash-not-there"),
             Refusal::Replaced => return tr!("trash-item-replaced"),
             Refusal::Unsure => return tr!("trash-item-unsure"),
             Refusal::NoRecord => tr!("trash-kept-no-record"),
@@ -347,8 +370,10 @@ fn look(id: &TrashId) -> Result<Found, Refusal> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => {
             return Err(if is_absent(id.trash_folder()) {
                 Refusal::DiskAway
-            } else {
+            } else if id.can_read_its_folder() {
                 Refusal::Gone
+            } else {
+                Refusal::NotThere
             });
         }
         Err(err) => return Err(Refusal::Failed(path_err(&id.files_path, err))),
@@ -510,6 +535,7 @@ fn trash_to(path: &Path, target: TrashTarget, zone: &TimeZone) -> Result<TrashId
         record_path: Some(path_field_source.to_path_buf()),
         deletion_date: Some(deletion_date),
         folder: None,
+        items_folder: None,
         halves: Halves {
             files: None,
             info: None,
@@ -519,6 +545,7 @@ fn trash_to(path: &Path, target: TrashTarget, zone: &TimeZone) -> Result<TrashId
         topdir: target.topdir,
     };
     id.folder = folder_identity(id.trash_folder());
+    id.items_folder = id.files_path.parent().and_then(followed);
     id.halves = Halves::of(id.trash_folder());
     Ok(id)
 }
@@ -583,15 +610,20 @@ fn list_folder(trash: &Path, topdir: Option<&Path>) -> Result<Vec<TrashedItem>, 
     // `files/` before `info/`: a record is written before its item arrives,
     // so every item found here has its record found too.
     let names = names_in(&files_dir)?;
-    if names.is_empty() && !is_absent(&files_dir) && fs::metadata(&files_dir).is_err() {
-        // A link to a disk that isn't mounted, say. Not the same as empty.
+    // A link to a disk that isn't mounted, say, as `files` or as the whole
+    // trash. Not the same as empty.
+    let leads_nowhere = |path: &&Path| !is_absent(path) && fs::metadata(path).is_err();
+    if names.is_empty()
+        && let Some(lost) = [trash, &files_dir].into_iter().find(leads_nowhere)
+    {
         return Err(VfsError::NotFound {
-            location: files_dir.display().to_string(),
+            location: lost.display().to_string(),
         });
     }
     names_in(&info_dir)?;
 
     let (folder, halves) = (folder_identity(trash), Halves::of(trash));
+    let items_folder = followed(&files_dir);
     let mut items = Vec::new();
     let mut unread = None;
     for name in names {
@@ -638,6 +670,7 @@ fn list_folder(trash: &Path, topdir: Option<&Path>) -> Result<Vec<TrashedItem>, 
                 record_path,
                 deletion_date,
                 folder,
+                items_folder,
                 halves,
             },
         });
@@ -701,11 +734,15 @@ fn delete_listed(id: &TrashId) -> Result<(), VfsError> {
         Ok(found) if found.is_identical(id) && found.has_same_date(id) => {}
         Ok(_) => return refused(tr!("trash-changed-since-listed")),
         Err(Refusal::Failed(err)) => return Err(err),
-        Err(Refusal::DiskAway) => return refused(tr!("trash-disk-away")),
-        Err(_) => return Ok(()),
+        Err(Refusal::Gone) => return Ok(()),
+        Err(refusal) => {
+            return Err(VfsError::Other {
+                message: refusal.words(id),
+            });
+        }
     }
     if let Err(err) = remove_path_never_following_symlinks(&id.files_path) {
-        if is_absent(&id.files_path) {
+        if matches!(look(id), Err(Refusal::Gone)) {
             return Ok(()); // someone else took it out, and its record is theirs
         }
         return Err(err);
@@ -2300,6 +2337,82 @@ mod tests {
             spoil(&root, &id);
             let refused = restore_or_explain(&id).unwrap_err();
             assert_eq!(refused.to_string(), words);
+            cleanup(root);
+        }
+    }
+
+    // ── "gone" only when the same trash folder was read ─────────────────
+
+    /// Moves the "disk" at `disk` away, so that a test can put it back.
+    fn unmount(disk: &Path) -> PathBuf {
+        let away = disk.with_extension("away");
+        std::fs::rename(disk, &away).unwrap();
+        away
+    }
+
+    /// Neither a restore nor emptying may take an item that is out of reach
+    /// for one that is gone.
+    fn assert_out_of_reach(item: &TrashedItem, case: &str) {
+        let words = "the trash it was in is not there now";
+        let refused = restore_or_explain(&item.id).unwrap_err();
+        assert_eq!(refused.to_string(), words, "{case}");
+        let undeleted = empty(None, vec![item.clone()]);
+        assert_eq!(undeleted.len(), 1, "{case}");
+        assert_eq!(undeleted[0].error.to_string(), words, "{case}");
+    }
+
+    #[test]
+    fn another_disk_mounted_in_the_same_place_does_not_make_an_item_gone() {
+        let root = tempdir();
+        let disk = root.join("disk");
+        std::fs::create_dir(&disk).unwrap();
+        let account = Account::current().unwrap();
+        let target = resolve_topdir_trash(&disk, &account).unwrap();
+        std::fs::write(disk.join("name"), b"old").unwrap();
+        trash_to(&disk.join("name"), target, &TimeZone::UTC).unwrap();
+        let item = list_disk(&disk).unwrap().items.remove(0);
+
+        let away = unmount(&disk);
+        std::fs::create_dir(&disk).unwrap();
+        resolve_topdir_trash(&disk, &account).unwrap();
+        assert_out_of_reach(&item, "another stick");
+
+        std::fs::remove_dir_all(&disk).unwrap();
+        std::fs::rename(away, &disk).unwrap();
+        assert_eq!(restore_or_explain(&item.id), Ok(disk.join("name")));
+        cleanup(root);
+    }
+
+    #[test]
+    fn a_home_trash_behind_a_link_to_an_unmounted_disk_does_not_make_an_item_gone() {
+        for linked in ["Trash", "files"] {
+            let root = tempdir();
+            let (disk, home_trash) = (root.join("disk"), root.join("Trash"));
+            let target = disk.join("held");
+            std::fs::create_dir_all(&target).unwrap();
+            let link = match linked {
+                "Trash" => home_trash.clone(),
+                _ => {
+                    std::fs::create_dir(&home_trash).unwrap();
+                    home_trash.join(FILES)
+                }
+            };
+            std::os::unix::fs::symlink(&target, link).unwrap();
+            std::fs::write(root.join("name"), b"old").unwrap();
+            trash_into(&root.join("name"), &home_trash).unwrap();
+            let item = list_from(&home_trash).unwrap().remove(0);
+
+            let away = unmount(&disk);
+            assert_out_of_reach(&item, linked);
+            // Nor is a trash that can't be reached an empty one.
+            assert!(list_from(&home_trash).is_err(), "{linked}");
+
+            std::fs::rename(away, &disk).unwrap();
+            assert_eq!(
+                restore_or_explain(&item.id),
+                Ok(root.join("name")),
+                "{linked}"
+            );
             cleanup(root);
         }
     }

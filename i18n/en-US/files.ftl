@@ -675,6 +675,7 @@ trash-item-unsure = it could not be confirmed that the item in the trash is stil
 # Why an item was not deleted. Follows "Couldn't delete “a.txt”: ".
 trash-changed-since-listed = it may have changed since it was listed, so it was left in the trash
 trash-disk-away = the disk with its trash is not connected
+trash-not-there = the trash it was in is not there now
 trash-no-free-slot = couldn't find a free trash slot for { $name }
 trash-status-unreadable = couldn't read /proc/self/status: { $detail }
 trash-no-user-id = couldn't parse the current user id from /proc/self/status
