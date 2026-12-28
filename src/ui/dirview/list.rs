@@ -9,6 +9,9 @@
 //! mono face (`midgard::convert::mono_font`), which is tabular by
 //! construction — the style guide's "tabular numerals on size and date
 //! columns" rule.
+//!
+//! In a narrow list the name comes first: the date column gives way, then the
+//! size column (see [`columns`]).
 
 use iced::widget::{
     Space, button, column, container, mouse_area, row, scrollable, sensor, text, text_input,
@@ -24,7 +27,8 @@ use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::fs::format::{format_system_time, human_size};
 use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
-use crate::tr_static;
+use crate::ui::fitted_line::{FittedLine, natural_width};
+use crate::{tr, tr_static};
 
 use super::note::NoteBeside;
 use super::rename::RENAME_INPUT_ID;
@@ -57,6 +61,60 @@ fn size_cell_inset(pill_gap: f32) -> f32 {
     pill_gap
 }
 
+/// What the Size and Date columns get of a list. The name column takes what
+/// they leave.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct Columns {
+    size: f32,
+    date: f32,
+    /// Whether the column has room for its words. One that has not is left
+    /// empty.
+    show_size: bool,
+    show_date: bool,
+}
+
+/// The narrowest width each column shows in: its header, with the sort
+/// arrow, or its widest value, as the fonts in use draw them.
+fn needs(t: &Theme) -> (f32, f32) {
+    let header = |label: &str| {
+        let font = convert::mono_font_medium(t);
+        natural_width(label, t.typography.roles.label.size, font)
+            + t.sizes.gap_tight
+            + t.sizes.icon_row
+    };
+    let value = |text: &str| {
+        natural_width(
+            text,
+            t.typography.roles.secondary.size,
+            convert::mono_font(t),
+        )
+    };
+    let widest_size = tr!("size-kilobytes", size = "1023.9");
+    let size = header(tr_static!("dirview-column-size")).max(value(&widest_size))
+        + size_cell_inset(t.sizes.pill_gap);
+    let date = header(tr_static!("dirview-column-modified")).max(value("0000-00-00 00:00"));
+    // A long translation must not hide its column for good.
+    (size.min(SIZE_COLUMN), date.min(DATE_COLUMN))
+}
+
+/// The name column keeps `sizes.window_sidebar` for itself. Only what a
+/// wider list has beyond that goes to the columns, first to Size and then to
+/// Date, so the date gives way first. Each column's width grows pixel by
+/// pixel with the list and its words appear once they fit: nothing moves to
+/// and fro, and the name never gets narrower as the list gets wider.
+fn columns(list_width: f32, sizes: &Sizes, needs: (f32, f32)) -> Columns {
+    let row = 2.0 * sizes.pill_gap + sizes.icon_row + sizes.pill_gap;
+    let spare = (list_width - row - sizes.window_sidebar).max(0.0);
+    let size = spare.min(SIZE_COLUMN);
+    let date = (spare - size).min(DATE_COLUMN);
+    Columns {
+        size,
+        date,
+        show_size: size >= needs.0,
+        show_date: date >= needs.1,
+    }
+}
+
 /// How many *width units* of filename fit in the name column at a given
 /// list width — the list's analogue of the grid's fixed-tile budget, except
 /// that here the column is `Fill`, so the number has to come from a real
@@ -67,8 +125,8 @@ fn size_cell_inset(pill_gap: f32) -> f32 {
 ///
 /// - `2.0 * pill_gap` — the row's own `padding([0, pill_gap])`, one gap on
 ///   each side.
-/// - `SIZE_COLUMN` and `DATE_COLUMN` — the two fixed columns, which take
-///   their width before the `Fill` name column sees any.
+/// - `columns` — what the Size and Date columns take (see [`columns`]), before
+///   the `Fill` name column sees any.
 /// - `icon_row` — the glyph (or thumbnail) box at the head of the name cell.
 /// - one more `pill_gap` — the name row's `.spacing(pill_gap)` between that
 ///   icon and the label itself.
@@ -76,21 +134,28 @@ fn size_cell_inset(pill_gap: f32) -> f32 {
 /// Nothing is subtracted for the scrollbar, deliberately: iced's default
 /// `Scrollable` reserves no layout width for its bar (this file never sets
 /// `.spacing()` on the scrollable, which is what would turn the overlay into
-/// a reserved gutter), so the bar floats over the tail of the date column
-/// and never over the name. Subtracting a guessed scrollbar width here would
-/// be a magic number paying for space that was never taken.
+/// a reserved gutter), so the bar floats over the end of the row: over the
+/// tail of the date column, or, with the columns hidden, over the last pixels
+/// of the name column. Subtracting a guessed scrollbar width here would be a
+/// magic number paying for space that was never taken.
 ///
-/// Squeezing the window narrower than the two fixed columns makes
+/// Squeezing the window narrower than the rest of the row makes
 /// `available` negative. That is fine and upstream-documented: `unit_budget`
 /// saturates a negative through `as usize` to 0 and then clamps to its floor
 /// of 4, so the worst case is every name eliding down to three narrow
 /// characters plus the `…` — never a panic, never a budget of 0 that would
 /// render every label as a lone ellipsis.
 ///
-/// Pure function of four `f32`s, which is what makes it testable below
+/// Pure function of five `f32`s, which is what makes it testable below
 /// without a `Theme` or a renderer — the same posture `grid.rs` takes.
-fn name_unit_budget(list_width: f32, font: f32, pill_gap: f32, icon_row: f32) -> usize {
-    let available = list_width - 2.0 * pill_gap - SIZE_COLUMN - DATE_COLUMN - icon_row - pill_gap;
+fn name_unit_budget(
+    list_width: f32,
+    columns: f32,
+    font: f32,
+    pill_gap: f32,
+    icon_row: f32,
+) -> usize {
+    let available = list_width - 2.0 * pill_gap - columns - icon_row - pill_gap;
     midgard::overflow::unit_budget(available, font)
 }
 
@@ -135,9 +200,12 @@ pub(super) fn view<'a>(
     // the ordinary `diff_children`, so a stable shape means the scrollable's
     // widget state — including the scroll offset — is matched up and carried
     // across a resize instead of being torn down and reset to the top.
+    let needs = needs(t);
     iced::widget::responsive(move |size| {
+        let columns = columns(size.width, &t.sizes, needs);
         let units = name_unit_budget(
             size.width,
+            columns.size + columns.date,
             t.typography.roles.body.size,
             t.sizes.pill_gap,
             t.sizes.icon_row,
@@ -163,7 +231,8 @@ pub(super) fn view<'a>(
             .enumerate()
             .filter_map(|(offset, &entry_index)| {
                 drawn.entries.get(entry_index).map(|entry| {
-                    entry_row(state, t, mime_db, thumb_cache, first + offset, entry, units)
+                    let n = first + offset;
+                    entry_row(state, t, mime_db, thumb_cache, n, entry, units, columns)
                 })
             });
 
@@ -185,7 +254,7 @@ pub(super) fn view<'a>(
             .on_show(Message::ListingShown)
             .on_resize(Message::ListingResized);
 
-        column![header_row(state, t), body]
+        column![header_row(state, t, columns), body]
             .width(Fill)
             .height(Fill)
             .into()
@@ -211,7 +280,11 @@ pub(super) fn drawn_items(
     )
 }
 
-fn header_row<'a>(state: &'a DirectoryView, t: &'a Theme) -> Element<'a, Message> {
+fn header_row<'a>(
+    state: &'a DirectoryView,
+    t: &'a Theme,
+    columns: Columns,
+) -> Element<'a, Message> {
     use iced::alignment::Horizontal;
 
     // Each header is aligned the way its own column's values are (see
@@ -225,22 +298,30 @@ fn header_row<'a>(state: &'a DirectoryView, t: &'a Theme) -> Element<'a, Message
         Fill,
         Horizontal::Left,
     );
-    let size = header_cell(
-        t,
-        tr_static!("dirview-column-size"),
-        SortKey::Size,
-        state,
-        Length::Fixed(SIZE_COLUMN),
-        Horizontal::Right,
-    );
-    let date = header_cell(
-        t,
-        tr_static!("dirview-column-modified"),
-        SortKey::Modified,
-        state,
-        Length::Fixed(DATE_COLUMN),
-        Horizontal::Left,
-    );
+    let size: Element<'a, Message> = if columns.show_size {
+        header_cell(
+            t,
+            tr_static!("dirview-column-size"),
+            SortKey::Size,
+            state,
+            Length::Fixed(columns.size),
+            Horizontal::Right,
+        )
+    } else {
+        Space::new().width(columns.size).into()
+    };
+    let date: Element<'a, Message> = if columns.show_date {
+        header_cell(
+            t,
+            tr_static!("dirview-column-modified"),
+            SortKey::Modified,
+            state,
+            Length::Fixed(columns.date),
+            Horizontal::Left,
+        )
+    } else {
+        Space::new().width(columns.date).into()
+    };
 
     // `align_y` on the container, *not* only on the row: a `container`
     // hands its child loose limits and then aligns the resulting node, so
@@ -335,6 +416,7 @@ fn entry_row<'a>(
     visible_index: usize,
     entry: &'a FileEntry,
     units: usize,
+    columns: Columns,
 ) -> Element<'a, Message> {
     // Stage 8: a row mid-inline-rename swaps its label for a `text_input`
     // and stops being a clickable button entirely (there is nothing sane
@@ -344,7 +426,7 @@ fn entry_row<'a>(
     if let Some(rename) = state.rename_state()
         && rename.original == entry.name
     {
-        return renaming_row(t, state, mime_db, entry, rename);
+        return renaming_row(t, state, mime_db, entry, rename, columns);
     }
 
     let selected = state.selection.is_selected(&entry.name);
@@ -409,22 +491,17 @@ fn entry_row<'a>(
     // Only the *rendering* is shortened: `entry.name` is untouched, so
     // selection, the rename target match, and the sort all still key off
     // the real `OsString`. Nothing downstream ever sees the elided string.
-    let name = text(midgard::overflow::truncate(&entry.display_name(), units))
-        .size(t.typography.roles.body.size)
-        .font(convert::ui_font(t))
-        .wrapping(iced::widget::text::Wrapping::None);
+    // `FittedLine` measures what the count only estimates, so a name of wide
+    // letters ends in its `…` too and not under the next column.
+    let name = FittedLine::new(
+        midgard::overflow::truncate(&entry.display_name(), units),
+        t.typography.roles.body.size,
+        convert::ui_font(t),
+    );
 
     let name_row = row![icon, name]
         .spacing(t.sizes.pill_gap)
         .align_y(iced::Center);
-
-    let size = text(size_text(entry))
-        .size(t.typography.roles.secondary.size)
-        .font(convert::mono_font(t));
-
-    let date = text(date_text(entry))
-        .size(t.typography.roles.secondary.size)
-        .font(convert::mono_font(t));
 
     // `.height(Fill)` is what actually centres this row's cells inside the
     // `list_row`-tall button below. An iced `button` lays its content out
@@ -435,14 +512,8 @@ fn entry_row<'a>(
     // `align_y` the button's full height to centre within.
     let content = row![
         container(name_row).width(Fill),
-        container(size)
-            .width(Length::Fixed(SIZE_COLUMN))
-            .padding(iced::Padding {
-                right: size_cell_inset(t.sizes.pill_gap),
-                ..iced::Padding::ZERO
-            })
-            .align_x(iced::alignment::Horizontal::Right),
-        container(date).width(Length::Fixed(DATE_COLUMN)),
+        size_cell(t, entry, columns),
+        date_cell(t, entry, columns),
     ]
     .height(Fill)
     .align_y(iced::Center)
@@ -475,14 +546,14 @@ fn entry_row<'a>(
 /// The inline-rename presentation of one row: the ordinary glyph, plus a
 /// `text_input` in place of the name label. Size/date columns stay put so
 /// the row's width/height don't jump while editing. Why a name was refused
-/// is said on a card beside the row (`note.rs`): a narrow window leaves the
-/// field itself no width to go by.
+/// is said on a card beside the row (`note.rs`).
 fn renaming_row<'a>(
     t: &'a Theme,
     state: &'a DirectoryView,
     mime_db: &'a MimeDb,
     entry: &'a FileEntry,
     rename: &'a super::rename::RenameState,
+    columns: Columns,
 ) -> Element<'a, Message> {
     let icon = icon::icon(
         t,
@@ -504,23 +575,10 @@ fn renaming_row<'a>(
         .spacing(t.sizes.pill_gap)
         .align_y(iced::Center);
 
-    let date = text(date_text(entry))
-        .size(t.typography.roles.secondary.size)
-        .font(convert::mono_font(t));
-    let size = text(size_text(entry))
-        .size(t.typography.roles.secondary.size)
-        .font(convert::mono_font(t));
-
     let content = row![
         container(name_row).width(Fill),
-        container(size)
-            .width(Length::Fixed(SIZE_COLUMN))
-            .padding(iced::Padding {
-                right: size_cell_inset(t.sizes.pill_gap),
-                ..iced::Padding::ZERO
-            })
-            .align_x(iced::alignment::Horizontal::Right),
-        container(date).width(Length::Fixed(DATE_COLUMN)),
+        size_cell(t, entry, columns),
+        date_cell(t, entry, columns),
     ]
     .align_y(iced::Center)
     .padding([0.0, t.sizes.pill_gap]);
@@ -538,6 +596,39 @@ fn renaming_row<'a>(
         // Past the row's padding, the glyph and the gap after it.
         .inset(t.sizes.pill_gap + t.sizes.icon_row + t.sizes.pill_gap)
         .into()
+}
+
+/// A row's Size cell: empty in a column too narrow for it.
+fn size_cell<'a>(t: &Theme, entry: &FileEntry, columns: Columns) -> Element<'a, Message> {
+    let value: Element<'a, Message> = if columns.show_size {
+        text(size_text(entry))
+            .size(t.typography.roles.secondary.size)
+            .font(convert::mono_font(t))
+            .into()
+    } else {
+        Space::new().into()
+    };
+    container(value)
+        .width(Length::Fixed(columns.size))
+        .padding(iced::Padding {
+            right: size_cell_inset(t.sizes.pill_gap),
+            ..iced::Padding::ZERO
+        })
+        .align_x(iced::alignment::Horizontal::Right)
+        .into()
+}
+
+/// A row's Date cell, empty as [`size_cell`] is.
+fn date_cell<'a>(t: &Theme, entry: &FileEntry, columns: Columns) -> Element<'a, Message> {
+    let value: Element<'a, Message> = if columns.show_date {
+        text(date_text(entry))
+            .size(t.typography.roles.secondary.size)
+            .font(convert::mono_font(t))
+            .into()
+    } else {
+        Space::new().into()
+    };
+    container(value).width(Length::Fixed(columns.date)).into()
 }
 
 fn empty_state<'a>(t: &'a Theme, message: &'a str) -> Element<'a, Message> {
@@ -580,7 +671,7 @@ mod tests {
     /// Today's tokens, spelled out once: `typography.roles.body.size` 13.5,
     /// `sizes.pill_gap` 8, `sizes.icon_row` 16.
     fn budget(width: f32) -> usize {
-        name_unit_budget(width, 13.5, 8.0, 16.0)
+        name_unit_budget(width, SIZE_COLUMN + DATE_COLUMN, 13.5, 8.0, 16.0)
     }
 
     #[test]
@@ -622,6 +713,29 @@ mod tests {
         assert!(budget(866.0) < budget(1732.0));
     }
 
+    /// One pixel at a time: each column only grows, its words only appear,
+    /// and what is left for the name never shrinks.
+    #[test]
+    fn columns_give_way_without_the_name_ever_shrinking() {
+        let sizes = Theme::classic(midgard::theme::Mode::Light).sizes;
+        let needs = (76.0, 121.0);
+        let row = 2.0 * sizes.pill_gap + sizes.icon_row + sizes.pill_gap;
+        let mut last = (0.0, columns(0.0, &sizes, needs));
+        for width in 0..1400 {
+            let list = width as f32;
+            let now = columns(list, &sizes, needs);
+            let name = list - row - now.size - now.date;
+            assert!(name >= last.0 || width == 0, "{width}: {name}");
+            assert!(now.size >= last.1.size && now.date >= last.1.date);
+            assert!(now.show_size >= last.1.show_size, "{width}");
+            assert!(now.show_date >= last.1.show_date, "{width}");
+            // The date is the first to go.
+            assert!(now.show_size || !now.show_date, "{width}");
+            last = (name, now);
+        }
+        assert_eq!((last.1.size, last.1.date), (SIZE_COLUMN, DATE_COLUMN));
+    }
+
     #[test]
     fn name_budget_never_falls_below_the_floor() {
         // A window squeezed under the fixed columns drives `available`
@@ -636,19 +750,11 @@ mod tests {
 
     #[test]
     fn a_narrow_window_elides_every_script_the_same_way() {
-        // 435 px is the list content area of a 667 px window — a third of
-        // a 1706 px niri column, i.e. the app squeezed hard. Not derived
-        // from chrome tokens but *measured*: at that window the on-screen
-        // budget came out 19 units, which brackets the real content width
-        // to [433.1, 440.5), and 435 sits inside it. Deriving it from a
-        // token sum instead was off by a unit — which is the whole argument
-        // for `responsive` measuring the width at runtime rather than any
-        // code adding chrome up in its head.
+        // 435 px with both columns in place, which leaves a short name
+        // column: the cut is the same in every script.
         //
         // available = 435 − 2×8 − 84 − 168 − 16 − 8 = 143
-        // 143 / 7.425 = 19.2 → 19 units. These are the exact names in the
-        // on-screen verification tree at exactly that window width, so the
-        // assertions here and the screenshots claim the same strings.
+        // 143 / 7.425 = 19.2 → 19 units.
         let narrow = budget(435.0);
         assert_eq!(narrow, 19);
         let cut = |s: &str| midgard::overflow::truncate(s, narrow);
