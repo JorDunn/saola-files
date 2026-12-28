@@ -45,23 +45,33 @@
 //!
 //! Empty Trash deletes the items that were listed when the button was
 //! pressed ([`TrashView::asked`]), whatever has turned up since.
+//!
+//! # Keeping the list up to date
+//!
+//! The owner reads the list again when its own file work ends. Changes made by
+//! other programs are reported by inotify ([`TrashView::subscription`]): each
+//! `files` and `info` folder that exists is watched, and a change reads that
+//! one trash again. A trash that appears while the view is open, made by
+//! another program, has no folder to watch yet and shows at the next read.
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use iced::futures::stream::{self, BoxStream, StreamExt};
 use iced::widget::{Space, button, column, container, row, scrollable, text};
-use iced::{Center, Element, Fill, Length, Task};
+use iced::{Center, Element, Fill, Length, Subscription, Task};
 use saola_theme::icon::{self, Icon};
 use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style};
 
 use crate::core::failure::{Incident, Operation};
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::format::format_record_date;
-use crate::core::fs::trash::{self, DiskTrash, TrashId, TrashedItem, Undeleted};
+use crate::core::fs::trash::{self, DiskTrash, TrashId, TrashedItem, Undeleted, WatchedFolder};
 use crate::core::udisks::Mount;
-use crate::core::vfs::VfsError;
+use crate::core::vfs::{Location, VfsError};
+use crate::ui::dirview::watch::debounced;
 use crate::{tr, tr_static};
 
 /// The two fixed cells at the tail of a trash row. Layout-specific to this
@@ -149,6 +159,12 @@ pub enum Message {
     /// The same for the disk with this top folder, and the number of the read
     /// that found it.
     DiskLoaded(PathBuf, u64, Result<DiskTrash, VfsError>),
+    /// What a read of the home trash sends: its number, its folders to watch,
+    /// and then what [`Self::Loaded`] carries.
+    HomeRead(u64, Vec<WatchedFolder>, Result<Vec<TrashedItem>, VfsError>),
+    /// Something changed in the trash of the disk with this top folder, or in
+    /// the home trash (`None`).
+    Changed(Option<PathBuf>),
     /// [`PATIENCE`] is over for the disks read since; the number is that of
     /// the read that started the wait.
     PatienceOver(u64),
@@ -193,6 +209,8 @@ struct Disk {
     again: bool,
     /// The running read has taken longer than [`PATIENCE`].
     silent: bool,
+    /// The folders of its trash to watch.
+    watch: Vec<WatchedFolder>,
 }
 
 impl Disk {
@@ -207,6 +225,7 @@ impl Disk {
             reading: None,
             again: false,
             silent: false,
+            watch: Vec::new(),
         }
     }
 
@@ -238,6 +257,15 @@ pub struct TrashView {
     home: Option<PathBuf>,
     /// What the home trash held when it was last read.
     home_items: Vec<TrashedItem>,
+    /// The folders of the home trash to watch.
+    home_watch: Vec<WatchedFolder>,
+    /// Counts the reads of the home trash. Only the last one's answer counts,
+    /// so that an older one never comes in last.
+    home_reads: u64,
+    /// It changed while it was being read, so it is read once more
+    /// afterwards: a trash that keeps changing has one read running, not one
+    /// for every change.
+    home_again: bool,
     disks: Vec<Disk>,
     /// Counts the reads of disks.
     reads: u64,
@@ -267,6 +295,9 @@ impl TrashView {
         TrashView {
             home: trash::home_trash_dir(),
             home_items: Vec::new(),
+            home_watch: Vec::new(),
+            home_reads: 0,
+            home_again: false,
             disks: Vec::new(),
             reads: 0,
             items: Vec::new(),
@@ -383,15 +414,54 @@ impl TrashView {
     ///
     /// Every disk is read by itself (see the module docs).
     pub fn load(&mut self) -> Task<Message> {
-        self.loading = true;
         self.error = None;
-        let home = self.home.clone();
-        let list_home = move || home.map_or(Ok(Vec::new()), |home| trash::list_from(&home));
+        let home = self.read_home();
         let disks = self.read_disks(|_| true);
-        Task::batch([
-            Task::perform(run_blocking(list_home), Message::Loaded),
-            disks,
-        ])
+        Task::batch([home, disks])
+    }
+
+    /// Reads the home trash. A read that is running already is not waited
+    /// for, and its answer is dropped.
+    fn read_home(&mut self) -> Task<Message> {
+        self.loading = true;
+        self.home_again = false;
+        self.home_reads += 1;
+        let number = self.home_reads;
+        let home = self.home.clone();
+        let list_home = move || {
+            let Some(home) = home else {
+                return Ok((Vec::new(), Ok(Vec::new())));
+            };
+            // Looked up first, so that a folder which can't be listed is
+            // watched all the same.
+            let folders = trash::folders_to_watch(&home);
+            Ok((folders, trash::list_from(&home)))
+        };
+        Task::perform(run_blocking(list_home), move |read| match read {
+            Ok((folders, result)) => Message::HomeRead(number, folders, result),
+            Err(err) => Message::HomeRead(number, Vec::new(), Err(err)),
+        })
+    }
+
+    /// Reports changes other programs make to the trash. The owner runs this
+    /// only while the view is on screen.
+    pub fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch(
+            self.watched()
+                .into_iter()
+                .map(|watched| Subscription::run_with(watched, watch)),
+        )
+    }
+
+    /// Every folder to watch, with the top folder of its disk.
+    fn watched(&self) -> Vec<Watched> {
+        let home = self.home_watch.iter().map(|folder| (None, folder.clone()));
+        let disks = self.disks.iter().flat_map(|disk| {
+            let topdir = Some(disk.topdir.clone());
+            let folders = disk.watch.iter().cloned();
+            folders.map(move |folder| (topdir.clone(), folder))
+        });
+        home.chain(disks).collect()
     }
 
     /// Reads the trash of each disk that `wanted` picks. One that is being
@@ -489,8 +559,24 @@ impl TrashView {
                     }
                 }
                 self.merge();
+                if std::mem::take(&mut self.home_again) {
+                    return self.read_home();
+                }
                 Task::none()
             }
+            Message::HomeRead(number, folders, result) => {
+                if number != self.home_reads {
+                    return Task::none();
+                }
+                self.home_watch = folders;
+                self.update(Message::Loaded(result))
+            }
+            Message::Changed(None) if self.loading => {
+                self.home_again = true;
+                Task::none()
+            }
+            Message::Changed(None) => self.read_home(),
+            Message::Changed(Some(topdir)) => self.read_disks(|disk| disk.topdir == topdir),
             Message::DiskLoaded(topdir, read, result) => {
                 // An answer for a disk that was unplugged since, even if it
                 // is back by now, is not wanted.
@@ -503,10 +589,7 @@ impl TrashView {
                 };
                 disk.reading = None;
                 disk.silent = false;
-                if std::mem::take(&mut disk.again) {
-                    // Too old: something changed while it was being read.
-                    return self.read_disks(|disk| disk.topdir == topdir);
-                }
+                let again = std::mem::take(&mut disk.again);
                 let found = result.unwrap_or_else(|err| DiskTrash {
                     problems: vec![err],
                     ..DiskTrash::default()
@@ -514,7 +597,14 @@ impl TrashView {
                 disk.items = found.items;
                 disk.partly = found.partly;
                 disk.problems = found.problems.iter().map(VfsError::to_string).collect();
+                disk.watch = found.watch;
                 self.merge();
+                // Something changed while it was being read. What was found is
+                // shown all the same, or a disk that keeps changing would
+                // never be shown.
+                if again {
+                    return self.read_disks(|disk| disk.topdir == topdir);
+                }
                 Task::none()
             }
             Message::PatienceOver(read) => {
@@ -749,6 +839,37 @@ async fn list_disk_on_a_thread(topdir: PathBuf) -> Result<DiskTrash, VfsError> {
     answered
         .await
         .unwrap_or_else(|gone| Err(failed(gone.to_string())))
+}
+
+/// A folder to watch, with the top folder of its disk (`None`: the home trash).
+type Watched = (Option<PathBuf>, WatchedFolder);
+
+/// [`Message::Changed`] for every burst of changes in one folder of a trash.
+///
+/// One more is sent once the watch is in place, so that nothing that happened
+/// between the last read and then is missed, and one when the watch ends
+/// because the folder is gone: the read after it says what is there instead.
+///
+/// A plain function, as `Subscription::run_with` requires; `watched` is the
+/// subscription's identity.
+fn watch(watched: &Watched) -> BoxStream<'static, Message> {
+    let (topdir, folder) = watched.clone();
+    let location = Location::local(folder.path);
+    // Setting up the watch touches the disk, which may not answer.
+    let started = tokio::task::spawn_blocking(move || {
+        crate::modules::resolve(&location).and_then(|backend| backend.watch(&location))
+    });
+    stream::once(started)
+        .flat_map(|events| match events {
+            Ok(Some(events)) => stream::once(async {})
+                .chain(debounced(events).map(|_| ()))
+                .chain(stream::once(async {}))
+                .boxed(),
+            // Reading it again would end here again, for ever.
+            Ok(None) | Err(_) => stream::empty().boxed(),
+        })
+        .map(move |()| Message::Changed(topdir.clone()))
+        .boxed()
 }
 
 /// One line of small text under the toolbar.
@@ -1583,5 +1704,156 @@ mod tests {
         assert_eq!(frame(&view, 0.0), before, "while asking");
         let _ = view.update(Message::EmptyCancelClicked);
         assert_eq!(frame(&view, 0.0), before, "after Cancel");
+    }
+
+    // ── keeping the list up to date ─────────────────────────────────────
+
+    /// The next message of a watch, which must come.
+    async fn next_change(changes: &mut BoxStream<'static, Message>) -> Option<Message> {
+        tokio::time::timeout(Duration::from_secs(20), changes.next())
+            .await
+            .expect("the watch says something")
+    }
+
+    #[tokio::test]
+    async fn what_another_program_does_to_the_trash_shows_in_the_list() {
+        let (mut view, root, usb, _) = with_disks("watched");
+        let trash = root.0.join("Trash");
+        let throw_away = |name: &str| {
+            std::fs::write(root.0.join(name), b"x").unwrap();
+            trash::trash_into(&root.0.join(name), &trash).unwrap()
+        };
+        throw_away("first");
+        items_on(&usb, &["a"]);
+        let _ = view.set_disks(&[mount(&usb, "USB")], false);
+        let task = view.load();
+        run(&mut view, task).await;
+        while view.disks[0].reading.is_some() {
+            answer(&mut view, &usb, trash::list_disk(&usb));
+        }
+        assert_eq!(names(&view.items), ["first", "a"]);
+
+        let watched = view.watched();
+        let of = |topdir: Option<&Path>| {
+            let found = watched
+                .iter()
+                .find(|(disk, folder)| disk.as_deref() == topdir && folder.path.ends_with("files"));
+            found.expect("its `files` folder is watched")
+        };
+        assert_eq!(watched.len(), 4, "`files` and `info` of both");
+
+        // The home trash. The first message says the watch is in place.
+        let mut home = watch(of(None));
+        assert!(matches!(
+            next_change(&mut home).await,
+            Some(Message::Changed(None))
+        ));
+        let late = throw_away("late");
+        let change = next_change(&mut home).await.expect("a change");
+        let task = view.update(change);
+        run(&mut view, task).await;
+        assert_eq!(view.items.len(), 3);
+
+        // Taken out again, as by another program's restore.
+        trash::restore(&late).unwrap();
+        let change = next_change(&mut home).await.expect("a change");
+        let task = view.update(change);
+        run(&mut view, task).await;
+        assert_eq!(names(&view.items), ["first", "a"]);
+
+        // The other disk.
+        let mut disk = watch(of(Some(&usb)));
+        let _ = next_change(&mut disk).await;
+        items_on(&usb, &["b"]);
+        let change = next_change(&mut disk).await.expect("a change");
+        assert!(matches!(&change, Message::Changed(Some(topdir)) if *topdir == usb));
+        let _ = view.update(change);
+        answer(&mut view, &usb, trash::list_disk(&usb));
+        assert_eq!(view.items.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_watched_folder_that_is_removed_is_reported_and_then_left_alone() {
+        let (mut view, root, _, _) = with_disks("removed");
+        std::fs::write(root.0.join("h"), b"x").unwrap();
+        trash::trash_into(&root.0.join("h"), &root.0.join("Trash")).unwrap();
+        let task = view.load();
+        run(&mut view, task).await;
+        let watched = view.watched();
+        let mut changes: Vec<_> = watched.iter().map(watch).collect();
+        for changes in &mut changes {
+            let _ = next_change(changes).await;
+        }
+
+        std::fs::remove_dir_all(root.0.join("Trash")).unwrap();
+        for mut changes in changes {
+            // However many messages, the last one is followed by the end.
+            assert!(next_change(&mut changes).await.is_some());
+            while next_change(&mut changes).await.is_some() {}
+        }
+        let task = view.load();
+        run(&mut view, task).await;
+        assert_eq!(view.watched(), Vec::new(), "nothing is there to watch");
+    }
+
+    #[test]
+    fn changes_during_a_read_of_the_home_trash_lead_to_one_more_read() {
+        let mut view = TrashView::new(true);
+        assert_eq!(view.load().units(), 1);
+        assert_eq!(view.update(Message::Changed(None)).units(), 0);
+        assert_eq!(view.update(Message::Changed(None)).units(), 0);
+        assert_eq!(view.update(Message::Loaded(Ok(Vec::new()))).units(), 1);
+        assert!(view.is_loading(), "the newer list is on its way");
+        assert_eq!(view.update(Message::Loaded(Ok(Vec::new()))).units(), 0);
+        assert!(!view.is_loading());
+    }
+
+    /// A new watch reads the trash once. Dropping the watch of a slow disk
+    /// and setting it up again after each late answer would read it for ever.
+    #[test]
+    fn a_disk_that_is_slow_to_answer_keeps_its_watch() {
+        let (mut view, _root, usb, _) = with_disks("slow");
+        let _ = view.set_disks(&[mount(&usb, "USB")], true);
+        answer(&mut view, &usb, Ok(items_on(&usb, &["a"])));
+        let watched = view.watched();
+        assert_eq!(watched.len(), 2);
+        let _ = view.update(Message::Changed(Some(usb.clone())));
+        let _ = view.update(Message::PatienceOver(view.reads));
+        assert_eq!(view.watched(), watched);
+    }
+
+    #[test]
+    fn an_older_read_of_the_home_trash_never_replaces_a_newer_one() {
+        let mut view = TrashView::new(true);
+        let _ = view.load();
+        let old = view.home_reads;
+        assert_eq!(view.load().units(), 1);
+        let denied = VfsError::PermissionDenied {
+            location: "/x".to_owned(),
+        };
+        let _ = view.update(Message::HomeRead(
+            view.home_reads,
+            Vec::new(),
+            Ok(Vec::new()),
+        ));
+        let _ = view.update(Message::HomeRead(old, Vec::new(), Err(denied)));
+        assert!(view.error.is_none() && !view.is_loading());
+    }
+
+    #[test]
+    fn empty_asked_while_the_list_is_being_read_is_about_the_listed_items() {
+        let (mut view, _root, usb, _) = with_disks("reading");
+        let _ = view.set_disks(&[mount(&usb, "USB")], true);
+        answer(&mut view, &usb, Ok(items_on(&usb, &["a"])));
+        let _ = view.update(Message::Changed(Some(usb.clone())));
+        let _ = view.update(Message::EmptyRequested);
+
+        answer(&mut view, &usb, Ok(items_on(&usb, &["a", "late"])));
+        assert_eq!(view.items.len(), 2);
+        assert_eq!(names(&view.asked), ["a"]);
+        assert_eq!(
+            view.empty_question(),
+            "Permanently delete 1 item in the trash? This includes the disk “USB”."
+        );
     }
 }

@@ -493,6 +493,7 @@ mod tests {
             retry: None,
             unsettled: Vec::new(),
             bulk_rename: Some(batch.dir.clone()),
+            trashed: None,
             partly: false,
             made_again: Vec::new(),
         };

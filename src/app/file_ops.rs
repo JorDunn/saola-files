@@ -138,6 +138,7 @@ impl App {
                 self.active_op_progress = None;
                 self.pending_conflict = None;
                 self.pending_link_conflict = None;
+                return self.reload_shown_trash();
             }
             ops::OpEvent::Cancelled => {
                 self.incidents
@@ -146,6 +147,7 @@ impl App {
                 self.active_op_progress = None;
                 self.pending_conflict = None;
                 self.pending_link_conflict = None;
+                return self.reload_shown_trash();
             }
         }
         Task::none()
@@ -381,7 +383,12 @@ impl App {
             partly,
             made_again,
             bulk_rename,
+            trashed,
         } = applied;
+        // Before the trash is read again: its disk may be known by this only.
+        if let Some(id) = trashed {
+            self.trash_view.note_trashed(&id);
+        }
         self.undo_stack.recognise(&made_again);
         match result {
             Ok(undo::Undone::Reverted) => {}
@@ -409,10 +416,11 @@ impl App {
         if let Some(step) = retry {
             self.push_undo_step(step);
         }
-        match bulk_rename {
+        let renamed = match bulk_rename {
             Some(dir) => self.bulk_rename_ended(dir),
             None => Task::none(),
-        }
+        };
+        Task::batch([renamed, self.reload_shown_trash()])
     }
 
     /// `Event::DeleteRequested`'s handling: submits a trash or delete op to

@@ -81,7 +81,7 @@ pub mod summary;
 mod test_support;
 mod thumbs;
 mod typeahead;
-mod watch;
+pub(crate) mod watch;
 
 use std::collections::HashMap;
 use std::ffi::OsString;

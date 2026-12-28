@@ -1294,6 +1294,80 @@ mod tests {
         );
     }
 
+    /// An app with the Trash view open on a trash of the bench's own, which
+    /// holds one item.
+    async fn showing_the_trash() -> Bench {
+        let mut bench = Bench::new(Ending::Success);
+        bench.app.trash_view = TrashView::new(true).with_home_trash(bench.scratch.join("Trash"));
+        let list = bench.app.navigate_active(core::places::trash_location());
+        until_listed(&mut bench.app, list).await;
+        assert_eq!(bench.app.trash_view.item_count(), 1);
+        bench
+    }
+
+    #[tokio::test]
+    async fn the_open_trash_is_read_again_when_an_operation_ends() {
+        let finished = ops::OpEvent::Finished {
+            errors: Vec::new(),
+            omitted: 0,
+        };
+        for last in [finished, ops::OpEvent::Cancelled] {
+            let mut bench = showing_the_trash().await;
+            let thrown = bench.scratch.join("more");
+            std::fs::write(&thrown, b"more").expect("a file");
+            throw_away(&thrown, &bench.scratch.join("Trash"));
+            let task = bench.app.update(Message::OpEvent(last));
+            until_listed(&mut bench.app, task).await;
+            assert_eq!(bench.app.trash_view.item_count(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_open_trash_is_read_again_when_an_undo_ends() {
+        let mut bench = showing_the_trash().await;
+        let entry = undo::UndoEntry::Trash {
+            id: bench.thrown_away.clone(),
+            original: Location::local(bench.scratch.join("thrown away")),
+        };
+        let _ = bench.app.push_undo(entry);
+        let undone = result(UNDO(&mut bench)).await.expect("a result");
+        let task = bench.app.update(undone);
+        until_listed(&mut bench.app, task).await;
+        assert_eq!(bench.app.trash_view.item_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_open_trash_is_read_again_when_a_restore_ends() {
+        let mut bench = showing_the_trash().await;
+        let restored = result(RESTORE(&mut bench)).await.expect("a result");
+        let task = bench.app.update(restored);
+        until_listed(&mut bench.app, task).await;
+        assert_eq!(bench.app.trash_view.item_count(), 0);
+    }
+
+    /// Nothing but the undo itself tells the Trash view about this disk.
+    #[tokio::test]
+    async fn what_an_undo_moves_to_the_trash_of_an_unreported_disk_is_listed() {
+        let mut bench = showing_the_trash().await;
+        let (_disk, id) = delete_on_a_disk(&mut bench);
+        bench.app.trash_view = TrashView::new(true).with_home_trash(bench.scratch.join("Trash"));
+        let applied = undo::Applied {
+            result: Ok(undo::Undone::Reverted),
+            retry: None,
+            unsettled: Vec::new(),
+            partly: false,
+            made_again: Vec::new(),
+            bulk_rename: None,
+            trashed: Some(id),
+        };
+        let task = bench.app.update(Message::UndoFinished(
+            core::failure::Incident::mint(),
+            Box::new(applied),
+        ));
+        until_listed(&mut bench.app, task).await;
+        assert_eq!(bench.app.trash_view.item_count(), 2);
+    }
+
     #[test]
     fn a_mounted_disk_is_read_at_once_only_while_the_trash_is_showing() {
         for showing in [false, true] {

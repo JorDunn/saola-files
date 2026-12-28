@@ -117,7 +117,7 @@ pub struct TrashId {
 /// Tells one item from any other. Inode numbers are used again after a
 /// delete, often at once; the creation time, where the filesystem keeps one,
 /// tells those apart.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct Identity {
     device: u64,
     inode: u64,
@@ -163,6 +163,30 @@ impl From<&fs::Metadata> for Lasting {
 /// Which folder `path` leads to, through any link.
 fn followed(path: &Path) -> Option<Identity> {
     fs::metadata(path).ok().map(|meta| Identity::from(&meta))
+}
+
+/// A folder of a trash whose changes change what is listed. Two are equal only
+/// while they are the same folder, so a watch can be set up again when a
+/// folder was removed and made anew.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WatchedFolder {
+    pub path: PathBuf,
+    identity: Identity,
+}
+
+/// The `files` and `info` folders of the trash at `trash` that exist now.
+pub fn folders_to_watch(trash: &Path) -> Vec<WatchedFolder> {
+    [FILES, INFO]
+        .into_iter()
+        .filter_map(|half| {
+            let path = trash.join(half);
+            let meta = fs::metadata(&path).ok().filter(fs::Metadata::is_dir)?;
+            Some(WatchedFolder {
+                identity: Identity::from(&meta),
+                path,
+            })
+        })
+        .collect()
 }
 
 /// Which folders `files` and `info` of a trash are; `None` for one that is a

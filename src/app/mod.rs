@@ -40,6 +40,7 @@ mod subscription;
 #[cfg(test)]
 mod test_support;
 mod thumbs;
+mod trash_watch;
 mod view;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -1170,6 +1171,7 @@ mod tests {
             partly: false,
             made_again: Vec::new(),
             bulk_rename: None,
+            trashed: None,
         };
         let _ = app.handle_undo_finished(incident, applied);
         assert_eq!(
@@ -1187,6 +1189,7 @@ mod tests {
             partly: true,
             made_again: Vec::new(),
             bulk_rename: None,
+            trashed: None,
         };
         let _ = app.handle_undo_finished(core::failure::Incident::mint(), applied);
         assert_eq!(
@@ -1960,6 +1963,7 @@ mod tests {
             partly: false,
             made_again: Vec::new(),
             bulk_rename: None,
+            trashed: None,
         };
         let _ = app.handle_undo_finished(incident(), applied(undo::Undone::Reverted));
         assert!(!app.error_notice.is_showing());
@@ -1992,6 +1996,7 @@ mod tests {
                 partly: false,
                 made_again: Vec::new(),
                 bulk_rename: None,
+                trashed: None,
             },
         );
         assert!(app.error_notice.is_showing());

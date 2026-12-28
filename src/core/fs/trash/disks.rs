@@ -19,8 +19,8 @@ use std::io;
 use std::path::Path;
 
 use super::{
-    Account, FILES, INFO, SHARED, TrashedItem, is_absent, is_valid_shared_trash, list_folder,
-    own_name, path_err,
+    Account, FILES, INFO, SHARED, TrashedItem, WatchedFolder, folders_to_watch, is_absent,
+    is_valid_shared_trash, list_folder, own_name, path_err,
 };
 use crate::core::vfs::VfsError;
 
@@ -32,6 +32,8 @@ pub struct DiskTrash {
     pub problems: Vec<VfsError>,
     /// Another trash folder of the disk is shown.
     pub partly: bool,
+    /// The folders of what is shown, to watch for changes.
+    pub watch: Vec<WatchedFolder>,
 }
 
 /// Reads the trash of the disk mounted at `topdir`; empty when there is none.
@@ -57,6 +59,7 @@ fn list_disk_for(topdir: &Path, account: &Account) -> DiskTrash {
             Ok(Some(items)) => {
                 found.items.extend(items);
                 found.partly = true;
+                found.watch.extend(folders_to_watch(&trash));
             }
             Err(err) => {
                 eprintln!("skidbladnir: {} is not shown: {err}", trash.display());
