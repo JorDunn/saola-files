@@ -13,7 +13,6 @@ use core::vfs::{Location, VfsError};
 use skidbladnir::{core, tr, ui};
 use ui::explorer::ViewId;
 
-use super::file_ops::write_foreign_clipboard;
 use super::remote_open::Launch;
 use super::sniff::has_local_path;
 use super::{App, Message, directory_task, trash_task};
@@ -195,23 +194,11 @@ impl App {
             }
             ui::dirview::Event::CopyRequested(locations) => {
                 self.clipboard.set_copy(locations.clone());
-                let incident = self.new_incident();
-                write_foreign_clipboard(
-                    &self.system_clipboard,
-                    incident,
-                    ops::ClipboardOp::Copy,
-                    locations,
-                )
+                self.share_clipboard(ops::ClipboardOp::Copy, locations)
             }
             ui::dirview::Event::CutRequested(locations) => {
                 self.clipboard.set_cut(locations.clone());
-                let incident = self.new_incident();
-                write_foreign_clipboard(
-                    &self.system_clipboard,
-                    incident,
-                    ops::ClipboardOp::Cut,
-                    locations,
-                )
+                self.share_clipboard(ops::ClipboardOp::Cut, locations)
             }
             ui::dirview::Event::PasteRequested(dest_dir) => self.start_paste(dest_dir),
             ui::dirview::Event::DeleteRequested(locations, mode) => {
@@ -298,7 +285,7 @@ mod tests {
 
     use iced::keyboard::{self, Modifiers, key::Named};
     use iced::{Event, Point, Rectangle, mouse};
-    use saola_theme::tokens::Sizes;
+    use midgard::theme::SIZES;
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
     use skidbladnir::core::vfs::Location;
     use skidbladnir::keymap::Action;
@@ -477,7 +464,7 @@ mod tests {
 
     #[test]
     fn clicking_a_partly_hidden_item_does_not_move_the_list() {
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let tile = sizes.grid_tile + sizes.grid_tile_label;
         let gap = sizes.grid_tile_gap;
         // How far to scroll so that only 8 px of one item show at the top.
@@ -551,7 +538,7 @@ mod tests {
     fn walk(grid: bool, width: f32, window_height: f32) {
         // A prime count, so the last grid row is partly filled.
         const COUNT: usize = 97;
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let height = if grid {
             sizes.grid_tile + sizes.grid_tile_label
         } else {
@@ -601,7 +588,7 @@ mod tests {
 
     #[test]
     fn a_window_shorter_than_one_item_shows_its_top() {
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let tile = sizes.grid_tile + sizes.grid_tile_label;
         for (grid, item) in [(true, tile), (false, sizes.list_row)] {
             // What the window spends around the listing.

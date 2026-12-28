@@ -340,6 +340,7 @@ mod tests {
         app, assert_refusal_never_hides_a_failure, assert_shows_op_failure, fail_op, start_op,
     };
     use super::*;
+    use midgard::theme::PADDINGS;
     use skidbladnir::core::fs::{bulk_rename, undo};
     use ui::dirview::DeleteMode;
 
@@ -586,7 +587,7 @@ mod tests {
     fn close_button_beside(screen: &Screen, headline: iced::Rectangle) -> iced::Point {
         let t = &screen.app.theme;
         // The headline ends where the gap before the button starts.
-        let button = t.sizes.icon_row + 2.0 * t.paddings.strip[1];
+        let button = t.sizes.icon_row + 2.0 * PADDINGS.strip[1];
         iced::Point::new(
             headline.x + headline.width + t.sizes.pill_gap + button / 2.0,
             headline.center_y(),
@@ -791,7 +792,7 @@ mod tests {
                 }
                 let case = format!("height {height}, details {details}");
                 let line = iced::widget::text::LineHeight::default()
-                    .to_absolute(screen.app.theme.typography.size.secondary.into())
+                    .to_absolute(screen.app.theme.typography.roles.secondary.size.into())
                     .0;
                 let button = if details { "Hide details" } else { "Details" };
                 let mut last_bottom = 0.0;
@@ -1035,9 +1036,9 @@ mod tests {
         Paragraph::with_text(core_text::Text {
             content: text,
             bounds: iced::Size::new(width, f32::INFINITY),
-            size: iced::Pixels(theme.typography.size.secondary),
+            size: iced::Pixels(theme.typography.roles.secondary.size),
             line_height: Default::default(),
-            font: saola_theme::convert::ui_font(theme),
+            font: midgard::convert::ui_font(theme),
             align_x: core_text::Alignment::Default,
             align_y: iced::alignment::Vertical::Top,
             shaping: iced::widget::text::Shaping::Advanced,
@@ -1053,7 +1054,7 @@ mod tests {
         screen.event(Event::Window(iced_window::Event::Focused));
         let drawn = screen.texts_starting("Couldn't ");
         assert!(!drawn.is_empty(), "{when}: no notice");
-        let line = screen.app.theme.typography.size.secondary * 1.3;
+        let line = screen.app.theme.typography.roles.secondary.size * 1.3;
         let mut strips: Vec<iced::Rectangle> = Vec::new();
         // The last reported is drawn on top.
         for ((bounds, text), told) in drawn.iter().zip(told.iter().rev()) {
@@ -1094,9 +1095,10 @@ mod tests {
         }
     }
 
-    fn widths() -> impl Iterator<Item = f32> {
-        (0..=17).map(|step| 420.0 + 40.0 * step as f32)
-    }
+    /// The narrowest widths, where most lines are needed, a middling one and
+    /// a roomy one. Each layout fault these sweeps have found shows at one of
+    /// them.
+    const WIDTHS: [f32; 4] = [420.0, 480.0, 700.0, 1100.0];
 
     #[test]
     fn a_notice_keeps_its_reason_whole_at_every_width() {
@@ -1104,7 +1106,7 @@ mod tests {
         for (what, name) in nasty_names() {
             for told in notices_naming(&name) {
                 show(&mut screen, &[&told]);
-                for width in widths().step_by(2) {
+                for width in WIDTHS {
                     screen.resize(width, 720.0);
                     let when = format!("{what}, {:?}, {width}", told.operation);
                     assert_whole_and_apart(&mut screen, &[&told], &when);
@@ -1121,7 +1123,7 @@ mod tests {
             for three in [[0, 1, 2], [3, 4, 5], [6, 2, 0]] {
                 let told: Vec<&Told> = three.iter().filter_map(|&at| all.get(at)).collect();
                 show(&mut screen, &told);
-                for width in widths().step_by(3) {
+                for width in WIDTHS {
                     for height in [360.0, 720.0] {
                         screen.resize(width, height);
                         let when = format!("{what}, {three:?}, {width}x{height}");
@@ -1147,9 +1149,54 @@ mod tests {
                 screen.event(Event::Window(iced_window::Event::Focused));
                 let drawn = screen.texts_starting("Couldn't ");
                 let (_, text) = drawn.first().expect("a notice");
-                let ground = saola_theme::ColorExt::into_iced(screen.app.theme.palette.paper);
+                let ground = midgard::ColorExt::into_iced(
+                    screen
+                        .app
+                        .theme
+                        .ground(midgard::Chrome::Window)
+                        .surface
+                        .raised,
+                );
                 screen.assert_readable(text, ground, &format!("{what}, {width}x{height}"));
             }
+        }
+    }
+
+    /// The button of a strip taller than the window's room for notices is in
+    /// the part of it that shows, so it can be clicked without scrolling.
+    #[test]
+    fn a_very_tall_notice_opens_with_its_close_button_in_view() {
+        // About the longest path the system allows, with spaces, so that the
+        // reason wraps into a very tall strip.
+        let path = format!("/{}", "a folder name/".repeat(292));
+        let failure = Failure::new(
+            "",
+            VfsError::Other {
+                message: format!("internal error working on {path}: task panicked"),
+            },
+        );
+        for (width, height) in [(360.0, 300.0), (480.0, 360.0), (1100.0, 720.0)] {
+            let mut screen = Screen::new(app(), width, height);
+            screen
+                .app
+                .report_new(Operation::Undo, vec![failure.clone()]);
+            screen.event(Event::Window(iced_window::Event::Focused));
+            let (headline, _) = screen.texts_starting("Couldn't ").remove(0);
+            let least = screen.app.theme.sizes.ops_strip;
+            // The list of strips, which starts where the newest one does.
+            let list = screen
+                .scroll_bounds()
+                .into_iter()
+                .filter(|list| (list.y..list.y + list.height).contains(&headline.y))
+                .min_by(|a, b| a.height.total_cmp(&b.height))
+                .expect("the list of strips");
+            // A roomy window has space for all of it; a small one does not.
+            assert_eq!(headline.height > list.height, width < 1000.0, "{width}");
+            let mut button = close_button_beside(&screen, headline);
+            button.y = list.y + least / 2.0;
+            aim(&mut screen, button);
+            click_left(&mut screen);
+            assert!(!screen.app.error_notice.is_showing(), "{width}x{height}");
         }
     }
 

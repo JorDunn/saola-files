@@ -32,9 +32,12 @@ use std::time::{Duration, Instant};
 
 use iced::widget::{button, container, progress_bar, row, text};
 use iced::{Center, Element, Fill, Subscription};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{ColorExt, Surface, Theme, convert, motion, style};
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, motion, style};
 
+use crate::core::fs::undo_told::Told;
+use crate::core::vfs::Location;
 use crate::tr;
 use crate::ui::fitted_sentence::FittedSentence;
 
@@ -57,29 +60,38 @@ pub enum Message {
     UndoClicked,
 }
 
-/// One undo toast's state: a frozen label (built once at push time from
-/// `core::fs::undo::UndoEntry::label` — this module never sees an
-/// `UndoEntry` itself, matching `ui::dialogs::progress`'s own "translate
-/// once in `App`, render the translation" split) and when it was shown.
+/// One undo toast's state: what it tells, taken from the undo entry when the
+/// toast was made, and when it was shown. It offers to undo something, or
+/// says what has just been undone.
 #[derive(Debug, Clone)]
 pub struct Toast {
-    label: String,
+    told: Told,
     shown_at: Instant,
 }
 
 impl Toast {
-    pub fn new(label: String, now: Instant) -> Self {
+    pub fn new(told: Told, now: Instant) -> Self {
         Toast {
-            label,
+            told,
             shown_at: now,
         }
     }
 
-    /// True once the toast has fully lived out `motion.toast_total` —
+    /// Whether this says what has been undone, and so offers nothing.
+    pub fn is_undone(&self) -> bool {
+        self.told.is_undone()
+    }
+
+    /// The whole text, as it reads with `on_screen` in view.
+    pub fn sentence(&self, on_screen: Option<&Location>) -> String {
+        self.told.sentence(on_screen, &str::to_owned)
+    }
+
+    /// True once the toast has fully lived out `motion::toast_total` —
     /// `main.rs`'s `Message::Tick` handling clears `App::undo_toast` the
     /// moment this flips.
     pub fn expired(&self, theme: &Theme, now: Instant) -> bool {
-        let total = Duration::from_millis(theme.motion.toast_total.into());
+        let total = Duration::from_millis(motion::toast_total(theme).into());
         now.saturating_duration_since(self.shown_at) >= total
     }
 }
@@ -98,7 +110,8 @@ pub fn subscription(has_toast: bool) -> Subscription<Message> {
 
 /// Renders the toast: the §6 notification card kit (a `notification_card`
 /// backdrop, a leading `icon_tile`, and a bottom-edge `life_rule` countdown)
-/// around a rotate-ccw icon, the frozen label, and an "Undo" button —
+/// around a rotate-ccw icon, the text, and an "Undo" button (none once the
+/// undo is done: there is no redo) —
 /// `App::view` only calls this while `App::undo_toast` is `Some`, mirroring
 /// `ui::dialogs::progress::view`'s own "no empty rendering to keep honest
 /// here, the caller decides" posture.
@@ -108,10 +121,8 @@ pub fn subscription(has_toast: bool) -> Subscription<Message> {
 /// `style::notification::{life_rule, icon_tile}` +
 /// `motion::{toast_alpha, life_fraction}` — the exact upstream recipe those
 /// helpers' own doc comments describe as "saola-capture's toast derived
-/// exactly this card locally". `notification_card` is ink-only (a toast is
-/// shell-layer chrome per the style guide, regardless of the paper window
-/// it floats over), so this toast now reads as an ink card rather than a
-/// paper one — a deliberate part of adopting the shared recipe, not a bug.
+/// exactly this card locally". The card is part of
+/// the window, so it follows the window's mode.
 ///
 /// saola-theme 0.14.0 made the rest of the notification card kit
 /// alpha-aware too: `icon_tile` and `life_rule` now take the same `alpha`
@@ -121,43 +132,55 @@ pub fn subscription(has_toast: bool) -> Subscription<Message> {
 /// rule stayed opaque — a toast that was two-thirds faded by eye still had
 /// a solid icon chip and a crisp countdown line, which read as chrome that
 /// outlived the thing it belonged to.
-pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Message> {
+pub fn view<'a>(
+    t: &'a Theme,
+    toast: &'a Toast,
+    on_screen: Option<&'a Location>,
+    now: Instant,
+) -> Element<'a, Message> {
     let elapsed = now.saturating_duration_since(toast.shown_at);
     let alpha = motion::toast_alpha(t, elapsed);
     let life = motion::life_fraction(t, elapsed);
 
-    let icon_color = t.on_ink.primary.with_opacity(alpha);
-    let accent_text = t.palette.accent.with_opacity(alpha);
+    let icon_color = t.ground(Chrome::Window).text.primary.with_opacity(alpha);
+    let accent_text = t
+        .ground(Chrome::Window)
+        .interaction
+        .accent_text
+        .with_opacity(alpha);
 
-    let icon_tile = container(icon::icon(Icon::RotateCcw, t.sizes.icon_row, icon_color))
-        .style(style::notification::icon_tile(t, alpha))
+    let icon_tile = container(icon::icon(t, Icon::RotateCcw, t.sizes.icon_row, icon_color))
+        .style(style::notification::icon_tile(t, Chrome::Window, alpha))
         .width(t.sizes.icon_tile)
         .height(t.sizes.icon_tile)
         .align_x(Center)
         .align_y(Center);
 
-    // The strip has room for two lines; a long name is cut in its middle
-    // until the whole label keeps to them. The card gives the text its colour.
+    // The strip has room for two lines; long names are cut in their middles
+    // until the whole text keeps to them. The card gives it its colour.
     let label = FittedSentence::new(
-        |cut| cut(&toast.label),
-        t.typography.size.secondary,
+        move |cut| toast.told.sentence(on_screen, cut),
+        t.typography.roles.secondary.size,
         convert::ui_font(t),
     )
     .lines(2);
 
-    let undo = button(
-        text(tr!("undo-button"))
-            .size(t.typography.size.secondary)
-            .font(convert::ui_font(t))
-            .color(accent_text),
-    )
-    .style(style::button::bare(t, Surface::Ink))
-    .padding(t.paddings.strip)
-    .on_press(Message::UndoClicked);
+    let undo = (!toast.is_undone()).then(|| {
+        button(
+            text(tr!("undo-button"))
+                .size(t.typography.roles.secondary.size)
+                .font(convert::ui_font(t))
+                .color(accent_text),
+        )
+        .style(style::button::bare(t, Chrome::Window))
+        .padding(PADDINGS.strip)
+        .on_press(Message::UndoClicked)
+    });
 
     // The label takes what the button leaves, so it can't push the button
     // out of the strip.
-    let body = row![icon_tile, container(label).width(Fill), undo]
+    let body = row![icon_tile, container(label).width(Fill)]
+        .push(undo)
         .spacing(t.sizes.pill_gap)
         .align_y(Center)
         .width(Fill);
@@ -165,14 +188,18 @@ pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Mes
     let life_rule = progress_bar(0.0..=1.0, life)
         .length(Fill)
         .girth(t.sizes.life_rule)
-        .style(style::notification::life_rule(t, alpha));
+        .style(style::notification::life_rule(t, Chrome::Window, alpha));
 
     container(
         iced::widget::column![body, life_rule]
             .spacing(t.sizes.pill_gap / 2.0)
             .width(Fill),
     )
-    .style(style::container::notification_card(t, alpha))
+    .style(style::container::notification_card(
+        t,
+        Chrome::Window,
+        alpha,
+    ))
     .width(Fill)
     .height(t.sizes.ops_strip)
     .padding([t.sizes.pill_gap / 2.0, t.sizes.popover_padding / 2.0])
@@ -187,14 +214,20 @@ pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Mes
 mod tests {
     use super::*;
 
+    fn told() -> Told {
+        Told::offered(&crate::core::fs::undo::UndoEntry::New {
+            created: Location::local("/nonexistent/a"),
+        })
+    }
+
     fn theme() -> Theme {
-        Theme::saola()
+        Theme::classic(midgard::theme::Mode::Light)
     }
 
     #[test]
     fn a_fresh_toast_is_not_expired() {
         let now = Instant::now();
-        let toast = Toast::new("Moved \"a.txt\"".to_owned(), now);
+        let toast = Toast::new(told(), now);
         assert!(!toast.expired(&theme(), now));
     }
 
@@ -202,14 +235,14 @@ mod tests {
     fn a_toast_expires_once_its_total_lifetime_has_passed() {
         let theme = theme();
         let now = Instant::now();
-        let toast = Toast::new("Moved \"a.txt\"".to_owned(), now);
-        let total = Duration::from_millis(theme.motion.toast_total.into());
+        let toast = Toast::new(told(), now);
+        let total = Duration::from_millis(motion::toast_total(&theme).into());
         assert!(toast.expired(&theme, now + total));
         assert!(!toast.expired(&theme, now + total / 2));
     }
 
     // The fade-envelope math itself (`alpha_for`/`fraction`) moved upstream
-    // to `saola_theme::motion::toast_alpha`/`fraction` in Stage 12 — that
+    // to `midgard::motion::toast_alpha`/`fraction` in Stage 12 — that
     // crate's own `motion` test module covers the three-phase envelope now;
     // this module has no local math left to re-test. Same story for the
     // `icon_tile`/`life_rule` alpha wiring added in saola-theme 0.14.0: we

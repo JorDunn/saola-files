@@ -53,22 +53,25 @@ use std::sync::Arc;
 
 use toml::Table;
 
+use skidbladnir_explorer::action::Shortcuts;
+use skidbladnir_explorer::options::{MenuAction, ViewOptions};
+
 use crate::keymap::Keymap;
+
+// The library's own types, which `files.toml` spells out.
+pub use skidbladnir_explorer::core::places::SavedServer;
+pub use skidbladnir_explorer::options::{SortKey, View};
 
 /// Default cap on the size of files we'll generate thumbnails for, in MiB.
 const DEFAULT_THUMBNAIL_MAX_MB: u64 = 64;
 
-/// Which of the design language's two grounds the *window* is drawn on:
-/// ivory paper (the default) or ink. A local enum rather than
-/// `saola_theme::Surface` on purpose — this module stays std+toml-only, so
-/// the theme crate never leaks into config parsing; `main.rs` converts it
-/// to a `Surface` once at startup.
+/// Whether the window is drawn light (`"paper"`, the default) or dark
+/// (`"ink"`). A local enum rather than the theme's mode on purpose: this
+/// module stays std+toml-only, so the theme crate never leaks into config
+/// parsing; `App::new` converts it to a theme once at startup.
 ///
-/// The knob moves the window chrome and everything anchored to it (header,
-/// sidebar, toolbar, listing). It deliberately does **not** move the
-/// popovers/context menus (always ink), the undo toast (always ink) or the
-/// modal dialog cards (always ivory) — those surfaces are pinned by
-/// the style guide, not by taste.
+/// The whole window follows it, popovers/context menus, the undo toast and
+/// the modal dialog cards included.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum WindowSurface {
     #[default]
@@ -86,44 +89,21 @@ impl WindowSurface {
     }
 }
 
-/// How a directory is presented. Lives here because it's a config knob;
-/// the directory view (Stage 3) consumes it.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum View {
-    #[default]
-    List,
-    Grid,
-}
-
-impl View {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "list" => Some(Self::List),
-            "grid" => Some(Self::Grid),
-            _ => None,
-        }
+fn parse_view(value: &str) -> Option<View> {
+    match value {
+        "list" => Some(View::List),
+        "grid" => Some(View::Grid),
+        _ => None,
     }
 }
 
-/// Which column a directory sorts by.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum SortKey {
-    #[default]
-    Name,
-    Size,
-    Modified,
-    Type,
-}
-
-impl SortKey {
-    fn parse(value: &str) -> Option<Self> {
-        match value {
-            "name" => Some(Self::Name),
-            "size" => Some(Self::Size),
-            "modified" => Some(Self::Modified),
-            "type" => Some(Self::Type),
-            _ => None,
-        }
+fn parse_sort(value: &str) -> Option<SortKey> {
+    match value {
+        "name" => Some(SortKey::Name),
+        "size" => Some(SortKey::Size),
+        "modified" => Some(SortKey::Modified),
+        "type" => Some(SortKey::Type),
+        _ => None,
     }
 }
 
@@ -139,11 +119,17 @@ pub struct CustomAction {
     pub schemes: Vec<String>,
 }
 
-/// One `[[server]]` entry: a saved remote location.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SavedServer {
-    pub name: String,
-    pub uri: String,
+impl CustomAction {
+    /// The context-menu row of this action. Its token is the command, which
+    /// `App` gets back when the row is picked.
+    fn menu_row(&self) -> MenuAction {
+        MenuAction {
+            name: self.name.clone(),
+            token: self.exec.clone(),
+            mimetypes: self.mimetypes.clone(),
+            schemes: self.schemes.clone(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -221,6 +207,21 @@ impl Config {
         .map(|dir| dir.join("files.toml"))
     }
 
+    /// What a directory view needs of the config. The library never sees
+    /// the rest.
+    pub fn view_options(&self) -> ViewOptions {
+        ViewOptions {
+            view: self.view,
+            sort: self.sort,
+            sort_descending: self.sort_descending,
+            show_hidden: self.show_hidden,
+            actions: self.actions.iter().map(CustomAction::menu_row).collect(),
+            // The `as` turns the pointer to a `Keymap` into one to "some
+            // `Shortcuts`", which is all the library knows of it.
+            shortcuts: Arc::clone(&self.keys) as Arc<dyn Shortcuts>,
+        }
+    }
+
     /// Load the config at boot. Never fails: every error path warns via
     /// `eprintln!` and returns a value.
     pub fn load(path: Option<&Path>) -> Self {
@@ -264,11 +265,11 @@ impl Config {
             .unwrap_or_default();
 
         let view = read_str(&body, "view")
-            .and_then(|value| match_or_warn(value, "view", View::parse))
+            .and_then(|value| match_or_warn(value, "view", parse_view))
             .unwrap_or_default();
 
         let sort = read_str(&body, "sort")
-            .and_then(|value| match_or_warn(value, "sort", SortKey::parse))
+            .and_then(|value| match_or_warn(value, "sort", parse_sort))
             .unwrap_or_default();
 
         let sort_descending = read_bool(&body, "sort-descending").unwrap_or(false);
@@ -493,10 +494,57 @@ fn read_servers(body: &Table) -> Vec<SavedServer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::keymap::Action;
+    use iced::keyboard::{Key, Modifiers};
     use std::ffi::OsString;
 
     fn os(s: &str) -> Option<OsString> {
         Some(OsString::from(s))
+    }
+
+    // ── what the directory view is told ─────────────────────────────────
+
+    #[test]
+    fn a_view_is_told_its_part_of_the_config() {
+        let config = Config::parse(
+            r#"
+            view = "grid"
+            sort = "size"
+            sort-descending = true
+            show-hidden = true
+
+            [keys]
+            refresh = "Ctrl+R"
+
+            [[action]]
+            name = "Edit"
+            exec = "gimp %F"
+            mimetypes = ["image/*"]
+            schemes = ["file"]
+            "#,
+        )
+        .expect("valid TOML");
+
+        let options = config.view_options();
+
+        assert_eq!(options.view, View::Grid);
+        assert_eq!(options.sort, SortKey::Size);
+        assert!(options.sort_descending);
+        assert!(options.show_hidden);
+        let edit = MenuAction {
+            name: "Edit".to_owned(),
+            // The command comes back when the row is picked.
+            token: "gimp %F".to_owned(),
+            mimetypes: vec!["image/*".to_owned()],
+            schemes: vec!["file".to_owned()],
+        };
+        assert_eq!(options.actions, [edit]);
+        // A key from `[keys]`, through the library's trait.
+        let key = Key::Character("r".into());
+        let resolved = options.shortcuts.resolve(&key, Modifiers::CTRL);
+        assert_eq!(resolved, Some(Action::Refresh));
+        let resolved = options.shortcuts.resolve(&key, Modifiers::empty());
+        assert_eq!(resolved, None);
     }
 
     // ── directory chain ─────────────────────────────────────────────────

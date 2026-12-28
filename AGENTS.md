@@ -15,6 +15,7 @@ cargo clippy --all-targets --all-features -- -D warnings   # CI gate — keep it
 cargo fmt --check                                          # CI gate
 cargo build --no-default-features                          # CI gate — local-only build must stay green
 cargo run                                                  # needs a Wayland session (niri)
+cargo run -p skidbladnir-explorer --example pick -- <dir>  # the library without the app; same need
 ```
 
 ## Live GUI verification (proven recipe — use it, don't re-derive)
@@ -47,23 +48,44 @@ PRs carry worded results only.
 
 ## Architecture
 
-Single binary crate, three layers with a hard import rule: `core/` never
+Two packages in one workspace; the commands above cover both.
+
+- **The library**, `skidbladnir-explorer`, in `explorer/`: file access
+  (`core/`, `modules/`) and the directory view, sidebar, toolbar and explorer
+  view (`ui/`). It never depends on the app, and knows nothing of `files.toml`,
+  the key table, windows, dialogs or D-Bus services. A host tells a view what
+  it needs through `options::ViewOptions` (start settings, its own menu rows,
+  an `action::Shortcuts`) and acts on the `dirview::Event`s that come back.
+  Something the view needs from the app becomes a plain library type there.
+  `explorer/examples/pick.rs` is a whole host.
+- **The app**, `skidbladnir`, in `src/`: all of the above that the library
+  does not know. `Config::view_options` is the one place that turns the config
+  into `ViewOptions`. `src/core/mod.rs`, `src/ui/mod.rs` and `src/lib.rs`
+  re-export the library, so app code writes `crate::core::vfs`,
+  `crate::ui::dirview` and `tr!` whichever package a module is in.
+- The library's manifest is alone in `explorer/crate/`, not beside its `src/`:
+  that keeps its sources in the app's package, which is how release-plz sees
+  its commits. Don't move it. The library is never released by itself.
+- What both packages depend on, the libmidgard pin included, is in the root
+  `[workspace.dependencies]`.
+
+Three layers with a hard import rule, across both packages: `core/` never
 imports `ui/`; `ui/` never imports `integration/`; `integration/` reaches the
 app only through a bounded event channel. `core/` stays iced-free except
 `core/thumbs.rs` (produces `iced::widget::image::Handle`s — the one
 documented exception).
 
-- `src/core/vfs.rs` — `Location`, `Caps`, the `Backend` trait. All file
+- `explorer/src/core/vfs.rs` — `Location`, `Caps`, the `Backend` trait. All file
   access goes through a `Backend`; the app never calls `std::fs` directly
-  outside `src/modules/`.
-- `src/modules/<name>.rs` — protocol backends, selected at build time via
+  outside `explorer/src/modules/`.
+- `explorer/src/modules/<name>.rs` — protocol backends, selected at build time via
   cargo features (`local` is always compiled; `sftp` behind
   `feature = "sftp"`). Adding a protocol = one module file + one feature
-  entry + its optional deps. Registry in `modules/mod.rs`.
-- `src/ui/explorer.rs` — sidebar + breadcrumbs + directory view composed
+  entry + its optional deps, and an app feature that turns it on. Registry in `modules/mod.rs`.
+- `explorer/src/ui/explorer.rs` — sidebar + breadcrumbs + directory view composed
   behind one state/view. This is the seam a future saola-portal embeds as
   the file picker; keep it free of app-window concerns.
-- `DirectoryView` (`src/ui/dirview/`) is self-contained per-directory state;
+- `DirectoryView` (`explorer/src/ui/dirview/`) is self-contained per-directory state;
   the app (`src/app/`) holds `Vec<(ViewId, DirectoryView)>` + a `focused`
   `ViewId` (the tabs seam — UI shows one for now). `ViewId`
   (`ui/explorer.rs`) is monotonic and never reused, never a `Vec` index:
@@ -105,33 +127,41 @@ documented exception).
 
 ## Design language (binding)
 
-- `saola-theme` is a git dependency **pinned to a release tag**, never
-  `branch = "main"`. `tag` and `version` move together. Bumping the tag is a
-  deliberate, reviewed change.
-- **Zero hardcoded colors or sizes.** Every value from `saola_theme::tokens`,
-  every widget style from `saola_theme::style`. If a style is missing, add it
-  to saola-theme (and note the pending tag bump at the definition site) —
-  never restyle locally.
-- Three colors, never a fourth: ink `#0C0A00`, paper `#FFFFF0`, terracotta
-  `#C67139`. No danger/success/warning color — severity is carried by
-  wording. Mimetype differentiation is **glyph shape only, never hue**.
-- This app is a window: `container::window(t, s)` (24 px radius, 2 px
-  border, window shadow), self-drawn 46 px header (`sizes.window_header`).
-  The surface is the `surface` config knob (default `Surface::Paper`),
-  threaded from `App` through every view. **No minimise button** — niri has
-  no taskbar.
-- Icons are Lucide outline, 24×24 viewBox, `stroke-width="2.75"` baked into
-  the asset, tinted at draw time. The assets and the `Icon` enum live in
-  `saola_theme::icon`; `src/icons.rs` here only maps domain types onto it.
-- Tabular numerals on size and date columns. Only sanctioned animations:
-  hover, popover, notification, breathe. No spinners.
-- `docs/SAOLA-STYLE-GUIDE.md` is a verbatim copy of the spec and wins over
-  any implementation; run every new surface through its §11 checklist.
-- **One planned exception, pending on saola-theme:** the embedded terminal's
-  viewport may render a full ANSI palette once saola-theme ships the
-  style-guide exception and its tokens. Until that release exists it is not
-  available — don't hardcode a palette. All chrome around the viewport stays
-  three-colour.
+The source of truth is the [Midgard style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.6.0/design/MIDGARD-STYLE-GUIDE.md), at the tag the app
+pins. It wins over any implementation. Move the link when you move the pin.
+
+- `libmidgard` (imported as `midgard`) is a git dependency **pinned to a
+  release tag**, never `branch = "main"`. `tag` and `version` move together.
+  Bumping the tag is a deliberate, reviewed change. The `live` feature is off:
+  the app draws the built-in Classic theme and does not follow `theme.toml`.
+- **Zero hardcoded colors or sizes.** Every color is a theme role
+  (`theme.ground(Chrome::Window)`), every radius and stroke comes from
+  `theme.geometry`, layout sizes from `theme.sizes`, paddings from
+  `midgard::theme::PADDINGS`, text sizes from `theme.typography.roles`, and
+  every widget style from `midgard::style`. Never name a color of the theme.
+  If something is missing, request it in libmidgard (`docs/DISPATCH.md`,
+  "Theme requests") — never restyle locally.
+- Every style helper and widget takes `Chrome::Window`: this app is a window.
+  Popovers, menus, dialogs and the undo toast are part of it and follow the
+  window's mode.
+- The mode is the `surface` config knob: `paper` (the default) is Classic
+  light and `ink` is Classic dark. It is resolved once, into the `Theme` that
+  `App` owns, so no view takes a parameter for it.
+- Selected rows and tiles are styled with `style::pane_grid::PaneTheme`
+  (`list_row`, `selection_tile`, `selected_text`), which the split view will
+  need for an unfocused pane.
+- Mimetype differentiation is **glyph shape only, never hue**, and severity is
+  carried by wording: no view uses a status or category color.
+- The window is `chrome::window_frame` with `chrome::window_header`
+  (`sizes.window_header`). **No minimise button** — niri has no taskbar.
+- Icons are Lucide outline, tinted at draw time. The assets and the `Icon`
+  enum live in `midgard::icon`; `explorer/src/icons.rs` here only maps domain types
+  onto it.
+- Tabular numerals on size and date columns. Only the animations the style
+  guide allows. No spinners.
+- The embedded terminal's grid draws the theme's terminal palette
+  (`midgard::terminal_palette`); the style guide allows that inside the grid
+  only. All chrome around it takes the ordinary roles.
 
 ## Conventions
 
@@ -148,9 +178,9 @@ documented exception).
   env vars count as unset). No file → silent defaults; unparseable → one
   warning + defaults, still start; one bad knob → warn on that knob only.
   The window's ground is one of those knobs — `surface = "paper"|"ink"`,
-  default paper, resolved to a `saola_theme::Surface` once on `App` and
-  threaded through window/explorer; popovers, the undo toast and the
-  modal dialogs never follow it (their surfaces are spec-pinned).
+  default paper, resolved once on `App` to Classic light or dark; the whole
+  window follows it, popovers, the undo toast and the modal dialogs
+  included.
 - **Signal, never poll:** inotify for local watching; backends that can't
   signal declare it via `Caps` and the UI refreshes on navigate instead.
   Nothing ticks without a documented exception.
@@ -168,17 +198,18 @@ documented exception).
   in a test** — resolve env at a thin wrapper and test the argument-taking
   half. Anything mapping surfaces or grabbing input is tested in nested niri.
 - **User-visible strings (binding):** every string a person reads in
-  `src/ui/`, `src/app/`, `src/core/` or `src/modules/` is a message in
+  `src/ui/`, `src/app/`, `src/core/` or the library's
+  `explorer/src/{ui,core,modules}/` is a message in
   `i18n/en-US/files.ftl`, looked up with `tr!("id")` /
   `tr!("id", name = value)` (owned `String`) or `tr_static!("id")`
-  (`&'static str`, for `saola-theme` widgets that borrow their label).
+  (`&'static str`, for `midgard` widgets that borrow their label).
   Plurals are Fluent selectors in the catalogue, never `if n == 1` in code.
   Filenames and paths are arguments (`name.to_string_lossy()` at the call
   site), never part of a message.
   Code never depends on the wording of a message; `core::failure` reads only
   a trailing `(os error N)`, so a message with a `{ $detail }` keeps it at
   the end. `eprintln!` log text stays literal. A test fails on a stray
-  user-visible literal in those four folders and on an id missing from the
+  user-visible literal in those folders and on an id missing from the
   catalogue; text that is never translated is listed in that test with its
   reason. Rationale and survey: `docs/decisions/i18n.md`.
 - **Teaching notes:** Jordan is newer to Rust — comment non-obvious async
@@ -214,10 +245,10 @@ merge cleanly. These are in force: the code is laid out this way.
   regroup neighbours. Markers exist in `app::Message`, `App` + `App::new`
   + `App::update`, `dirview::{Message, Event, DirectoryView}` +
   `DirectoryView::new` + `DirectoryView::update`, `menu::Message` +
-  `on_menu`, `keymap::{Action, AppAction}`, `apply_action`,
+  `on_menu`, `action::{Action, AppAction}`, `apply_action`,
   `handle_directory_event`, `handle_app_action`, and `Config` + its
   `Default` + `Config::parse`.
-- App-level shortcuts are `keymap::AppAction` variants (`Action::App`);
+- App-level shortcuts are `action::AppAction` variants (`Action::App`);
   the view bubbles them as `dirview::Event::App`, and `App::
   handle_app_action` carries them out. Never widen `Action` for those.
 - Each feature exposes its own `<feature>_subscription()` and
@@ -229,17 +260,17 @@ merge cleanly. These are in force: the code is laid out this way.
 - Module lists (`mod` / `pub mod`) and Cargo dependencies alphabetical, one
   per line.
 - Context-menu entries are an ordered table (`CONTEXT_MENU` in
-  `src/ui/menus.rs`), one line per entry with a predicate deciding when it
+  `explorer/src/ui/menus.rs`), one line per entry with a predicate deciding when it
   shows, inserted at the position it displays; the click is a
   `dirview::menu::Message` variant.
 
 Already true today, independent of the split: every new icon glyph is a
-saola-theme release (`src/icons.rs` only maps onto `saola_theme::icon::Icon`).
+libmidgard release (`explorer/src/icons.rs` only maps onto `midgard::icon::Icon`).
 Request it there; never inline an asset.
 
 ## iced 0.14 gotchas (verified — don't re-derive)
 
-The full list lives in saola-theme's CLAUDE.md; the ones that bite here:
+The full list lives in libmidgard's CLAUDE.md; the ones that bite here:
 
 - Copy token values into locals *before* a `move` style closure (E0700).
 - `Element` is not `Clone`; consume `Vec<Element>` with `.into_iter()`.

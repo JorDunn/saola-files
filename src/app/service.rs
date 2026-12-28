@@ -22,14 +22,14 @@ use std::path::Path;
 use std::time::Duration;
 
 use iced::{Element, Subscription, Task, widget::Space, window};
-use saola_theme::Theme;
+use midgard::Theme;
 
 use skidbladnir::core::state::Store;
 use skidbladnir::core::vfs::Location;
-use skidbladnir::integration::dbus::{Event, Gate};
+use skidbladnir::integration::dbus::{Activation, Event, Gate};
 use skidbladnir::{cli::Cli, config::Config};
 
-use super::{App, Folders, Message, session, subscription};
+use super::{App, Message, session, subscription};
 
 /// How long to wait for the request this process was started for. D-Bus
 /// hands it over as soon as the name is claimed, well under a second after
@@ -59,8 +59,6 @@ struct Start {
     config: Config,
     state: Store,
     window: window::Settings,
-    /// The person's folders, asked for when the `App` is built.
-    folders: fn() -> Folders,
 }
 
 impl Service {
@@ -77,7 +75,6 @@ impl Service {
                 config,
                 state,
                 window,
-                folders: App::real_folders,
             })),
         };
         let give_up = Task::perform(tokio::time::sleep(REQUEST_WAIT), |()| {
@@ -122,8 +119,7 @@ impl Service {
     /// the window.
     fn open(&mut self, start: Start, event: Event) -> Task<Message> {
         let (args, rest) = first_view(event.clone());
-        let folders = (start.folders)();
-        let (mut app, task) = App::new_in(start.config, args, start.state, folders);
+        let (mut app, task) = App::new(start.config, args, start.state);
         // `App` keeps its arguments as the identity of the D-Bus
         // subscription. With other arguments than ours, iced would start a
         // second D-Bus worker, which would find the name taken (by us) and
@@ -158,20 +154,32 @@ impl Service {
 
     pub(crate) fn subscription(&self) -> Subscription<Message> {
         match &self.phase {
-            Phase::Waiting(_) => subscription::dbus_subscription(&self.args, &self.gate),
+            Phase::Waiting(_) => subscription::dbus_subscription(self.activation()),
             Phase::Open(app) => app.subscription(),
+        }
+    }
+
+    /// What the D-Bus subscription is built from before there is an `App`.
+    /// The same arguments and gate as [`App::dbus_activation`] gives later.
+    fn activation(&self) -> Activation {
+        Activation {
+            cli: self.args.clone(),
+            gate: self.gate.clone(),
         }
     }
 
     pub(crate) fn theme(&self, _window: window::Id) -> iced::Theme {
         match &self.phase {
-            Phase::Waiting(_) => saola_theme::to_iced_theme(&Theme::saola()),
+            Phase::Waiting(_) => midgard::to_iced_theme(
+                &Theme::classic(midgard::theme::Mode::Light),
+                midgard::Chrome::Window,
+            ),
             Phase::Open(app) => app.theme(),
         }
     }
 
     pub(crate) fn style(&self, theme: &iced::Theme) -> iced::theme::Style {
-        saola_theme::chrome::transparent_clear(theme)
+        midgard::chrome::transparent_clear(theme)
     }
 }
 
@@ -233,6 +241,7 @@ mod tests {
 
     use super::private_bus::PrivateBus;
     use super::*;
+    use crate::app::Folders;
 
     fn service() -> Service {
         let args = Cli {
@@ -240,12 +249,7 @@ mod tests {
             ..Cli::default()
         };
         let window = window::Settings::default();
-        let mut service = Service::new(Config::default(), args, Store::default(), window).0;
-        // Nothing of the person's own is read or removed.
-        if let Phase::Waiting(start) = &mut service.phase {
-            start.folders = Folders::nowhere;
-        }
-        service
+        Service::new(Config::default(), args, Store::default(), window).0
     }
 
     fn app(service: &Service) -> &App {
@@ -355,6 +359,14 @@ mod tests {
         let mut service = service();
         let _ = service.update(browse("/one"));
         assert_eq!(app(&service).activation, service.args);
+    }
+
+    #[tokio::test]
+    async fn the_dbus_subscription_is_given_the_services_gate() {
+        let service = service();
+        // As `dbus::tests::the_dbus_subscription_is_given_the_apps_gate`.
+        service.activation().gate.delivered();
+        assert!(service.gate.retire().is_some());
     }
 
     #[test]

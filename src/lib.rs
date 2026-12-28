@@ -13,17 +13,20 @@
 //!
 //! CLAUDE.md's layering rule governs the modules below regardless of this
 //! split: `core/` never imports `ui/`; `ui/` never imports `integration/`.
+//!
+//! The directory view and file access are a crate of their own,
+//! `skidbladnir-explorer` (`explorer/`), so that another program can embed
+//! them. They are re-exported here under the paths they always had: `core`,
+//! `modules`, `ui` and the `tr!` macros read the same in the whole app.
 
 pub mod cli;
 pub mod config;
 pub mod core;
-pub mod i18n;
-pub mod icons;
 pub mod integration;
 pub mod keymap;
-pub mod modules;
 #[cfg(test)]
+#[path = "../explorer/src/test_dir.rs"]
 mod test_dir;
 pub mod ui;
-#[cfg(test)]
-mod wording_tests;
+
+pub use skidbladnir_explorer::{i18n, icons, modules, msg, tr, tr_static};

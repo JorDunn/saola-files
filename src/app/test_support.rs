@@ -40,13 +40,17 @@ pub(super) struct Screen {
     cache: Cache,
     renderer: iced::Renderer,
     cursor: mouse::Cursor,
+    /// The time every picture is drawn at. Taken before any field can have
+    /// the focus: a field counts its caret's blinks from then, and
+    /// `Instant` subtraction stops at zero, so the caret is always shown.
+    drawn_at: std::time::Instant,
 }
 
 impl Screen {
     pub(super) fn new(app: App, width: f32, height: f32) -> Self {
         // The software renderer by name, so a machine with a GPU and one
         // without run the same code.
-        let font = saola_theme::convert::ui_font(&app.theme);
+        let font = midgard::convert::ui_font(&app.theme);
         let renderer = <iced::Renderer as Headless>::new(font, Pixels(16.0), Some("tiny-skia"))
             .now_or_never()
             .flatten()
@@ -57,6 +61,7 @@ impl Screen {
             cache: Cache::new(),
             renderer,
             cursor: mouse::Cursor::Unavailable,
+            drawn_at: std::time::Instant::now(),
         };
         screen.redraw();
         screen
@@ -271,9 +276,8 @@ impl Screen {
         texts.1
     }
 
-    /// The smallest box as wide as a strip, and at least `height` tall, that
-    /// holds all of `inner`.
-    pub(super) fn strip_around(&mut self, inner: Rectangle, height: f32) -> Option<Rectangle> {
+    /// The bounds of every container, as laid out.
+    pub(super) fn containers(&mut self) -> Vec<Rectangle> {
         struct Boxes(Vec<Rectangle>);
         impl Operation for Boxes {
             fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
@@ -285,9 +289,14 @@ impl Screen {
         }
         let mut boxes = Boxes(Vec::new());
         self.with_ui(|ui, renderer| ui.operate(renderer, &mut boxes));
+        boxes.0
+    }
+
+    /// The smallest box as wide as a strip, and at least `height` tall, that
+    /// holds all of `inner`.
+    pub(super) fn strip_around(&mut self, inner: Rectangle, height: f32) -> Option<Rectangle> {
         let half = self.size.width / 2.0;
-        boxes
-            .0
+        self.containers()
             .into_iter()
             .filter(|b| b.width > half && b.height >= height && inner.is_within(b))
             .min_by(|a, b| a.height.total_cmp(&b.height))
@@ -335,9 +344,9 @@ impl Screen {
         <iced::Renderer as Renderer>::Paragraph::with_text(Text {
             content: text,
             bounds: Size::new(width, f32::INFINITY),
-            size: Pixels(self.app.theme.typography.size.secondary),
+            size: Pixels(self.app.theme.typography.roles.secondary.size),
             line_height: Default::default(),
-            font: saola_theme::convert::mono_font(&self.app.theme),
+            font: midgard::convert::mono_font(&self.app.theme),
             align_x: Default::default(),
             align_y: iced::alignment::Vertical::Top,
             shaping: Default::default(),
@@ -535,6 +544,32 @@ impl Screen {
         }
     }
 
+    /// Gives the first field of an open dialog the keyboard focus, as two
+    /// presses of Tab would: the window header's close button is the first
+    /// stop.
+    pub(super) fn focus_first_field(&mut self) {
+        self.run(iced::widget::operation::focus_next());
+        self.run(iced::widget::operation::focus_next());
+    }
+
+    /// Where the focused text field is, in layout coordinates.
+    pub(super) fn focused_field_bounds(&mut self) -> Option<Rectangle> {
+        struct Focused(Option<Rectangle>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+                if state.is_focused() {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
+        let mut focused = Focused(None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut focused));
+        focused.0
+    }
+
     /// Where the text field with `id` is, in layout coordinates, focused or
     /// not.
     pub(super) fn field_bounds(&mut self, id: &'static str) -> Option<Rectangle> {
@@ -656,6 +691,17 @@ impl Screen {
         }
     }
 
+    /// True if any pixel of the window as drawn is exactly `color`.
+    pub(super) fn draws_color(&mut self, color: iced::Color) -> bool {
+        let wanted = color.into_rgba8();
+        self.picture()
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[..3] == wanted[..3])
+    }
+
     /// The window as drawn: rows of red, green, blue, alpha.
     fn picture(&mut self) -> Picture {
         let theme = self.app.theme();
@@ -664,7 +710,18 @@ impl Screen {
         };
         let cursor = self.cursor;
         let size = Size::new(self.size.width as u32, self.size.height as u32);
+        // A button learns that the pointer is over it from a redraw, and
+        // forgets with the view: without one here nothing would light up.
+        // What the redraw would send was dealt with by [`Self::redraw`].
+        let redraw = Event::Window(window::Event::RedrawRequested(self.drawn_at));
         let pixels = self.with_ui(|ui, renderer| {
+            let _ = ui.update(
+                std::slice::from_ref(&redraw),
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
             ui.draw(renderer, &theme, &style, cursor);
             renderer.screenshot(size, 1.0, iced::Color::BLACK)
         });

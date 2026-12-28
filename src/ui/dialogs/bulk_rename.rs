@@ -9,8 +9,7 @@
 //! [`bulk_rename::Plan`] after every change, and draws it. `App` owns the
 //! dialog (`app::bulk_rename`), the same split `conflict`/`properties` use.
 //!
-//! Style: a dialog is ivory whatever the window's surface, so everything is
-//! drawn on `Surface::Paper` with `style::dialog::surface`, exactly like the
+//! Style: a dialog follows the window's mode, and is drawn with `style::dialog::surface`, exactly like the
 //! other modal dialogs. No colour carries severity: a problem row says
 //! what is wrong in a sentence.
 
@@ -20,8 +19,9 @@ use std::ffi::{OsStr, OsString};
 use iced::widget::text::Wrapping;
 use iced::widget::{Space, button, checkbox, column, container, row, scrollable, text, text_input};
 use iced::{Center, Element, Fill, Length};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style, widget};
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
 use crate::core::fs::bulk_rename::{
     self, CaseKind, Invalid, Plan, Scope, Settings, SettingsError, Status, Transform,
@@ -317,9 +317,9 @@ pub fn view<'a>(
         "bulk-rename-title",
         count = dialog.request.selected.len()
     ))
-    .size(t.typography.size.dialog_title)
+    .size(t.typography.roles.dialog_title.size)
     .font(convert::display_font(t))
-    .color(t.on_paper.primary.into_iced());
+    .color(t.ground(Chrome::Window).text.primary.into_iced());
 
     let tabs = row![
         mode_tab(
@@ -343,8 +343,8 @@ pub fn view<'a>(
     let keep_extension = checkbox(dialog.keep_extension)
         .label(tr_static!("bulk-rename-keep-extension"))
         .on_toggle(Message::KeepExtensionToggled)
-        .style(style::toggles::checkbox(t, Surface::Paper))
-        .text_size(t.typography.size.secondary)
+        .style(style::toggles::checkbox(t, Chrome::Window))
+        .text_size(t.typography.roles.secondary.size)
         .font(convert::ui_font_regular(t));
 
     let spacing = t.sizes.popover_padding / 2.0;
@@ -360,7 +360,7 @@ pub fn view<'a>(
     // With `spacing` the bar takes its own room, but only when there is one.
     let top = scrollable(top)
         .spacing(t.sizes.gap_tight)
-        .style(style::scrollable::rest(t, Surface::Paper));
+        .style(style::scrollable::rest(t, Chrome::Window));
     let bottom = PinnedFooter::new(
         container(status(t, dialog, refusal)).clip(true),
         footer(t, dialog),
@@ -370,7 +370,7 @@ pub fn view<'a>(
         .width(Length::Fixed(t.sizes.dialog_width * WIDTH_FACTOR));
 
     container(content)
-        .style(style::dialog::surface(t))
+        .style(style::dialog::surface(t, Chrome::Window))
         .padding(t.sizes.popover_padding)
         .into()
 }
@@ -383,47 +383,42 @@ fn mode_tab<'a>(
 ) -> Element<'a, Message> {
     button(
         text(label)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font(t)),
     )
     .style(style::button::emphasis(
         t,
-        Surface::Paper,
         Chrome::Window,
         dialog.mode == mode,
     ))
-    .padding(t.paddings.dialog_button)
+    .padding(PADDINGS.dialog_button)
     .on_press(Message::ModeSelected(mode))
     .into()
 }
 
-/// A single-line field in the dialog's one text style. `rejected` swaps in
-/// the theme's rejected-field ring (a tint of the accent, not a new colour).
+/// A single-line field in the dialog's one text style. A field that can't be
+/// used looks like any other: [`status`] says in words what is wrong, and no
+/// view here uses a status color.
 fn field<'a>(
     t: &'a Theme,
     placeholder: &'a str,
     value: &'a str,
     on_input: fn(String) -> Message,
-    rejected: bool,
 ) -> text_input::TextInput<'a, Message> {
-    let input = text_input(placeholder, value)
+    text_input(placeholder, value)
         .on_input(on_input)
         .on_submit(Message::ApplyRequested)
+        .style(style::text_input::rest(t, Chrome::Window))
         .font(convert::mono_font(t))
-        .size(t.typography.size.secondary)
-        .width(Fill);
-    if rejected {
-        input.style(style::text_input::rejected(t, Surface::Paper))
-    } else {
-        input.style(style::text_input::rest(t, Surface::Paper))
-    }
+        .size(t.typography.roles.secondary.size)
+        .width(Fill)
 }
 
 fn hint<'a>(t: &'a Theme, words: String) -> Element<'a, Message> {
     text(words)
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .font(convert::ui_font_regular(t))
-        .color(t.on_paper.secondary.into_iced())
+        .color(t.ground(Chrome::Window).text.secondary.into_iced())
         .into()
 }
 
@@ -431,19 +426,18 @@ fn controls<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
     let gap = t.sizes.pill_gap;
     match dialog.mode {
         Mode::FindReplace => {
-            let bad_regex = matches!(dialog.plan.error, Some(SettingsError::BadRegex(_)));
             let toggles = row![
                 checkbox(dialog.regex)
                     .label(tr_static!("bulk-rename-regex"))
                     .on_toggle(Message::RegexToggled)
-                    .style(style::toggles::checkbox(t, Surface::Paper))
-                    .text_size(t.typography.size.secondary)
+                    .style(style::toggles::checkbox(t, Chrome::Window,))
+                    .text_size(t.typography.roles.secondary.size)
                     .font(convert::ui_font_regular(t)),
                 checkbox(dialog.match_case)
                     .label(tr_static!("bulk-rename-match-case"))
                     .on_toggle(Message::MatchCaseToggled)
-                    .style(style::toggles::checkbox(t, Surface::Paper))
-                    .text_size(t.typography.size.secondary)
+                    .style(style::toggles::checkbox(t, Chrome::Window,))
+                    .text_size(t.typography.roles.secondary.size)
                     .font(convert::ui_font_regular(t)),
             ]
             .spacing(gap * 2.0);
@@ -452,16 +446,14 @@ fn controls<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
                     t,
                     tr_static!("bulk-rename-find-placeholder"),
                     &dialog.find,
-                    Message::FindChanged,
-                    bad_regex
+                    Message::FindChanged
                 )
                 .id(FIND_INPUT_ID),
                 field(
                     t,
                     tr_static!("bulk-rename-replace-placeholder"),
                     &dialog.replace,
-                    Message::ReplaceChanged,
-                    false
+                    Message::ReplaceChanged
                 ),
             ];
             // Regex replacements expand groups; literal ones never do.
@@ -476,51 +468,39 @@ fn controls<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
                 t,
                 tr_static!("bulk-rename-prefix-placeholder"),
                 &dialog.prefix,
-                Message::PrefixChanged,
-                false
+                Message::PrefixChanged
             )
             .id(PREFIX_INPUT_ID),
             field(
                 t,
                 tr_static!("bulk-rename-suffix-placeholder"),
                 &dialog.suffix,
-                Message::SuffixChanged,
-                false
+                Message::SuffixChanged
             ),
         ]
         .spacing(gap)
         .into(),
-        Mode::Numbering => {
-            let bad_pattern = dialog.plan.error.is_some();
-            column![
-                field(
-                    t,
-                    tr_static!("bulk-rename-pattern-placeholder"),
-                    &dialog.pattern,
-                    Message::PatternChanged,
-                    bad_pattern
-                )
-                .id(PATTERN_INPUT_ID),
-                row![
-                    text(tr!("bulk-rename-start-label"))
-                        .size(t.typography.size.secondary)
-                        .font(convert::ui_font_regular(t))
-                        .color(t.on_paper.secondary.into_iced()),
-                    field(
-                        t,
-                        "",
-                        &dialog.start_text,
-                        Message::StartChanged,
-                        dialog.start_is_bad()
-                    ),
-                ]
-                .spacing(gap)
-                .align_y(Center),
-                hint(t, tr!("bulk-rename-number-hint")),
+        Mode::Numbering => column![
+            field(
+                t,
+                tr_static!("bulk-rename-pattern-placeholder"),
+                &dialog.pattern,
+                Message::PatternChanged
+            )
+            .id(PATTERN_INPUT_ID),
+            row![
+                text(tr!("bulk-rename-start-label"))
+                    .size(t.typography.roles.secondary.size)
+                    .font(convert::ui_font_regular(t))
+                    .color(t.ground(Chrome::Window).text.secondary.into_iced()),
+                field(t, "", &dialog.start_text, Message::StartChanged),
             ]
             .spacing(gap)
-            .into()
-        }
+            .align_y(Center),
+            hint(t, tr!("bulk-rename-number-hint")),
+        ]
+        .spacing(gap)
+        .into(),
         Mode::Case => row![
             case_button(
                 t,
@@ -554,16 +534,15 @@ fn case_button<'a>(
 ) -> Element<'a, Message> {
     button(
         text(label)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font(t)),
     )
     .style(style::button::emphasis(
         t,
-        Surface::Paper,
         Chrome::Window,
         dialog.case == kind,
     ))
-    .padding(t.paddings.dialog_button)
+    .padding(PADDINGS.dialog_button)
     .on_press(Message::CaseSelected(kind))
     .into()
 }
@@ -574,7 +553,7 @@ fn case_button<'a>(
 fn preview<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
     let mut rows: Vec<Element<'a, Message>> = vec![widget::section_label(
         t,
-        Surface::Paper,
+        Chrome::Window,
         tr_static!("bulk-rename-preview-label"),
     )];
     for row_data in dialog.plan.rows.iter().take(PREVIEW_ROWS) {
@@ -587,33 +566,33 @@ fn preview<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
     }
     container(
         scrollable(column(rows).spacing(t.sizes.gap_tight).width(Fill))
-            .style(style::scrollable::rest(t, Surface::Paper))
+            .style(style::scrollable::rest(t, Chrome::Window))
             .width(Fill)
             .height(Length::Fixed(PREVIEW_HEIGHT)),
     )
-    .style(style::container::inset(t, Surface::Paper))
+    .style(style::container::inset(t, Chrome::Window))
     .padding(t.sizes.gap_tight)
     .into()
 }
 
 fn preview_row<'a>(t: &'a Theme, data: &'a bulk_rename::Row) -> Element<'a, Message> {
     let old = text(lossy(&data.old))
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .font(convert::ui_font_regular(t))
-        .color(t.on_paper.secondary.into_iced());
+        .color(t.ground(Chrome::Window).text.secondary.into_iced());
 
     let new_text = match data.status {
         Status::Unchanged => tr!("bulk-rename-unchanged"),
         _ => lossy(&data.new),
     };
     let new_color = match data.status {
-        Status::Unchanged => t.on_paper.secondary.into_iced(),
-        _ => t.on_paper.primary.into_iced(),
+        Status::Unchanged => t.ground(Chrome::Window).text.secondary.into_iced(),
+        _ => t.ground(Chrome::Window).text.primary.into_iced(),
     };
     let new = row![
-        icon::icon(Icon::ArrowRight, t.sizes.icon_row, new_color),
+        icon::icon(t, Icon::ArrowRight, t.sizes.icon_row, new_color),
         text(new_text)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font(t))
             .color(new_color)
             .width(Fill),
@@ -625,9 +604,9 @@ fn preview_row<'a>(t: &'a Theme, data: &'a bulk_rename::Row) -> Element<'a, Mess
     if let Some(problem) = problem_text(data) {
         lines = lines.push(
             text(problem)
-                .size(t.typography.size.secondary)
+                .size(t.typography.roles.secondary.size)
                 .font(convert::ui_font_regular(t))
-                .color(t.on_paper.primary.into_iced())
+                .color(t.ground(Chrome::Window).text.primary.into_iced())
                 .width(Fill),
         );
     }
@@ -640,11 +619,11 @@ fn status<'a>(
     refusal: Option<Refusal>,
 ) -> Element<'a, Message> {
     let (words, color) = match refusal {
-        Some(refusal) => (refusal_text(refusal), t.on_paper.primary),
-        None => (status_line(dialog), t.on_paper.secondary),
+        Some(refusal) => (refusal_text(refusal), t.ground(Chrome::Window).text.primary),
+        None => (status_line(dialog), t.ground(Chrome::Window).text.secondary),
     };
     text(words)
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .font(convert::ui_font_regular(t))
         .color(color.into_iced())
         .wrapping(Wrapping::WordOrGlyph)
@@ -655,39 +634,41 @@ fn status<'a>(
 fn footer<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
     let cancel = button(
         text(tr!("bulk-rename-cancel"))
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     )
-    .style(style::button::rest(t, Surface::Paper, Chrome::Window))
-    .padding(t.paddings.dialog_button)
+    .style(style::button::rest(t, Chrome::Window))
+    .padding(PADDINGS.dialog_button)
     .on_press(Message::CancelRequested);
+
+    let ground = t.ground(Chrome::Window);
+    let glyph = if dialog.can_apply() {
+        ground.interaction.on_active
+    } else {
+        ground.text.disabled
+    };
 
     // Without `.on_press` iced draws the button Disabled, which is exactly
     // the "can't apply yet" look; the reason is in the status line above.
     let mut apply = button(
         row![
-            icon::icon(Icon::Pencil, t.sizes.icon_row, t.palette.paper.into_iced()),
+            icon::icon(t, Icon::Pencil, t.sizes.icon_row, glyph.into_iced()),
             text(tr!("bulk-rename-apply", count = dialog.plan.change_count()))
-                .size(t.typography.size.body)
+                .size(t.typography.roles.body.size)
                 .font(convert::ui_font(t)),
         ]
         .spacing(t.sizes.pill_gap)
         .align_y(Center),
     )
-    .style(style::button::emphasis(
-        t,
-        Surface::Paper,
-        Chrome::Window,
-        true,
-    ))
-    .padding(t.paddings.dialog_button);
+    .style(style::button::emphasis(t, Chrome::Window, true))
+    .padding(PADDINGS.dialog_button);
     if dialog.can_apply() {
         apply = apply.on_press(Message::ApplyRequested);
     }
 
     widget::footer_strip(
         t,
-        Surface::Paper,
+        Chrome::Window,
         row![cancel, Space::new().width(Fill), apply]
             .width(Fill)
             .align_y(Center),
@@ -840,7 +821,7 @@ mod tests {
 
     #[test]
     fn every_mode_draws_without_panicking() {
-        let t = Theme::saola();
+        let t = Theme::classic(midgard::theme::Mode::Light);
         let mut dialog = BulkRename::new(request(&["a.txt", "b.txt"], &["c.txt"]));
         for mode in [Mode::FindReplace, Mode::Affix, Mode::Numbering, Mode::Case] {
             typed(&mut dialog, vec![Message::ModeSelected(mode)]);

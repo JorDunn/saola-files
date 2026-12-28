@@ -33,6 +33,7 @@ sidebar-connect = Connect to Server…
 ## Directory view
 
 dirview-empty = This folder is empty
+dirview-left-out = Some items in this folder could not be read, so they are not shown.
 dirview-column-name = Name
 dirview-column-size = Size
 dirview-column-modified = Date modified
@@ -55,6 +56,10 @@ error-create-left = { $reason }, and a file may be left under that name
 error-trash-internal = internal error talking to the trash: { $detail }
 error-op-busy = another file operation is still running
 error-unsafe-entry-name = a folder entry has a name that cannot be used safely, so it was skipped
+error-folder-moved = a folder on the way to it was moved or replaced while this was running, so it was left
+items-left-out-copy = some items in it could not be read, so they were not copied
+items-left-out-move = some items in it could not be read, so it was not removed from here, and what was copied from it is now in both places
+items-left-out-delete = some items in it could not be read, so nothing in it was deleted, but items beside it may have been
 error-unsupported-trash = moving items to the trash
 
 ## Context menu
@@ -78,7 +83,7 @@ menu-no-known-app = No known app for this file type
 
 ## Conflict dialog
 
-conflict-title = "{ $name }" already exists
+conflict-title = “{ $name }” already exists
 conflict-body = { $dest } is already there. What should happen to { $source }?
 conflict-keep-both = Keep both
 conflict-overwrite = Overwrite
@@ -125,6 +130,8 @@ connect-user-label = User
 address-colon = the server name has a colon in it, so where the port starts is not clear
 address-connect-cancelled = the connection was cancelled
 address-moved-on = you moved on before the server answered
+address-overtaken = a newer request came before the server answered
+address-port = the port after the server name is not a number up to 65535
 address-invalid = it isn't a server address that can be opened
 address-unsupported = this version can't open { $scheme } addresses
 
@@ -173,6 +180,7 @@ copy-identity-unknown = it couldn't be checked whether this is the same file as 
 op-stopped = the operation stopped unexpectedly, so check whether it was done
 # A file in a folder being moved to another disk (src/core/fs/ops.rs).
 move-source-changed = it was changed while it was being moved, so the original was kept
+move-file-changed = it changed while it was being moved, so the original was kept and the copy is older than it
 # A folder pasted into itself or into a folder inside it (src/core/fs/ops.rs).
 copy-into-itself = a folder can't be copied into itself
 move-into-itself = a folder can't be moved into itself
@@ -230,6 +238,33 @@ open-truncated = the download did not come out complete
 open-no-space = there is not enough free space to download it
 open-duplicate-name = another file with the same name is being opened with it
 open-conflict = a file with that name was already downloaded
+# After a Copy or Cut of something on a server; `{ $name }` is an item there.
+notice-pastes-here-only = “{ $name }” is on a server, so what you copied or cut can only be pasted in this window.
+notice-pastes-here-only-many =
+    { $count ->
+        [one] { $count } item is on a server, so what you copied or cut can only be pasted in this window.
+       *[other] { $count } items are on a server, so what you copied or cut can only be pasted in this window.
+    }
+# A paste of cut items after the clipboard stopped holding the Cut.
+notice-cut-dropped = “{ $name }” wasn’t moved: the clipboard no longer holds the cut, so it may have been pasted already. Cut it again to move it.
+notice-cut-dropped-many =
+    { $count ->
+        [one] { $count } item wasn’t moved: the clipboard no longer holds the cut, so it may have been pasted already. Cut it again to move it.
+       *[other] { $count } items weren’t moved: the clipboard no longer holds the cut, so they may have been pasted already. Cut them again to move them.
+    }
+notice-cut-unchecked = “{ $name }” wasn’t moved: the clipboard can’t be read, so it may have been pasted already. Try pasting again.
+notice-cut-unchecked-many =
+    { $count ->
+        [one] { $count } item wasn’t moved: the clipboard can’t be read, so it may have been pasted already. Try pasting again.
+       *[other] { $count } items weren’t moved: the clipboard can’t be read, so they may have been pasted already. Try pasting again.
+    }
+# Addresses another program put on the clipboard that aren't local files.
+notice-not-pasted = An item on the clipboard isn’t a file on this computer, so it wasn’t pasted.
+notice-not-pasted-many =
+    { $count ->
+        [one] { $count } item on the clipboard isn’t a file on this computer, so it wasn’t pasted.
+       *[other] { $count } items on the clipboard aren’t files on this computer, so they weren’t pasted.
+    }
 
 ## Properties dialog
 
@@ -562,6 +597,7 @@ statusbar-items-hidden =
 statusbar-selected = { $count } of { $total } selected
 statusbar-selected-size = { $count } of { $total } selected, { $size }
 statusbar-selected-size-files = { $count } of { $total } selected, { $size } in files
+statusbar-waiting-rename = Nothing selected while a rename is running
 statusbar-unavailable = Couldn't list this folder
 statusbar-free = { $size } free
 statusbar-trash-items =
@@ -589,15 +625,41 @@ place-trash = Trash
 ## What the undo toast says was done
 
 undo-label-nothing = Nothing to undo
-undo-label-moved = Moved "{ $name }"
+undo-label-moved = Moved “{ $name }”
 undo-label-moved-many =
     { $count ->
         [one] Moved { $count } item
        *[other] Moved { $count } items
     }
-undo-label-renamed = Renamed "{ $name }"
-undo-label-deleted = Deleted "{ $name }"
-undo-label-created = Created "{ $name }"
+undo-label-renamed = Renamed “{ $name }”
+undo-label-deleted = Deleted “{ $name }”
+undo-label-created = Created “{ $name }”
+
+## What the notice says after an undo, and where
+
+undo-done-moved = Undone: moved “{ $name }” back
+undo-done-moved-many =
+    { $count ->
+        [one] Undone: moved { $count } item back
+       *[other] Undone: moved { $count } items back
+    }
+undo-done-renamed = Undone: renamed “{ $name }”
+undo-done-bulk-rename =
+    { $count ->
+        [one] Undone: renamed { $count } item
+       *[other] Undone: renamed { $count } items
+    }
+undo-done-deleted = Undone: deleted “{ $name }”
+undo-done-created = Undone: created “{ $name }”
+# Added when the folder is not the one on screen. `{ $what }` is one of the
+# sentences above, or one from before the undo; `{ $place }` is one of the
+# `undo-place-` texts.
+undo-told-in = { $what } in { $place }
+undo-told-from = { $what } from { $place }
+undo-told-to = { $what } to { $place }
+undo-place-folder = “{ $folder }”
+undo-place-server = “{ $folder }” on { $server }
+undo-place-several = several folders
 undo-delete-internal = internal error undoing a delete: { $detail }
 
 ## File sizes
@@ -648,7 +710,7 @@ remote-not-compiled = no backend for scheme "{ $scheme }" (this build was compil
 sftp-connection-lost = { $location }: the connection to the server was lost
 # Finishes "Couldn't copy “x”: ...", and stands alone when a folder can't open.
 # At most 115 characters, so that it is whole in a small window.
-sftp-name-not-exact = a name isn’t UTF-8 or has “�”, so it can’t be matched. Rename it there with another program, or here to upload
+sftp-name-not-exact = a name isn’t UTF-8 or has “�”, so it can’t be used. Rename it on the server with another program, or here to upload
 sftp-unreachable = could not reach { $host }:{ $port }: { $detail }
 sftp-timed-out = timed out connecting to { $host }:{ $port }
 sftp-subsystem-failed = sftp subsystem on { $host } failed to start: { $detail }

@@ -25,11 +25,14 @@ mod file_work;
 mod folders;
 #[cfg(test)]
 mod link_conflict_tests;
+#[cfg(test)]
+mod narrow_tests;
 mod navigation;
 #[cfg(test)]
 mod pointer_tests;
 mod properties;
 mod remote_open;
+mod reread;
 mod service;
 mod session;
 #[cfg(test)]
@@ -40,6 +43,9 @@ mod subscription;
 #[cfg(test)]
 mod test_support;
 mod thumbs;
+mod trash_watch;
+#[cfg(test)]
+mod undo_told_tests;
 mod view;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -47,7 +53,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use iced::{Task, keyboard};
-use saola_theme::{Surface, Theme};
+use midgard::theme::Mode;
+use midgard::{Chrome, Theme};
 
 use core::fs::entry::FileEntry;
 use core::fs::{ops, size, undo};
@@ -103,10 +110,9 @@ pub(crate) enum Message {
     /// A best-effort foreign-clipboard read (`core::clipboard_interop::
     /// read`) came back with something to paste — `Event::PasteRequested`'s
     /// fallback path when the internal clipboard is empty (Stage 10). Carries
-    /// the same `(op, locations, dest_dir)` shape `Self::start_paste`
-    /// already builds an `ops::OpRequest` from for the internal-clipboard
-    /// case; see `Self::submit_paste_op`, which both paths funnel through.
-    ForeignPasteReady(ops::ClipboardOp, Vec<Location>, Location),
+    /// what was read and `dest_dir`; see `Self::paste_foreign`, which ends
+    /// in `Self::submit_paste_op` like the internal-clipboard case.
+    ForeignPasteReady(core::clipboard_interop::ForeignClipboard, Location),
     /// A background thumbnail generation (`core::thumbs::thumbnail_for`)
     /// finished (Stage 11) — `location`/`modified` identify exactly which
     /// request this answers (mirrors `Message::RenameResult`'s staleness-
@@ -145,9 +151,9 @@ pub(crate) enum Message {
     /// requested location's metadata (Stage 15) — the async half of
     /// opening the properties dialog for a D-Bus `ShowItemProperties`
     /// call, one `modules::resolve` + `Backend::metadata` per
-    /// location. A location that failed to resolve is
-    /// simply missing from this list (see `resolve_dbus_properties`'s own
-    /// doc comment) rather than failing the whole call.
+    /// location. A location that cannot be read is not in the first list; it
+    /// comes back as a failure in the second (see
+    /// `resolve_dbus_properties`), so one does not fail the whole call.
     DbusPropertiesResolved(Vec<(Location, FileEntry)>, Vec<core::failure::Failure>),
     /// Nothing to do: what a task that has nothing to report resolves to.
     Noop,
@@ -166,6 +172,9 @@ pub(crate) enum Message {
     ),
     /// The permanent-delete question's buttons (`app::confirm_delete`).
     ConfirmDelete(ui::dialogs::confirm_delete::Message),
+    /// Whether the cut that had this serial is still on the system
+    /// clipboard, asked before it is pasted into the folder (`app::file_ops`).
+    CutChecked(u64, core::clipboard_interop::Held, Location),
     /// The error notice's buttons, and the way anything reports a failure
     /// into it (`error_notice::Message::Report`; see `failures::failed`).
     ErrorNotice(ui::dialogs::error_notice::Message),
@@ -237,15 +246,6 @@ pub(crate) enum KeyRoute {
 
 pub(crate) struct App {
     theme: Theme,
-    /// Which ground the window draws on — `files.toml`'s `surface` knob,
-    /// resolved to a `saola_theme::Surface` once in `Self::new` and never
-    /// read back out of `Config`: the same "config knob becomes fixed
-    /// per-surface state" posture `trash_view` and `DirectoryView::new`
-    /// already take for their own config-derived fields. Threaded down
-    /// through `ui::window`/`ui::explorer` to everything anchored to the
-    /// window; the popovers, the undo toast and the modal dialogs
-    /// never see it (their surfaces are pinned by the style guide).
-    surface: Surface,
     /// Every open directory view, each paired with its id (the tabs
     /// seam). The UI shows only the focused one for now. Looked up by id
     /// (`ui::explorer::find`/`find_mut`), never by position — see
@@ -293,6 +293,9 @@ pub(crate) struct App {
     /// why a second paste while one is in flight is dropped rather than
     /// queued.
     active_op: Option<ops::OpRequest>,
+    /// Whether the running operation met something at its destination, which
+    /// it may then have replaced (`reread.rs`).
+    active_op_had_conflict: bool,
     /// The live progress snapshot for `active_op`, accumulated from its
     /// event stream by `Self::handle_op_event`. Always `Some` exactly when
     /// `active_op` is (kept as two `Option`s rather than one combined type
@@ -331,10 +334,12 @@ pub(crate) struct App {
     undo_stack: undo::UndoStack,
     /// The undo toast currently fading in/showing/fading out in the ops
     /// strip, if any — `Self::push_undo` sets this every time it pushes
-    /// onto `undo_stack`, so it always reflects the current top of the
+    /// onto `undo_stack`, so an offer is for the current top of the
     /// stack (see `undo::UndoStack::peek_label`'s own doc comment on why
     /// that invariant needs no extra bookkeeping to hold: undoing always
     /// pops *and* clears this together, in `Self::start_undo`).
+    /// Once an undo is done it says what was undone instead, unless a newer
+    /// offer is up.
     undo_toast: Option<ui::dialogs::undo_toast::Toast>,
     /// The ~512-handle LRU of decoded thumbnails (Stage 11) — a shared
     /// cache like `clipboard`/`undo_stack`, never per-view. See
@@ -426,6 +431,12 @@ pub(crate) struct App {
     /// The bulk-rename dialog currently showing, if any. A modal: listed
     /// in [`App::keyboard_target`].
     pending_bulk_rename: Option<PendingBulkRename>,
+    /// What the running undo takes back, for the notice once it has
+    /// (`file_ops.rs`). One is enough: a second undo waits for the first.
+    undoing: Option<core::fs::undo_told::Told>,
+    /// The folder of a bulk rename, or of the undo of one, that the views
+    /// have not been told is over (`bulk_rename.rs`).
+    unfinished_batch: Option<Location>,
     /// `files.toml`'s `confirm-permanent-delete` knob.
     confirm_permanent_delete: bool,
     /// The permanent-delete question currently showing, if any, holding the
@@ -446,8 +457,12 @@ pub(crate) struct App {
     file_work: file_work::FileWork,
     /// Each view's free-space reading for the status bar (`statusbar.rs`).
     free_space: statusbar::FreeSpace,
+    /// The trash that removals and undo move items into, from [`Folders`].
+    home_trash: Option<PathBuf>,
     /// Incident bookkeeping for failure notices (see `failures`).
     incidents: failures::Incidents,
+    /// Where downloaded copies of server files are kept, from [`Folders`].
+    open_copy_root: Option<PathBuf>,
     /// The download whose completion launches an app on a read-only copy,
     /// if one is in flight (`remote_open.rs`).
     pending_open: Option<remote_open::PendingOpen>,
@@ -484,18 +499,7 @@ impl App {
         args: cli::Cli,
         state: core::state::Store,
     ) -> (Self, Task<Message>) {
-        Self::new_in(config, args, state, Self::real_folders())
-    }
-
-    fn real_folders() -> Folders {
-        // `$HOME` unset (e.g. a minimal CI sandbox) falls back to `/`
-        // rather than failing to start — the config loader takes the same
-        // posture for its own directory chain.
-        let home = std::env::var_os("HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
-        Folders::under(home)
+        Self::new_in(config, args, state, Folders::of_the_person())
     }
 
     /// [`Self::new`], with the person's folders given.
@@ -507,6 +511,7 @@ impl App {
     ) -> (Self, Task<Message>) {
         let Folders {
             home,
+            home_trash,
             user_dirs,
             bookmarks,
             apps,
@@ -541,12 +546,13 @@ impl App {
         // A server address asked for on the command line, opened once `App`
         // exists (it needs the connect dialog).
         let mut address = None;
+        let options = config.view_options();
         let (mut view, task) = match args.start() {
             cli::Start::Select(select) => {
-                ui::dirview::DirectoryView::open_select(select, fallback, &config)
+                ui::dirview::DirectoryView::open_select(select, fallback, &options)
             }
             cli::Start::Target(target) => {
-                ui::dirview::DirectoryView::open_target(target, fallback, &config)
+                ui::dirview::DirectoryView::open_target(target, fallback, &options)
             }
             cli::Start::Address { location, reveal } => {
                 let arrival = if reveal {
@@ -557,7 +563,7 @@ impl App {
                 address = Some((location, arrival));
                 // Where the window waits, and stays if the server can't
                 // be reached.
-                ui::dirview::DirectoryView::open(fallback, &config)
+                ui::dirview::DirectoryView::open(fallback, &options)
             }
             cli::Start::LastSession => {
                 // Nothing asked for: reopen where the last session ended.
@@ -568,17 +574,18 @@ impl App {
                     }
                     None => fallback,
                 };
-                ui::dirview::DirectoryView::open(start, &config)
+                ui::dirview::DirectoryView::open(start, &options)
             }
         };
 
         // The one-arm translation of the config vocabulary ("paper"/"ink")
-        // into the theme's. `config::WindowSurface` exists precisely so
-        // `config.rs` never has to import saola-theme; this is the single
-        // place the two vocabularies meet.
-        let surface = match config.surface {
-            config::WindowSurface::Paper => Surface::Paper,
-            config::WindowSurface::Ink => Surface::Ink,
+        // into the theme's: Classic in one of its two modes.
+        // `config::WindowSurface` exists precisely so `config.rs` never has
+        // to import the theme crate; this is the single place the two
+        // vocabularies meet.
+        let mode = match config.surface {
+            config::WindowSurface::Paper => Mode::Light,
+            config::WindowSurface::Ink => Mode::Dark,
         };
 
         let mut view_ids = ViewIdSource::default();
@@ -586,10 +593,14 @@ impl App {
         // Apply this folder's saved view settings to the first view.
         session.view_updated(view_id, &mut view);
 
+        let mut trash_view = ui::trashview::TrashView::new(config.confirm_empty_trash);
+        if let Some(dir) = &home_trash {
+            trash_view = trash_view.with_home_trash(dir.clone());
+        }
+
         let (task, dbus_listing) = task.abortable();
         let mut app = App {
-            theme: Theme::saola(),
-            surface,
+            theme: Theme::classic(mode),
             views: vec![(view_id, view)],
             focused: view_id,
             view_ids,
@@ -600,10 +611,11 @@ impl App {
             clipboard: ops::Clipboard::new(),
             op_ids: ops::OpIdSource::default(),
             active_op: None,
+            active_op_had_conflict: false,
             active_op_progress: None,
             pending_conflict: None,
             pending_link_conflict: None,
-            trash_view: ui::trashview::TrashView::new(config.confirm_empty_trash),
+            trash_view,
             trash_active: false,
             undo_stack: undo::UndoStack::new(),
             undo_toast: None,
@@ -625,6 +637,8 @@ impl App {
             // --- features (alphabetical) ---
             address_seq: 0,
             pending_bulk_rename: None,
+            undoing: None,
+            unfinished_batch: None,
             confirm_permanent_delete: config.confirm_permanent_delete,
             pending_delete: None,
             dbus_gate: integration::dbus::Gate::default(),
@@ -632,7 +646,9 @@ impl App {
             error_notice: ui::dialogs::error_notice::Slot::default(),
             file_work: file_work::FileWork::default(),
             free_space: statusbar::FreeSpace::default(),
+            home_trash,
             incidents: failures::Incidents::default(),
+            open_copy_root: open_copies.clone(),
             pending_open: None,
             session,
             sniff_inflight: HashSet::new(),
@@ -663,7 +679,9 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
-        let task = self.dispatch(message);
+        // Before the message, so that it acts on names that are free again.
+        let ended = self.end_lost_batch();
+        let task = Task::batch([ended, self.dispatch(message)]);
         // The one place every change of folder passes, however it was asked
         // for and whether or not the new folder has anything to thumbnail.
         self.forget_left_folder();
@@ -721,9 +739,16 @@ impl App {
             Message::OpEvent(event) => {
                 // A finished or cancelled operation changed what is free.
                 let ended = statusbar::op_event_ends_op(&event);
+                // Noted now: the handling lets go of the request.
+                let changed = self.active_op.as_ref().filter(|_| ended).map(|request| {
+                    let had_conflict = std::mem::take(&mut self.active_op_had_conflict);
+                    reread::Changed::by_op(request, had_conflict)
+                });
                 let task = self.handle_op_event(event);
                 if ended {
-                    Task::batch([task, self.refresh_all_free_space()])
+                    let changed = changed.unwrap_or_default();
+                    let listing = self.read_again(&changed, &[]);
+                    Task::batch([task, self.refresh_all_free_space(), listing])
                 } else {
                     task
                 }
@@ -759,13 +784,7 @@ impl App {
                 }
                 Task::none()
             }
-            Message::ForeignPasteReady(op, locations, dest_dir) => {
-                let kind = match op {
-                    ops::ClipboardOp::Copy => ops::OpKind::Copy,
-                    ops::ClipboardOp::Cut => ops::OpKind::Move,
-                };
-                self.submit_paste_op(kind, locations, dest_dir)
-            }
+            Message::ForeignPasteReady(foreign, dest_dir) => self.paste_foreign(foreign, dest_dir),
             Message::ThumbnailReady(location, stamp, made) => {
                 self.handle_thumbnail_ready(location, stamp, made)
             }
@@ -793,6 +812,9 @@ impl App {
                 self.handle_bulk_rename_done(incident, dir, report)
             }
             Message::ConfirmDelete(inner) => self.handle_confirm_delete(inner),
+            Message::CutChecked(serial, held, dest_dir) => {
+                self.handle_cut_checked(serial, held, dest_dir)
+            }
             Message::ErrorNotice(inner) => self.handle_error_notice(inner),
             Message::FileWorkEnded(held, result) => self.handle_file_work_ended(held, *result),
             Message::FreeSpace(id, location, result) => self.on_free_space(id, location, result),
@@ -954,11 +976,11 @@ impl App {
     }
 
     pub(crate) fn theme(&self) -> iced::Theme {
-        saola_theme::to_iced_theme(&self.theme)
+        midgard::to_iced_theme(&self.theme, Chrome::Window)
     }
 
     pub(crate) fn style(&self, theme: &iced::Theme) -> iced::theme::Style {
-        saola_theme::chrome::transparent_clear(theme)
+        midgard::chrome::transparent_clear(theme)
     }
 }
 
@@ -1165,12 +1187,15 @@ mod tests {
         );
         let incident = core::failure::Incident::mint();
         let applied = undo::Applied {
+            log: None,
             result: Err(taken.to_string()),
             retry: None,
             unsettled: Vec::new(),
             partly: false,
             made_again: Vec::new(),
             bulk_rename: None,
+            trashed: None,
+            renamed: Vec::new(),
         };
         let _ = app.handle_undo_finished(incident, applied);
         assert_eq!(
@@ -1182,12 +1207,15 @@ mod tests {
             "Couldn't undo that: /home/a.txt already exists."
         );
         let applied = undo::Applied {
+            log: None,
             result: Err(taken.to_string()),
             retry: None,
             unsettled: Vec::new(),
             partly: true,
             made_again: Vec::new(),
             bulk_rename: None,
+            trashed: None,
+            renamed: Vec::new(),
         };
         let _ = app.handle_undo_finished(core::failure::Incident::mint(), applied);
         assert_eq!(
@@ -1671,8 +1699,7 @@ mod tests {
             "New File (2)".into(),
             Ok(()),
         );
-        let mut view =
-            ui::dirview::DirectoryView::new(Location::local(&root), &config::Config::default());
+        let mut view = ui::dirview::DirectoryView::new(Location::local(&root), &Default::default());
         let (_, event) = view.update(created);
         let _ = app.handle_directory_event(app.focused, event.expect("a Created event"));
 
@@ -1681,6 +1708,70 @@ mod tests {
         assert_eq!(undone, Ok(undo::Undone::Reverted));
         assert!(!root.join("New File (2)").exists());
         assert_eq!(std::fs::read(root.join("New File")).unwrap(), b"precious");
+    }
+
+    /// What a process writes to its log can only be read from outside it, so
+    /// this test starts itself again and reads what the second run wrote.
+    #[tokio::test]
+    async fn a_failed_undo_is_logged_once_with_the_full_path() {
+        const CHILD: &str = "SKIDBLADNIR_TEST_UNDO_LOG_IN";
+        if let Some(root) = std::env::var_os(CHILD) {
+            fail_two_undos(std::path::Path::new(&root)).await;
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-undo-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let module = module_path!().split_once("::").expect("a crate name").1;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(format!(
+                "{module}::a_failed_undo_is_logged_once_with_the_full_path"
+            ))
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, &root)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success(), "{log}");
+        for name in ["renamed back", "made and filled"] {
+            let path = root.join(name).display().to_string();
+            let lines = log.lines().filter(|line| line.contains(name)).count();
+            assert_eq!(lines, 1, "{name}: {log}");
+            assert!(log.contains(&path), "{name}: {log}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Two undos that fail: of a rename, because something has the old name,
+    /// and of a New Folder that has something in it by now.
+    async fn fail_two_undos(root: &std::path::Path) {
+        let old = root.join("renamed back");
+        std::fs::write(root.join("new"), b"").unwrap();
+        std::fs::write(&old, b"theirs").unwrap();
+        let filled = root.join("made and filled");
+        std::fs::create_dir(&filled).unwrap();
+        std::fs::write(filled.join("kept"), b"precious").unwrap();
+        for entry in [
+            undo::UndoEntry::Rename {
+                from: Location::local(&old),
+                to: Location::local(root.join("new")),
+            },
+            undo::UndoEntry::New {
+                created: Location::local(&filled),
+            },
+        ] {
+            let mut app = app();
+            app.undo_stack.push(entry);
+            let task = app.start_undo();
+            settle(&mut app, task).await;
+            assert!(app.error_notice.is_showing(), "the undo failed");
+        }
     }
 
     /// Runs `task` to its end and hands every message it causes to the app.
@@ -1862,7 +1953,7 @@ mod tests {
         run_active_op(&mut app, ops::ConflictChoice::Skip).await;
         assert!(app.undo_toast.is_some());
         let label = app.undo_stack.peek_label();
-        assert_eq!(label.as_deref(), Some("Moved \"p\""));
+        assert_eq!(label.as_deref(), Some("Moved “p”"));
         paste(&mut app, "file");
         run_active_op(&mut app, ops::ConflictChoice::Overwrite).await;
         assert!(app.undo_toast.is_none(), "nothing to offer");
@@ -1904,12 +1995,15 @@ mod tests {
         let mut app = app();
         let incident = core::failure::Incident::mint;
         let applied = |undone| undo::Applied {
+            log: None,
             result: Ok(undone),
             retry: None,
             unsettled: Vec::new(),
             partly: false,
             made_again: Vec::new(),
             bulk_rename: None,
+            trashed: None,
+            renamed: Vec::new(),
         };
         let _ = app.handle_undo_finished(incident(), applied(undo::Undone::Reverted));
         assert!(!app.error_notice.is_showing());
@@ -1936,12 +2030,15 @@ mod tests {
         let _ = app.handle_undo_finished(
             core::failure::Incident::mint(),
             undo::Applied {
+                log: None,
                 result: Err("stuck".to_owned()),
                 retry: Some(retry.clone().into()),
                 unsettled: Vec::new(),
                 partly: false,
                 made_again: Vec::new(),
                 bulk_rename: None,
+                trashed: None,
+                renamed: Vec::new(),
             },
         );
         assert!(app.error_notice.is_showing());

@@ -81,13 +81,8 @@ impl App {
             return Vec::new();
         };
         let t = &self.theme;
-        let scrim = skidbladnir::ui::shield::scrim(t, None);
-        let card = iced::widget::container(dialog::view(t, pending).map(Message::ConfirmDelete))
-            .width(iced::Fill)
-            .height(iced::Fill)
-            .align_x(iced::alignment::Horizontal::Center)
-            .align_y(iced::alignment::Vertical::Center);
-        vec![scrim, card.into()]
+        let card = dialog::view(t, pending).map(Message::ConfirmDelete);
+        skidbladnir::ui::shield::dialog(t, None, card)
     }
 }
 
@@ -822,7 +817,7 @@ mod tests {
         // iced's line height is a multiple of the font size, not a property
         // of the font.
         let line = iced::widget::text::LineHeight::default()
-            .to_absolute(app().theme.typography.size.dialog_title.into())
+            .to_absolute(app().theme.typography.roles.dialog_title.size.into())
             .0;
         // The longest names a disk allows, wide and narrow, with and
         // without anywhere to break the line.
@@ -838,7 +833,7 @@ mod tests {
     #[test]
     fn a_title_too_tall_for_the_window_gives_way_to_the_rest() {
         let title = check_small_window(&["some name.txt"], |app| {
-            app.theme.typography.size.dialog_title *= 4.0;
+            app.theme.typography.roles.dialog_title.size *= 4.0;
         });
         assert!(title > 0.0, "the name still shows");
     }
@@ -893,8 +888,11 @@ mod tests {
                 }
                 let (title, body) = (words[0].1, words[1].1);
                 // Whole lines only, and at least one of each.
-                let lines = [t.typography.size.dialog_title, t.typography.size.body]
-                    .map(|size| title.height / line(size));
+                let lines = [
+                    t.typography.roles.dialog_title.size,
+                    t.typography.roles.body.size,
+                ]
+                .map(|size| title.height / line(size));
                 assert!(
                     lines
                         .iter()
@@ -902,7 +900,7 @@ mod tests {
                     "{size:?}: {title:?}"
                 );
                 assert!(
-                    body.height + 0.1 >= line(t.typography.size.secondary),
+                    body.height + 0.1 >= line(t.typography.roles.secondary.size),
                     "{size:?}: {body:?}"
                 );
                 assert!(title.y + title.height <= body.y, "{size:?}");
@@ -921,7 +919,7 @@ mod tests {
         let (words, mut screen) = words_in(&[&name], (500.0, 170.0));
         let title = screen.find_starting("Delete “start").expect("the name");
         assert_eq!(words[0].1, title);
-        let size = screen.app.theme.typography.size.body;
+        let size = screen.app.theme.typography.roles.body.size;
         let one = iced::widget::text::LineHeight::default()
             .to_absolute(size.into())
             .0;
@@ -931,7 +929,7 @@ mod tests {
     /// The delete button itself, worked out from where its label is.
     fn button_bounds(screen: &mut Screen) -> Rectangle {
         let label = screen.find(DELETE_BUTTON).expect("the button");
-        let [vertical, side] = screen.app.theme.paddings.dialog_button;
+        let [vertical, side] = midgard::theme::PADDINGS.dialog_button;
         let glyph = screen.app.theme.sizes.icon_row + screen.app.theme.sizes.pill_gap;
         Rectangle {
             x: label.x - glyph - side,
@@ -1014,7 +1012,7 @@ mod tests {
     /// with what is missing otherwise. Returns whether it is offered.
     fn check_offered(screen: &mut Screen, size: (f32, f32), ending: &str) -> bool {
         use iced::widget::text::Wrapping;
-        use saola_theme::convert;
+        use midgard::convert;
 
         let Some(delete) = screen.find(DELETE_BUTTON) else {
             return false;
@@ -1030,7 +1028,7 @@ mod tests {
         for (label, bounds) in [(DELETE_BUTTON, delete), ("Cancel", cancel)] {
             let whole = measure(
                 label,
-                t.typography.size.body,
+                t.typography.roles.body.size,
                 convert::ui_font(&t),
                 Wrapping::None,
                 size.0,
@@ -1054,7 +1052,7 @@ mod tests {
             .unwrap_or_else(|| panic!("no warning {at}"));
         let whole = measure(
             &body,
-            t.typography.size.secondary,
+            t.typography.roles.secondary.size,
             convert::ui_font_regular(&t),
             Wrapping::WordOrGlyph,
             bounds.width,
@@ -1086,14 +1084,14 @@ mod tests {
         let font = convert::display_font(&t);
         let wrapped = measure(
             &shown,
-            t.typography.size.dialog_title,
+            t.typography.roles.dialog_title.size,
             font,
             Wrapping::WordOrGlyph,
             title.width,
         );
         let line = measure(
             &shown,
-            t.typography.size.body,
+            t.typography.roles.body.size,
             font,
             Wrapping::None,
             title.width,
@@ -1279,8 +1277,12 @@ mod tests {
                 screen.press(Named::Delete, NONE);
                 let (title, _) = screen.first_text("Delete “").expect("the title");
                 let from = (title.y + title.height).ceil() as usize;
+                // Down to the buttons: further on is the window behind the
+                // dialog, which shows the name too.
+                let cancel = screen.find("Cancel").expect("a button");
+                let to = (cancel.y + cancel.height) as usize;
                 let pixels = screen.screenshot();
-                (from, pixels[from * 500 * 4..].to_vec())
+                (from, pixels[from * 500 * 4..to * 500 * 4].to_vec())
             };
             let plain = below_title("a.txt");
             let piled = below_title(&format!("a{}.txt", "\u{316}".repeat(120)));

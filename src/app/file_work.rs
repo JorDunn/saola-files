@@ -27,15 +27,22 @@ use skidbladnir::core::failure::{Failure, Operation};
 use skidbladnir::core::fs::create::NewKind;
 use skidbladnir::core::vfs::{Location, VfsError};
 use skidbladnir::tr;
+use skidbladnir::ui::dirview;
 use skidbladnir::ui::explorer::{self, ViewId};
 use skidbladnir::ui::trashview;
 
+use super::reread::Changed;
 use super::{App, Message, directory_task, trash_task};
 
 /// Proof that file work is running; see the module docs. Cloning it (iced
 /// messages must be `Clone`) keeps the work counted until every copy is gone.
 #[derive(Debug, Clone)]
-pub(crate) struct Held(#[allow(dead_code)] Arc<()>);
+pub(crate) struct Held {
+    #[allow(dead_code)]
+    token: Arc<()>,
+    /// What to read again when the work ends (`reread.rs`).
+    changed: Arc<Changed>,
+}
 
 /// `App`'s side of the tracking.
 #[derive(Debug, Default)]
@@ -84,16 +91,32 @@ impl App {
         self.active_op.is_some() || self.file_work.is_running()
     }
 
+    /// Something that changes files is starting.
+    pub(super) fn note_work_start(&mut self) {
+        self.file_work.note_start();
+        for (_, view) in &mut self.views {
+            view.note_work_start();
+        }
+    }
+
     /// Counts `task` as file work until its result has been handled. For
     /// tasks with one result, which is what `Task::perform` makes.
     pub(super) fn hold(&mut self, task: Task<Message>) -> Task<Message> {
+        self.hold_changing(Changed::default(), task)
+    }
+
+    /// [`Self::hold`] for work after which `changed` is read again.
+    pub(super) fn hold_changing(&mut self, changed: Changed, task: Task<Message>) -> Task<Message> {
         if task.units() == 0 {
             return task;
         }
-        self.file_work.note_start();
+        self.note_work_start();
         // The closure owns the `Held` and iced keeps the closure inside the
         // task. `take` moves it into the first (only) result.
-        let mut held = Some(Held(self.file_work.token.clone()));
+        let mut held = Some(Held {
+            token: self.file_work.token.clone(),
+            changed: Arc::new(changed),
+        });
         task.map(move |message| match held.take() {
             Some(held) => Message::FileWorkEnded(held, Box::new(message)),
             None => message,
@@ -102,9 +125,25 @@ impl App {
 
     /// `Message::FileWorkEnded`: deals with the result, then lets go.
     pub(super) fn handle_file_work_ended(&mut self, held: Held, result: Message) -> Task<Message> {
+        let mut changed = Changed::clone(&held.changed);
+        match &result {
+            Message::UndoFinished(_, applied) => changed.renamed_to(applied.renamed.clone()),
+            Message::BulkRenameDone(_, dir, report) => changed.renamed_to(
+                report
+                    .moved
+                    .iter()
+                    .map(|(now, before)| (dir.join(before), dir.join(now))),
+            ),
+            Message::Explorer(explorer::Message::Directory(
+                id,
+                dirview::Message::RenameResult(sent, Ok(())),
+            )) => changed.applied_by(*id, sent.folder().clone()),
+            _ => {}
+        }
+        let before = self.readings();
         let task = self.dispatch(result);
         drop(held);
-        task
+        Task::batch([task, self.read_again(&changed, &before)])
     }
 
     /// The worded notice for a request on `locations` turned down by
@@ -132,8 +171,9 @@ impl App {
             self.report_refusal(Operation::Create, vec![failure]);
             return Task::none();
         }
+        let changed = Changed::folder(view.location().clone());
         let task = directory_task(id, view.create_new(kind));
-        self.hold(task)
+        self.hold_changing(changed, task)
     }
 
     /// `Event::RenameRequested`: the name typed in view `id`'s rename field.
@@ -150,7 +190,9 @@ impl App {
             return Task::none();
         }
         let task = directory_task(id, view.submit_rename());
-        self.hold(task)
+        let sent = view.rename_state().and_then(|state| state.sent.as_ref());
+        let changed = sent.map_or_else(Changed::default, |sent| Changed::items(sent.locations()));
+        self.hold_changing(changed, task)
     }
 
     /// `Message::Trash`: the trash browser's own messages. Restore and Empty
@@ -201,6 +243,7 @@ mod tests {
     use super::super::test_support::{Screen, other_work};
     use super::super::{App, Message, directory_message};
     use crate::test_dir::TestDir;
+    use skidbladnir::core::clipboard_interop::ForeignClipboard;
     use skidbladnir::core::failure::Operation;
     use skidbladnir::core::fs::create::NewKind;
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
@@ -274,6 +317,12 @@ mod tests {
         }
         async fn metadata(&self, location: &Location) -> Result<FileEntry, VfsError> {
             // The three files are in the folder `/srv` and nowhere else.
+            if location.path == std::path::Path::new("/srv") {
+                return Ok(FileEntry {
+                    kind: EntryKind::Directory,
+                    ..file("srv")
+                });
+            }
             let name = location
                 .path
                 .file_name()
@@ -536,10 +585,19 @@ mod tests {
             confirm_delete::Message::DeleteRequested,
         ))
     };
+    /// What a read of another program's clipboard entry brings.
+    fn foreign(op: ops::ClipboardOp) -> ForeignClipboard {
+        ForeignClipboard {
+            op,
+            locations: vec![Location::local("/nonexistent/foreign")],
+            others: 0,
+            seen: Default::default(),
+        }
+    }
+
     const PASTE_FOREIGN: Start = |bench| {
         bench.app.update(Message::ForeignPasteReady(
-            ops::ClipboardOp::Copy,
-            vec![Location::local("/nonexistent/foreign")],
+            foreign(ops::ClipboardOp::Copy),
             bench.dir.clone(),
         ))
     };
@@ -616,8 +674,7 @@ mod tests {
         ("paste from another app", Operation::Copy, PASTE_FOREIGN),
         ("cut in another app", Operation::Move, |bench| {
             bench.app.update(Message::ForeignPasteReady(
-                ops::ClipboardOp::Cut,
-                vec![Location::local("/nonexistent/foreign")],
+                foreign(ops::ClipboardOp::Cut),
                 bench.dir.clone(),
             ))
         }),
@@ -726,6 +783,36 @@ mod tests {
             bench.gate.add_permits(1000);
             assert!(work.await.is_err(), "{name} panicked");
             assert!(!bench.app.file_work_busy(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_or_its_undo_that_panics_lets_names_be_picked_again() {
+        for undone in [false, true] {
+            let mut bench = Bench::new(Ending::Panic);
+            // The field that the bench leaves open would take the keys.
+            let _ = bench.view(dirview::Message::RenameCancelled);
+            let moves = vec![("a".into(), "m".into())];
+            let task = if undone {
+                let dir = bench.dir.clone();
+                bench
+                    .app
+                    .undo_stack
+                    .push(undo::UndoEntry::BulkRename { dir, moves });
+                UNDO(&mut bench)
+            } else {
+                bench.app.start_bulk_rename(bench.dir.clone(), moves)
+            };
+            let work = tokio::spawn(result(task));
+            bench.gate.add_permits(1000);
+            assert!(work.await.is_err(), "panicked");
+
+            // The next message ends the batch, and the folder is listed again.
+            let next = bench.view(dirview::Message::Action(Action::Refresh));
+            crate::app::tests::settle(&mut bench.app, next).await;
+            let _ = bench.view(dirview::Message::Action(Action::SelectAll));
+            let view = bench.app.focused_view().expect("a view");
+            assert_eq!(view.selected_count(), 3, "undone: {undone}");
         }
     }
 
@@ -838,7 +925,10 @@ mod tests {
         // Nothing of our own to paste: the system clipboard is still read.
         bench.app.clipboard.clear();
         assert!(bench.event(Event::PasteRequested(elsewhere)).units() > 0);
-        assert!(!bench.app.error_notice.is_showing());
+        // Only that the copied item, on a server, pastes nowhere else.
+        let notices = bench.app.error_notice.notices();
+        let told: Vec<_> = notices.map(|notice| notice.operation()).collect();
+        assert_eq!(told, [Operation::PastesHereOnly]);
     }
 
     // --- questions already open ---
@@ -960,7 +1050,14 @@ mod tests {
     }
 
     fn paper(screen: &Screen) -> iced::Color {
-        saola_theme::ColorExt::into_iced(screen.app.theme.palette.paper)
+        midgard::ColorExt::into_iced(
+            screen
+                .app
+                .theme
+                .ground(midgard::Chrome::Window)
+                .surface
+                .raised,
+        )
     }
 
     #[test]
@@ -1153,14 +1250,14 @@ mod tests {
     }
 
     /// How high `text` is when wrapped to `width` as the question is.
-    fn height_of_question(theme: &saola_theme::Theme, text: &str, width: f32) -> f32 {
+    fn height_of_question(theme: &midgard::Theme, text: &str, width: f32) -> f32 {
         use iced::advanced::text::{Paragraph, Renderer, Text, Wrapping};
         <iced::Renderer as Renderer>::Paragraph::with_text(Text {
             content: text,
             bounds: iced::Size::new(width, f32::INFINITY),
-            size: iced::Pixels(theme.typography.size.body),
+            size: iced::Pixels(theme.typography.roles.body.size),
             line_height: Default::default(),
-            font: saola_theme::convert::ui_font(theme),
+            font: midgard::convert::ui_font(theme),
             align_x: Default::default(),
             align_y: iced::alignment::Vertical::Top,
             shaping: Default::default(),
@@ -1186,7 +1283,7 @@ mod tests {
         let other = "Another-very-long-disk-name-".repeat(9);
         // With the names as the question shows them: the view shortens one
         // to 24 width units.
-        let short = |name: &str| saola_theme::overflow::truncate(name, 24);
+        let short = |name: &str| midgard::overflow::truncate(name, 24);
         let cases = [
             vec!["USB".to_owned()],
             vec![long.clone()],
@@ -1285,6 +1382,108 @@ mod tests {
             late.files_path().exists(),
             "nobody was asked about this one"
         );
+    }
+
+    /// An app with the Trash view open on a trash of the bench's own, which
+    /// holds one item.
+    async fn showing_the_trash() -> Bench {
+        let mut bench = Bench::new(Ending::Success);
+        bench.app.trash_view = TrashView::new(true).with_home_trash(bench.scratch.join("Trash"));
+        let list = bench.app.navigate_active(core::places::trash_location());
+        until_listed(&mut bench.app, list).await;
+        assert_eq!(bench.app.trash_view.item_count(), 1);
+        bench
+    }
+
+    /// Runs all of `task` and says how many reads of the home trash answered,
+    /// so that the end of some work reads it once and not twice.
+    async fn home_reads(app: &mut App, task: Task<Message>) -> usize {
+        let mut reads = 0;
+        let mut actions = task::into_stream(task).expect("a task");
+        while let Some(action) = actions.next().await {
+            if let Work::Output(message) = action {
+                reads += usize::from(matches!(message, Message::Trash(Trash::HomeRead(..))));
+                let _ = app.update(message);
+            }
+        }
+        reads
+    }
+
+    #[tokio::test]
+    async fn the_open_trash_is_read_again_when_an_operation_ends() {
+        let finished = ops::OpEvent::Finished {
+            errors: Vec::new(),
+            omitted: 0,
+        };
+        for last in [finished, ops::OpEvent::Cancelled] {
+            let mut bench = showing_the_trash().await;
+            let thrown = bench.scratch.join("more");
+            std::fs::write(&thrown, b"more").expect("a file");
+            throw_away(&thrown, &bench.scratch.join("Trash"));
+            let task = bench.app.update(Message::OpEvent(last));
+            assert_eq!(home_reads(&mut bench.app, task).await, 1);
+            assert_eq!(bench.app.trash_view.item_count(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_open_trash_is_read_again_when_an_undo_ends() {
+        let mut bench = showing_the_trash().await;
+        let entry = undo::UndoEntry::Trash {
+            id: bench.thrown_away.clone(),
+            original: Location::local(bench.scratch.join("thrown away")),
+        };
+        let _ = bench.app.push_undo(entry);
+        let undone = result(UNDO(&mut bench)).await.expect("a result");
+        let task = bench.app.update(undone);
+        assert_eq!(home_reads(&mut bench.app, task).await, 1);
+        assert_eq!(bench.app.trash_view.item_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_open_trash_is_read_again_when_a_restore_ends() {
+        let mut bench = showing_the_trash().await;
+        let restored = result(RESTORE(&mut bench)).await.expect("a result");
+        let task = bench.app.update(restored);
+        assert_eq!(home_reads(&mut bench.app, task).await, 1);
+        assert_eq!(bench.app.trash_view.item_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_trash_is_watched_only_while_it_is_on_screen() {
+        use iced::advanced::subscription::into_recipes;
+        let mut bench = showing_the_trash().await;
+        let watches = |bench: &Bench| into_recipes(bench.app.trash_subscription()).len();
+        assert_eq!(watches(&bench), 2, "`files` and `info`");
+        let _ = bench.event(Event::OpenDirectory(bench.dir.clone()));
+        assert_eq!(watches(&bench), 0);
+        let ended = bench.app.update(Message::OpEvent(ops::OpEvent::Cancelled));
+        assert_eq!(ended.units(), 0, "nor read at the end of work");
+    }
+
+    /// Nothing but the undo itself tells the Trash view about this disk.
+    #[tokio::test]
+    async fn what_an_undo_moves_to_the_trash_of_an_unreported_disk_is_listed() {
+        let mut bench = showing_the_trash().await;
+        let (_disk, id) = delete_on_a_disk(&mut bench);
+        bench.app.trash_view = TrashView::new(true).with_home_trash(bench.scratch.join("Trash"));
+        let applied = undo::Applied {
+            log: None,
+            result: Ok(undo::Undone::Reverted),
+            retry: None,
+            unsettled: Vec::new(),
+            partly: false,
+            made_again: Vec::new(),
+            bulk_rename: None,
+            trashed: Some(id),
+            renamed: Vec::new(),
+        };
+        let task = bench.app.update(Message::UndoFinished(
+            core::failure::Incident::mint(),
+            Box::new(applied),
+        ));
+        until_listed(&mut bench.app, task).await;
+        assert_eq!(bench.app.trash_view.item_count(), 2);
     }
 
     #[test]

@@ -70,10 +70,9 @@ impl App {
         let body: Element<'_, Message> = if self.trash_active {
             let sidebar_view: Element<'_, Message> = self
                 .sidebar
-                .view(t, self.surface, &core::places::trash_location())
+                .view(t, &core::places::trash_location())
                 .map(|m| Message::Explorer(ui::explorer::Message::Sidebar(m)));
-            let trash_column: Element<'_, Message> =
-                self.trash_view.view(t, self.surface).map(Message::Trash);
+            let trash_column: Element<'_, Message> = self.trash_view.view(t).map(Message::Trash);
             // Same region geometry `ui::explorer::view` applies to the
             // ordinary composition (see its comment on `sizes.island_gap`):
             // the sidebar is an inset chrome island either way, so the
@@ -88,7 +87,6 @@ impl App {
             match self.focused_view() {
                 Some(view) => ui::explorer::view(
                     t,
-                    self.surface,
                     &self.sidebar,
                     self.focused,
                     view,
@@ -127,8 +125,13 @@ impl App {
             (None, Some(toast)) => ui::layers::under(
                 body,
                 Some(
-                    ui::dialogs::undo_toast::view(t, toast, std::time::Instant::now())
-                        .map(Message::UndoToast),
+                    ui::dialogs::undo_toast::view(
+                        t,
+                        toast,
+                        self.folder_on_screen(),
+                        std::time::Instant::now(),
+                    )
+                    .map(Message::UndoToast),
                 ),
             ),
             (None, None) => self.with_status_bar(body),
@@ -147,13 +150,13 @@ impl App {
             ui::layers::modal(below, self.modal_layer(modal))
         });
 
-        ui::window::view(
-            t,
-            self.surface,
-            tr_static!("window-title"),
-            with_dialogs,
-            Message::Window,
-        )
+        ui::window::view(t, tr_static!("window-title"), with_dialogs, Message::Window)
+    }
+
+    /// The folder whose items are listed; none while the trash is shown.
+    pub(super) fn folder_on_screen(&self) -> Option<&core::vfs::Location> {
+        let view = self.focused_view().filter(|_| !self.trash_active);
+        view.map(ui::dirview::DirectoryView::location)
     }
 
     /// What the dialog `modal` draws: nothing while it is closed.
@@ -174,97 +177,64 @@ impl App {
     /// conflict dialog — has a sane dismiss default (there's no decision
     /// to force), so a press on its scrim closes it.
     fn properties_layer(&self) -> Vec<Element<'_, Message>> {
-        let t = &self.theme;
-        match &self.pending_properties {
-            Some(pending) => {
-                let scrim = ui::shield::scrim(
-                    t,
-                    Some(Message::Properties(
-                        ui::dialogs::properties::Message::CloseRequested,
-                    )),
-                );
-                let dialog = iced::widget::container(
-                    ui::dialogs::properties::view(t, &self.mime_db, &pending.properties)
-                        .map(Message::Properties),
-                )
-                .width(Fill)
-                .height(Fill)
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Center);
-                vec![scrim, dialog.into()]
-            }
-            None => Vec::new(),
-        }
+        let Some(pending) = &self.pending_properties else {
+            return Vec::new();
+        };
+        ui::shield::dialog(
+            &self.theme,
+            Some(Message::Properties(
+                ui::dialogs::properties::Message::CloseRequested,
+            )),
+            ui::dialogs::properties::view(&self.theme, &self.mime_db, &pending.properties)
+                .map(Message::Properties),
+        )
     }
 
-    /// The connect dialog (Stage 14) is a modal with the same "sane
-    /// dismiss default" posture as properties: its scrim closes it
-    /// (`Self::close_connect_dialog`'s cancel-and-clear) — there's always a reasonable "never mind" for a
-    /// connect attempt, unlike the conflict dialog's forced decision.
+    /// The connect dialog (Stage 14) is a modal with the same "sane dismiss
+    /// default" posture as properties: its scrim closes it
+    /// (`Self::close_connect_dialog`'s cancel-and-clear). There's always a
+    /// reasonable "never mind" for a connect attempt, unlike the conflict
+    /// dialog's forced decision.
     fn connect_layer(&self) -> Vec<Element<'_, Message>> {
-        let t = &self.theme;
-        match &self.pending_connect {
-            Some(pending) => {
-                let scrim = ui::shield::scrim(
-                    t,
-                    Some(Message::Connect(
-                        ui::dialogs::connect::Message::CancelRequested,
-                    )),
-                );
-                let dialog = iced::widget::container(
-                    ui::dialogs::connect::view(t, &pending.connect).map(Message::Connect),
-                )
-                .width(Fill)
-                .height(Fill)
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Center);
-                vec![scrim, dialog.into()]
-            }
-            None => Vec::new(),
-        }
+        let Some(pending) = &self.pending_connect else {
+            return Vec::new();
+        };
+        ui::shield::dialog(
+            &self.theme,
+            Some(Message::Connect(
+                ui::dialogs::connect::Message::CancelRequested,
+            )),
+            ui::dialogs::connect::view(&self.theme, &pending.connect).map(Message::Connect),
+        )
     }
 
     /// The question about a folder that meets a link. A press on its scrim
     /// does nothing, like the conflict dialog's.
     fn link_conflict_layer(&self) -> Vec<Element<'_, Message>> {
-        let t = &self.theme;
-        match &self.pending_link_conflict {
-            Some(pending) => {
-                let scrim = ui::shield::scrim(t, None);
-                let dialog = iced::widget::container(
-                    ui::dialogs::link_conflict::view(t, &pending.conflict, pending.apply_to_all)
-                        .map(Message::LinkConflict),
-                )
-                .width(Fill)
-                .height(Fill)
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Center);
-                vec![scrim, dialog.into()]
-            }
-            None => Vec::new(),
-        }
+        let Some(pending) = &self.pending_link_conflict else {
+            return Vec::new();
+        };
+        ui::shield::dialog(
+            &self.theme,
+            None,
+            ui::dialogs::link_conflict::view(&self.theme, &pending.conflict, pending.apply_to_all)
+                .map(Message::LinkConflict),
+        )
     }
 
     /// The conflict dialog is a true modal: a press on its scrim does
     /// nothing, rather than closing it, since there is no sane default
     /// resolution to fall back to.
     fn conflict_layer(&self) -> Vec<Element<'_, Message>> {
-        let t = &self.theme;
-        match &self.pending_conflict {
-            Some(pending) => {
-                let scrim = ui::shield::scrim(t, None);
-                let dialog = iced::widget::container(
-                    ui::dialogs::conflict::view(t, &pending.conflict, pending.apply_to_all)
-                        .map(Message::Conflict),
-                )
-                .width(Fill)
-                .height(Fill)
-                .align_x(iced::alignment::Horizontal::Center)
-                .align_y(iced::alignment::Vertical::Center);
-                vec![scrim, dialog.into()]
-            }
-            None => Vec::new(),
-        }
+        let Some(pending) = &self.pending_conflict else {
+            return Vec::new();
+        };
+        ui::shield::dialog(
+            &self.theme,
+            None,
+            ui::dialogs::conflict::view(&self.theme, &pending.conflict, pending.apply_to_all)
+                .map(Message::Conflict),
+        )
     }
 }
 
@@ -279,7 +249,7 @@ mod tests {
     use iced::advanced::input_method::{self, InputMethod};
     use iced::keyboard::{self, Modifiers, key::Named};
     use iced::{Event, Point, Rectangle, futures, mouse};
-    use saola_theme::tokens::Sizes;
+    use midgard::theme::SIZES;
     use skidbladnir::core::failure::{Failure, Operation};
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
     use skidbladnir::core::fs::ops;
@@ -296,6 +266,7 @@ mod tests {
     use super::Modal;
     use crate::app::test_support::Screen;
     use crate::app::{App, KeyboardTarget, Message, directory_message};
+    use skidbladnir::core::fs::undo_told::Told;
 
     fn entry(name: String) -> FileEntry {
         FileEntry {
@@ -589,8 +560,12 @@ mod tests {
             name: "undo notice",
             kind: Kind::Other,
             open: |screen| {
-                screen.app.undo_toast =
-                    Some(undo_toast::Toast::new("Moved".to_owned(), Instant::now()));
+                screen.app.undo_toast = Some(undo_toast::Toast::new(
+                    Told::offered(&core::fs::undo::UndoEntry::New {
+                        created: core::vfs::Location::local("/nonexistent/x"),
+                    }),
+                    Instant::now(),
+                ));
                 draw(screen);
             },
             is_open: |app| app.undo_toast.is_some(),
@@ -966,8 +941,8 @@ mod tests {
         let mut screen = scrolled(false);
         let task = screen.app.open_connect_dialog(None, false);
         screen.run(task);
-        // The dialog does not focus its field itself; do what Tab does.
-        screen.run(iced::widget::operation::focus_next());
+        // The dialog does not focus its field itself; do what Tab would.
+        screen.focus_first_field();
         let typed = |screen: &mut Screen| {
             type_char(screen, "x");
             let pending = screen.app.pending_connect.as_ref().expect("the dialog");
@@ -998,7 +973,7 @@ mod tests {
             &mut screen,
             dirview::Message::Action(Action::OpenContextMenu),
         );
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let name = view_of(&screen)
             .selected_entries()
             .first()

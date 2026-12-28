@@ -315,17 +315,17 @@ Results 1 to 5 settle unproven items 1 to 5. Steps 6 and 7 cover item 6.
     calls, each with a `// SAFETY:` note) and is the only file that knows
     about Wayland objects. It exposes plain enums (`Command`, `Event`) and
     `spawn`. The rest of the app never sees Wayland types.
--   `src/core/uri_list.rs` is pure: `text/uri-list` encoding and decoding,
+-   `explorer/src/core/uri_list.rs` is pure: `text/uri-list` encoding and decoding,
     following RFC 2483 (CRLF lines, `#` comment lines ignored), with
     byte-level percent-encoding to and from `OsString`. It has unit tests,
     including non-UTF-8 paths. `integration/dbus.rs` already has
     `encode_file_uri`/`decode_file_uri`. D3 should move those into this
     core module and have both callers use it, instead of writing a second
     copy.
--   `src/core/` gets the pure drop rules (#54, #56): move or copy by
+-   `explorer/src/core/` gets the pure drop rules (#54, #56): move or copy by
     filesystem or backend, refusing a drop onto itself or a descendant,
     and the modifier-to-action table.
--   `src/ui/dirview/pointer.rs` is the drag-source seam. A press on a
+-   `explorer/src/ui/dirview/pointer.rs` is the drag-source seam. A press on a
     selected row arms a drag. A move past the threshold while held emits
     `dirview::Event::DragStarted { items }`. A pure
     `DirectoryView::drop_target_at(Point) -> Option<DropTarget>` does the
@@ -397,14 +397,14 @@ Results 1 to 5 settle unproven items 1 to 5. Steps 6 and 7 cover item 6.
 
 -   **Inside the window,** iced draws everything: drop-target highlight,
     and optionally a ghost of the dragged items near the cursor. Any new
-    highlight style is a saola-theme request, not local styling.
+    highlight style is a libmidgard request, not local styling.
 -   **Outside the window,** iced cannot draw into another surface. The
     bridge shows a separate `wl_surface` with an shm buffer as the
     compositor's drag icon (proven to build; not yet seen on screen). The
     pixels come from a pure `ui/` function that rasterises the Lucide
     glyph for the item's type with `resvg`. resvg 0.45.1 is already in the
     lock through iced's `svg` feature, so this adds a direct dependency
-    and needs its survey comment. Colours come from `saola_theme::tokens`.
+    and needs its survey comment. Colours come from the `midgard` theme roles.
     The tile's look (size, border, a count for several items) should be a
     theme request. Set `wl_surface.set_buffer_scale` from the window's
     scale factor, so the icon is sharp on HiDPI.
@@ -478,13 +478,13 @@ D2 ships as iced-only in-app drag.
     or to carry winit 0.31's DnD. This would work, but loses on cost. It
     needs a fork rebase on every iced or winit release, and a `[patch]`
     pin. Every Saola surface that shares iced 0.14 from crates.io
-    (saola-theme and its siblings) would be built against a different
+    (libmidgard and its siblings) would be built against a different
     winit than in the rest of the family. It also gains nothing the bridge
     lacks.
 3.  **Adopt the pop-os (libcosmic) iced fork.** It is based on iced 0.14
     and has DnD through `pop-os/window_clipboard`'s `dnd` crate and a
     `pop-os/winit` fork (its `Cargo.toml`, checked 2026-11-20). This
-    replaces the toolkit with a moving fork and orphans the saola-theme
+    replaces the toolkit with a moving fork and orphans the libmidgard
     design system. Rejected for the same reasons as 2, only stronger.
 4.  **A second, independent Wayland connection** (like `wl-clipboard-rs`).
     This cannot work. Pointer events and DnD `enter`/`drop` go only to the

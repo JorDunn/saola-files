@@ -308,6 +308,41 @@ mod tests {
     }
 
     #[test]
+    fn a_click_beside_the_menu_gives_the_field_its_focus_back() {
+        use iced::mouse::Button;
+
+        let open = [menu::Message::Open, menu::Message::OpenWithRequested];
+        for edit in [Action::Rename, Action::EditPath] {
+            for button in [Button::Left, Button::Right] {
+                for popover in open.clone() {
+                    let case = format!("{edit:?}, {button:?}, {popover:?}");
+                    let mut screen = window("list");
+                    type_key(&mut screen, "a");
+                    in_view(&mut screen, dirview::Message::Action(edit));
+                    let field = screen.focused_field();
+                    type_key(&mut screen, "n");
+                    let typed = field_text(&screen);
+                    screen.run(iced::widget::operation::focus(iced::widget::Id::new(
+                        "menu",
+                    )));
+                    in_view(&mut screen, dirview::Message::Menu(menu::Message::Open));
+                    in_view(&mut screen, dirview::Message::Menu(popover));
+                    // Far from the popover, which hangs under the header's
+                    // right end.
+                    screen.move_to(iced::Point::new(400.0, 600.0));
+                    screen.click_here(button);
+                    assert!(!view(&screen).menu_open(), "{case}");
+                    assert!(!view(&screen).open_with_open(), "{case}");
+                    assert_eq!(screen.focused_field(), field, "{case}");
+                    type_key(&mut screen, "2");
+                    let after = typed.map(|typed| format!("{typed}2"));
+                    assert_eq!(field_text(&screen), after, "{case}");
+                }
+            }
+        }
+    }
+
+    #[test]
     fn a_menu_that_closes_by_itself_gives_the_field_its_focus_back() {
         for edit in [Action::Rename, Action::EditPath] {
             let mut screen = window("list");
@@ -354,7 +389,7 @@ mod tests {
         let task = screen.app.open_connect_dialog(None, false);
         screen.run(task);
         screen.event(Event::Window(window::Event::Focused));
-        screen.run(iced::widget::operation::focus_next());
+        screen.focus_first_field();
         type_key(&mut screen, "s");
         let pending = screen.app.pending_connect.as_ref().expect("open");
         assert_eq!(pending.connect.uri, "s", "the field has the focus");

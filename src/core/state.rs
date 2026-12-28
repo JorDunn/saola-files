@@ -61,8 +61,12 @@ use std::path::{Path, PathBuf};
 
 use toml::{Table, Value};
 
-use crate::config::{SortKey, View};
+use skidbladnir_explorer::options::{SortKey, View};
+
 use crate::core::vfs::Location;
+
+/// What is remembered per folder.
+pub use skidbladnir_explorer::options::FolderPrefs;
 
 /// How many folders keep their own view settings. Past this, the least
 /// recently used entry is dropped. 256 entries is roughly 25 KiB of TOML.
@@ -96,14 +100,6 @@ impl WindowSize {
         let range = MIN_WINDOW_DIM..=MAX_WINDOW_DIM;
         (range.contains(&width) && range.contains(&height)).then_some(WindowSize { width, height })
     }
-}
-
-/// The view settings remembered per folder.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct FolderPrefs {
-    pub view: View,
-    pub sort: SortKey,
-    pub descending: bool,
 }
 
 #[derive(Debug, Clone, Default, PartialEq)]

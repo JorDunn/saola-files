@@ -11,7 +11,8 @@ use std::path::Path;
 use iced::widget::text::Wrapping;
 use iced::widget::{Space, button, checkbox, column, container, row, text};
 use iced::{Center, Element, Fill, Length};
-use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, overflow, style};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, overflow, style};
 
 use crate::core::fs::ops::{LinkChoice, LinkConflict, MergeOffer};
 use crate::ui::display_name;
@@ -34,23 +35,24 @@ pub fn view<'a>(
     conflict: &'a LinkConflict,
     apply_to_all: bool,
 ) -> Element<'a, Message> {
-    let title_units = overflow::unit_budget(t.sizes.dialog_width, t.typography.size.dialog_title);
+    let title_units =
+        overflow::unit_budget(t.sizes.dialog_width, t.typography.roles.dialog_title.size);
     let title = text(title(conflict, title_units))
-        .size(t.typography.size.dialog_title)
+        .size(t.typography.roles.dialog_title.size)
         .font(convert::display_font(t))
-        .color(t.on_paper.primary.into_iced())
+        .color(t.ground(Chrome::Window).text.primary.into_iced())
         .wrapping(Wrapping::WordOrGlyph)
         .width(Fill);
 
     let path_units = overflow::unit_budget(
         t.sizes.dialog_width * PATH_LINES,
-        t.typography.size.secondary,
+        t.typography.roles.secondary.size,
     );
     let body = column(sentences(conflict, path_units).into_iter().map(|sentence| {
         text(sentence)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font_regular(t))
-            .color(t.on_paper.secondary.into_iced())
+            .color(t.ground(Chrome::Window).text.secondary.into_iced())
             .wrapping(Wrapping::WordOrGlyph)
             .width(Fill)
             .into()
@@ -60,8 +62,8 @@ pub fn view<'a>(
     let apply_all = checkbox(apply_to_all)
         .label(tr_static!("link-conflict-apply-to-all"))
         .on_toggle(Message::ApplyToAllToggled)
-        .style(style::toggles::checkbox(t, Surface::Paper))
-        .text_size(t.typography.size.secondary)
+        .style(style::toggles::checkbox(t, Chrome::Window))
+        .text_size(t.typography.roles.secondary.size)
         .font(convert::ui_font_regular(t));
 
     let mut buttons = row![
@@ -91,7 +93,7 @@ pub fn view<'a>(
     );
     let content = PinnedFooter::new(words, answers, spacing);
     container(container(content).width(Length::Fixed(t.sizes.dialog_width)))
-        .style(style::dialog::surface(t))
+        .style(style::dialog::surface(t, Chrome::Window))
         .padding(t.sizes.popover_padding)
         .into()
 }
@@ -127,11 +129,11 @@ fn sentences(conflict: &LinkConflict, units: usize) -> Vec<String> {
 fn choice<'a>(t: &'a Theme, label: String, choice: LinkChoice) -> Element<'a, Message> {
     button(
         text(label)
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     )
-    .style(style::button::rest(t, Surface::Paper, Chrome::Window))
-    .padding(t.paddings.dialog_button)
+    .style(style::button::rest(t, Chrome::Window))
+    .padding(PADDINGS.dialog_button)
     .on_press(Message::ChoiceSelected(choice))
     .into()
 }

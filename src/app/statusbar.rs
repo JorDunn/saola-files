@@ -4,7 +4,7 @@
 //! **The footer slot.** The window's footer is a column: body, error notice,
 //! then one band. That band is the progress strip while an operation runs,
 //! the undo toast just after one, and otherwise this status bar. They
-//! *replace* each other (`saola-theme`'s rule: a transient strip never
+//! *replace* each other (the theme library's rule: a transient strip never
 //! stacks on top of the bar), so [`App::with_status_bar`] is only called for
 //! the "nothing transient" case in `view.rs`.
 //!
@@ -230,7 +230,6 @@ impl App {
             // capacity, just how many items it holds.
             ui::statusbar::view(
                 t,
-                self.surface,
                 ui::statusbar::trash_text(
                     self.trash_view.item_count(),
                     self.trash_view.is_loading(),
@@ -242,7 +241,6 @@ impl App {
             match self.focused_view() {
                 Some(view) => ui::statusbar::view(
                     t,
-                    self.surface,
                     ui::statusbar::start_text(&view.summary()),
                     self.free_space.stats(self.focused, view.location()),
                 ),

@@ -365,7 +365,7 @@ mod tests {
     fn launch(path: &Path, at: &str) -> (Session, ViewId, DirectoryView) {
         let mut session = session_at(path);
         let id = ViewIdSource::default().alloc();
-        let mut view = DirectoryView::new(Location::local(at), &Config::default());
+        let mut view = DirectoryView::new(Location::local(at), &Config::default().view_options());
         list_ok(&mut view);
         session.view_updated(id, &mut view);
         (session, id, view)
@@ -454,7 +454,10 @@ mod tests {
         let mut session = session_at(&path);
         let id = ViewIdSource::default().alloc();
         // A view the way `open_target` builds it: not loading, not listed.
-        let mut view = DirectoryView::new(Location::local("/maybe/a/file"), &Config::default());
+        let mut view = DirectoryView::new(
+            Location::local("/maybe/a/file"),
+            &Config::default().view_options(),
+        );
         session.view_updated(id, &mut view);
         assert_eq!(session.store.state.last_location, None);
         assert!(!path.exists());
@@ -477,7 +480,8 @@ mod tests {
         let path = scratch.join("state.toml");
         let mut session = session_at(&path);
         let id = ViewIdSource::default().alloc();
-        let mut view = DirectoryView::new(Location::local("/gone"), &Config::default());
+        let mut view =
+            DirectoryView::new(Location::local("/gone"), &Config::default().view_options());
         let _ = view.navigate(Location::local("/gone2"));
         session.view_updated(id, &mut view);
         assert_eq!(session.store.state.last_location, None);
@@ -515,7 +519,8 @@ mod tests {
         let dead = session.last_location().expect("restorable");
         session.begin_restore(dead.clone());
         let id = ViewIdSource::default().alloc();
-        let (mut view, _task) = DirectoryView::open(dead.clone(), &Config::default());
+        let (mut view, _task) =
+            DirectoryView::open(dead.clone(), &Config::default().view_options());
         assert_eq!(session.view_updated(id, &mut view), None, "still loading");
 
         let err = skidbladnir::core::vfs::VfsError::Other {

@@ -17,7 +17,7 @@ use iced::advanced::renderer;
 use iced::advanced::text::{self as core_text, Paragraph as _};
 use iced::advanced::widget::{self, Tree, Widget};
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
-use iced::{Element, Font, Length, Pixels, Point, Rectangle, Size, mouse};
+use iced::{Color, Element, Font, Length, Pixels, Point, Rectangle, Size, mouse};
 
 use crate::core::failure;
 use crate::ui::display_name;
@@ -39,6 +39,7 @@ pub struct FittedSentence<'a> {
     size: f32,
     font: Font,
     lines: f32,
+    color: Option<Color>,
     /// What the last layout chose to show.
     shown: String,
 }
@@ -50,6 +51,7 @@ impl<'a> FittedSentence<'a> {
             size,
             font,
             lines: LINES,
+            color: None,
             shown: String::new(),
         }
     }
@@ -57,6 +59,12 @@ impl<'a> FittedSentence<'a> {
     /// Keeps to `lines` instead, for a place with less room.
     pub fn lines(mut self, lines: u8) -> Self {
         self.lines = f32::from(lines);
+        self
+    }
+
+    /// Without one it takes the color of the text around it.
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = Some(color);
         self
     }
 
@@ -211,7 +219,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedSentence<'_
             renderer,
             tree.state.downcast_ref::<Drawn>().paragraph.raw(),
             Point::new(bounds.x, bounds.y),
-            style.text_color,
+            self.color.unwrap_or(style.text_color),
             *viewport,
         );
     }

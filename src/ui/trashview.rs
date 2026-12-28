@@ -45,29 +45,41 @@
 //!
 //! Empty Trash deletes the items that were listed when the button was
 //! pressed ([`TrashView::asked`]), whatever has turned up since.
+//!
+//! # Keeping the list up to date
+//!
+//! The owner reads the list again when its own file work ends. Changes made by
+//! other programs are reported by inotify ([`TrashView::subscription`]): each
+//! `files` and `info` folder that exists is watched, and a change reads that
+//! one trash again. A trash that appears while the view is open, made by
+//! another program, has no folder to watch yet and shows at the next read.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use iced::futures::stream::{self, BoxStream, StreamExt};
 use iced::widget::{Space, button, column, container, row, scrollable, text};
-use iced::{Center, Element, Fill, Length, Task};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style};
+use iced::{Center, Element, Fill, Length, Subscription, Task};
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, style};
 
 use crate::core::failure::{Incident, Operation};
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::format::format_record_date;
-use crate::core::fs::trash::{self, DiskTrash, TrashId, TrashedItem, Undeleted};
+use crate::core::fs::trash::{self, DiskTrash, TrashId, TrashedItem, Undeleted, WatchedFolder};
 use crate::core::udisks::Mount;
-use crate::core::vfs::VfsError;
-use crate::ui::display_name::readable;
+use crate::core::vfs::{Location, VfsError};
+use crate::ui::dirview::debounced;
+use crate::ui::display_name::{self, readable};
+use crate::ui::fitted_line::FittedLine;
 use crate::ui::fitted_sentence::{Cut, FittedSentence};
 use crate::{tr, tr_static};
 
 /// The two fixed cells at the tail of a trash row. Layout-specific to this
-/// surface's row shape, not saola-theme design-system sizes — the same
+/// surface's row shape, not midgard design-system sizes — the same
 /// distinction `ui::dirview::list`'s `SIZE_COLUMN`/`DATE_COLUMN` draw (and
 /// `window.rs`'s `RESIZE_EDGE` before them).
 ///
@@ -80,12 +92,12 @@ use crate::{tr, tr_static};
 ///
 /// `DATE_COLUMN` carries `TrashedItem::deletion_date`, shown as the list
 /// shows dates: 16 characters in the mono face at
-/// `typography.size.secondary`, in the same 168 px `list.rs` gives its own
+/// `typography.roles.secondary.size`, in the same 168 px `list.rs` gives its own
 /// date column.
 const DATE_COLUMN: f32 = 168.0;
 /// `RESTORE_COLUMN` carries the row's Restore button, whose natural width
-/// is `2 × paddings.strip[1]` (20) + `sizes.icon_row` (16) +
-/// `sizes.gap_tight` (4) + the word "Restore" at `typography.size.label`
+/// is `2 × PADDINGS.strip[1]` (20) + `sizes.icon_row` (16) +
+/// `sizes.gap_tight` (4) + the word "Restore" at `typography.roles.label.size`
 /// (~42 px at the design language's 0.55 em average advance) ≈ 82 px. 104
 /// leaves the label a comfortable margin without letting the button's
 /// chrome grow into the name.
@@ -116,8 +128,8 @@ const RESTORE_COLUMN: f32 = 104.0;
 /// paying for space that was never taken.
 ///
 /// Called twice per row, with a different `font` each time, because the two
-/// lines are set at different sizes: the name at `typography.size.body`,
-/// the original path at `typography.size.secondary`. They share the same
+/// lines are set at different sizes: the name at `typography.roles.body.size`,
+/// the original path at `typography.roles.secondary.size`. They share the same
 /// `available` because they share the same cell.
 ///
 /// A window squeezed narrower than the two fixed cells makes `available`
@@ -131,7 +143,55 @@ const RESTORE_COLUMN: f32 = 104.0;
 fn label_unit_budget(view_width: f32, font: f32, pill_gap: f32, icon_row: f32) -> usize {
     let available =
         view_width - 2.0 * pill_gap - icon_row - 3.0 * pill_gap - DATE_COLUMN - RESTORE_COLUMN;
-    saola_theme::overflow::unit_budget(available, font)
+    midgard::overflow::unit_budget(available, font)
+}
+
+/// How a trash row is laid out, by the width of the list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RowLayout {
+    /// The date and Restore under the name and the old path, which are this
+    /// wide.
+    Stacked(f32),
+    /// Restore at the end of the row, the date still under the path.
+    RestoreAtEnd(f32),
+    /// Name and path, date, Restore: one column each.
+    Columns,
+}
+
+/// The name and path keep `sizes.window_sidebar` before anything goes beside
+/// them, Restore first, then the date: so they never get narrower as the
+/// window gets wider. Outside [`RowLayout::Columns`] they are shown whole, in
+/// as many lines as that takes.
+fn row_layout(list_width: f32, pill_gap: f32, icon_row: f32, name_min: f32) -> RowLayout {
+    // The row without its labels: padding, glyph and the gap after it.
+    let room = (list_width - 3.0 * pill_gap - icon_row).max(0.0);
+    let restore = RESTORE_COLUMN + pill_gap;
+    let date = DATE_COLUMN + pill_gap;
+    let labels = room.min(name_min);
+    if room >= name_min + restore + date {
+        RowLayout::Columns
+    } else if room >= name_min + restore {
+        RowLayout::RestoreAtEnd(labels)
+    } else {
+        RowLayout::Stacked(labels)
+    }
+}
+
+/// How a name or path that is shown whole wraps. Between words, except where
+/// there are right-to-left letters: a word that mixes them with others, as a
+/// path often does, is then drawn wider than its line and loses letters at the
+/// edge of the list. Between letters it stays inside.
+fn whole_wrapping(line: &str) -> text::Wrapping {
+    let right_to_left = |c| {
+        matches!(c, '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}'
+            | '\u{FE70}'..='\u{FEFC}' | '\u{10800}'..='\u{10FFF}'
+            | '\u{1E800}'..='\u{1EFFF}')
+    };
+    if line.chars().any(right_to_left) {
+        text::Wrapping::Glyph
+    } else {
+        text::Wrapping::WordOrGlyph
+    }
 }
 
 /// How long a disk may take to answer before the view says that its trash is
@@ -145,7 +205,7 @@ const DISK_NAME_UNITS: usize = 24;
 /// A disk's name as the question before emptying and the notes show it.
 /// Whoever formats a disk chooses its label.
 fn disk_name(name: &OsStr) -> String {
-    saola_theme::overflow::truncate(&readable(name), DISK_NAME_UNITS)
+    midgard::overflow::truncate(&readable(name), DISK_NAME_UNITS)
 }
 
 #[derive(Debug, Clone)]
@@ -157,6 +217,12 @@ pub enum Message {
     /// The same for the disk with this top folder, and the number of the read
     /// that found it.
     DiskLoaded(PathBuf, u64, Result<DiskTrash, VfsError>),
+    /// What a read of the home trash sends: its number, its folders to watch,
+    /// and then what [`Self::Loaded`] carries.
+    HomeRead(u64, Vec<WatchedFolder>, Result<Vec<TrashedItem>, VfsError>),
+    /// Something changed in the trash of the disk with this top folder, or in
+    /// the home trash (`None`).
+    Changed(Option<PathBuf>),
     /// [`PATIENCE`] is over for the disks read since; the number is that of
     /// the read that started the wait.
     PatienceOver(u64),
@@ -201,6 +267,8 @@ struct Disk {
     again: bool,
     /// The running read has taken longer than [`PATIENCE`].
     silent: bool,
+    /// The folders of its trash to watch.
+    watch: Vec<WatchedFolder>,
 }
 
 impl Disk {
@@ -215,6 +283,7 @@ impl Disk {
             reading: None,
             again: false,
             silent: false,
+            watch: Vec::new(),
         }
     }
 
@@ -246,6 +315,15 @@ pub struct TrashView {
     home: Option<PathBuf>,
     /// What the home trash held when it was last read.
     home_items: Vec<TrashedItem>,
+    /// The folders of the home trash to watch.
+    home_watch: Vec<WatchedFolder>,
+    /// Counts the reads of the home trash. Only the last one's answer counts,
+    /// so that an older one never comes in last.
+    home_reads: u64,
+    /// It changed while it was being read, so it is read once more
+    /// afterwards: a trash that keeps changing has one read running, not one
+    /// for every change.
+    home_again: bool,
     disks: Vec<Disk>,
     /// Counts the reads of disks.
     reads: u64,
@@ -275,6 +353,9 @@ impl TrashView {
         TrashView {
             home: trash::home_trash_dir(),
             home_items: Vec::new(),
+            home_watch: Vec::new(),
+            home_reads: 0,
+            home_again: false,
             disks: Vec::new(),
             reads: 0,
             items: Vec::new(),
@@ -391,15 +472,52 @@ impl TrashView {
     ///
     /// Every disk is read by itself (see the module docs).
     pub fn load(&mut self) -> Task<Message> {
-        self.loading = true;
         self.error = None;
-        let home = self.home.clone();
-        let list_home = move || home.map_or(Ok(Vec::new()), |home| trash::list_from(&home));
+        let home = self.read_home();
         let disks = self.read_disks(|_| true);
-        Task::batch([
-            Task::perform(run_blocking(list_home), Message::Loaded),
-            disks,
-        ])
+        Task::batch([home, disks])
+    }
+
+    /// Reads the home trash. A read that is running already is not waited
+    /// for, and its answer is dropped.
+    fn read_home(&mut self) -> Task<Message> {
+        self.loading = true;
+        self.home_again = false;
+        self.home_reads += 1;
+        let number = self.home_reads;
+        let home = self.home.clone();
+        let list_home = move || {
+            let Some(home) = home else {
+                return Ok((Vec::new(), Ok(Vec::new())));
+            };
+            let folders = trash::folders_to_watch(&home);
+            Ok((folders, trash::list_from(&home)))
+        };
+        Task::perform(run_blocking(list_home), move |read| match read {
+            Ok((folders, result)) => Message::HomeRead(number, folders, result),
+            Err(err) => Message::HomeRead(number, Vec::new(), Err(err)),
+        })
+    }
+
+    /// Reports changes other programs make to the trash. The owner runs this
+    /// only while the view is on screen.
+    pub fn subscription(&self) -> Subscription<Message> {
+        Subscription::batch(
+            self.watched()
+                .into_iter()
+                .map(|watched| Subscription::run_with(watched, watch)),
+        )
+    }
+
+    /// Every folder to watch, with the top folder of its disk.
+    fn watched(&self) -> Vec<Watched> {
+        let home = self.home_watch.iter().map(|folder| (None, folder.clone()));
+        let disks = self.disks.iter().flat_map(|disk| {
+            let topdir = Some(disk.topdir.clone());
+            let folders = disk.watch.iter().cloned();
+            folders.map(move |folder| (topdir.clone(), folder))
+        });
+        home.chain(disks).collect()
     }
 
     /// Reads the trash of each disk that `wanted` picks. One that is being
@@ -498,8 +616,24 @@ impl TrashView {
                     }
                 }
                 self.merge();
+                if std::mem::take(&mut self.home_again) {
+                    return self.read_home();
+                }
                 Task::none()
             }
+            Message::HomeRead(number, folders, result) => {
+                if number != self.home_reads {
+                    return Task::none();
+                }
+                self.home_watch = folders;
+                self.update(Message::Loaded(result))
+            }
+            Message::Changed(None) if self.loading => {
+                self.home_again = true;
+                Task::none()
+            }
+            Message::Changed(None) => self.read_home(),
+            Message::Changed(Some(topdir)) => self.read_disks(|disk| disk.topdir == topdir),
             Message::DiskLoaded(topdir, read, result) => {
                 // An answer for a disk that was unplugged since, even if it
                 // is back by now, is not wanted.
@@ -512,10 +646,7 @@ impl TrashView {
                 };
                 disk.reading = None;
                 disk.silent = false;
-                if std::mem::take(&mut disk.again) {
-                    // Too old: something changed while it was being read.
-                    return self.read_disks(|disk| disk.topdir == topdir);
-                }
+                let again = std::mem::take(&mut disk.again);
                 let found = result.unwrap_or_else(|err| DiskTrash {
                     problems: vec![err],
                     ..DiskTrash::default()
@@ -523,7 +654,14 @@ impl TrashView {
                 disk.items = found.items;
                 disk.partly = found.partly;
                 disk.problems = found.problems.iter().map(VfsError::to_string).collect();
+                disk.watch = found.watch;
                 self.merge();
+                // Something changed while it was being read. What was found is
+                // shown all the same, or a disk that keeps changing would
+                // never be shown.
+                if again {
+                    return self.read_disks(|disk| disk.topdir == topdir);
+                }
                 Task::none()
             }
             Message::PatienceOver(read) => {
@@ -617,34 +755,30 @@ impl TrashView {
             .collect()
     }
 
-    /// `s` is the window's ground (`files.toml`'s `surface` knob). The trash
-    /// browser is composed outside `ui::explorer` — directly in `main.rs`,
-    /// see that composition's comment — so it is handed the same surface
-    /// separately rather than inheriting it through the portal seam.
-    pub fn view<'a>(&'a self, t: &'a Theme, s: Surface) -> Element<'a, Message> {
+    pub fn view<'a>(&'a self, t: &'a Theme) -> Element<'a, Message> {
         let toolbar_row = if self.confirming_empty {
-            confirm_strip(t, s, |cut| self.empty_question(cut))
+            confirm_strip(t, |cut| self.empty_question(cut))
         } else {
-            toolbar(t, s, !self.items.is_empty() && !self.emptying)
+            toolbar(t, !self.items.is_empty() && !self.emptying)
         };
         // Whose trash is missing from the list, and why. In one column with
         // the toolbar, so the list below stays the same child either way.
         let mut top = column![toolbar_row].spacing(t.sizes.pill_gap).width(Fill);
         for note in self.notes() {
-            top = top.push(note_line(t, s, note));
+            top = top.push(note_line(t, note));
         }
 
         let body: Element<'a, Message> = if self.items.is_empty()
             && let Some(err) = &self.error
         {
-            saola_theme::widget::empty_state(t, s, err)
+            midgard::widget::empty_state(t, Chrome::Window, err)
         } else if self.items.is_empty() {
             let message = if self.is_loading() {
                 tr_static!("status-loading")
             } else {
                 tr_static!("trash-empty-state")
             };
-            saola_theme::widget::empty_state(t, s, message)
+            midgard::widget::empty_state(t, Chrome::Window, message)
         } else {
             // `responsive` is how a widget learns its own width in iced
             // 0.14: the closure runs *inside* `Widget::layout`, after
@@ -655,7 +789,7 @@ impl TrashView {
             // posture as `ui::dirview::list::view`; see its comment for the
             // two rules the closure has to honour (it is `Fn`, re-run on
             // every relayout, and everything it captures — `&TrashView`,
-            // `&Theme`, and a `Copy` `Surface` — is cheap to copy; and it
+            // `&Theme` — is cheap to copy; and it
             // returns the same tree shape every run, so the scrollable's
             // widget state, including its offset, survives a resize).
             //
@@ -664,25 +798,31 @@ impl TrashView {
             // a differently-shaped tree, and they change with *state*, not
             // with width.
             iced::widget::responsive(move |size| {
+                let layout = row_layout(
+                    size.width,
+                    t.sizes.pill_gap,
+                    t.sizes.icon_row,
+                    t.sizes.window_sidebar,
+                );
                 let name_units = label_unit_budget(
                     size.width,
-                    t.typography.size.body,
+                    t.typography.roles.body.size,
                     t.sizes.pill_gap,
                     t.sizes.icon_row,
                 );
                 let path_units = label_unit_budget(
                     size.width,
-                    t.typography.size.secondary,
+                    t.typography.roles.secondary.size,
                     t.sizes.pill_gap,
                     t.sizes.icon_row,
                 );
                 let rows: Vec<Element<'a, Message>> = self
                     .items
                     .iter()
-                    .map(|item| item_row(t, s, item, name_units, path_units))
+                    .map(|item| item_row(t, item, layout, name_units, path_units))
                     .collect();
                 scrollable(column(rows).width(Fill))
-                    .style(style::scrollable::rest(t, s))
+                    .style(style::scrollable::rest(t, Chrome::Window))
                     .width(Fill)
                     .height(Fill)
                     .into()
@@ -690,11 +830,9 @@ impl TrashView {
             .into()
         };
 
-        // While "Empty the trash?" is asked, the list it is about takes no
-        // pointer. The stack is there either way, so that asking doesn't
-        // change the tree's shape and lose how far the list is scrolled.
-        let shield = self.confirming_empty.then(crate::ui::shield::clear);
-        let body = crate::ui::layers::over(body, shield);
+        // While "Empty the trash?" is asked, the list it is about can be
+        // scrolled and nothing else.
+        let body = crate::ui::shield::clear(body, self.confirming_empty);
 
         // `sizes.island_gap` between the toolbar island and the listing
         // below it — the identical seam `ui::explorer::view` puts between
@@ -760,13 +898,44 @@ async fn list_disk_on_a_thread(topdir: PathBuf) -> Result<DiskTrash, VfsError> {
         .unwrap_or_else(|gone| Err(failed(gone.to_string())))
 }
 
+/// A folder to watch, with the top folder of its disk (`None`: the home trash).
+type Watched = (Option<PathBuf>, WatchedFolder);
+
+/// [`Message::Changed`] for every burst of changes in one folder of a trash.
+///
+/// One more is sent once the watch is in place, so that nothing that happened
+/// between the last read and then is missed, and one when the watch ends
+/// because the folder is gone: the read after it says what is there instead.
+///
+/// A plain function, as `Subscription::run_with` requires; `watched` is the
+/// subscription's identity.
+fn watch(watched: &Watched) -> BoxStream<'static, Message> {
+    let (topdir, folder) = watched.clone();
+    let location = Location::local(folder.path);
+    // Setting up the watch touches the disk, which may not answer.
+    let started = tokio::task::spawn_blocking(move || {
+        crate::modules::resolve(&location).and_then(|backend| backend.watch(&location))
+    });
+    stream::once(started)
+        .flat_map(|events| match events {
+            Ok(Some(events)) => stream::once(async {})
+                .chain(debounced(events).map(|_| ()))
+                .chain(stream::once(async {}))
+                .boxed(),
+            // Reading it again would end here again, for ever.
+            Ok(None) | Err(_) => stream::empty().boxed(),
+        })
+        .map(move |()| Message::Changed(topdir.clone()))
+        .boxed()
+}
+
 /// One line of small text under the toolbar.
-fn note_line<'a>(t: &'a Theme, s: Surface, note: String) -> Element<'a, Message> {
+fn note_line<'a>(t: &'a Theme, note: String) -> Element<'a, Message> {
     container(
         text(note)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font(t))
-            .color(t.on(s).secondary.into_iced()),
+            .color(t.ground(Chrome::Window).text.secondary.into_iced()),
     )
     .width(Fill)
     .padding([0.0, t.sizes.pill_gap])
@@ -775,23 +944,28 @@ fn note_line<'a>(t: &'a Theme, s: Surface, note: String) -> Element<'a, Message>
 
 /// `can_empty`: there is something to delete, and it isn't being deleted
 /// already. Without it the button is drawn disabled.
-fn toolbar<'a>(t: &'a Theme, s: Surface, can_empty: bool) -> Element<'a, Message> {
+fn toolbar<'a>(t: &'a Theme, can_empty: bool) -> Element<'a, Message> {
     let title = text(tr!("trash-title"))
-        .size(t.typography.size.dialog_title)
+        .size(t.typography.roles.dialog_title.size)
         .font(convert::display_font(t))
-        .color(t.on(s).primary.into_iced());
+        .color(t.ground(Chrome::Window).text.primary.into_iced());
 
     let empty_content = row![
-        icon::icon(Icon::Trash2, t.sizes.icon_row, t.on(s).primary.into_iced()),
+        icon::icon(
+            t,
+            Icon::Trash2,
+            t.sizes.icon_row,
+            t.ground(Chrome::Window).control.rest_text.into_iced()
+        ),
         text(tr!("trash-empty-button"))
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     ]
     .spacing(t.sizes.pill_gap)
     .align_y(Center);
     let mut empty_button = button(empty_content)
-        .style(style::button::rest(t, s, Chrome::Window))
-        .padding(t.paddings.pill_button);
+        .style(style::button::rest(t, Chrome::Window))
+        .padding(PADDINGS.pill_button);
     if can_empty {
         empty_button = empty_button.on_press(Message::EmptyRequested);
     }
@@ -804,7 +978,7 @@ fn toolbar<'a>(t: &'a Theme, s: Surface, can_empty: bool) -> Element<'a, Message
             .align_y(Center)
             .width(Fill),
     )
-    .style(style::container::inset(t, s))
+    .style(style::container::inset(t, Chrome::Window))
     .width(Fill)
     .height(t.sizes.window_header)
     .padding([0.0, t.sizes.pill_gap])
@@ -821,31 +995,31 @@ fn toolbar<'a>(t: &'a Theme, s: Surface, can_empty: bool) -> Element<'a, Message
 /// posture `DirectoryView`'s own inline-rename state takes.
 fn confirm_strip<'a>(
     t: &'a Theme,
-    s: Surface,
     question: impl Fn(&Cut<'_>) -> String + 'a,
 ) -> Element<'a, Message> {
     // Takes the width the buttons leave and stays in it, so a question that
-    // names disks never pushes them out of a narrow window. It takes the
-    // strip's own text colour, and as many lines as it needs.
-    let label =
-        FittedSentence::new(question, t.typography.size.body, convert::ui_font(t)).lines(u8::MAX);
+    // names disks never pushes them out of a narrow window. It takes as many
+    // lines as it needs.
+    let label = FittedSentence::new(question, t.typography.roles.body.size, convert::ui_font(t))
+        .color(t.ground(Chrome::Window).text.primary.into_iced())
+        .lines(u8::MAX);
 
     let cancel = button(
         text(tr!("action-cancel"))
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     )
-    .style(style::button::rest(t, s, Chrome::Window))
-    .padding(t.paddings.pill_button)
+    .style(style::button::rest(t, Chrome::Window))
+    .padding(PADDINGS.pill_button)
     .on_press(Message::EmptyCancelClicked);
 
     let confirm = button(
         text(tr!("trash-empty-button"))
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     )
-    .style(style::button::rest(t, s, Chrome::Window))
-    .padding(t.paddings.pill_button)
+    .style(style::button::rest(t, Chrome::Window))
+    .padding(PADDINGS.pill_button)
     .on_press(Message::EmptyConfirmClicked);
 
     // Takes the toolbar's own `style::container::inset` ground (Stage 12):
@@ -866,7 +1040,7 @@ fn confirm_strip<'a>(
         .spacing(t.sizes.pill_gap)
         .align_y(Center),
     )
-    .style(style::container::inset(t, s))
+    .style(style::container::inset(t, Chrome::Window))
     .width(Fill)
     .padding(iced::Padding::ZERO.right(t.sizes.pill_gap))
     .into()
@@ -874,14 +1048,15 @@ fn confirm_strip<'a>(
 
 /// One trash row: glyph, the two label lines, the deletion stamp, Restore.
 ///
-/// `name_units`/`path_units` are the two width budgets `view` measured for
+/// Laid out as `layout` says. In columns, `name_units`/`path_units` are the
+/// two width budgets `view` measured for
 /// this frame (see [`label_unit_budget`]) — the row is handed them rather
 /// than deriving them itself, so every row in a frame elides against the
 /// same measurement.
 fn item_row<'a>(
     t: &'a Theme,
-    s: Surface,
     item: &'a TrashedItem,
+    layout: RowLayout,
     name_units: usize,
     path_units: usize,
 ) -> Element<'a, Message> {
@@ -892,99 +1067,174 @@ fn item_row<'a>(
     } else {
         Icon::File
     };
-    let icon = icon::icon(glyph, t.sizes.icon_row, t.on(s).primary.into_iced());
+    let icon = icon::icon(
+        t,
+        glyph,
+        t.sizes.icon_row,
+        t.ground(Chrome::Window).text.primary.into_iced(),
+    );
 
-    let name = item
-        .original_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| item.original_path.display().to_string());
+    // A line break or a change of direction in a name would upset the row.
+    let name = display_name::readable(
+        item.original_path
+            .file_name()
+            .unwrap_or(item.original_path.as_os_str()),
+    );
+    let path = display_name::readable(item.original_path.as_os_str());
+    let secondary = t.ground(Chrome::Window).text.secondary.into_iced();
 
-    // Two belts for one job on both lines, the same pairing `list.rs` and
-    // `grid.rs` draw at their own labels.
+    // In columns both lines are cut to their cell. `truncate` is the style
+    // guide's answer to text that doesn't fit (§7: cut at a width limit,
+    // exactly one `…`, no motion), spending its budget in UAX #11 width
+    // units. That count is only an estimate, for wide letters and for the
+    // mono face above all, so [`FittedLine`] also measures the line and cuts
+    // it again where it would run into the date.
     //
-    // `truncate` is the style guide's honest answer to text that doesn't
-    // fit (§7: cut at a width limit, exactly one `…` — one glyph, never
-    // three dots — and no motion), spending its budget in UAX #11 width
-    // units so a CJK name or path lands at about the same pixel width as a
-    // Latin one instead of running twice as long.
+    // In the narrower layouts both are whole, wrapped as far as it takes
+    // (see [`whole_wrapping`]).
     //
-    // `Wrapping::None` is the hard guarantee for what a unit-counted budget
-    // still can't see — the spread *within* narrow characters (`mmmm` vs
-    // `llll`), and, on the path line, that the mono face's advance runs a
-    // little wider than the design language's 0.55 em average (calibrated
-    // for the proportional UI face; there is no mono-specific budget
-    // upstream yet, and inventing a local fudge factor here would be
-    // exactly the local restyling CLAUDE.md forbids). Without it a long
-    // name became two lines and the row grew taller than its neighbours;
-    // with it the residue is at worst a few pixels of lean into the gap
-    // before the date cell.
-    //
-    // Only the *rendering* is shortened. `item.original_path` and
-    // `item.id` are untouched, so Restore still keys off the real path —
-    // nothing downstream ever sees an elided string.
-    let name_text = text(saola_theme::overflow::truncate(&name, name_units))
-        .size(t.typography.size.body)
-        .font(convert::ui_font(t))
-        .wrapping(iced::widget::text::Wrapping::None);
-    let original = text(saola_theme::overflow::truncate(
-        &item.original_path.display().to_string(),
-        path_units,
-    ))
-    .size(t.typography.size.secondary)
-    .font(convert::mono_font(t))
-    .color(t.on(s).secondary.into_iced())
-    .wrapping(iced::widget::text::Wrapping::None);
-    let labels = column![name_text, original].spacing(2.0).width(Fill);
+    // Only the *rendering* is changed. `item.original_path` and `item.id`
+    // are untouched, so Restore still keys off the real path.
+    let (name_text, original): (Element<'a, Message>, Element<'a, Message>) =
+        if layout == RowLayout::Columns {
+            let name = FittedLine::new(
+                midgard::overflow::truncate(&name, name_units),
+                t.typography.roles.body.size,
+                convert::ui_font(t),
+            );
+            let path = FittedLine::new(
+                midgard::overflow::truncate(&path, path_units),
+                t.typography.roles.secondary.size,
+                convert::mono_font(t),
+            );
+            (name.into(), path.color(secondary).into())
+        } else {
+            let wrapping = whole_wrapping(&name);
+            let name = text(name)
+                .size(t.typography.roles.body.size)
+                .font(convert::ui_font(t))
+                .width(Fill)
+                .wrapping(wrapping);
+            let wrapping = whole_wrapping(&path);
+            let path = text(path)
+                .size(t.typography.roles.secondary.size)
+                .font(convert::mono_font(t))
+                .color(secondary)
+                .width(Fill)
+                .wrapping(wrapping);
+            (name.into(), path.into())
+        };
 
     let date = text(format_record_date(&item.deletion_date))
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .font(convert::mono_font(t))
-        .color(t.on(s).secondary.into_iced());
+        .color(secondary);
 
     let restore_content = row![
         icon::icon(
+            t,
             Icon::RotateCcw,
             t.sizes.icon_row,
-            t.on(s).primary.into_iced()
+            t.ground(Chrome::Window).text.primary.into_iced()
         ),
         text(tr!("trash-restore"))
-            .size(t.typography.size.label)
+            .size(t.typography.roles.label.size)
             .font(convert::ui_font(t)),
     ]
     .spacing(t.sizes.gap_tight)
     .align_y(Center);
     let restore = button(restore_content)
-        .style(style::button::bare(t, s))
-        .padding(t.paddings.strip)
-        .width(Length::Fixed(RESTORE_COLUMN))
+        .style(style::button::bare(t, Chrome::Window))
+        .padding(PADDINGS.strip)
         .on_press_with(|| Message::RestoreRequested(item.id.clone()));
 
-    // The date and Restore cells are pinned to their declared widths (see
-    // `DATE_COLUMN`/`RESTORE_COLUMN`): `label_unit_budget` subtracts exactly
-    // these two numbers, so the layout has to actually spend exactly these
-    // two numbers or the budget would be arithmetic about a row that never
-    // existed.
-    let content = row![
-        icon,
-        labels,
-        container(date).width(Length::Fixed(DATE_COLUMN)),
-        restore
-    ]
-    .spacing(t.sizes.pill_gap)
-    .align_y(Center)
-    .padding([t.sizes.pill_gap / 2.0, t.sizes.pill_gap]);
+    let labels = column![name_text, original].spacing(2.0);
+    // The date and Restore cells at the end are pinned to their declared
+    // widths (see `DATE_COLUMN`/`RESTORE_COLUMN`): `label_unit_budget` and
+    // `row_layout` count on exactly these two numbers.
+    let content = match layout {
+        RowLayout::Columns => row![
+            icon,
+            labels.width(Fill),
+            container(date).width(Length::Fixed(DATE_COLUMN)),
+            restore.width(Length::Fixed(RESTORE_COLUMN)),
+        ]
+        .align_y(Center),
+        RowLayout::RestoreAtEnd(width) => row![
+            icon,
+            labels.push(date).width(width),
+            Space::new().width(Fill),
+            restore.width(Length::Fixed(RESTORE_COLUMN)),
+        ]
+        .align_y(Center),
+        RowLayout::Stacked(width) => row![icon, labels.push(date).push(restore).width(width)],
+    };
+    // Rows of many lines need more room between them.
+    let between = if layout == RowLayout::Columns {
+        t.sizes.pill_gap / 2.0
+    } else {
+        t.sizes.pill_gap
+    };
+    let content = content
+        .spacing(t.sizes.pill_gap)
+        .padding([between, t.sizes.pill_gap]);
 
     container(content).width(Fill).into()
 }
+
+// The library is built without its own test code here.
+#[cfg(test)]
+#[path = "../../explorer/src/modules/local/probe.rs"]
+mod probe;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn leaving_and_reopening_the_trash_view_leaves_no_watch_behind() {
+        use super::probe::instances_watching;
+
+        let trash_dir = std::env::temp_dir().join(format!(
+            "skidbladnir-trash-watch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(trash_dir.join("files")).unwrap();
+        std::fs::create_dir(trash_dir.join("info")).unwrap();
+        let folders = trash::folders_to_watch(&trash_dir);
+        assert_eq!(folders.len(), 2);
+
+        for _ in 0..10 {
+            let mut open = Vec::new();
+            for folder in &folders {
+                let mut messages = watch(&(None, folder.clone()));
+                // The first message says that the watch is in place.
+                assert!(messages.next().await.is_some());
+                open.push(messages);
+            }
+            drop(open);
+        }
+
+        // This runtime has one thread, so each yield lets the watch tasks
+        // that are ready run. The count is a safety net, not a delay.
+        let left = || -> usize { folders.iter().map(|f| instances_watching(&f.path)).sum() };
+        for _ in 0..1000 {
+            if left() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(left(), 0);
+        std::fs::remove_dir_all(trash_dir).unwrap();
+    }
+
     /// Today's tokens, spelled out once: `sizes.pill_gap` 8,
-    /// `sizes.icon_row` 16, `typography.size.body` 13.5,
-    /// `typography.size.secondary` 12.5.
+    /// `sizes.icon_row` 16, `typography.roles.body.size` 13.5,
+    /// `typography.roles.secondary.size` 12.5.
     fn name_budget(width: f32) -> usize {
         label_unit_budget(width, 13.5, 8.0, 16.0)
     }
@@ -1026,6 +1276,26 @@ mod tests {
         assert!(path_budget(866.0) < path_budget(1732.0));
     }
 
+    /// One pixel at a time: Restore goes beside the labels, then the date,
+    /// neither comes back, and the labels never get narrower.
+    #[test]
+    fn a_wider_row_never_narrows_the_labels_or_takes_a_column_back() {
+        let (mut labels, mut step) = (0.0_f32, 0);
+        for width in 0..1400 {
+            let list = width as f32;
+            let (now, stage) = match row_layout(list, 8.0, 16.0, 200.0) {
+                RowLayout::Stacked(labels) => (labels, 0),
+                RowLayout::RestoreAtEnd(labels) => (labels, 1),
+                // The row less padding, glyph, the two cells and the gaps.
+                RowLayout::Columns => (list - 40.0 - 112.0 - 176.0, 2),
+            };
+            assert!(now >= labels, "{width}: {now} after {labels}");
+            assert!(stage >= step, "{width}: {stage} after {step}");
+            (labels, step) = (now, stage);
+        }
+        assert_eq!(step, 2);
+    }
+
     #[test]
     fn label_budgets_never_fall_below_the_floor() {
         // A window squeezed under the two fixed cells drives `available`
@@ -1041,9 +1311,8 @@ mod tests {
 
     #[test]
     fn a_narrow_trash_column_elides_both_lines() {
-        // 435 px is the same "app squeezed to a third of a niri column"
-        // width `ui::dirview::list`'s tests use — see that test's comment
-        // for why it is a measured number rather than a token sum.
+        // 435 px of columns, the narrowest the budget is asked about in
+        // these tests (a list that narrow is now stacked and not cut).
         //
         // available = 435 − 16 − 16 − 24 − 168 − 104 = 107
         // name: 107 / 7.425 = 14.4 → 14 units
@@ -1053,8 +1322,8 @@ mod tests {
         assert_eq!(name_units, 14);
         assert_eq!(path_units, 15);
 
-        let name = |s: &str| saola_theme::overflow::truncate(s, name_units);
-        let path = |s: &str| saola_theme::overflow::truncate(s, path_units);
+        let name = |s: &str| midgard::overflow::truncate(s, name_units);
+        let path = |s: &str| midgard::overflow::truncate(s, path_units);
 
         // The long ASCII name from the on-screen verification tree: 13
         // characters of prefix plus the single `…`.
@@ -1577,8 +1846,8 @@ mod tests {
         let mut view = TrashView::new(true);
         let _ = view.update(Message::Loaded(Ok(vec![item; 100])));
 
-        let theme = Theme::saola();
-        let font = saola_theme::convert::ui_font(&theme);
+        let theme = Theme::classic(midgard::theme::Mode::Light);
+        let font = midgard::convert::ui_font(&theme);
         let mut renderer = <iced::Renderer as Headless>::new(font, Pixels(16.0), Some("tiny-skia"))
             .now_or_never()
             .flatten()
@@ -1588,7 +1857,7 @@ mod tests {
         // and says where its scrollables are.
         let mut frame = |view: &TrashView, wheel: f32| {
             let mut ui = UserInterface::build(
-                view.view(&theme, Surface::Paper),
+                view.view(&theme),
                 Size::new(800.0, 600.0),
                 std::mem::take(&mut cache),
                 &mut renderer,
@@ -1616,5 +1885,184 @@ mod tests {
         assert_eq!(frame(&view, 0.0), before, "while asking");
         let _ = view.update(Message::EmptyCancelClicked);
         assert_eq!(frame(&view, 0.0), before, "after Cancel");
+    }
+
+    // ── keeping the list up to date ─────────────────────────────────────
+
+    /// The next message of a watch, which must come.
+    async fn next_change(changes: &mut BoxStream<'static, Message>) -> Option<Message> {
+        tokio::time::timeout(Duration::from_secs(20), changes.next())
+            .await
+            .expect("the watch says something")
+    }
+
+    #[tokio::test]
+    async fn what_another_program_does_to_the_trash_shows_in_the_list() {
+        let (mut view, root, usb, _) = with_disks("watched");
+        let trash = root.join("Trash");
+        let throw_away = |name: &str| {
+            std::fs::write(root.join(name), b"x").unwrap();
+            trash::trash_into(&root.join(name), &trash).unwrap()
+        };
+        throw_away("first");
+        items_on(&usb, &["a"]);
+        let _ = view.set_disks(&[mount(&usb, "USB")], false);
+        let task = view.load();
+        run(&mut view, task).await;
+        while view.disks[0].reading.is_some() {
+            answer(&mut view, &usb, trash::list_disk(&usb));
+        }
+        assert_eq!(names(&view.items), ["first", "a"]);
+
+        let watched = view.watched();
+        let of = |topdir: Option<&Path>| {
+            let found = watched
+                .iter()
+                .find(|(disk, folder)| disk.as_deref() == topdir && folder.path.ends_with("files"));
+            found.expect("its `files` folder is watched")
+        };
+        assert_eq!(watched.len(), 4, "`files` and `info` of both");
+
+        // The home trash. The first message says the watch is in place.
+        let mut home = watch(of(None));
+        assert!(matches!(
+            next_change(&mut home).await,
+            Some(Message::Changed(None))
+        ));
+        let late = throw_away("late");
+        let change = next_change(&mut home).await.expect("a change");
+        let task = view.update(change);
+        run(&mut view, task).await;
+        assert_eq!(view.items.len(), 3);
+
+        // Taken out again, as by another program's restore.
+        trash::restore(&late).unwrap();
+        let change = next_change(&mut home).await.expect("a change");
+        let task = view.update(change);
+        run(&mut view, task).await;
+        assert_eq!(names(&view.items), ["first", "a"]);
+
+        // The other disk.
+        let mut disk = watch(of(Some(&usb)));
+        let _ = next_change(&mut disk).await;
+        items_on(&usb, &["b"]);
+        let change = next_change(&mut disk).await.expect("a change");
+        assert!(matches!(&change, Message::Changed(Some(topdir)) if *topdir == usb));
+        let _ = view.update(change);
+        answer(&mut view, &usb, trash::list_disk(&usb));
+        assert_eq!(view.items.len(), 3);
+    }
+
+    #[tokio::test]
+    async fn a_watched_folder_that_is_removed_is_reported_and_then_left_alone() {
+        let (mut view, root, _, _) = with_disks("removed");
+        // Empty folders: removing them reports no file, only the end.
+        let make = || {
+            for half in ["files", "info"] {
+                std::fs::create_dir_all(root.join("Trash").join(half)).unwrap();
+            }
+        };
+        make();
+        let task = view.load();
+        run(&mut view, task).await;
+        let watched = view.watched();
+        let mut changes: Vec<_> = watched.iter().map(watch).collect();
+        for changes in &mut changes {
+            let _ = next_change(changes).await;
+        }
+
+        std::fs::remove_dir_all(root.join("Trash")).unwrap();
+        for mut changes in changes {
+            // However many messages, the last one is followed by the end.
+            assert!(next_change(&mut changes).await.is_some());
+            while next_change(&mut changes).await.is_some() {}
+        }
+        let task = view.load();
+        run(&mut view, task).await;
+        assert_eq!(view.watched(), Vec::new(), "nothing is there to watch");
+
+        // Made again, they are other folders, so they get a new watch.
+        make();
+        let task = view.load();
+        run(&mut view, task).await;
+        assert_eq!(view.watched().len(), 2);
+        assert_ne!(view.watched(), watched);
+    }
+
+    #[test]
+    fn changes_during_a_read_of_the_home_trash_lead_to_one_more_read() {
+        let mut view = TrashView::new(true);
+        assert_eq!(view.load().units(), 1);
+        assert_eq!(view.update(Message::Changed(None)).units(), 0);
+        assert_eq!(view.update(Message::Changed(None)).units(), 0);
+        assert_eq!(view.update(Message::Loaded(Ok(Vec::new()))).units(), 1);
+        assert!(view.is_loading(), "the newer list is on its way");
+        assert_eq!(view.update(Message::Loaded(Ok(Vec::new()))).units(), 0);
+        assert!(!view.is_loading());
+    }
+
+    /// A new watch reads the trash once. Dropping the watch of a slow disk
+    /// and setting it up again after each late answer would read it for ever.
+    #[test]
+    fn a_disk_that_is_slow_to_answer_keeps_its_watch() {
+        let (mut view, _root, usb, _) = with_disks("slow");
+        let _ = view.set_disks(&[mount(&usb, "USB")], true);
+        answer(&mut view, &usb, Ok(items_on(&usb, &["a"])));
+        let watched = view.watched();
+        assert_eq!(watched.len(), 2);
+        let _ = view.update(Message::Changed(Some(usb.clone())));
+        let _ = view.update(Message::PatienceOver(view.reads));
+        assert_eq!(view.watched(), watched);
+    }
+
+    /// Or a disk that keeps changing would never be shown.
+    #[test]
+    fn what_a_read_of_a_disk_found_is_shown_although_it_changed_meanwhile() {
+        let (mut view, _root, usb, _) = with_disks("changing");
+        let _ = view.set_disks(&[mount(&usb, "USB")], true);
+        let changed = || Message::Changed(Some(usb.clone()));
+        assert_eq!(view.update(changed()).units(), 0, "one read at a time");
+        assert_eq!(view.update(changed()).units(), 0);
+        answer(&mut view, &usb, Ok(items_on(&usb, &["a"])));
+        assert_eq!(names(&view.items), ["a"]);
+        let newer = view.disks[0].reading.expect("it is read once more");
+        answer(&mut view, &usb, Ok(DiskTrash::default()));
+        assert!(view.items.is_empty());
+        assert_eq!(view.disks[0].reading, None, "{newer}: and only once");
+    }
+
+    #[test]
+    fn an_older_read_of_the_home_trash_never_replaces_a_newer_one() {
+        let mut view = TrashView::new(true);
+        let _ = view.load();
+        let old = view.home_reads;
+        assert_eq!(view.load().units(), 1);
+        let denied = VfsError::PermissionDenied {
+            location: "/x".to_owned(),
+        };
+        let _ = view.update(Message::HomeRead(
+            view.home_reads,
+            Vec::new(),
+            Ok(Vec::new()),
+        ));
+        let _ = view.update(Message::HomeRead(old, Vec::new(), Err(denied)));
+        assert!(view.error.is_none() && !view.is_loading());
+    }
+
+    #[test]
+    fn empty_asked_while_the_list_is_being_read_is_about_the_listed_items() {
+        let (mut view, _root, usb, _) = with_disks("reading");
+        let _ = view.set_disks(&[mount(&usb, "USB")], true);
+        answer(&mut view, &usb, Ok(items_on(&usb, &["a"])));
+        let _ = view.update(Message::Changed(Some(usb.clone())));
+        let _ = view.update(Message::EmptyRequested);
+
+        answer(&mut view, &usb, Ok(items_on(&usb, &["a", "late"])));
+        assert_eq!(view.items.len(), 2);
+        assert_eq!(names(&view.asked), ["a"]);
+        assert_eq!(
+            view.empty_question(&str::to_owned),
+            "Permanently delete 1 item in the trash? This includes the disk “USB”."
+        );
     }
 }

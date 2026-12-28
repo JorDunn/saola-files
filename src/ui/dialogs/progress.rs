@@ -12,8 +12,9 @@
 
 use iced::widget::{button, column, row, text};
 use iced::{Center, Element, Fill, Subscription};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{ColorExt, Surface, Theme, convert, style, widget};
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
 use crate::core::fs::ops::{OpEvent, OpKind, OpRequest};
 use crate::tr;
@@ -184,27 +185,29 @@ pub fn view<'a>(t: &'a Theme, progress: &'a Progress) -> Element<'a, Message> {
     let label = label(progress);
 
     let icon = icon::icon(
+        t,
         Icon::ClipboardPaste,
         t.sizes.icon_row,
-        t.on_paper.primary.into_iced(),
+        t.ground(Chrome::Window).text.primary.into_iced(),
     );
 
     let text_col = column![
         text(label)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font(t)),
-        widget::progress_rule(t, Surface::Paper, progress.percent() / 100.0),
+        widget::progress_rule(t, Chrome::Window, progress.percent() / 100.0),
     ]
     .spacing(t.sizes.gap_tight)
     .width(Fill);
 
     let cancel = button(icon::icon(
+        t,
         Icon::X,
         t.sizes.icon_row,
-        t.on_paper.primary.into_iced(),
+        t.ground(Chrome::Window).text.primary.into_iced(),
     ))
-    .style(style::button::bare(t, Surface::Paper))
-    .padding(t.paddings.strip)
+    .style(style::button::bare(t, Chrome::Window))
+    .padding(PADDINGS.strip)
     // Without `on_press` the button is drawn disabled.
     .on_press_maybe(can_cancel(progress).then_some(Message::CancelRequested));
 
@@ -215,7 +218,7 @@ pub fn view<'a>(t: &'a Theme, progress: &'a Progress) -> Element<'a, Message> {
     // comment, promoted from exactly this pair).
     widget::footer_strip(
         t,
-        Surface::Paper,
+        Chrome::Window,
         row![icon, text_col, cancel]
             .spacing(t.sizes.pill_gap)
             .align_y(Center)
@@ -280,5 +283,27 @@ mod tests {
     fn percent_is_100_when_the_total_is_zero() {
         let progress = Progress::started(OpKind::Copy, 0, 0);
         assert_eq!(progress.percent(), 100.0);
+    }
+
+    /// What clicking everywhere on the strip sends.
+    fn clicked_all_over(progress: &Progress) -> Vec<Message> {
+        let theme = Theme::classic(midgard::theme::Mode::Light);
+        let mut ui = iced_test::simulator(view(&theme, progress));
+        for x in (4..1024).step_by(8) {
+            for y in (4..100).step_by(8) {
+                ui.point_at(iced::Point::new(x as f32, y as f32));
+                ui.simulate(iced_test::simulator::click());
+            }
+        }
+        ui.into_messages().collect()
+    }
+
+    #[test]
+    fn the_cancel_button_does_nothing_once_nothing_can_be_cancelled() {
+        let mut progress = Progress::started(OpKind::Move, 2, 100);
+        progress.removing = Some((1, 4, true));
+        assert!(!clicked_all_over(&progress).is_empty());
+        progress.removing = Some((1, 4, false));
+        assert!(clicked_all_over(&progress).is_empty());
     }
 }

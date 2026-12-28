@@ -1,27 +1,18 @@
-//! The UI layer: window chrome, the directory view, the navigation
-//! toolbar/breadcrumbs, the places sidebar, the portal-seam explorer
-//! composition, and (Stage 8) the app-level ops progress/conflict dialogs.
+//! The app's part of the UI: the window's chrome, the dialogs and notices, the
+//! Trash view and the status bar. The directory view, the sidebar and the
+//! toolbar are the library's, re-exported here so that all of it is `ui::`.
 //!
-//! Layering rule (see CLAUDE.md): `ui/` may import `core/`, never
+//! Layering rule (see AGENTS.md): `ui/` may import `core/`, never
 //! `integration/`.
 
-pub mod anchored;
-pub mod breadcrumbs;
+pub use skidbladnir_explorer::ui::*;
+
 pub mod dialogs;
-pub mod dirview;
-pub mod display_name;
-pub mod explorer;
 pub mod fitted_sentence;
 pub mod fresh_pointer;
-pub mod header;
-pub mod layers;
-pub mod menu_placement;
-pub mod menus;
 pub mod pinned_footer;
-pub mod right_click;
 pub mod shield;
 pub mod short_window;
-pub mod sidebar;
 pub mod statusbar;
 pub mod trashview;
 pub mod window;

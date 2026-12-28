@@ -4,9 +4,10 @@ Skidbladnir, the file manager for
 [Midgard](https://github.com/MidgardDesktop/libmidgard), a Linux desktop environment
 built in Rust (iced 0.14 + zbus) targeting the niri Wayland compositor.
 
-An ordinary toplevel window — the first in the DE — drawn as an ivory (or,
-by config, ink) window with a self-drawn 46 px header, following the
-[Saola style guide](docs/SAOLA-STYLE-GUIDE.md).
+An ordinary toplevel window — the first in the DE — with a self-drawn 46 px
+header. It is drawn with the Classic theme of `libmidgard`, light (or, by
+config, dark), following the
+[Midgard style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.6.0/design/MIDGARD-STYLE-GUIDE.md).
 
 ## Status
 
@@ -15,7 +16,7 @@ file operations with progress and undo, freedesktop trash, thumbnails, SFTP
 remote browsing, and `org.freedesktop.FileManager1`/`io.nodetwo.Midgard.Files1` D-Bus
 integration (single-instance activation) are all in place. See
 `docs/UPSTREAM-THEME-DEBT.md` for open design questions carried in the
-shared `saola-theme` crate rather than fixed locally.
+shared `libmidgard` crate rather than fixed locally.
 
 ## Building
 
@@ -24,10 +25,20 @@ cargo build --release                 # default feature set (includes sftp)
 cargo build --no-default-features     # local-filesystem-only binary
 ```
 
-Protocol backends are feature-gated modules in `src/modules/` — pick your
+Protocol backends are feature-gated modules in `explorer/src/modules/` — pick your
 set at build time with `--features`. `local` (plain filesystem browsing) is
 always compiled in; `sftp` is a default feature and can be dropped with
 `--no-default-features` for a smaller, network-free binary.
+
+The repository holds two packages: the app, at the top, and
+`skidbladnir-explorer` in `explorer/`, the library with the directory view, the
+sidebar and file access. The commands above cover both. The library works
+without the app; its example is a small file picker that prints what was
+selected:
+
+```bash
+cargo run -p skidbladnir-explorer --example pick -- ~/Pictures
+```
 
 ## Running
 
@@ -162,11 +173,9 @@ The file itself is `<that directory>/files.toml`.
 # entries. Omit to fall through to $TERMINAL, then "alacritty".
 terminal = "alacritty"
 
-# Which ground the *window* draws on: "paper" (ivory, default) or "ink".
-# Moves the window chrome, header, sidebar, toolbar and listing. Does NOT
-# move popovers/context menus (always ink), the undo toast (always ink), or
-# the modal dialog cards (always ivory) — those are pinned by the
-# style guide, not by this knob.
+# Light or dark: "paper" (Classic light, the default) or "ink" (Classic
+# dark). The whole window follows it, menus, dialogs and the undo toast
+# included.
 surface = "paper"
 
 # Default directory presentation: "list" or "grid".
@@ -273,6 +282,24 @@ it and says why. A server's own limit on paths isn't known in advance: there, an
 server refuses is reported and the rest is deleted. An item in the trash that
 is nested too deeply can be restored but not emptied from the app.
 
+On this computer, a permanent delete, Empty Trash and the removal of the
+originals after a move work from folders they hold open, so a folder swapped for
+a link while they run sends no removal behind the link. A delete, a move and a
+move to the trash also note which folder each picked item is in before they
+change anything: an item whose path leads to another folder by its turn is left
+alone, with a message. A folder that another program moves elsewhere while it is
+being emptied is still emptied.
+
+Some things still go by path. A move reads and renames, and a move to the trash
+renames, right after checking the path, so a swap in that instant is not seen.
+If a folder is swapped and swapped back while a move is copying a file, the
+original can be removed while the copy holds the other file's contents. Copies
+and moves write to the destination by path, so a folder swapped for a link there
+is followed, and Overwrite can replace files behind it. Undo goes by path too. A
+server offers no calls for open folders (SFTP names everything by its path), so
+there a folder swapped for a link during a delete is followed, and files outside
+the folder you picked can be removed.
+
 Cancel stops a copy, or a move that has to copy, at once: the partial copy of
 the file in progress is discarded. A delete, or a move to the trash, stops
 before its next item. A Cancel that arrives while the last file is being
@@ -344,11 +371,12 @@ contributing code.
 
 ### Writing a protocol module
 
-A new remote backend is one file in `src/modules/`, one `Cargo.toml`
-feature, and one registry entry — `src/modules/sftp.rs` (`feature =
-"sftp"`) is the reference implementation. The checklist:
+A new remote backend is one file in `explorer/src/modules/`, one feature in
+`explorer/crate/Cargo.toml` (and one of the same name in the app's `Cargo.toml`
+that turns it on), and one registry entry — `explorer/src/modules/sftp.rs`
+(`feature = "sftp"`) is the reference implementation. The checklist:
 
-1. **Implement [`core::vfs::Backend`](src/core/vfs.rs)** for a `Clone`-cheap
+1. **Implement [`core::vfs::Backend`](explorer/src/core/vfs.rs)** for a `Clone`-cheap
    struct (every field an `Arc` around the live session state).
    `#[async_trait]` on the `impl` block — the trait needs it for
    `dyn`-safety.
@@ -371,7 +399,7 @@ feature, and one registry entry — `src/modules/sftp.rs` (`feature =
 4. **Non-UTF-8 filenames.** Check *before* picking a wire library whether it
    forces `String` (not raw bytes) for paths. If it does, that's a
    disclosed gap, not something to silently paper over — say so in the
-   `Cargo.toml` survey comment and the module's own doc comment, and route
+   `explorer/crate/Cargo.toml` survey comment and the module's own doc comment, and route
    every `PathBuf → String` conversion through exactly one named function
    (mirror `modules::sftp::wire_path`) so the gap has one auditable spot.
 5. **Errors.** Map the protocol's own error/status codes onto `VfsError` at

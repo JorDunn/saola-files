@@ -27,7 +27,8 @@
 
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Center, Element, Fill, Length, Subscription};
-use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style, widget};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::fs::format::{format_system_time, human_size};
@@ -37,7 +38,7 @@ use crate::core::vfs::{Caps, Location};
 use crate::{tr, tr_static};
 
 /// The label column's fixed width — layout-specific to this dialog's own
-/// two-column row shape, not a saola-theme design-system size (same
+/// two-column row shape, not a midgard design-system size (same
 /// distinction `ui::dirview::list`'s `SIZE_COLUMN`/`DATE_COLUMN` draw for
 /// their own local layout constants).
 const LABEL_COLUMN: f32 = 92.0;
@@ -140,9 +141,9 @@ pub fn view<'a>(
         items => tr!("properties-items-selected", count = items.len()),
     };
     let title = text(title_text)
-        .size(t.typography.size.dialog_title)
+        .size(t.typography.roles.dialog_title.size)
         .font(convert::display_font(t))
-        .color(t.on_paper.primary.into_iced());
+        .color(t.ground(Chrome::Window).text.primary.into_iced());
 
     let mut rows: Vec<Element<'a, Message>> = Vec::new();
     if let Some(parent) = properties.items.first().and_then(|(loc, _)| loc.parent()) {
@@ -190,10 +191,9 @@ pub fn view<'a>(
         .spacing(t.sizes.popover_padding / 2.0)
         .width(Length::Fixed(t.sizes.dialog_width));
 
-    // Same recipe `ui::dialogs::conflict::view` uses — see its own comment
-    // on why `style::dialog::surface` takes no `Surface` parameter.
+    // Same card `ui::dialogs::conflict::view` uses.
     container(content)
-        .style(style::dialog::surface(t))
+        .style(style::dialog::surface(t, Chrome::Window))
         .padding(t.sizes.popover_padding)
         .into()
 }
@@ -210,14 +210,14 @@ fn info_row<'a>(t: &'a Theme, label: &'a str, value: String, mono: bool) -> Elem
     };
     row![
         text(label)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font_regular(t))
-            .color(t.on_paper.secondary.into_iced())
+            .color(t.ground(Chrome::Window).text.secondary.into_iced())
             .width(Length::Fixed(LABEL_COLUMN)),
         text(value)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(value_font)
-            .color(t.on_paper.primary.into_iced())
+            .color(t.ground(Chrome::Window).text.primary.into_iced())
             .width(Fill),
     ]
     .spacing(t.sizes.pill_gap)
@@ -227,16 +227,16 @@ fn info_row<'a>(t: &'a Theme, label: &'a str, value: String, mono: bool) -> Elem
 fn footer<'a>(t: &'a Theme) -> Element<'a, Message> {
     let close = button(
         text(tr!("action-close"))
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     )
-    .style(style::button::rest(t, Surface::Paper, Chrome::Window))
-    .padding(t.paddings.dialog_button)
+    .style(style::button::rest(t, Chrome::Window))
+    .padding(PADDINGS.dialog_button)
     .on_press(Message::CloseRequested);
 
     widget::footer_strip(
         t,
-        Surface::Paper,
+        Chrome::Window,
         row![Space::new().width(Fill), close]
             .width(Fill)
             .align_y(Center),

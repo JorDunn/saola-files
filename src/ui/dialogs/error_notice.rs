@@ -35,8 +35,10 @@
 //! # Refusals and caveats
 //!
 //! "Another file operation is still running" and "opened a read-only copy"
-//! are notices too, but nothing failed. A newer one replaces an older one of
-//! its kind, so they don't pile up; neither ever replaces a failure.
+//! are notices too, as are those about what a Copy, Cut or Paste left alone,
+//! but nothing failed. So is "you cancelled the copy", under the errors of an
+//! operation that was also cancelled. A newer one replaces an older one of its
+//! kind, so they don't pile up; none ever replaces a failure.
 //!
 //! "Moved to the trash because it was no longer empty"
 //! ([`Operation::UndoKeptInTrash`]) is no failure either, but it stacks like
@@ -63,13 +65,18 @@
 //! add up and some failures of each stay listed. The newest notice is never
 //! joined, so what just failed is always named. That leaves at most
 //! `MAX_NOTICES` notices or, if that is more, one per kind of operation, a
-//! refusal, a caveat and the newest.
+//! refusal, the caveats and the newest.
 //!
 //! # Severity is wording
 //!
-//! No danger colour exists in the style guide. The strip is the same
-//! `footer_strip` the progress strip and undo toast use, with an
-//! `Icon::Info` glyph; the sentence says what is wrong.
+//! No danger colour exists in the style guide. A strip looks like the
+//! `widget::footer_strip` of the progress strip and undo toast, with an
+//! `Icon::Info` glyph; the sentence says what is wrong. It is drawn here,
+//! not by that function, because it has to grow with a long sentence.
+//!
+//! A strip can grow taller than the room for notices, which then scrolls.
+//! The glyph and the buttons stay at its top, so the close button is in view
+//! without scrolling.
 //!
 //! State lives here and is mutated by [`update`]; `App` owns the [`Slot`]
 //! and the Esc routing. Like the other dialogs this module holds no clock
@@ -79,9 +86,10 @@ use iced::widget::text::Wrapping;
 use iced::widget::{
     Space, button, column, container, keyed_column, responsive, row, scrollable, text,
 };
-use iced::{Center, Element, Fill, Padding, Shrink};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{ColorExt, Surface, Theme, convert, style};
+use iced::{Center, Element, Fill, Shrink};
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, style};
 
 use crate::core::failure::{self, Failure, Incident, Operation, Summary};
 use crate::tr;
@@ -179,7 +187,16 @@ impl Notice {
     /// Neither a refusal nor a caveat, so nothing replaces it. A file kept
     /// in the trash by an undo counts too (module docs).
     fn is_failure(&self) -> bool {
-        !self.refusal && self.operation != Operation::OpenedCopy
+        !self.refusal
+            && !matches!(
+                self.operation,
+                Operation::OpenedCopy
+                    | Operation::PastesHereOnly
+                    | Operation::CutDropped
+                    | Operation::CutUnchecked
+                    | Operation::NotPasted
+                    | Operation::Cancelled(_)
+            )
     }
 
     pub fn id(&self) -> NoticeId {
@@ -295,8 +312,13 @@ impl Slot {
     /// Puts `notice` on top under a new id and keeps the list short.
     fn push(&mut self, mut notice: Notice) {
         if !notice.is_failure() {
-            self.notices
-                .retain(|other| other.is_failure() || other.refusal != notice.refusal);
+            // A refusal replaces the last refusal; a caveat only one that
+            // says the same kind of thing.
+            self.notices.retain(|other| {
+                other.is_failure()
+                    || other.refusal != notice.refusal
+                    || (!notice.refusal && other.operation != notice.operation)
+            });
         }
         // What opened by itself closes again under a newer notice.
         for other in &mut self.notices {
@@ -409,13 +431,15 @@ fn shown_in(t: &Theme, height: f32) -> usize {
 /// and how tall an open Details list gets.
 pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
     responsive(move |size| {
-        let font_size = t.typography.size.secondary;
+        let font_size = t.typography.roles.secondary.size;
         let line_height = text::LineHeight::default().to_absolute(font_size.into()).0;
         // Long sentences make tall strips. Together they leave the list's
         // header and a row free, and scroll when that is not enough. An open
         // Details list that was asked for may cover those too.
-        let kept_free =
-            (size.height - (BODY_STRIPS - 1) as f32 * t.sizes.ops_strip).max(t.sizes.ops_strip);
+        // The body above them: the toolbar, the column header and a row,
+        // with the gaps above, between and below.
+        let body = t.sizes.window_header + 2.0 * t.sizes.list_row + 3.0 * t.sizes.island_gap;
+        let kept_free = (size.height - body).max(t.sizes.ops_strip);
 
         // A card nobody asked for opens only if it can show all of itself
         // above its own strip: the first lines of a long host alone could
@@ -469,7 +493,7 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
         .width(Fill);
         let strips = container(
             scrollable(strips)
-                .style(style::scrollable::rest(t, Surface::Paper))
+                .style(style::scrollable::rest(t, Chrome::Window))
                 .spacing(t.sizes.gap_tight)
                 .width(Fill),
         )
@@ -484,7 +508,7 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
                 .font(convert::ui_font(t))
                 .wrapping(Wrapping::None),
         )
-        .style(style::container::card(t, Surface::Paper))
+        .style(style::container::card(t, Chrome::Window))
         .width(Fill)
         // No vertical padding: in a short window it would cut the file row.
         .padding([0.0, t.sizes.popover_padding / 2.0]);
@@ -499,7 +523,7 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
 /// the monospace face, about 0.6 of the size wide per letter. A little more
 /// is assumed, for other faces.
 fn card_height(t: &Theme, lines: &[String], width: f32) -> f32 {
-    let size = t.typography.size.secondary;
+    let size = t.typography.roles.secondary.size;
     let line_height = text::LineHeight::default().to_absolute(size.into()).0;
     // The card's padding, and the room beside the lines for the scrollbar.
     let inner = width - t.sizes.popover_padding - 2.0 * t.sizes.gap_tight;
@@ -529,8 +553,13 @@ fn notice_view<'a>(
 ) -> Element<'a, Message> {
     let has_details = !notice.summary.details.is_empty();
     let font = convert::ui_font(t);
-    let font_size = t.typography.size.secondary;
-    let glyph = icon::icon(Icon::Info, t.sizes.icon_row, t.on_paper.primary.into_iced());
+    let font_size = t.typography.roles.secondary.size;
+    let glyph = icon::icon(
+        t,
+        Icon::Info,
+        t.sizes.icon_row,
+        t.ground(Chrome::Window).text.primary.into_iced(),
+    );
 
     // One failure's sentence names things, so it is built from the failure;
     // the count headline of several names nothing.
@@ -547,20 +576,24 @@ fn notice_view<'a>(
         font,
     );
 
-    // As tall as the theme's footer strip, or as the sentence if it is taller:
-    // `widget::footer_strip` has a fixed height, so this is its own recipe
-    // with the height as a least one.
+    // As tall as the theme's footer strip, or as the sentence if it is taller.
+    // TODO(libmidgard): `widget::footer_strip` has a fixed height, so this is
+    // its own recipe with the height as a least one. libmidgard needs to let
+    // `footer_strip` take a least height (or add a variant that does); then
+    // draw the strip with it.
     let edge = t.sizes.pill_gap / 2.0;
-    let least_height = Space::new().height(t.sizes.ops_strip - 2.0 * edge);
-    let mut strip = row![least_height, glyph, headline]
-        .spacing(t.sizes.pill_gap)
+    let band_height = t.sizes.ops_strip - 2.0 * edge;
+    // What stands beside the sentence is centred in a band as tall as the
+    // least strip, at the top: in the middle of a very tall strip the close
+    // button would be scrolled out of view.
+    let in_band =
+        move |control: Element<'a, Message>| container(control).height(band_height).align_y(Center);
+    let sentence = row![Space::new().height(band_height), headline]
         .align_y(Center)
         .width(Fill);
-    // The spacer takes no width, so it must not add a gap either.
-    strip = strip.padding(Padding {
-        left: -t.sizes.pill_gap,
-        ..Padding::ZERO
-    });
+    let mut strip = row![in_band(glyph.into()), sentence]
+        .spacing(t.sizes.pill_gap)
+        .width(Fill);
 
     if has_details {
         let label = if open {
@@ -574,32 +607,33 @@ fn notice_view<'a>(
         } else {
             Message::ToggleDetails(notice.id)
         };
-        strip = strip.push(
+        strip = strip.push(in_band(
             button(text(label).size(font_size).font(font))
-                .style(style::button::bare(t, Surface::Paper))
-                .padding(t.paddings.strip)
-                .on_press(press),
-        );
+                .style(style::button::bare(t, Chrome::Window))
+                .padding(PADDINGS.strip)
+                .on_press(press)
+                .into(),
+        ));
     }
 
-    strip = strip.push(
-        FreshPointer::new(
-            button(icon::icon(
-                Icon::X,
-                t.sizes.icon_row,
-                t.on_paper.primary.into_iced(),
-            ))
-            .style(style::button::bare(t, Surface::Paper))
-            .padding(t.paddings.strip)
-            .on_press(Message::Dismiss(notice.id)),
-        )
-        // With its place: when a notice below goes, this button can land under
-        // a pointer that is still double-clicking.
-        .for_item(notice.id.0, below),
-    );
+    let close = FreshPointer::new(
+        button(icon::icon(
+            t,
+            Icon::X,
+            t.sizes.icon_row,
+            t.ground(Chrome::Window).text.primary.into_iced(),
+        ))
+        .style(style::button::bare(t, Chrome::Window))
+        .padding(PADDINGS.strip)
+        .on_press(Message::Dismiss(notice.id)),
+    )
+    // With its place: when a notice below goes, this button can land under
+    // a pointer that is still double-clicking.
+    .for_item(notice.id.0, below);
+    strip = strip.push(in_band(close.into()));
 
     let strip = container(strip)
-        .style(style::container::card(t, Surface::Paper))
+        .style(style::container::card(t, Chrome::Window))
         .width(Fill)
         .padding([edge, t.sizes.popover_padding / 2.0]);
 
@@ -653,12 +687,12 @@ fn notice_view<'a>(
         }
         let card = container(
             scrollable(column(lines).spacing(t.sizes.gap_tight).width(Fill))
-                .style(style::scrollable::rest(t, Surface::Paper))
+                .style(style::scrollable::rest(t, Chrome::Window))
                 // Beside the lines, not over their ends.
                 .spacing(t.sizes.gap_tight)
                 .width(Fill),
         )
-        .style(style::container::card(t, Surface::Paper))
+        .style(style::container::card(t, Chrome::Window))
         .width(Fill)
         .max_height(height)
         .padding([t.sizes.pill_gap / 2.0, t.sizes.popover_padding / 2.0]);
@@ -826,6 +860,18 @@ mod tests {
                 (Operation::OpenedCopy, 1),
                 (Operation::Copy, 1)
             ]
+        );
+    }
+
+    #[test]
+    fn a_caveat_leaves_a_caveat_about_something_else() {
+        let mut slot = Slot::default();
+        report_new(&mut slot, Operation::OpenedCopy, "n");
+        report_new(&mut slot, Operation::PastesHereOnly, "a");
+        report_new(&mut slot, Operation::PastesHereOnly, "b");
+        assert_eq!(
+            shown(&slot),
+            [(Operation::PastesHereOnly, 1), (Operation::OpenedCopy, 1)]
         );
     }
 
@@ -1019,6 +1065,19 @@ mod tests {
     }
 
     #[test]
+    fn a_newer_cancel_notice_replaces_the_older_one_and_is_never_counted_as_a_failure() {
+        let cancelled = Operation::Cancelled(crate::core::fs::ops::OpKind::Copy);
+        let mut slot = Slot::default();
+        report_new(&mut slot, Operation::Copy, "broken");
+        for folder in ["one", "two", "three", "four"] {
+            report_new(&mut slot, cancelled, folder);
+        }
+        assert_eq!(shown(&slot), [(cancelled, 1), (Operation::Copy, 1)]);
+        let newest = slot.notice().expect("a notice");
+        assert!(newest.summary().headline.contains("“four”"));
+    }
+
+    #[test]
     fn dismissing_takes_only_the_notice_named() {
         let mut slot = Slot::default();
         for operation in [Operation::Copy, Operation::Move, Operation::Open] {
@@ -1050,6 +1109,15 @@ mod tests {
     }
 
     #[test]
+    fn what_opened_by_itself_closes_under_a_newer_notice() {
+        let mut slot = Slot::default();
+        report_new(&mut slot, Operation::OpenAddress, "host");
+        assert!(slot.notice().is_some_and(Notice::is_expanded));
+        report_new(&mut slot, Operation::Copy, "a");
+        assert!(!slot.notices().any(Notice::is_expanded));
+    }
+
+    #[test]
     fn toggle_on_nothing_is_harmless() {
         let mut slot = Slot::default();
         update(&mut slot, Message::ToggleDetails(NoticeId(0)));
@@ -1078,7 +1146,7 @@ mod tests {
 
     #[test]
     fn a_small_window_draws_fewer_notices_but_never_none() {
-        let t = Theme::saola();
+        let t = Theme::classic(midgard::theme::Mode::Light);
         let strips = |count: f32| shown_in(&t, count * t.sizes.ops_strip);
         assert_eq!(strips(100.0), MAX_NOTICES);
         assert_eq!(strips(6.0), 3);
@@ -1092,7 +1160,7 @@ mod tests {
     fn the_view_builds_for_every_state() {
         // Smoke test: building the widget tree must not panic in any state
         // (single, collapsed group, expanded group, more than the cap).
-        let theme = Theme::saola();
+        let theme = Theme::classic(midgard::theme::Mode::Light);
         let (first, _) = two_incidents();
         for count in [1, 3, MAX_DETAIL_LINES + 3] {
             for expanded in [false, true] {

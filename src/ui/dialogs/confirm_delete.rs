@@ -12,7 +12,7 @@
 //! # Keyboard
 //!
 //! iced buttons have no keyboard focus of their own, so the dialog keeps it:
-//! one of its two buttons is focused, drawn as the terracotta one (the style
+//! one of its two buttons is focused, drawn as the filled one (the style
 //! guide's "the thing that will happen when you press Enter"). It starts on
 //! Cancel. Escape cancels from anywhere, Tab and Left/Right move the focus,
 //! Enter presses the focused button. Every other key does nothing, and so
@@ -32,8 +32,9 @@ use iced::keyboard::key::Named;
 use iced::widget::text::Wrapping;
 use iced::widget::{button, column, container, row, text};
 use iced::{Center, Element, Fill, Length, Padding, Pixels};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, overflow, style, widget};
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, overflow, style, widget};
 
 use crate::core::vfs::Location;
 use crate::tr;
@@ -212,27 +213,27 @@ pub fn view<'a>(t: &'a Theme, dialog: &'a ConfirmDelete) -> Element<'a, Message>
     // a font makes them too wide for that, one under the other without it.
     let roomy = |name_lines: f32, stacked: bool| {
         let fit = Fit::default();
-        let size = t.typography.size.dialog_title;
+        let size = t.typography.roles.dialog_title.size;
         let name_units = overflow::unit_budget(t.sizes.dialog_width * name_lines, size);
         let title = WrappedName::new(
             dialog.title(name_units),
             size,
             convert::display_font(t),
-            t.on_paper.primary.into_iced(),
+            t.ground(Chrome::Window).text.primary.into_iced(),
             fit.clone(),
         );
         let words = words(t, title.into(), size, tr!("confirm-delete-body"), gap);
         let pair = buttons(
             t,
             dialog.focus,
-            t.paddings.dialog_button,
+            PADDINGS.dialog_button,
             fit.clone(),
             stacked,
         );
         let footer = if stacked {
             pair
         } else {
-            widget::footer_strip(t, Surface::Paper, pair)
+            widget::footer_strip(t, Chrome::Window, pair)
         };
         let card = card(t, words, footer, gap, t.sizes.popover_padding.into());
         (card, fit)
@@ -241,17 +242,17 @@ pub fn view<'a>(t: &'a Theme, dialog: &'a ConfirmDelete) -> Element<'a, Message>
     // to the width there really is, over smaller buttons.
     let cramped = |body: String| {
         let fit = Fit::default();
-        let size = t.typography.size.body;
+        let size = t.typography.roles.body.size;
         let title = FittedLine::new(
             dialog.name(),
             |name| dialog.sentence(name),
             size,
             convert::display_font(t),
-            t.on_paper.primary.into_iced(),
+            t.ground(Chrome::Window).text.primary.into_iced(),
             fit.clone(),
         );
         let words = words(t, title.into(), size, body, 0.0);
-        let footer = buttons(t, dialog.focus, t.paddings.pill_button, fit.clone(), true);
+        let footer = buttons(t, dialog.focus, PADDINGS.pill_button, fit.clone(), true);
         (card(t, words, footer, edge, around_a_small_one), fit)
     };
     // Where the question can't be shown whole it isn't asked: Cancel alone,
@@ -262,7 +263,7 @@ pub fn view<'a>(t: &'a Theme, dialog: &'a ConfirmDelete) -> Element<'a, Message>
         } else {
             column![].into()
         };
-        let cancel = cancel_button(t, true, t.paddings.pill_button);
+        let cancel = cancel_button(t, true, PADDINGS.pill_button);
         let card = card(t, why, cancel, edge, around_a_small_one);
         (card, Fit::default())
     };
@@ -297,16 +298,16 @@ fn card<'a>(
 ) -> Element<'a, Message> {
     let content = PinnedFooter::new(words, footer, spacing);
     container(container(content).width(Length::Fixed(t.sizes.dialog_width)))
-        .style(style::dialog::surface(t))
+        .style(style::dialog::surface(t, Chrome::Window))
         .padding(padding)
         .into()
 }
 
 fn body_text<'a>(t: &'a Theme, words: String) -> Element<'a, Message> {
     text(words)
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .font(convert::ui_font_regular(t))
-        .color(t.on_paper.secondary.into_iced())
+        .color(t.ground(Chrome::Window).text.secondary.into_iced())
         .wrapping(Wrapping::WordOrGlyph)
         .width(Fill)
         .into()
@@ -328,7 +329,7 @@ fn words<'a>(
     };
     column![
         WholeLines::new(title, line(size)),
-        WholeLines::new(body_text(t, body), line(t.typography.size.secondary)),
+        WholeLines::new(body_text(t, body), line(t.typography.roles.secondary.size)),
     ]
     .spacing(gap)
     .into()
@@ -336,18 +337,13 @@ fn words<'a>(
 
 fn button_label<'a>(t: &'a Theme, words: String) -> iced::widget::Text<'a> {
     text(words)
-        .size(t.typography.size.body)
+        .size(t.typography.roles.body.size)
         .font(convert::ui_font(t))
 }
 
 fn cancel_button<'a>(t: &'a Theme, focused: bool, padding: [f32; 2]) -> Element<'a, Message> {
     button(button_label(t, tr!("action-cancel")))
-        .style(style::button::emphasis(
-            t,
-            Surface::Paper,
-            Chrome::Window,
-            focused,
-        ))
+        .style(style::button::emphasis(t, Chrome::Window, focused))
         .padding(padding)
         .on_press(Message::CancelRequested)
         .into()
@@ -365,26 +361,22 @@ fn buttons<'a>(
     let cancel = cancel_button(t, !on_delete, padding);
 
     // The glyph is tinted here, not by the button, so it follows the label:
-    // ivory on terracotta, ink at rest.
+    // the label of a filled control, or of one at rest.
+    let ground = t.ground(Chrome::Window);
     let glyph = if on_delete {
-        t.palette.paper.into_iced()
+        ground.interaction.on_active.into_iced()
     } else {
-        t.on_paper.primary.into_iced()
+        ground.control.rest_text.into_iced()
     };
     let delete = button(
         row![
-            icon::icon(Icon::Trash2, t.sizes.icon_row, glyph),
+            icon::icon(t, Icon::Trash2, t.sizes.icon_row, glyph),
             button_label(t, tr!("confirm-delete-button")),
         ]
         .spacing(t.sizes.pill_gap)
         .align_y(Center),
     )
-    .style(style::button::emphasis(
-        t,
-        Surface::Paper,
-        Chrome::Window,
-        on_delete,
-    ))
+    .style(style::button::emphasis(t, Chrome::Window, on_delete))
     .padding(padding)
     .on_press(Message::DeleteRequested);
 
@@ -522,7 +514,7 @@ mod tests {
 
     #[test]
     fn both_focus_states_draw_without_panicking() {
-        let t = Theme::saola();
+        let t = Theme::classic(midgard::theme::Mode::Light);
         let mut dialog = question(&["a"]);
         let _ = view(&t, &dialog);
         dialog.update(Message::Offered(true));
