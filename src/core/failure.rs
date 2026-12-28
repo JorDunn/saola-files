@@ -115,6 +115,19 @@ pub enum Operation {
     /// Only a newer caveat replaces it. The target is the file's name; the
     /// cause is unused.
     OpenedCopy,
+    /// Not a failure either: something on a server was copied or cut, so no
+    /// other window or program gets an address to paste. Only a newer one
+    /// replaces it. The target is an item's name; the cause is unused.
+    PastesHereOnly,
+    /// Not a failure either: cut items were not moved because the clipboard
+    /// no longer holds the Cut. The target is an item's name.
+    CutDropped,
+    /// Nor this: the clipboard could not be read, so nothing was moved. The
+    /// target is an item's name.
+    CutUnchecked,
+    /// Nor this: addresses on the clipboard that are not local files were
+    /// left out of a paste. They have no name.
+    NotPasted,
     /// Not a failure either: undoing New File found contents in the file,
     /// so it went to the trash instead of just disappearing. Its notices
     /// stack like failures, so no file goes unmentioned. The target is
@@ -558,6 +571,10 @@ pub fn describe_with(
         (Operation::EmptyTrash, _) => tr!("failure-empty-trash", reason = reason),
         (Operation::Clipboard, _) => tr!("failure-clipboard", reason = reason),
         (Operation::OpenedCopy, _) => tr!("notice-opened-copy", name = name),
+        (Operation::PastesHereOnly, _) => tr!("notice-pastes-here-only", name = name),
+        (Operation::CutDropped, _) => tr!("notice-cut-dropped", name = name),
+        (Operation::CutUnchecked, _) => tr!("notice-cut-unchecked", name = name),
+        (Operation::NotPasted, _) => tr!("notice-not-pasted"),
         (Operation::UndoKeptInTrash, _) => tr!("notice-undo-kept-in-trash", name = name),
         (Operation::OpenAddress, _) => tr!("failure-address-reason", reason = reason),
         (Operation::Show, _) if name.is_empty() => tr!("failure-show-unnamed", reason = reason),
@@ -615,6 +632,13 @@ pub fn summarize(operation: Operation, shown: &[Failure], total: usize) -> Optio
         let details = shown.iter().flat_map(address_lines).collect();
         return Some(Summary { headline, details });
     }
+    // Addresses without a name: a line for each would say the same thing.
+    if operation == Operation::NotPasted && total > 1 {
+        return Some(Summary {
+            headline: group_headline(operation, total),
+            details: Vec::new(),
+        });
+    }
     if total <= 1 {
         return Some(Summary {
             headline: describe(operation, first),
@@ -650,6 +674,10 @@ fn group_headline(operation: Operation, count: usize) -> String {
         // Seen only if many such lines are joined into one notice.
         | Operation::Cancelled(_) => tr!("failure-summary-other", count = count),
         Operation::OpenedCopy => tr!("notice-opened-copy-many", count = count),
+        Operation::PastesHereOnly => tr!("notice-pastes-here-only-many", count = count),
+        Operation::CutDropped => tr!("notice-cut-dropped-many", count = count),
+        Operation::CutUnchecked => tr!("notice-cut-unchecked-many", count = count),
+        Operation::NotPasted => tr!("notice-not-pasted-many", count = count),
         Operation::UndoKeptInTrash => tr!("notice-undo-kept-in-trash-many", count = count),
         Operation::OpenAddress => tr!("failure-summary-address", count = count),
     }

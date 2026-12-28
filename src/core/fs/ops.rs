@@ -457,6 +457,9 @@ pub enum ClipboardOp {
 pub struct Clipboard {
     op: Option<ClipboardOp>,
     locations: Vec<Location>,
+    /// Moves on with every new content, so that work which looked at older
+    /// content can tell.
+    serial: u64,
 }
 
 impl Clipboard {
@@ -465,11 +468,13 @@ impl Clipboard {
     }
 
     pub fn set_copy(&mut self, locations: Vec<Location>) {
+        self.renew();
         self.op = Some(ClipboardOp::Copy);
         self.locations = locations;
     }
 
     pub fn set_cut(&mut self, locations: Vec<Location>) {
+        self.renew();
         self.op = Some(ClipboardOp::Cut);
         self.locations = locations;
     }
@@ -494,8 +499,17 @@ impl Clipboard {
     /// a copy paste): pasting the same copied selection repeatedly is
     /// ordinary, expected behavior every mainstream file manager supports.
     pub fn clear(&mut self) {
+        self.renew();
         self.op = None;
         self.locations.clear();
+    }
+
+    pub fn serial(&self) -> u64 {
+        self.serial
+    }
+
+    fn renew(&mut self) {
+        self.serial += 1;
     }
 }
 
