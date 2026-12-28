@@ -29,6 +29,14 @@ changelog_update = true
 # part matches a breaking change of any type.
 release_commits = "^(security|remove|deprecate|feat|fix|perf|refactor|revert)|^\\w+(\\(.*\\))?!"
 
+# The library in `explorer/`: no release, tag or changelog of its own. Its
+# commits count for the app, because its sources are in the app's package
+# (`cargo package --list`); explorer/crate/Cargo.toml says how. Its version
+# stays as it is.
+[[package]]
+name = "skidbladnir-explorer"
+release = false
+
 [changelog]
 header = """
 # Changelog

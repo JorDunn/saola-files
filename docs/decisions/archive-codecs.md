@@ -272,7 +272,7 @@ only with default features, `xattr` and `rustix`.
   created a symlink to an outside directory without complaint but then
   refused to write `sym/file` through it, and refused a hard link to an
   outside file. Good, but it uses `std::fs`, which this project does not
-  use outside `src/modules/`; so we use `entries()` and our own checks.
+  use outside `explorer/src/modules/`; so we use `entries()` and our own checks.
   Raw headers pass through dangerous values: a setuid mode `4755` and a
   character device entry were reported as ordinary entries. **The extractor
   must mask the mode and skip special files itself.**
@@ -518,7 +518,7 @@ there is no offset or range. A backend without `LOCAL_PATH` (SFTP, and the
 future SMB and MTP) cannot serve random access, so for zip, 7z and rar the
 archive must first be downloaded to a temporary file, the same read-only
 caveat path #15 already built for "open". A local archive is opened
-directly (`modules/archive.rs` sits under `src/modules/`, where `std::fs`
+directly (`modules/archive.rs` sits under `explorer/src/modules/`, where `std::fs`
 is allowed).
 
 ### Async and blocking
