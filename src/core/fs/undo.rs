@@ -28,19 +28,16 @@
 //! module's doc comment) — undo's no-replace rename *is* that fast
 //! path, run in reverse, so a backend that can't do it forward (falling
 //! back to a streamed copy+delete instead) can't be trusted to do it
-//! backward either. Only the local backend claims `RENAME_IN_PLACE` as of
-//! this stage, so today this gate is equivalent to "local only" — but it's
-//! written as a capability check, not an `is_local()` check, so a future
-//! backend that *does* support real in-place rename gets undo for free
-//! without this module changing at all.
+//! backward either. The local and SFTP backends claim it. It's a capability
+//! check, not an `is_local()` check.
 //!
 //! **A Move is undone step by step.** The engine says what it really did
 //! (`core::fs::move_record`), so a merge into an existing folder takes back
 //! only what came with the Move, and a skipped item is not touched. What
 //! replaced another item, or was copied to another disk, can't be taken back:
-//! it stays, and the undo says so. A Move of which nothing can be taken back
-//! is on the stack too, without a toast, so that Ctrl+Z says that instead of
-//! quietly undoing something older.
+//! it stays, and the undo says so. A Move that copied something, or of which
+//! nothing can be taken back, is on the stack without a toast, so that Ctrl+Z
+//! says what stays instead of quietly undoing something older.
 //!
 //! **After a refused undo, older entries are checked harder.** An entry
 //! records names, and by the time it is undone something else can have one of
@@ -191,8 +188,9 @@ impl UndoEntry {
         found
     }
 
-    /// Whether undoing this would bring anything back. If not, the undo only
-    /// says why.
+    /// Whether to offer an undo. Not for a Move that copied something, to
+    /// another disk say, or that nothing of can be brought back: Ctrl+Z then
+    /// puts back what it can and says why the rest stays.
     pub fn can_be_undone(&self) -> bool {
         match self {
             UndoEntry::Move(record) => record.can_be_undone(),
@@ -1329,7 +1327,7 @@ mod tests {
         stack.push(UndoEntry::New {
             created: Location::local("/tmp/b"),
         });
-        assert_eq!(stack.peek_label(), Some("Created \"b\"".to_owned()));
+        assert_eq!(stack.peek_label(), Some("Created “b”".to_owned()));
     }
 
     // ── UndoEntry::label ─────────────────────────────────────────────────
@@ -1340,7 +1338,7 @@ mod tests {
             Location::local("/a/x.txt"),
             Location::local("/b/x.txt"),
         )]));
-        assert_eq!(one.label(), "Moved \"x.txt\"");
+        assert_eq!(one.label(), "Moved “x.txt”");
 
         let many = UndoEntry::Move(MoveRecord::of_renames([
             (Location::local("/a/x.txt"), Location::local("/b/x.txt")),
@@ -1355,12 +1353,12 @@ mod tests {
             from: Location::local("/a/old.txt"),
             to: Location::local("/a/new.txt"),
         };
-        assert_eq!(rename.label(), "Renamed \"old.txt\"");
+        assert_eq!(rename.label(), "Renamed “old.txt”");
 
         let created = UndoEntry::New {
             created: Location::local("/a/New Folder"),
         };
-        assert_eq!(created.label(), "Created \"New Folder\"");
+        assert_eq!(created.label(), "Created “New Folder”");
     }
 
     // ── can_undo_rename ──────────────────────────────────────────────────

@@ -578,6 +578,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
             }
         }
         real_names = links::RealNames::of(&request.sources, &request.dest_dir, &resolve).await;
+        record.set_destination(request.dest_dir.clone());
         for source in request.sources {
             // Cut and pasted into the folder it is already in: it is where
             // it was asked to go, so there is nothing to move or to ask.

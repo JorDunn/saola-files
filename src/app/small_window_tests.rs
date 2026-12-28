@@ -943,7 +943,7 @@ fn a_name_of_wide_letters_is_painted_inside_the_undo_notice() {
         assert!(
             shown
                 .iter()
-                .any(|(_, text)| text.ends_with(&format!("{letter}\""))),
+                .any(|(_, text)| text.ends_with(&format!("{letter}”"))),
             "{shown:?}"
         );
     }

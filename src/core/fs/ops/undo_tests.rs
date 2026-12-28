@@ -228,6 +228,66 @@ async fn a_move_between_disks_is_never_half_undone() {
     assert_eq!(snapshot(&dir, "src"), []);
 }
 
+/// A disk on which a rename from under one of `paths` fails, because it is
+/// another disk than the destination.
+fn across(paths: &[&str]) -> Disk {
+    let mut disk = disk(true);
+    let cross = |path: &&str| ("cross", (*path).to_owned());
+    disk.broken = paths.iter().map(cross).collect();
+    disk
+}
+
+#[tokio::test]
+async fn a_move_whose_rename_fails_across_disks_offers_no_undo() {
+    let dir = fixture(&["p/a", "p/sub/b", "file"]);
+    let request = request(&dir, OpKind::Move, &["p", "file"]);
+    let (record, last) = move_on(across(&["src/"]), request, SKIP).await;
+    assert_eq!(errors(&last), []);
+    let record = record.unwrap();
+    assert!(!record.can_be_undone(), "so no toast offers it");
+    let before = snapshot(&dir, "out");
+    let error = undo(record).await.result.unwrap_err();
+    assert!(error.contains("copied"), "{error}");
+    assert_eq!(snapshot(&dir, "out"), before);
+    assert_eq!(snapshot(&dir, "src"), []);
+}
+
+/// The toast would promise all of it. Ctrl+Z still takes back what it can.
+#[tokio::test]
+async fn a_move_partly_across_disks_offers_no_undo_and_says_what_stayed() {
+    let dir = fixture(&["far", "near"]);
+    let request = request(&dir, OpKind::Move, &["far", "near"]);
+    let (record, last) = move_on(across(&["src/far"]), request, SKIP).await;
+    assert_eq!(errors(&last), []);
+    let record = record.unwrap();
+    assert!(!record.can_be_undone(), "so no toast offers it");
+    let applied = undo(record).await;
+    let error = applied.result.unwrap_err();
+    assert!(error.starts_with("“far” was copied"), "{error}");
+    assert!(applied.partly);
+    assert!(exists(&dir, "src/near") && !exists(&dir, "out/near"));
+    assert!(exists(&dir, "out/far") && !exists(&dir, "src/far"));
+}
+
+/// A folder the Move made and left empty is no reason to change anything.
+#[tokio::test]
+async fn an_undo_that_brings_nothing_back_changes_nothing() {
+    let dir = fixture(&["p/a", "p/sub/x"]);
+    let mut disk = across(&["src/"]);
+    disk.broken.push(("read", "p/sub/x".to_owned()));
+    let request = request(&dir, OpKind::Move, &["p"]);
+    let (record, last) = move_on(disk, request, SKIP).await;
+    // The file, and the two folders that can't be removed with it in them.
+    assert_eq!(errors(&last).len(), 3, "{last:?}");
+    assert!(exists(&dir, "out/p/sub"));
+    let record = record.unwrap();
+    assert!(!record.can_be_undone());
+    let before = snapshot(&dir, "out");
+    let error = undo(record).await.result.unwrap_err();
+    assert!(error.contains("copied"), "{error}");
+    assert_eq!(snapshot(&dir, "out"), before);
+}
+
 #[tokio::test]
 async fn an_empty_folder_moved_between_disks_comes_back() {
     let dir = fixture(&[]);

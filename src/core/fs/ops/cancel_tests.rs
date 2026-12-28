@@ -22,7 +22,8 @@ pub(super) struct Disk {
     /// Whether it can rename, so a Move is on one disk; without it a Move
     /// has to copy, as onto another disk.
     pub(super) one_disk: bool,
-    /// Steps that fail: "read" or "remove", and the end of the path.
+    /// Steps that fail: "read" or "remove", and the end of the path. "cross"
+    /// fails a rename from a path that holds the text, as between two disks.
     pub(super) broken: Vec<(&'static str, String)>,
 }
 
@@ -32,6 +33,17 @@ impl Disk {
         if self.broken.iter().any(broken) {
             return Err(VfsError::PermissionDenied {
                 location: at.display().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_same_disk(&self, from: &Path) -> Result<(), VfsError> {
+        let from = from.to_string_lossy();
+        let across = |(did, path): &(&str, String)| *did == "cross" && from.contains(path.as_str());
+        if self.broken.iter().any(across) {
+            return Err(VfsError::CrossDevice {
+                message: "Invalid cross-device link".to_owned(),
             });
         }
         Ok(())
@@ -99,6 +111,7 @@ impl Backend for Disk {
         done
     }
     async fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        self.check_same_disk(&from.path)?;
         let done = LocalBackend::new().rename(from, to).await;
         if done.is_ok() {
             (self.hook)("renamed", &from.path);
@@ -106,6 +119,7 @@ impl Backend for Disk {
         done
     }
     async fn rename_noreplace(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        self.check_same_disk(&from.path)?;
         let done = LocalBackend::new().rename_noreplace(from, to).await;
         if done.is_ok() {
             (self.hook)("renamed", &from.path);
