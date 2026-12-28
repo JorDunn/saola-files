@@ -73,7 +73,7 @@ use std::path::Path;
 
 use futures::StreamExt;
 
-use crate::core::failure::{name_in_a_reason, naming_only_the_file};
+use crate::core::failure::{UndoError, name_in_a_reason, naming_only_the_file};
 use crate::core::fs::bulk_rename;
 use crate::core::fs::create::NewKind;
 use crate::core::fs::entry::EntryKind;
@@ -481,10 +481,9 @@ impl UndoStack {
 /// because an entry is popped off the stack before this is ever called —
 /// there is nothing left to put back on a failure (no redo, and retrying a
 /// failed undo automatically would risk repeating whatever made it fail
-/// the first time, e.g. a permission error). `main.rs::App::start_undo`
-/// runs this via `Task::perform` and words a failure to stderr, the same
-/// "no error-dialog surface yet" posture every other backend failure in
-/// that file already takes.
+/// the first time, e.g. a permission error). This returns the sentence only
+/// and logs nothing; the app uses [`apply_step`], which also gives the log
+/// its wording.
 pub async fn apply(step: impl Into<UndoStep>) -> Result<Undone, String> {
     apply_in(step, None).await
 }
@@ -502,6 +501,9 @@ pub async fn apply_in(
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Applied {
     pub result: Result<Undone, String>,
+    /// With an error: its wording for the log, with full paths. The engine
+    /// does not log a failed undo itself; the caller does, once.
+    pub log: Option<String>,
     /// A step to push onto the stack again when an undo of a bulk rename
     /// could not finish, covering exactly the items still away from their
     /// original names, so a later Ctrl+Z can retry. `None` for every other
@@ -539,7 +541,7 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
     // The `async` blocks give `?` something to return from: one arm, not
     // the whole function.
     let mut renamed = Vec::new();
-    let result = match step.entry {
+    let result: Result<Undone, UndoError> = match step.entry {
         UndoEntry::Move(record) => return undo_move(&record, known).await,
         UndoEntry::BulkRename { dir, moves } => {
             let applied = undo_bulk_rename(&dir, &moves, known).await;
@@ -574,13 +576,21 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
             }
             .await
         }
-        // No identity check here: `restore_or_explain` has its own, which
+        // No identity check here: `restore_or_reason` has its own, which
         // also knows the item after its disk was mounted again.
-        UndoEntry::Trash { id, .. } => restore(id).await.map(|()| Undone::Reverted),
+        UndoEntry::Trash { id, original } => restore(id)
+            .await
+            .map(|()| Undone::Reverted)
+            .map_err(|why| why.at(original)),
     };
     let unsettled = if result.is_err() { names } else { Vec::new() };
+    let (result, log) = match result {
+        Ok(undone) => (Ok(undone), None),
+        Err(why) => (Err(why.said), Some(why.log)),
+    };
     Applied {
         result,
+        log,
         retry: None,
         unsettled,
         partly: false,
@@ -599,7 +609,13 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
 async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> Applied {
     let plan = record.plan();
     let all_or_none = record.builds_on_itself();
-    let mut failed = None;
+    let mut failed: Option<UndoError> = None;
+    // Every failure goes to the log; only the first is said.
+    let mut also_failed = Vec::new();
+    let mut fail = |why: UndoError, failed: &mut Option<UndoError>| match failed {
+        Some(_) => also_failed.push(why.log),
+        None => *failed = Some(why),
+    };
     let (mut back, mut left) = (0, 0);
     let mut unsettled = Vec::new();
     let mut made = Vec::new();
@@ -628,7 +644,7 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
             unsettled.extend(names);
         }
         if let Some(Err(err)) = done {
-            failed.get_or_insert(err);
+            fail(err, &mut failed);
         }
     }
     if all_or_none && failed.is_some() {
@@ -638,7 +654,7 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
     // around it, if that were finished already.
     for (folder, _) in made.iter().rev() {
         if let Err(err) = finish_folder(folder).await {
-            failed.get_or_insert(err);
+            fail(err, &mut failed);
         }
     }
     let went_partly = back > 0 || !made.is_empty();
@@ -646,30 +662,37 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
         .into_iter()
         .filter_map(|(folder, now)| Some((folder.id?, now?)))
         .collect();
-    let failed = failed.map(|first| match left {
-        0 | 1 => first,
-        _ => {
-            let all = tr!("undo-move-left", count = left);
-            tr!("undo-reasons", first = first, second = all)
+    let failed = failed.map(|mut first| {
+        for log in also_failed {
+            first.log = format!("{}; {log}", first.log);
+        }
+        match left {
+            0 | 1 => first,
+            _ => first.then(tr!("undo-move-left", count = left).into()),
         }
     });
 
     // What the Move did for good. Older entries can be about the same names.
     let replaced = (!plan.replaced.is_empty()).then(|| {
-        tr!(
+        let said = tr!(
             "undo-move-replaced",
             count = plan.replaced.len(),
             name = first_name(plan.replaced.iter().map(|(_, to)| to))
-        )
+        );
+        // One whole path, for the name that is said; all could be 100k.
+        let first = plan.replaced.first().map(|(_, to)| to);
+        first.into_iter().fold(UndoError::from(said), UndoError::at)
     });
     let copied = (!plan.copied.is_empty()).then(|| {
-        tr!(
+        let said = tr!(
             "undo-move-copied",
             count = plan.copied.len(),
             // What was picked, because a folder that went through a link is in
             // one with another name.
             name = first_name(plan.copied.iter().map(|(from, _)| from))
-        )
+        );
+        let first = plan.copied.first().map(|(from, _)| from);
+        first.into_iter().fold(UndoError::from(said), UndoError::at)
     });
     let nothing = (plan.tangled || plan.unsure).then(|| {
         unsettled.extend(
@@ -677,11 +700,13 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
                 .moved()
                 .flat_map(|(from, to)| [from.clone(), to.clone()]),
         );
-        if plan.unsure {
+        let said = if plan.unsure {
             tr!("undo-move-unsure")
         } else {
             tr!("undo-move-tangled")
-        }
+        };
+        let first = record.moved().next().map(|(_, to)| to);
+        first.into_iter().fold(UndoError::from(said), UndoError::at)
     });
     for (from, to) in plan.replaced.into_iter().chain(plan.copied) {
         unsettled.extend([from, to]);
@@ -694,11 +719,16 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
     let problem = [failed, replaced, copied, nothing]
         .into_iter()
         .flatten()
-        .reduce(|first, second| tr!("undo-reasons", first = first, second = second));
+        .reduce(UndoError::then);
+    let (result, log) = match problem {
+        None => (Ok(Undone::Reverted), None),
+        Some(why) => (Err(why.said), Some(why.log)),
+    };
     Applied {
-        partly: problem.is_some() && went_partly,
+        partly: result.is_err() && went_partly,
         made_again,
-        result: problem.map_or(Ok(Undone::Reverted), Err),
+        result,
+        log,
         retry: None,
         unsettled,
         bulk_rename: None,
@@ -726,7 +756,7 @@ async fn undo_move_step(
     record: &MoveRecord,
     known: &HashMap<Location, Known>,
     made: &mut Vec<(RemovedFolder, Option<FileId>)>,
-) -> Result<(), String> {
+) -> Result<(), UndoError> {
     match step {
         UndoMoveStep::MakeFolder(folder) => {
             check_leads_there(record, &folder.at).await?;
@@ -746,12 +776,14 @@ async fn undo_move_step(
 
 /// Refuses to put anything at `place` if a link has taken the place of a
 /// folder above it since the Move. Such a link can lead anywhere.
-async fn check_leads_there(record: &MoveRecord, place: &Location) -> Result<(), String> {
+async fn check_leads_there(record: &MoveRecord, place: &Location) -> Result<(), UndoError> {
     let Some(folder) = place.parent().filter(|_| record.is_real()) else {
         return Ok(());
     };
     match resolve(place)?.real_path(&folder).await {
-        Ok(real) if real != folder => Err(tr!("undo-folder-elsewhere", name = named(&folder))),
+        Ok(real) if real != folder => Err(about(&folder, |name| {
+            tr!("undo-folder-elsewhere", name = name)
+        })),
         // One that is gone fails with a reason of its own.
         Ok(_) | Err(VfsError::NotFound { .. } | VfsError::Unsupported { .. }) => Ok(()),
         Err(err) => Err(naming_only_the_file(err)),
@@ -790,7 +822,7 @@ fn first_name<'a>(mut items: impl Iterator<Item = &'a Location>) -> String {
 /// Its permissions come before anything is put into it, so a private folder
 /// is never open to others with something in it. Until [`finish_folder`] its
 /// owner can always write to it.
-async fn make_folder_again(folder: &RemovedFolder) -> Result<bool, String> {
+async fn make_folder_again(folder: &RemovedFolder) -> Result<bool, UndoError> {
     let backend = resolve(&folder.at)?;
     match backend.metadata(&folder.at).await {
         Ok(entry) if entry.kind == EntryKind::Directory => return Ok(false),
@@ -807,11 +839,12 @@ async fn make_folder_again(folder: &RemovedFolder) -> Result<bool, String> {
         && backend.caps().contains(Caps::SET_PERMISSIONS)
         && let Err(err) = backend.set_permissions(&folder.at, mode | 0o700).await
     {
+        let mut why = words(err).at(&folder.at);
         // Still empty, and `remove` takes only an empty folder.
         if let Err(left) = backend.remove(&folder.at).await {
-            eprintln!("skidbladnir: couldn't undo: {}: {left}", folder.at);
+            why.log = format!("{}; {left}", why.log);
         }
-        return Err(words(err));
+        return Err(why);
     }
     Ok(true)
 }
@@ -819,14 +852,20 @@ async fn make_folder_again(folder: &RemovedFolder) -> Result<bool, String> {
 /// Gives a folder made by [`make_folder_again`] the rest of what it had, now
 /// that it is filled: the time, which filling it changed, and permissions
 /// that keep even its owner from writing.
-async fn finish_folder(folder: &RemovedFolder) -> Result<(), String> {
+///
+/// A time that can't be set is no failure of the undo, and is only written to
+/// the log, here.
+async fn finish_folder(folder: &RemovedFolder) -> Result<(), UndoError> {
     let backend = resolve(&folder.at)?;
     if folder.modified.is_some()
         && let Err(err) = backend.set_times(&folder.at, None, folder.modified).await
     {
         // Everything is back where it was; the time alone is not worth a
         // notice.
-        eprintln!("skidbladnir: couldn't undo: {}: {err}", folder.at);
+        eprintln!(
+            "skidbladnir: couldn't set the time of {} again: {err}",
+            folder.at
+        );
     }
     match folder.mode {
         Some(mode) if mode & 0o700 != 0o700 && backend.caps().contains(Caps::SET_PERMISSIONS) => {
@@ -842,7 +881,7 @@ async fn finish_folder(folder: &RemovedFolder) -> Result<(), String> {
 async fn remove_made_folder(
     folder: &Location,
     known: &HashMap<Location, Known>,
-) -> Result<(), String> {
+) -> Result<(), UndoError> {
     let backend = resolve(folder)?;
     let backend = backend.as_ref();
     if let Err(VfsError::NotFound { .. }) = backend.metadata(folder).await {
@@ -852,15 +891,15 @@ async fn remove_made_folder(
     remove_new_folder(backend, folder).await
 }
 
-/// `core::fs::trash::restore_or_explain` is blocking `std::fs` I/O (see that module's
+/// `core::fs::trash::restore_or_reason` is blocking `std::fs` I/O (see that module's
 /// doc comment on why it's allowed to be), so it runs on a blocking-pool
 /// thread rather than the async task calling this, the same `spawn_blocking`
 /// + `JoinError`-mapping shape `ui::trashview`'s `run_blocking` helper uses.
-async fn restore(id: TrashId) -> Result<(), String> {
-    match tokio::task::spawn_blocking(move || trash::restore_or_explain(&id)).await {
+async fn restore(id: TrashId) -> Result<(), UndoError> {
+    match tokio::task::spawn_blocking(move || trash::restore_or_reason(&id)).await {
         Ok(Ok(_path)) => Ok(()),
-        Ok(Err(err)) => Err(naming_only_the_file(err)),
-        Err(join_err) => Err(tr!("undo-delete-internal", detail = join_err.to_string())),
+        Ok(Err(why)) => Err(why),
+        Err(join_err) => Err(tr!("undo-delete-internal", detail = join_err.to_string()).into()),
     }
 }
 
@@ -895,8 +934,10 @@ async fn undo_bulk_rename(
             .collect()
     };
     let Some(backend) = crate::modules::resolve(dir) else {
+        let none = UndoError::from(tr!("error-no-backend", scheme = dir.scheme.as_str())).at(dir);
         return Applied {
-            result: Err(tr!("error-no-backend", scheme = dir.scheme.as_str())),
+            result: Err(none.said),
+            log: Some(none.log),
             retry: None,
             unsettled: names_of(moves),
             partly: false,
@@ -909,8 +950,10 @@ async fn undo_bulk_rename(
     // Without the folder there is nothing to undo, now or later. Keeping the
     // step would block every older one.
     if is_no_folder(backend.as_ref(), dir).await {
+        let gone = about(dir, |name| tr!("undo-folder-gone", name = name));
         return Applied {
-            result: Err(tr!("undo-folder-gone", name = named(dir))),
+            result: Err(gone.said),
+            log: Some(gone.log),
             retry: None,
             unsettled: names_of(moves),
             partly: false,
@@ -961,8 +1004,10 @@ async fn undo_bulk_rename(
                 replaced.insert(current.clone());
             }
             Err(err) => {
+                let why = naming_only_the_file(err).at(dir.join(current));
                 return Applied {
-                    result: Err(naming_only_the_file(err)),
+                    result: Err(why.said),
+                    log: Some(why.log),
                     retry: Some(retry_of(moves.to_vec())),
                     unsettled: Vec::new(),
                     partly: false,
@@ -982,8 +1027,13 @@ async fn undo_bulk_rename(
         .map(|(before, now)| (dir.join(before), dir.join(now)))
         .collect();
     let retry = (!outcome.remaining.is_empty()).then(|| retry_of(outcome.remaining));
+    let (result, log) = match outcome.error {
+        None => (Ok(Undone::Reverted), None),
+        Some(why) => (Err(why.said), Some(why.log)),
+    };
     Applied {
-        result: outcome.error.map_or(Ok(Undone::Reverted), Err),
+        result,
+        log,
         retry,
         unsettled: names_of(&outcome.skipped),
         partly: false,
@@ -1055,11 +1105,11 @@ async fn check_same(
     called: &Location,
     known: &HashMap<Location, Known>,
     check: Check,
-) -> Result<(), String> {
+) -> Result<(), UndoError> {
     match look(backend, location, known, check).await {
         Ok(Found::Same) => Ok(()),
-        Ok(Found::Another) => Err(tr!("undo-item-replaced", name = named(called))),
-        Ok(Found::Unsure) => Err(tr!("undo-item-unsure", name = named(called))),
+        Ok(Found::Another) => Err(about(called, |name| tr!("undo-item-replaced", name = name))),
+        Ok(Found::Unsure) => Err(about(called, |name| tr!("undo-item-unsure", name = name))),
         Err(err) => Err(naming_only_the_file(err)),
     }
 }
@@ -1078,29 +1128,29 @@ async fn rename_back(
     from: &Location,
     to: &Location,
     known: &HashMap<Location, Known>,
-) -> Result<(), String> {
+) -> Result<(), UndoError> {
     if from == to {
         return Ok(());
     }
     let Some(backend) = crate::modules::resolve(from) else {
-        return Err(tr!("error-no-backend", scheme = from.scheme.as_str()));
+        return Err(tr!("error-no-backend", scheme = from.scheme.as_str()).into());
     };
     check_same(backend.as_ref(), from, from, known, Check::IfDoubted).await?;
     backend
         .rename_noreplace(from, to)
         .await
-        .map_err(naming_only_the_file)
+        .map_err(|err| naming_only_the_file(err).at(from))
 }
 
-fn resolve(location: &Location) -> Result<Box<dyn Backend>, String> {
+fn resolve(location: &Location) -> Result<Box<dyn Backend>, UndoError> {
     crate::modules::resolve(location)
-        .ok_or_else(|| tr!("error-no-backend", scheme = location.scheme.as_str()))
+        .ok_or_else(|| tr!("error-no-backend", scheme = location.scheme.as_str()).into())
 }
 
-/// The name of `location` for a reason; the log gets the whole path.
-fn named(location: &Location) -> String {
-    eprintln!("skidbladnir: couldn't undo: {location}");
-    name_in_a_reason(&display_name(location))
+/// The sentence that `said` builds around the name of `location`; the log's
+/// wording also has its whole path.
+fn about(location: &Location, said: impl FnOnce(String) -> String) -> UndoError {
+    UndoError::from(said(name_in_a_reason(&display_name(location)))).at(location)
 }
 
 /// Undoes New File: takes the file at `created` away without ever deleting
@@ -1127,20 +1177,21 @@ async fn take_back_new_file(
     created: &Location,
     trash_root: Option<&Path>,
     trashed: &mut Option<TrashId>,
-) -> Result<Undone, String> {
+) -> Result<Undone, UndoError> {
     let words = naming_only_the_file;
     let entry = backend.metadata(created).await.map_err(words)?;
     if entry.kind != EntryKind::File {
-        return Err(tr!("undo-new-replaced", name = named(created)));
+        return Err(about(created, |name| tr!("undo-new-replaced", name = name)));
     }
 
     if created.is_local() && backend.caps().contains(Caps::TRASH) {
         let id = move_to_trash(created, trash_root).await.map_err(|err| {
-            tr!(
-                "undo-new-file-not-trashed",
-                name = named(created),
-                reason = naming_only_the_file(err)
-            )
+            let why = naming_only_the_file(err);
+            let mut all = about(created, |name| {
+                tr!("undo-new-file-not-trashed", name = name, reason = why.said)
+            });
+            all.log = format!("{}: {}", all.log, why.log);
+            all
         })?;
         // Only the wording depends on this look, so it can't lose anything.
         let in_trash = Location::local(id.files_path());
@@ -1152,7 +1203,9 @@ async fn take_back_new_file(
     }
 
     if !reads_as_empty(backend, created).await.map_err(words)? {
-        return Err(tr!("undo-new-file-changed", name = named(created)));
+        return Err(about(created, |name| {
+            tr!("undo-new-file-changed", name = name)
+        }));
     }
     backend.remove(created).await.map_err(words)?;
     Ok(Undone::Reverted)
@@ -1195,14 +1248,14 @@ async fn move_to_trash(
 /// it, in one step, so nothing has to be checked beforehand; but its reason
 /// is the system's raw text (and just "Failure" on SFTP), so a refusal
 /// without a clear reason of its own is explained by looking inside.
-async fn remove_new_folder(backend: &dyn Backend, created: &Location) -> Result<(), String> {
+async fn remove_new_folder(backend: &dyn Backend, created: &Location) -> Result<(), UndoError> {
     let entry = backend
         .metadata(created)
         .await
         .map_err(naming_only_the_file)?;
     // `remove` would delete a file or a symlink that took the name.
     if entry.kind != EntryKind::Directory {
-        return Err(tr!("undo-new-replaced", name = named(created)));
+        return Err(about(created, |name| tr!("undo-new-replaced", name = name)));
     }
     let Err(err) = backend.remove(created).await else {
         return Ok(());
@@ -1215,9 +1268,11 @@ async fn remove_new_folder(backend: &dyn Backend, created: &Location) -> Result<
             .await
             .is_ok_and(|items| !items.is_empty())
     {
-        return Err(tr!("undo-new-folder-not-empty", name = named(created)));
+        return Err(about(created, |name| {
+            tr!("undo-new-folder-not-empty", name = name)
+        }));
     }
-    Err(naming_only_the_file(err))
+    Err(naming_only_the_file(err).at(created))
 }
 
 #[cfg(test)]
@@ -1619,6 +1674,13 @@ mod tests {
                          is in its old folder now"
                 .to_owned();
             assert_eq!(result, Err(taken), "{what}");
+            let refused = apply_step(UndoStep::from(UndoEntry::Trash {
+                id: id.clone(),
+                original: Location::local(&path),
+            }))
+            .await;
+            let log = refused.log.expect("a failure to log");
+            assert!(log.contains(&path.display().to_string()), "{what}: {log}");
             // Its record is intact too: it restores once the name is free.
             std::fs::rename(&path, dir.join("moved away")).unwrap();
             assert_eq!(
@@ -1713,7 +1775,9 @@ mod tests {
     /// Takes back the new file at `path`, with the trash in `dir/Trash`.
     async fn take_back(backend: &dyn Backend, path: &Path, dir: &Path) -> Result<Undone, String> {
         let trash = dir.join("Trash");
-        take_back_new_file(backend, &Location::local(path), Some(&trash), &mut None).await
+        take_back_new_file(backend, &Location::local(path), Some(&trash), &mut None)
+            .await
+            .map_err(|why| why.said)
     }
 
     fn trashed(dir: &Path) -> PathBuf {
@@ -1821,7 +1885,7 @@ mod tests {
                 ..Disk::default()
             };
             let undone = take_back(&backend, &path, &dir).await;
-            assert_eq!(undone, Err(naming_only_the_file(denied.clone())));
+            assert_eq!(undone, Err(naming_only_the_file(denied.clone()).said));
             assert!(path.exists(), "no_trash: {no_trash}");
         }
         let backend = Disk {
@@ -1829,7 +1893,7 @@ mod tests {
             ..without_trash()
         };
         let undone = take_back(&backend, &path, &dir).await;
-        assert_eq!(undone, Err(naming_only_the_file(denied.clone())));
+        assert_eq!(undone, Err(naming_only_the_file(denied.clone()).said));
         assert!(path.exists());
         cleanup(dir);
     }
@@ -2438,7 +2502,10 @@ mod tests {
         let disk = Disk::default();
         let checked = check_same(&disk, &inside, &inside, &known, Check::IfDoubted);
         let unsure = "“new” may be a different item by now, so it was left alone";
-        assert_eq!(checked.await, Err(unsure.to_owned()));
+        assert_eq!(
+            checked.await.map_err(|why| why.said),
+            Err(unsure.to_owned())
+        );
     }
 
     /// Its own item goes back under its old name, whichever folder that is
@@ -2529,7 +2596,9 @@ mod tests {
                 ..Disk::default()
             };
             assert_eq!(
-                remove_new_folder(&backend, &Location::local(&path)).await,
+                remove_new_folder(&backend, &Location::local(&path))
+                    .await
+                    .map_err(|why| why.said),
                 Err("the folder “New Folder” isn't empty, so it was left alone".to_owned())
             );
             assert_eq!(std::fs::read(path.join(".hidden")).unwrap(), b"precious");
@@ -2558,8 +2627,10 @@ mod tests {
                 ..Disk::default()
             };
             assert_eq!(
-                remove_new_folder(&backend, &Location::local(&path)).await,
-                Err(naming_only_the_file(error))
+                remove_new_folder(&backend, &Location::local(&path))
+                    .await
+                    .map_err(|why| why.said),
+                Err(naming_only_the_file(error).said)
             );
         }
         cleanup(dir);
@@ -2573,7 +2644,7 @@ mod tests {
         let undone = remove_new_folder(&LocalBackend::new(), &Location::local(&path)).await;
         assert_eq!(std::fs::read(&path).ok().as_deref(), Some(&b"precious"[..]));
         assert_eq!(
-            undone,
+            undone.map_err(|why| why.said),
             Err("“New Folder” is no longer what was created, so it was left alone".to_owned())
         );
         cleanup(dir);

@@ -73,10 +73,18 @@ impl DirectoryView {
         menu.replaced |= replaced;
     }
 
-    /// Closes the open popover if it is outdated, and gives a name or path
-    /// field that was open below it the focus back, as Escape does.
+    /// Closes the open popover if it is outdated.
     pub(super) fn close_outdated_menu(&mut self) -> Task<Message> {
-        if !(self.menu_open || self.open_with_open) || !self.menu_is_outdated() {
+        if !self.menu_is_outdated() {
+            return Task::none();
+        }
+        self.close_popover()
+    }
+
+    /// Closes the open popover, if any, and gives a name or path field that
+    /// was open below it the focus back, as Escape does.
+    pub(super) fn close_popover(&mut self) -> Task<Message> {
+        if !(self.menu_open || self.open_with_open) {
             return Task::none();
         }
         self.menu_open = false;

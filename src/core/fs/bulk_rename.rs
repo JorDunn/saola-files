@@ -80,7 +80,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 
 use regex::bytes::{NoExpand, Regex, RegexBuilder};
 
-use crate::core::failure::naming_only_the_file;
+use crate::core::failure::{UndoError, naming_only_the_file};
 use crate::core::vfs::{Backend, Location, VfsError};
 
 /// The longest file name, in bytes, that Linux filesystems accept.
@@ -1010,7 +1010,7 @@ pub fn plan_undo(moves: &[(OsString, OsString)], present: &HashSet<OsString>) ->
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UndoOutcome {
     /// A worded problem, if the undo did not fully complete.
-    pub error: Option<String>,
+    pub error: Option<UndoError>,
     /// `(current name, original name)` for the items an attempted undo left
     /// away from their original names, so a retry entry can be pushed back.
     /// Only filled when the undo itself failed; items skipped up front
@@ -1041,7 +1041,7 @@ pub async fn undo(
         Ok(entries) => entries.into_iter().map(|entry| entry.name).collect(),
         Err(error) => {
             return UndoOutcome {
-                error: Some(naming_only_the_file(error)),
+                error: Some(naming_only_the_file(error).at(dir)),
                 remaining: moves.to_vec(),
                 renamed: Vec::new(),
                 skipped: Vec::new(),
@@ -1086,29 +1086,32 @@ pub async fn undo(
     };
 
     let error = if let Some(failure) = &report.failure {
-        let reason = naming_only_the_file(failure.error.clone());
+        let reason = naming_only_the_file(failure.error.clone()).at(dir);
         Some(match report.parked.first() {
             Some((temp, from)) => {
                 let original = target_of.get(from.as_os_str()).copied().unwrap_or(from);
-                crate::tr!(
+                let said = crate::tr!(
                     "undo-bulk-rename-stuck",
-                    reason = reason,
+                    reason = reason.said,
                     name = original.to_string_lossy().into_owned(),
                     parked = crate::tr!(
                         "bulk-rename-parked",
                         temp = temp.to_string_lossy().into_owned()
                     )
-                )
+                );
+                let log = format!("{said}: {}", reason.log);
+                UndoError { said, log }
             }
             None => reason,
         })
     } else {
         plan.skipped.first().map(|(name, _)| {
-            crate::tr!(
+            let said = crate::tr!(
                 "undo-bulk-rename-skipped",
                 count = plan.skipped.len(),
                 name = name.to_string_lossy().into_owned()
-            )
+            );
+            UndoError::from(said).at(dir.join(name))
         })
     };
     // `apply` reports `(current name, the name it started from)`.
@@ -2100,7 +2103,7 @@ mod tests {
         assert_eq!(forward.failure, None);
 
         let outcome = undo(&backend, &dir(), &forward.moved, &set(&[])).await;
-        let error = outcome.error.expect("the undo did not complete");
+        let error = outcome.error.expect("the undo did not complete").said;
         assert!(error.contains(".midgard-files-tmp-1"), "{error}");
         assert!(error.contains("“a”"), "{error}");
         assert_nothing_lost(&backend, &start);
