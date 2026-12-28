@@ -23,6 +23,7 @@ use crate::tr;
 use super::listing::is_hidden_name;
 use super::old_rows::AwaitedTarget;
 use super::sent_rename::Marks;
+use super::show::Add;
 use super::{DirectoryView, Event, Message};
 
 /// The names that file work may have given to another item.
@@ -266,6 +267,12 @@ impl DirectoryView {
             // A new folder starts at the top, as for any request.
             self.start_at_top = true;
             task
+        } else if !self.loading
+            && (self.target_outdated || self.predates_a_batch_end(&location, self.target_reading))
+        {
+            // Files changed, and the rows here may be from before that: a
+            // watcher may not have reported it yet.
+            self.load()
         } else {
             Task::none()
         };
@@ -292,6 +299,49 @@ impl DirectoryView {
             self.end_reveal(tr!("show-reason-typing"));
         }
         let reveal = self.reveal.take()?;
-        self.select_revealed(reveal)
+        self.select_revealed(reveal, Add::Replacing)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::test_support::*;
+    use super::*;
+
+    fn rows(names: &[&str]) -> Vec<FileEntry> {
+        names.iter().map(|name| file(name)).collect()
+    }
+
+    /// A "show in folder" request for `name` in `folder`, whose listing is
+    /// overtaken by file work and is answered without the item.
+    fn overtaken(view: &mut DirectoryView, folder: &Location, name: &str) {
+        view.expect_reveal(folder.clone(), name.into());
+        view.outdate_target();
+        let listed = Message::TargetResolved(folder.clone(), Some(name.into()), Ok(rows(&["a"])));
+        let _ = view.update(listed);
+    }
+
+    /// A watched folder's rows can be behind its files: the watcher may not
+    /// have reported the item yet.
+    #[test]
+    fn an_outdated_request_for_the_shown_folder_is_listed_again() {
+        let home = Location::local("/home");
+        let mut view = listed_view(rows(&["a"]));
+        overtaken(&mut view, &home, "new");
+        assert!(view.take_show_report().is_none(), "not judged by old rows");
+        assert!(view.is_loading());
+        let _ = view.update(Message::Listed(home, Ok(rows(&["a", "new"]))));
+        let report = view.take_show_report().expect("ended");
+        assert!(report.failures.is_empty());
+        assert_eq!(view.selected_entries().len(), 1);
+    }
+
+    #[test]
+    fn an_outdated_request_for_another_folder_starts_at_the_top() {
+        let other = Location::local("/other");
+        let mut view = listed_view(rows(&["a"]));
+        overtaken(&mut view, &other, "a");
+        assert_eq!(view.location(), &other);
+        assert!(view.start_at_top);
     }
 }
