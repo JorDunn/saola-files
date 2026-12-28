@@ -3502,7 +3502,7 @@ mod safety_tests {
         for is_move in [false, true] {
             for spelling in [same_path as fn(&Path) -> PathBuf, dot_path, hard_link] {
                 let (dir, _ctx) = onto_itself(is_move, ConflictChoice::RenameCopy, spelling).await;
-                let copy = std::fs::read_dir(&dir)
+                let copy = std::fs::read_dir(&*dir)
                     .unwrap()
                     .filter_map(Result::ok)
                     .find(|entry| entry.file_name().to_string_lossy().contains("(copy)"))
@@ -4482,7 +4482,7 @@ mod safety_tests {
         // machine; where it isn't, the injected version below still runs.
         let shm = Path::new("/dev/shm");
         let (root, _, dest) = move_fixture();
-        let here = std::fs::metadata(&root).unwrap().dev();
+        let here = std::fs::metadata(&*root).unwrap().dev();
         let away = shm.join(root.file_name().unwrap());
         if !std::fs::metadata(shm).is_ok_and(|meta| meta.dev() != here)
             || std::fs::create_dir(&away).is_err()

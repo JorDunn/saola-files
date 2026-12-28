@@ -252,7 +252,7 @@ fn a_tree_as_deep_as_the_limit_is_copied_moved_and_deleted() {
     let dir = DeepDir::new();
     let (t, out) = (dir.at("t"), dir.dir("out"));
     let end = dir.chain("t", "d", MAX_WALK_DEPTH).join("end");
-    let copied_end = out.join(end.strip_prefix(&dir.0).unwrap());
+    let copied_end = out.join(end.strip_prefix(&*dir.0).unwrap());
     let disk = OtherDisk::plain();
 
     let copied = run_on(&disk, request(OpKind::Copy, &t, &out));
@@ -302,7 +302,7 @@ fn a_move_on_one_disk_takes_a_tree_of_any_depth_in_one_step() {
         .block_on(execute(request, tx, resolve));
     assert!(matches!(rx.try_recv(), Ok(OpEvent::Moved(_))));
     assert_eq!(errors(rx.try_recv().unwrap()), []);
-    assert!(out.join(end.strip_prefix(&dir.0).unwrap()).exists());
+    assert!(out.join(end.strip_prefix(&*dir.0).unwrap()).exists());
     assert!(!dir.at("t").exists());
 }
 

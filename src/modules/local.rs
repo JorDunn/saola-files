@@ -1792,7 +1792,7 @@ mod tests {
         ));
         assert_eq!(std::fs::read(dir.join("A")).unwrap(), b"contents");
         assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"other");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 2);
     }
 
     #[test]
@@ -1809,7 +1809,7 @@ mod tests {
         rename_noreplace_or_respell(&at("a"), &at("A"), taken, |_, _| true).unwrap();
         assert!(!dir.join("a").exists());
         assert_eq!(std::fs::read(dir.join("A")).unwrap(), b"contents");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
     }
 
     #[test]
@@ -1895,7 +1895,7 @@ mod tests {
         std::fs::write(&other, b"a").unwrap();
         std::fs::hard_link(&file, dir.join("hard")).unwrap();
         std::os::unix::fs::symlink(&file, dir.join("soft")).unwrap();
-        std::os::unix::fs::symlink(&dir, dir.join("via")).unwrap();
+        std::os::unix::fs::symlink(&*dir, dir.join("via")).unwrap();
         let at = |name: &str| Location::local(dir.join(name));
         let b = backend();
         assert_eq!(b.same_file(&at("file"), &at("file")).await, Ok(true));
@@ -1966,7 +1966,7 @@ mod tests {
         }
         assert_eq!(b.is_inside(&at("foo"), &at("missing")).await, Ok(false));
         let real = b.real_path(&at("alias/sub/deep")).await.unwrap();
-        let expected = std::fs::canonicalize(&dir).unwrap().join("foo/sub/deep");
+        let expected = std::fs::canonicalize(&*dir).unwrap().join("foo/sub/deep");
         assert_eq!(real, Location::local(expected));
         for nowhere in ["missing", "loop"] {
             assert!(b.real_path(&at(nowhere)).await.is_err(), "{nowhere}");

@@ -435,9 +435,9 @@ fn is_whole(at: &Path) -> bool {
 
 /// `home` with a file in it, `dst/<at>` a link to `target` (seen from the
 /// root) and `src/<at>` a filled folder. Returns the root.
-fn folder_meets_link(at: &str, target: &str) -> PathBuf {
+fn folder_meets_link(at: &str, target: &str) -> TestDir {
     // Its real path, so that it can be compared with what is shown.
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let root = tempdir().canonical();
     folder(root.join("home"));
     put(root.join("home/precious"), OLD);
     fill(&root.join("src").join(at));
@@ -722,7 +722,7 @@ async fn overwrite_works_when_the_sources_are_reached_through_the_link() {
         for kind in KINDS {
             for through in ["dst/x", "alias", "home"] {
                 let what = format!("{places:?} {kind:?} {through}");
-                let root = std::fs::canonicalize(tempdir()).unwrap();
+                let root = tempdir().canonical();
                 let (home, dst) = (root.join("home"), root.join("dst"));
                 fill(&home.join("x"));
                 // Would be taken for the next source once `dst/x` is a copy
@@ -770,7 +770,7 @@ async fn overwrite_deeper_in_a_tree_keeps_the_rest_of_the_source_in_reach() {
     for places in TOGETHER {
         for kind in KINDS {
             let what = format!("{places:?} {kind:?}");
-            let root = std::fs::canonicalize(tempdir()).unwrap();
+            let root = tempdir().canonical();
             let (home, dst) = (root.join("home"), root.join("dst"));
             for name in ["a", "x", "z"] {
                 fill(&home.join("pack").join(name));
@@ -956,7 +956,7 @@ async fn overwrite_is_refused_where_it_would_be_a_risk() {
             // A server that can't rename, or one that hides that the source
             // is reached through the link.
             let places = Places::OneServer;
-            let root = std::fs::canonicalize(tempdir()).unwrap();
+            let root = tempdir().canonical();
             fill(&root.join("home/x"));
             folder(root.join("dst"));
             link(root.join("home"), root.join("dst/x"));
@@ -1062,7 +1062,7 @@ async fn overwrite_with_trouble(
     at: usize,
 ) -> bool {
     let what = format!("{places:?} {kind:?} through: {through} {wrong:?} at {at}");
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let root = tempdir().canonical();
     let (home, dst) = (root.join("home"), root.join("dst"));
     folder(&home);
     put(home.join("precious"), OLD);
@@ -1135,8 +1135,8 @@ const REPLACEMENTS: [&str; 3] = ["link", "file", "folder"];
 
 /// `home/l` (a link to `home/other`, a file or a folder), and `dst/l`, a link
 /// to `home`. `home/other` has an `l` and a `z` of its own, which nobody picks.
-fn three_of_a_name(replacement: &str, third: &str) -> PathBuf {
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+fn three_of_a_name(replacement: &str, third: &str) -> TestDir {
+    let root = tempdir().canonical();
     let home = root.join("home");
     folder(home.join("other"));
     folder(root.join("dst"));
@@ -1240,7 +1240,7 @@ async fn a_link_replaced_inside_a_tree_keeps_the_originals_right() {
     for places in TOGETHER {
         for kind in KINDS {
             let what = format!("{places:?} {kind:?}");
-            let root = std::fs::canonicalize(tempdir()).unwrap();
+            let root = tempdir().canonical();
             let (home, dst) = (root.join("home"), root.join("dst"));
             // `dst/pack/l` leads to `home`; the pack is picked through it.
             folder(home.join("pack"));
@@ -1272,7 +1272,7 @@ async fn a_moved_folder_that_the_destination_was_spelled_through_replaces_a_link
     for places in TOGETHER {
         for target in ["home", "file"] {
             let what = format!("{places:?} {target}");
-            let root = std::fs::canonicalize(folder_meets_link("x", target)).unwrap();
+            let root = folder_meets_link("x", target);
             put(root.join("file"), OLD);
             link(root.join("dst"), root.join("src/x/way"));
             let into = root.join("src/x/way");
@@ -1404,8 +1404,8 @@ fn real_entry(at: &Path) -> Option<PathBuf> {
 const NAMES: [&str; 3] = ["l", "x", "z"];
 
 /// A random tree: folders two deep, files that all differ, and links.
-fn random_tree(dice: &mut Dice) -> PathBuf {
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+fn random_tree(dice: &mut Dice) -> TestDir {
+    let root = tempdir().canonical();
     let mut folders: Vec<PathBuf> = ["a", "b", "c"].iter().map(|name| root.join(name)).collect();
     folders.iter().for_each(folder);
     for level in 0..2 {

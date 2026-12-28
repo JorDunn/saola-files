@@ -569,15 +569,15 @@ mod tests {
     #[test]
     fn a_directory_owned_by_someone_else_is_not_private() {
         let base = scratch("owner");
-        fs::set_permissions(&base, fs::Permissions::from_mode(0o700)).expect("chmod");
-        let meta_ours = fs::metadata(&base).expect("meta");
+        fs::set_permissions(&*base, fs::Permissions::from_mode(0o700)).expect("chmod");
+        let meta_ours = fs::metadata(&*base).expect("meta");
         assert!(is_private_dir(&meta_ours, current_uid()));
         // The same directory judged against a different uid is foreign.
         assert!(!is_private_dir(&meta_ours, current_uid().wrapping_add(1)));
         // And a loose one fails even for its owner.
-        fs::set_permissions(&base, fs::Permissions::from_mode(0o770)).expect("chmod");
+        fs::set_permissions(&*base, fs::Permissions::from_mode(0o770)).expect("chmod");
         assert!(!is_private_dir(
-            &fs::metadata(&base).expect("meta"),
+            &fs::metadata(&*base).expect("meta"),
             current_uid()
         ));
     }

@@ -2154,7 +2154,7 @@ mod tests {
             std::fs::read_to_string(root.join("a")).expect("read a"),
             "contents of b"
         );
-        let present: HashSet<OsString> = std::fs::read_dir(&root)
+        let present: HashSet<OsString> = std::fs::read_dir(&*root)
             .expect("read dir")
             .filter_map(Result::ok)
             .map(|e| e.file_name())

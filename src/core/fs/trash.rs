@@ -1194,7 +1194,7 @@ mod tests {
 
         let id = trash_into(&path, &home_trash).unwrap();
         // Remove the folder the file used to live in.
-        std::fs::remove_dir_all(&source_dir).unwrap();
+        std::fs::remove_dir_all(&*source_dir).unwrap();
 
         let result = restore(&id);
         assert!(result.is_err());
@@ -1339,7 +1339,7 @@ mod tests {
         // is one on an ordinary Linux machine.
         let root = tempdir();
         let away = Path::new("/dev/shm").join(root.file_name().unwrap());
-        let here = std::fs::metadata(&root).unwrap().dev();
+        let here = std::fs::metadata(&*root).unwrap().dev();
         if !std::fs::metadata("/dev/shm").is_ok_and(|meta| meta.dev() != here)
             || std::fs::create_dir(&away).is_err()
         {

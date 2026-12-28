@@ -354,7 +354,7 @@ impl LocalDir {
     }
 
     fn names(&self) -> Vec<OsString> {
-        let entries = std::fs::read_dir(&self.0).unwrap();
+        let entries = std::fs::read_dir(&*self.0).unwrap();
         entries.map(|entry| entry.unwrap().file_name()).collect()
     }
 }

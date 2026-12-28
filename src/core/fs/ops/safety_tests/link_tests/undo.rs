@@ -404,7 +404,7 @@ async fn a_folder_that_changed_during_a_question_is_not_taken_for_the_one_before
         "there and back",
     ];
     for change in changes {
-        let root = std::fs::canonicalize(tempdir()).unwrap();
+        let root = tempdir().canonical();
         for at in ["x", "y", "src", "src2"] {
             folder(root.join(at));
         }
@@ -474,7 +474,7 @@ async fn a_folder_that_changed_during_a_question_is_not_taken_for_the_one_before
 #[tokio::test]
 async fn an_undo_that_fails_puts_nothing_into_another_folder() {
     for taken in ["two/p", "two/p/second", "nested", "nothing"] {
-        let root = std::fs::canonicalize(tempdir()).unwrap();
+        let root = tempdir().canonical();
         for at in ["one/p", "two/p", "out", "foreign"] {
             folder(root.join(at));
         }
@@ -520,7 +520,7 @@ async fn an_undo_that_fails_puts_nothing_into_another_folder() {
 #[tokio::test]
 async fn older_steps_know_a_folder_that_an_undo_made_again() {
     for older in ["rename", "move", "paste", "new"] {
-        let root = std::fs::canonicalize(tempdir()).unwrap();
+        let root = tempdir().canonical();
         for at in ["work", "elsewhere", "out/q"] {
             folder(root.join(at));
         }
@@ -591,7 +591,7 @@ async fn older_steps_know_a_folder_that_an_undo_made_again() {
 /// Nothing goes through a link that took the place of a source folder.
 #[tokio::test]
 async fn nothing_goes_back_through_a_link_in_the_place_of_its_folder() {
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let root = tempdir().canonical();
     for at in ["src/in", "out", "foreign/in"] {
         folder(root.join(at));
     }
@@ -617,7 +617,7 @@ async fn nothing_goes_back_through_a_link_in_the_place_of_its_folder() {
 /// still asks about the next. The undo leaves that one alone.
 #[tokio::test]
 async fn an_item_changed_while_the_move_still_ran_is_not_taken_for_ours() {
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let root = tempdir().canonical();
     for at in ["src/first", "out"] {
         folder(root.join(at));
     }
@@ -653,7 +653,7 @@ async fn an_item_changed_while_the_move_still_ran_is_not_taken_for_ours() {
 #[tokio::test]
 async fn an_inner_item_changed_while_the_move_still_ran_is_not_taken_for_ours() {
     for theirs in ["folder", "file"] {
-        let root = std::fs::canonicalize(tempdir()).unwrap();
+        let root = tempdir().canonical();
         for at in ["src/pack", "out/pack"] {
             folder(root.join(at));
         }
@@ -701,7 +701,7 @@ async fn an_inner_item_changed_while_the_move_still_ran_is_not_taken_for_ours() 
 #[tokio::test]
 async fn an_undo_that_only_made_a_folder_again_went_in_part() {
     let places = Places::TwoDisks;
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let root = tempdir().canonical();
     for at in ["src/empty", "src/full", "out"] {
         folder(root.join(at));
     }
@@ -725,7 +725,7 @@ async fn an_undo_that_only_made_a_folder_again_went_in_part() {
 /// Looked up for the last time at the end, also where nothing was asked.
 #[tokio::test]
 async fn a_link_pointed_elsewhere_by_the_end_of_a_move_leaves_nothing_to_undo() {
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let root = tempdir().canonical();
     for at in ["x", "y", "src"] {
         folder(root.join(at));
     }
@@ -748,7 +748,7 @@ async fn a_link_pointed_elsewhere_by_the_end_of_a_move_leaves_nothing_to_undo() 
 #[tokio::test]
 async fn an_undo_that_went_only_in_part_says_so() {
     for taken in [1, 2] {
-        let root = std::fs::canonicalize(tempdir()).unwrap();
+        let root = tempdir().canonical();
         for at in ["src", "out"] {
             folder(root.join(at));
         }

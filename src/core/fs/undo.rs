@@ -1908,8 +1908,8 @@ mod tests {
         // The folder can't be read for a moment: everything is retried.
         use std::os::unix::fs::PermissionsExt;
         let allow = |mode| std::fs::Permissions::from_mode(mode);
-        std::fs::set_permissions(&dir, allow(0o000)).unwrap();
-        if std::fs::read_dir(&dir).is_ok() {
+        std::fs::set_permissions(&*dir, allow(0o000)).unwrap();
+        if std::fs::read_dir(&*dir).is_ok() {
             return; // root is not held back by permissions
         }
         let applied = apply_step(step.clone()).await;
@@ -1917,7 +1917,7 @@ mod tests {
         assert_eq!(applied.retry.as_ref(), Some(&step), "nothing is forgotten");
         assert_eq!(applied.bulk_rename, Some(Location::local(&dir)));
         assert_eq!(applied.unsettled, []);
-        std::fs::set_permissions(&dir, allow(0o755)).unwrap();
+        std::fs::set_permissions(&*dir, allow(0o755)).unwrap();
 
         let applied = apply_step(applied.retry.unwrap()).await;
         assert_eq!(std::fs::read(dir.join("a2")).unwrap(), b"other");

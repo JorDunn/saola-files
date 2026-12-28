@@ -810,7 +810,7 @@ mod tests {
 
         let scratch = TestDir::new("state");
         // The scratch dir already exists; make it recognisably non-0700.
-        std::fs::set_permissions(&scratch, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+        std::fs::set_permissions(&*scratch, std::fs::Permissions::from_mode(0o755)).expect("chmod");
         let path = scratch.join("saola/files/state.toml");
         let store = Store::load(Some(path.clone()));
         store.save().expect("saves");

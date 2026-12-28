@@ -36,6 +36,17 @@ impl TestDir {
         fs::create_dir(&path).expect("a new temporary folder");
         TestDir(path)
     }
+
+    /// The same folder under its real path, without any link, for a test
+    /// that compares it with what the app shows.
+    ///
+    /// Use this, not `fs::canonicalize(TestDir::new(..))`: that drops the
+    /// folder at the end of the statement, and whatever the test then makes
+    /// under the path is never removed.
+    pub(crate) fn canonical(mut self) -> Self {
+        self.0 = fs::canonicalize(&self.0).expect("the folder is there");
+        self
+    }
 }
 
 impl Deref for TestDir {
@@ -46,11 +57,8 @@ impl Deref for TestDir {
     }
 }
 
-impl AsRef<Path> for TestDir {
-    fn as_ref(&self) -> &Path {
-        &self.0
-    }
-}
+// No `AsRef<Path>`: with it a function could take a `TestDir` by value and
+// drop it, removing the folder the caller still means to use.
 
 // Lets `&TestDir` go wherever an `impl Into<PathBuf>` is asked for.
 impl AsRef<OsStr> for TestDir {
@@ -87,9 +95,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_canonical_folder_is_removed_like_any_other() {
+        let dir = TestDir::new("test-dir-canonical").canonical();
+        let path = dir.to_path_buf();
+        assert!(path.is_dir() && path == fs::canonicalize(&path).unwrap());
+        drop(dir);
+        assert!(!path.exists());
+    }
+
+    #[test]
     fn a_panicking_test_still_removes_its_read_only_folders() {
         let outside = TestDir::new("test-dir-outside");
-        fs::set_permissions(&outside, fs::Permissions::from_mode(0o500)).unwrap();
+        fs::set_permissions(&*outside, fs::Permissions::from_mode(0o500)).unwrap();
         let mut made = PathBuf::new();
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let dir = TestDir::new("test-dir-inside");
@@ -105,7 +122,7 @@ mod tests {
         }));
         assert!(result.is_err());
         assert!(!made.as_os_str().is_empty() && !made.exists());
-        let mode = fs::metadata(&outside).unwrap().permissions().mode();
+        let mode = fs::metadata(&*outside).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o500, "a link's target is left alone");
     }
 
