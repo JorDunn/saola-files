@@ -7,7 +7,6 @@ use std::ffi::OsString;
 use iced::{Task, window};
 
 use core::failure::{Failure, Operation};
-use core::fs::entry::FileEntry;
 use core::vfs::{Location, VfsError};
 use skidbladnir::{core, integration, modules, tr, ui};
 
@@ -202,12 +201,7 @@ impl App {
         }
         directory_task(
             self.focused,
-            Task::perform(
-                list_for_reveal(parent, name),
-                |(location, select, result)| {
-                    ui::dirview::Message::TargetResolved(location, select, result)
-                },
-            ),
+            Task::perform(list_for_reveal(parent, name), |message| message),
         )
     }
 }
@@ -236,29 +230,24 @@ fn raise_window_task() -> Task<Message> {
 }
 
 /// `Self::reveal_active`'s async half (Stage 15): lists `parent` and
-/// pairs the result with `name` in exactly the `(Location, Option<
-/// OsString>, Result<Vec<FileEntry>, VfsError>)` shape `dirview::Message::
-/// TargetResolved` already expects — see that variant's own doc comment.
+/// answers with the `dirview::Message::TargetResolved` that selects `name` in
+/// it — see that variant's own doc comment — marked if the listing left
+/// items out.
 /// A `parent` with no backend (an unresolvable scheme, or a remote
 /// authority that raced ahead and dropped its pooled connection between
 /// `reveal_active`'s own check and this call actually running) surfaces as
 /// an ordinary worded `VfsError` the directory view already knows how to
 /// render as its empty state, not a panic or a silently dropped call.
-async fn list_for_reveal(
-    parent: Location,
-    name: OsString,
-) -> (
-    Location,
-    Option<OsString>,
-    Result<Vec<FileEntry>, core::vfs::VfsError>,
-) {
-    let listing = match modules::resolve(&parent) {
-        Some(backend) => backend.list(&parent).await,
-        None => Err(core::vfs::VfsError::Unavailable {
-            message: tr!("error-no-backend", scheme = parent.scheme.as_str()),
-        }),
+async fn list_for_reveal(parent: Location, name: OsString) -> ui::dirview::Message {
+    let (listing, left_out) = match modules::resolve(&parent) {
+        Some(backend) => ui::dirview::list_marking(backend.as_ref(), &parent).await,
+        None => {
+            let message = tr!("error-no-backend", scheme = parent.scheme.as_str());
+            (Err(core::vfs::VfsError::Unavailable { message }), false)
+        }
     };
-    (parent, Some(name), listing)
+    let resolved = ui::dirview::Message::TargetResolved(parent, Some(name), listing);
+    ui::dirview::marked(resolved, left_out)
 }
 
 #[cfg(test)]
@@ -266,6 +255,7 @@ mod tests {
     use futures::StreamExt;
     use iced_test::runtime::{Action, task};
     use integration::dbus::Event;
+    use skidbladnir::core::fs::entry::FileEntry;
     use skidbladnir::keymap::Action as Action_;
     use skidbladnir::ui::dirview::menu;
 

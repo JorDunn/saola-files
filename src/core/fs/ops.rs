@@ -1022,8 +1022,10 @@ async fn remove_tree(state: &mut RemovalState, backend: &dyn Backend, source: Lo
                 return;
             }
             let failures_before = state.failure_count();
-            match backend.list(&location).await {
-                Ok(children) => open.push(OpenRemoval {
+            match backend.list_reporting_gaps(&location).await {
+                // Nothing in a folder that wasn't read completely is removed.
+                Ok((_, true)) => state.fail(location, items_left_out(OpKind::Delete)),
+                Ok((children, false)) => open.push(OpenRemoval {
                     location,
                     children: children.into_iter(),
                     failures_before,
@@ -1201,6 +1203,9 @@ struct OpenFolder {
     children: std::vec::IntoIter<FileEntry>,
     /// Set when `dest` is a temporary folder that will replace a link.
     swap: Option<links::Swap>,
+    /// Not everything in `source` could be read, so a Move takes nothing out
+    /// of it, or out of the folders inside it.
+    partly_read: bool,
 }
 
 /// Something a Move has copied and still has to remove.
@@ -1252,6 +1257,12 @@ impl ExecContext {
                 && self.finish_swap(&done).await
                 && self.is_move
             {
+                if done.partly_read || self.in_partly_read() {
+                    // It stays, and so does the folder around it, without
+                    // a word: the reason was given when it was listed.
+                    self.kept.extend(done.source.parent());
+                    continue;
+                }
                 let id = match (self.resolve)(&done.source) {
                     Some(backend) => backend.identity(&done.source).await.ok().flatten(),
                     None => None,
@@ -1273,6 +1284,21 @@ impl ExecContext {
         }
         self.leave_open_folders().await;
         self.remove_moved(errors_before).await;
+    }
+
+    /// Whether the walk is inside a folder that wasn't read completely.
+    fn in_partly_read(&self) -> bool {
+        self.open.iter().any(|folder| folder.partly_read)
+    }
+
+    /// Records that `source` wasn't read completely.
+    fn fail_partly_read(&mut self, source: &Location) {
+        let kind = if self.is_move {
+            OpKind::Move
+        } else {
+            OpKind::Copy
+        };
+        self.errors.push((source.clone(), items_left_out(kind)));
     }
 
     /// Changes with every item that was moved, was copied and is to be
@@ -1478,19 +1504,23 @@ impl ExecContext {
             }
         }
 
-        let children = match source_backend.list(&source).await {
-            Ok(children) => children,
+        let (children, partly_read) = match source_backend.list_reporting_gaps(&source).await {
+            Ok(listed) => listed,
             Err(err) => {
                 self.errors.push((source, err));
                 return;
             }
         };
+        if partly_read {
+            self.fail_partly_read(&source);
+        }
         self.open.push(OpenFolder {
             source,
             dest: final_dest,
             before,
             children: children.into_iter(),
             swap: None,
+            partly_read,
         });
     }
 
@@ -1887,6 +1917,9 @@ impl ExecContext {
             return;
         }
         let step = self.landing.take();
+        if self.in_partly_read() {
+            return; // the original stays
+        }
         if !self.open.is_empty() {
             let before = self.before.take();
             self.moved.push(Moved {
@@ -1999,6 +2032,17 @@ async fn remove_unchanged(
         });
     }
     backend.remove(source).await
+}
+
+/// The error for a folder that wasn't read completely, worded for what
+/// became of it in an operation of `kind`.
+fn items_left_out(kind: OpKind) -> VfsError {
+    let message = match kind {
+        OpKind::Copy => crate::tr!("items-left-out-copy"),
+        OpKind::Move => crate::tr!("items-left-out-move"),
+        OpKind::Trash | OpKind::Delete => crate::tr!("items-left-out-delete"),
+    };
+    VfsError::Other { message }
 }
 
 /// The error for a location no backend serves.
@@ -2759,6 +2803,7 @@ mod undo_tests;
 #[cfg(test)]
 mod safety_tests {
     mod link_tests;
+    mod unread_tests;
 
     use super::*;
     use crate::core::fs::entry::FileEntry;

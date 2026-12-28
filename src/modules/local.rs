@@ -214,6 +214,8 @@ fn list_blocking(location: &Location) -> Result<(Vec<FileEntry>, bool), VfsError
         // `symlink_metadata` exactly, without a second path lookup.
         let meta = match item.metadata() {
             Ok(meta) => meta,
+            // Deleted since its name was read: it is not there to leave out.
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
             Err(err) => {
                 eprintln!(
                     "skidbladnir: skipping {:?} in {location}: {err}",
