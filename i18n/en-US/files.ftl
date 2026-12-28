@@ -56,6 +56,7 @@ error-create-left = { $reason }, and a file may be left under that name
 error-trash-internal = internal error talking to the trash: { $detail }
 error-op-busy = another file operation is still running
 error-unsafe-entry-name = a folder entry has a name that cannot be used safely, so it was skipped
+error-folder-moved = a folder on the way to it was moved or replaced while this was running, so it was left
 items-left-out-copy = some items in it could not be read, so they were not copied
 items-left-out-move = some items in it could not be read, so it was not removed from here, and what was copied from it is now in both places
 items-left-out-delete = some items in it could not be read, so nothing in it was deleted, but items beside it may have been
