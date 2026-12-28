@@ -24,8 +24,8 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Picked {
-    /// Each picked item as it is spelled now: where it really was at the
-    /// start, or why it could not be looked at then.
+    /// Each picked item as it was picked: where it really was at the start,
+    /// or why it could not be looked at then.
     noted: HashMap<Location, Result<Location, VfsError>>,
     /// The real places where this operation has put something, all of them on
     /// the destination's backend.
@@ -72,21 +72,21 @@ impl Picked {
         self.arrived.insert(real.path);
     }
 
-    /// The item noted as `old` is spelled `new` from here on.
-    pub(super) fn respell(&mut self, old: &Location, new: &Location) {
-        if old != new
-            && let Some(noted) = self.noted.get(old).cloned()
-        {
-            self.noted.insert(new.clone(), noted);
-        }
-    }
-
-    /// Whether it can't be told where the item spelled `source` really is.
+    /// Whether it can't be told where the item picked as `source` really is.
     pub(super) fn is_untold(&self, source: &Location) -> bool {
         self.untold.contains(source)
     }
 
-    /// Where to work from for the item spelled `source`: where it really was
+    /// Where the item picked as `source` was at the start, as far as that
+    /// could be told.
+    pub(super) fn noted_place(&self, source: &Location) -> Location {
+        match self.noted.get(source) {
+            Some(Ok(real)) => real.clone(),
+            _ => source.clone(),
+        }
+    }
+
+    /// Where to work from for the item picked as `source`: where it really was
     /// at the start, however its path leads by now. Fails if this operation
     /// has put something there since, which is then not what was picked. A
     /// path that was not picked itself is returned as it is.

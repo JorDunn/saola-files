@@ -757,6 +757,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         kept: HashSet::new(),
         real_names,
         picked,
+        spelled: None,
     };
 
     while !ctx.cancelled
@@ -1398,6 +1399,8 @@ struct ExecContext {
     real_names: links::RealNames,
     /// What was picked, and what has been put in place since.
     picked: Picked,
+    /// Where the item being walked really is, and the path it was picked by.
+    spelled: Option<(Location, Location)>,
 }
 
 /// A folder a copy or move is inside.
@@ -1457,25 +1460,41 @@ impl ExecContext {
         let real = match where_picked(&self.picked, &mut self.holders, &source) {
             Ok(real) => real,
             Err(err) => {
-                self.errors.push((source, err));
+                // By where it was, once its path may lead elsewhere.
+                let at = match self.settled {
+                    true => self.picked.noted_place(&source),
+                    false => source,
+                };
+                self.errors.push((at, err));
                 return;
             }
         };
         self.root = real.clone();
+        self.spelled = (real != source).then(|| (real.clone(), source));
         let errors_before = self.errors.len();
-        self.copy_item(real.clone(), dest).await;
-        // Errors name the paths as they were picked. Not once a link among
-        // them was replaced: those paths lead elsewhere now.
-        if real != source && !self.settled {
-            for (at, _) in self.errors.iter_mut().skip(errors_before) {
-                if let Ok(rest) = at.path.strip_prefix(&real.path) {
-                    *at = match rest.as_os_str().is_empty() {
-                        true => source.clone(),
-                        false => source.join(rest),
-                    };
-                }
-            }
+        self.copy_item(real, dest).await;
+        let mut errors = self.errors.split_off(errors_before);
+        for (at, _) in &mut errors {
+            *at = self.as_picked(at);
         }
+        self.errors.append(&mut errors);
+    }
+
+    /// `at` as the person knows it, for errors and questions: by the path that
+    /// was picked. Not once a link was replaced, which that path may go
+    /// through: it can lead elsewhere now.
+    fn as_picked(&self, at: &Location) -> Location {
+        if let Some((real, picked)) = &self.spelled
+            && !self.settled
+            && same_backend(at, real)
+            && let Ok(rest) = at.path.strip_prefix(&real.path)
+        {
+            return match rest.as_os_str().is_empty() {
+                true => picked.clone(),
+                false => picked.join(rest),
+            };
+        }
+        at.clone()
     }
 
     /// Copies `source` to `dest`; a folder with everything in it.
@@ -2386,11 +2405,12 @@ impl ExecContext {
             Some(choice) => choice,
             None => {
                 let (reply_tx, mut reply_rx) = mpsc::channel(1);
+                let asked_about = self.as_picked(source);
                 let delivered = send_event(
                     &mut self.tx,
                     OpEvent::Conflict {
                         conflict: Conflict {
-                            source: source.clone(),
+                            source: asked_about,
                             dest: dest.clone(),
                         },
                         reply: reply_tx,
@@ -3704,6 +3724,7 @@ mod safety_tests {
             kept: HashSet::new(),
             real_names: links::RealNames::default(),
             picked: Default::default(),
+            spelled: None,
         };
         (ctx, rx)
     }

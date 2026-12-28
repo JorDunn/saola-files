@@ -622,3 +622,24 @@ async fn a_local_link_to_a_folder_stays_under_a_file_from_such_a_server() {
         cleanup(root);
     }
 }
+
+/// The question about a taken name shows the path that was picked, as errors
+/// do.
+#[tokio::test]
+async fn a_question_names_the_source_as_it_was_picked() {
+    for places in TOGETHER {
+        for kind in KINDS {
+            let root = new_root(&["p/folder", "dst/folder"]);
+            put(root.join("p/folder/f"), NEW);
+            put(root.join("dst/folder/f"), OLD);
+            link(root.join("p"), root.join("via"));
+            let sources = [root.join("via/folder")];
+            let went = run(places, places.backend(), kind, &sources, &root.join("dst")).await;
+            let what = format!("{places:?} {kind:?}: {:?}", went.errors);
+            let asked: Vec<_> = went.names.iter().map(|c| c.source.clone()).collect();
+            let picked = places.at(&root.join("via/folder/f"), true);
+            assert_eq!(asked.last(), Some(&picked), "{what}");
+            cleanup(root);
+        }
+    }
+}

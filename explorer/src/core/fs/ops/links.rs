@@ -582,11 +582,11 @@ impl ExecContext {
     }
 
     /// Turns every path this operation still uses into its real one, so that
-    /// none goes through a link that is about to be replaced. An item that
-    /// couldn't be looked up, or whose place was taken, is reported and left
-    /// out. What was written down for the undo is turned too
-    /// ([`RealNames`]). Changes nothing if anything else fails. Returns
-    /// `source` and `dest` the same way.
+    /// none goes through a link that is about to be replaced. The waiting
+    /// items stay spelled as picked: [`Picked`] knows where they really are.
+    /// What was written down for the undo is turned too ([`RealNames`]).
+    /// Changes nothing if anything fails. Returns `source` and `dest` the same
+    /// way.
     async fn settle_paths(
         &mut self,
         source: &Location,
@@ -612,21 +612,6 @@ impl ExecContext {
         let root = real.entry(&self.root).await?;
         let new_dest = real.entry(dest).await?;
         let dest_dir = real.folder(&self.dest_dir).await?;
-        let mut waiting = VecDeque::with_capacity(self.waiting.len());
-        let mut gone = Vec::new();
-        // Folders noted under one spelling and used under another from here on.
-        let mut respelled = vec![(self.root.clone(), root.clone())];
-        // Where the waiting items are was noted at the start. Their paths are
-        // not looked up again.
-        for source in &self.waiting {
-            match self.picked.real(source) {
-                Ok(real) => {
-                    respelled.push((source.clone(), real.clone()));
-                    waiting.push_back(real);
-                }
-                Err(err) => gone.push((source.clone(), err)),
-            }
-        }
         let mut open_dests = Vec::with_capacity(self.open.len());
         for folder in &self.open {
             open_dests.push(real.folder(&folder.dest).await?);
@@ -634,11 +619,8 @@ impl ExecContext {
 
         // The walk never follows a link in the source, so all it holds is
         // spelled as the top-level folder plus real folders.
-        for (old, new) in respelled {
-            self.picked.respell(&old, &new);
-            if let (Some(old), Some(new)) = (old.parent(), new.parent()) {
-                self.holders.respell(&old, &new);
-            }
+        if let (Some(old), Some(new)) = (self.root.parent(), root.parent()) {
+            self.holders.respell(&old, &new);
         }
         let old_root = std::mem::replace(&mut self.root, root);
         let rebase = |at: &Location| match at.path.strip_prefix(&old_root.path) {
@@ -659,8 +641,6 @@ impl ExecContext {
         }
         self.kept = self.kept.iter().map(rebase).collect();
         self.record.respell(|step| self.real_names.respell(step));
-        self.waiting = waiting;
-        self.errors.extend(gone);
         self.dest_dir = dest_dir;
         self.settled = true;
         Ok((new_source, new_dest))
