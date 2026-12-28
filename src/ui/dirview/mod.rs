@@ -209,6 +209,9 @@ pub enum Message {
     /// second F2.
     CreateResult(Incident, Location, NewKind, OsString, Result<(), VfsError>),
     // --- features (alphabetical) ---
+    /// Further items of a "show in folder" request whose folder has listed:
+    /// they join what is selected (`show.rs`).
+    AlsoShow(Vec<OsString>),
     /// A bulk rename, or its undo, ended in this folder. Sent to every view,
     /// ahead of the listing that follows; see `batch.rs`.
     BulkRenameEnded(Location),
@@ -507,6 +510,9 @@ pub struct DirectoryView {
     reveal: Option<show::Reveal>,
     /// How the last such request ended, until the app takes it.
     show_report: Option<show::Report>,
+    /// The folder a request was last met in, while the view stays there: a
+    /// further item of that request can still arrive.
+    revealed: Option<Location>,
     /// The rows of the folder just left, for drawing only.
     old_rows: Option<old_rows::OldRows>,
     /// Whether `entries` is a listing of `location`: false from leaving a
@@ -617,6 +623,7 @@ impl DirectoryView {
             target_deferred: false,
             reveal: None,
             show_report: None,
+            revealed: None,
             refocus_on_scroll: false,
             summary: summary::Cache::default(),
             scroll_id: Id::unique(),
@@ -814,6 +821,7 @@ impl DirectoryView {
                 self.on_create_result(incident, dir, kind, name, result)
             }
             // --- features (alphabetical) ---
+            Message::AlsoShow(names) => (Task::none(), self.on_also_show(names)),
             Message::BulkRenameEnded(dir) => {
                 self.on_bulk_rename_ended(dir);
                 (Task::none(), None)

@@ -41,9 +41,7 @@ impl App {
                     return raise;
                 }
                 self.supersede_listing(&location);
-                let (reveal, listing) = self.reveal_active(location).abortable();
-                self.dbus_listing = listing;
-                Task::batch([raise, reveal])
+                Task::batch([raise, self.reveal_active(location)])
             }
             Event::Properties(locations) => Task::batch([
                 raise,
@@ -51,10 +49,7 @@ impl App {
                     Message::DbusPropertiesResolved(items, failures)
                 }),
             ]),
-            Event::AlsoAsked(locations) => {
-                self.also_show(locations);
-                raise
-            }
+            Event::AlsoAsked(locations) => Task::batch([raise, self.also_show(locations)]),
             Event::Unreadable(uris) => {
                 let failures = uris
                     .into_iter()
@@ -99,18 +94,31 @@ impl App {
         self.focused_view().is_some_and(|view| view.is_typing())
     }
 
-    /// The further items of one request. Those in the folder being shown are
-    /// selected with the first; the window can't show another folder.
-    fn also_show(&mut self, locations: Vec<Location>) {
+    /// The further items of one request. Those in the folder of the first
+    /// are selected with it, whether or not it has listed yet; the window
+    /// can't show another folder.
+    fn also_show(&mut self, locations: Vec<Location>) -> Task<Message> {
         let typing = self.is_typing();
         let mut failures = Vec::new();
+        // Items of a folder that listed before they arrived.
+        let mut late = Vec::new();
         for location in locations {
             let view = ui::explorer::find_mut(&mut self.views, self.focused);
             if view.is_some_and(|view| view.also_reveal(&location)) {
                 continue;
             }
+            let listed = self
+                .focused_view()
+                .and_then(|view| view.revealed_name(&location));
             let reason = if typing {
                 tr!("show-reason-typing")
+            } else if let Some(name) = listed {
+                if !self.trash_active {
+                    late.push(name);
+                    continue;
+                }
+                // Not selected unseen.
+                tr!("show-reason-left")
             } else if !location.is_local() && self.remote.pooled(&location).is_none() {
                 tr!("show-reason-not-connected")
             } else {
@@ -119,6 +127,10 @@ impl App {
             failures.push(unshown(core::failure::display_name(&location), reason));
         }
         self.report_new(Operation::Show, failures);
+        if late.is_empty() {
+            return Task::none();
+        }
+        self.update_view(self.focused, ui::dirview::Message::AlsoShow(late))
     }
 
     /// Ends the app by closing its window, once a D-Bus request can no
@@ -152,23 +164,25 @@ impl App {
 
     /// Several calls can arrive close together, above all when D-Bus started
     /// the app and hands over everything it kept waiting. The last one wins,
-    /// so the listing an earlier one still waits for is stopped. Not for a
-    /// server address: that opens the connect dialog, and the view behind it
-    /// keeps what it is loading.
+    /// so the listing an earlier one still waits for is stopped, and an
+    /// address still being connected to no longer moves the view. Not for a
+    /// server that still has to be connected to: that opens the connect
+    /// dialog, and the view behind it keeps what it is loading.
     pub(super) fn supersede_listing(&mut self, location: &Location) {
-        if location.is_local() {
-            self.dbus_listing.abort();
+        if !location.is_local() && self.remote.pooled(location).is_none() {
+            return;
         }
-        // The older request gives way without a word. A server that still
-        // has to be connected to leaves the view, and the request, alone.
-        if (location.is_local() || self.remote.pooled(location).is_some())
-            && let Some(view) = ui::explorer::find_mut(&mut self.views, self.focused)
-        {
+        self.dbus_listing.abort();
+        // The older request gives way without a word.
+        if let Some(view) = ui::explorer::find_mut(&mut self.views, self.focused) {
             view.forget_reveal();
         }
         // Nor is an address still being looked at.
-        if location.is_local() || self.remote.pooled(location).is_some() {
-            self.address_seq += 1;
+        self.address_seq += 1;
+        // The dialog stays: an answer meant for one server must not be lost
+        // or land on another.
+        if let Some(pending) = self.pending_connect.as_mut() {
+            pending.overtake();
         }
     }
 
@@ -199,10 +213,14 @@ impl App {
         if let Some(view) = ui::explorer::find_mut(&mut self.views, self.focused) {
             view.expect_reveal(parent.clone(), name.clone());
         }
-        directory_task(
-            self.focused,
-            Task::perform(list_for_reveal(parent, name), |message| message),
-        )
+        // The listing before this one, if still under way, would be taken
+        // for this request's. That includes one that was left running while
+        // this server was being connected to.
+        self.dbus_listing.abort();
+        let listing = Task::perform(list_for_reveal(parent, name), |message| message);
+        let (listing, handle) = directory_task(self.focused, listing).abortable();
+        self.dbus_listing = handle;
+        listing
     }
 }
 
@@ -792,5 +810,197 @@ mod tests {
         request(&mut app, Event::AlsoAsked(vec![item("b")])).await;
         assert!(told(&app, &["“b”", "isn't connected"]));
         assert!(!told(&app, &["only one folder"]));
+    }
+
+    /// A server holding `/srv/a`, already connected. Each test names its own
+    /// host, since the pool is shared.
+    fn server(app: &App, host: &str) -> Location {
+        let dir = Location::parse(&format!("sftp://me@{host}.invalid/srv"));
+        let entry = FileEntry {
+            name: "a".into(),
+            kind: core::fs::entry::EntryKind::File,
+            size: 1,
+            modified: None,
+            is_symlink: false,
+            mode: None,
+        };
+        let backend = core::vfs::FakeBackend::new().with_dir(dir.path.clone(), vec![entry]);
+        app.remote.register(&dir, std::sync::Arc::new(backend));
+        dir
+    }
+
+    /// A missing item of the newer request must still be reported when the
+    /// older listing is answered first.
+    #[cfg(feature = "sftp")]
+    #[tokio::test]
+    async fn a_server_request_stops_the_listing_an_older_one_waits_for() {
+        let folder = Folder::new("older-local", &["a"]);
+        let mut app = app();
+        let dir = server(&app, "newer");
+        let older = pending(&mut app, folder.item("a"));
+        let newer = pending(&mut app, dir.join("gone"));
+        settle(&mut app, older).await;
+        settle(&mut app, newer).await;
+        assert_eq!(here(&app), dir);
+        assert!(told(&app, &["gone", "no item with that name"]));
+        assert!(!told(&app, &["went elsewhere"]));
+    }
+
+    /// Without a word, also for a request that only browses.
+    #[cfg(feature = "sftp")]
+    #[tokio::test]
+    async fn browsing_a_server_replaces_an_older_request_without_a_word() {
+        let folder = Folder::new("older-browse", &["a"]);
+        let mut app = app();
+        let dir = server(&app, "browsed");
+        let root = Location {
+            path: "/".into(),
+            ..dir.clone()
+        };
+        let older = pending(&mut app, folder.item("a"));
+        let newer = app.update(Message::Dbus(Event::Browse(root.clone())));
+        assert_eq!(listings(older).await, 0);
+        settle(&mut app, newer).await;
+        assert_eq!(here(&app), root);
+        assert!(notices(&app).is_empty());
+    }
+
+    /// The same when the server is connected only after the older request
+    /// arrived, so nothing was stopped when the address came in.
+    #[cfg(feature = "sftp")]
+    #[tokio::test]
+    async fn a_reveal_stops_the_listing_of_the_one_before_it() {
+        let folder = Folder::new("before-reveal", &["a"]);
+        let mut app = app();
+        let dir = server(&app, "later");
+        let older = pending(&mut app, folder.item("a"));
+        let newer = app.reveal_active(dir.join("a"));
+        assert_eq!(listings(older).await, 0);
+        settle(&mut app, newer).await;
+        assert_eq!(here(&app), dir);
+        assert_eq!(selected(&app), ["a"]);
+    }
+
+    /// Ends the connection attempt in flight successfully.
+    #[cfg(feature = "sftp")]
+    async fn connects(app: &mut App) {
+        let request = app
+            .pending_connect
+            .as_ref()
+            .and_then(|pending| pending.request.as_ref())
+            .expect("an attempt");
+        let (id, location) = (request.id, request.location.clone());
+        let backend = core::vfs::FakeBackend::new();
+        app.remote.register(&location, std::sync::Arc::new(backend));
+        let event = core::remote::ConnectEvent::Connected;
+        let task = app.update(Message::ConnectEvent(id, event));
+        settle(app, task).await;
+    }
+
+    /// The server connects after a newer request has arrived, before or
+    /// after that one's folder has listed.
+    #[cfg(feature = "sftp")]
+    #[tokio::test]
+    async fn a_server_that_connects_late_does_not_take_over_a_newer_request() {
+        for listed_first in [false, true] {
+            let folder = Folder::new(&format!("late-server-{listed_first}"), &["a"]);
+            let mut app = app();
+            let server = format!("sftp://me@slow-{listed_first}.invalid/srv/b");
+            request(&mut app, Event::Reveal(Location::parse(&server))).await;
+            let mut newer = Some(pending(&mut app, folder.item("gone")));
+            if listed_first && let Some(task) = newer.take() {
+                settle(&mut app, task).await;
+            }
+            connects(&mut app).await;
+            if let Some(task) = newer {
+                settle(&mut app, task).await;
+            }
+            assert!(app.pending_connect.is_none());
+            assert_eq!(here(&app), folder.here(), "listed first: {listed_first}");
+            assert!(told(&app, &["gone", "no item with that name"]));
+            assert!(told(&app, &["a newer request"]));
+        }
+    }
+
+    /// Asked for again after the newer request, the server's is the newest.
+    #[cfg(feature = "sftp")]
+    #[tokio::test]
+    async fn a_server_asked_for_again_while_it_connects_is_gone_to() {
+        let folder = Folder::new("asked-again", &["a"]);
+        let mut app = app();
+        let server = Location::parse("sftp://me@again.invalid/");
+        request(&mut app, Event::Browse(server.clone())).await;
+        request(&mut app, Event::Reveal(folder.item("a"))).await;
+        request(&mut app, Event::Browse(server.clone())).await;
+        connects(&mut app).await;
+        assert_eq!(here(&app), server);
+        assert!(notices(&app).is_empty());
+    }
+
+    #[tokio::test]
+    async fn further_items_that_come_after_the_listing_are_selected_or_reported() {
+        let folder = Folder::new("after", &["a", "b", ".hidden"]);
+        let mut app = app();
+        request(&mut app, Event::Reveal(folder.item("a"))).await;
+        let rest = vec![
+            folder.item("b"),
+            folder.item("a"),
+            folder.item(".hidden"),
+            folder.item("gone"),
+            Location::local("/elsewhere/c"),
+        ];
+        request(&mut app, Event::AlsoAsked(rest)).await;
+        assert_eq!(selected(&app), [".hidden", "a", "b"]);
+        assert!(told(&app, &["gone", "no item with that name"]));
+        assert!(told(&app, &["“c”", "only one folder"]));
+        assert!(!told(&app, &["“b”"]));
+    }
+
+    #[tokio::test]
+    async fn a_further_item_of_a_folder_left_by_hand_is_reported() {
+        let folder = Folder::new("left-by-hand", &["a", "b"]);
+        let elsewhere = Folder::new("left-by-hand-other", &[]);
+        let mut app = app();
+        request(&mut app, Event::Reveal(folder.item("a"))).await;
+        let task = app.navigate_active(elsewhere.here());
+        settle(&mut app, task).await;
+        request(&mut app, Event::AlsoAsked(vec![folder.item("b")])).await;
+        assert!(selected(&app).is_empty());
+        assert!(told(&app, &["“b”", "only one folder"]));
+    }
+
+    #[tokio::test]
+    async fn a_further_item_does_not_count_for_a_folder_gone_to_by_hand() {
+        let folder = Folder::new("by-hand", &["a"]);
+        let elsewhere = Folder::new("by-hand-other", &["b"]);
+        let mut app = app();
+        request(&mut app, Event::Reveal(folder.item("a"))).await;
+        let task = app.navigate_active(elsewhere.here());
+        settle(&mut app, task).await;
+        request(&mut app, Event::AlsoAsked(vec![elsewhere.item("b")])).await;
+        assert!(selected(&app).is_empty());
+        assert!(told(&app, &["“b”", "only one folder"]));
+    }
+
+    #[tokio::test]
+    async fn a_further_item_is_not_selected_under_the_trash_view() {
+        let folder = Folder::new("under-trash", &["a", "b"]);
+        let mut app = app();
+        request(&mut app, Event::Reveal(folder.item("a"))).await;
+        app.trash_active = true;
+        request(&mut app, Event::AlsoAsked(vec![folder.item("b")])).await;
+        assert_eq!(selected(&app), ["a"]);
+        assert!(told(&app, &["“b”", "went elsewhere"]));
+    }
+
+    /// Ending the app waits for the requests the D-Bus handlers took, so the
+    /// subscription must be given the app's own gate.
+    #[test]
+    fn the_dbus_subscription_is_given_the_apps_gate() {
+        let app = app();
+        // With the gate shared, the app's now counts one delivery that was
+        // never accepted, and so does not end at once.
+        app.dbus_activation().gate.delivered();
+        assert!(app.dbus_gate.retire().is_some());
     }
 }

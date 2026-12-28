@@ -10,9 +10,9 @@
 use iced::Subscription;
 
 use skidbladnir::core::remote::{ConnectEvent, ConnectId};
-use skidbladnir::{cli, integration, ui};
+use skidbladnir::{integration, ui};
 
-use integration::dbus::{Activation, Gate};
+use integration::dbus::Activation;
 
 use super::{App, KeyboardTarget, Message, directory_message};
 
@@ -132,7 +132,7 @@ impl App {
         // activation` (which never changes after `Self::new`) rather than
         // being unconditional. See `integration::dbus::subscription`'s own
         // doc comment for the full acquire-or-forward handshake this runs.
-        let dbus = dbus_subscription(&self.activation, &self.dbus_gate);
+        let dbus = dbus_subscription(self.dbus_activation());
 
         Subscription::batch([
             keyboard,
@@ -150,6 +150,17 @@ impl App {
     }
 }
 
+impl App {
+    /// What the D-Bus subscription is built from. The gate is the app's own:
+    /// ending the app asks it what the handlers have taken (`Self::leave`).
+    pub(super) fn dbus_activation(&self) -> Activation {
+        Activation {
+            cli: self.activation.clone(),
+            gate: self.dbus_gate.clone(),
+        }
+    }
+}
+
 /// `(id, event)` as a [`Message`] (a plain function, as `Subscription::map`
 /// requires; see the watch streams above).
 fn connect_message((id, event): (ConnectId, ConnectEvent)) -> Message {
@@ -159,10 +170,6 @@ fn connect_message((id, event): (ConnectId, ConnectEvent)) -> Message {
 /// The D-Bus stream. A function of its own because `app::service` runs it
 /// before there is an `App`; built the same way in both places, iced sees
 /// one subscription and keeps the same worker (and bus names) running.
-pub(super) fn dbus_subscription(cli: &cli::Cli, gate: &Gate) -> Subscription<Message> {
-    let activation = Activation {
-        cli: cli.clone(),
-        gate: gate.clone(),
-    };
+pub(super) fn dbus_subscription(activation: Activation) -> Subscription<Message> {
     Subscription::run_with(activation, integration::dbus::subscription).map(Message::Dbus)
 }

@@ -151,9 +151,9 @@ pub(crate) enum Message {
     /// requested location's metadata (Stage 15) — the async half of
     /// opening the properties dialog for a D-Bus `ShowItemProperties`
     /// call, one `modules::resolve` + `Backend::metadata` per
-    /// location. A location that failed to resolve is
-    /// simply missing from this list (see `resolve_dbus_properties`'s own
-    /// doc comment) rather than failing the whole call.
+    /// location. A location that cannot be read is not in the first list; it
+    /// comes back as a failure in the second (see
+    /// `resolve_dbus_properties`), so one does not fail the whole call.
     DbusPropertiesResolved(Vec<(Location, FileEntry)>, Vec<core::failure::Failure>),
     /// Nothing to do: what a task that has nothing to report resolves to.
     Noop,

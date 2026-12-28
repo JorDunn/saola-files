@@ -24,6 +24,15 @@ pub(super) struct Reveal {
     also: Vec<OsString>,
 }
 
+/// What a request's items do to what is selected already.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Add {
+    /// The first items of a request: they become the selection.
+    Replacing,
+    /// Further items: they join it, and the cursor stays where it is.
+    ToSelection,
+}
+
 /// How a request ended, for the app to act on.
 pub struct Report {
     /// The items that could not be shown (usually none).
@@ -37,6 +46,7 @@ impl DirectoryView {
     /// (`Message::TargetResolved`), to show the item `first` in it.
     pub fn expect_reveal(&mut self, folder: Location, first: OsString) {
         self.expect_target();
+        self.revealed = None;
         self.reveal = Some(Reveal {
             folder,
             first,
@@ -109,6 +119,28 @@ impl DirectoryView {
         true
     }
 
+    /// The name of `item` when it is in the folder where a request was last
+    /// met, so that [`Message::AlsoShow`] can still add it.
+    pub fn revealed_name(&self, item: &Location) -> Option<OsString> {
+        if item.parent() != self.revealed {
+            return None;
+        }
+        item.path.file_name().map(OsStr::to_owned)
+    }
+
+    /// `update`'s `Message::AlsoShow` arm: further items that arrived after
+    /// their folder had listed join what is selected.
+    pub(super) fn on_also_show(&mut self, mut names: Vec<OsString>) -> Option<Event> {
+        let folder = self.revealed.clone()?;
+        let first = names.pop()?;
+        let reveal = Reveal {
+            folder,
+            first,
+            also: names,
+        };
+        self.select_revealed(reveal, Add::ToSelection)
+    }
+
     /// Whether something is open that holds text nothing else does: the path
     /// editor, or a rename field whose text has not been sent. A field still
     /// showing the name it sent has nothing to lose; that rename finishes,
@@ -135,11 +167,14 @@ impl DirectoryView {
 
     /// Selects the requested items in the listing that just arrived, showing
     /// hidden files if one of them is hidden. The cursor ends on `first`.
-    pub(super) fn select_revealed(&mut self, reveal: Reveal) -> Option<Event> {
+    pub(super) fn select_revealed(&mut self, reveal: Reveal, add: Add) -> Option<Event> {
         let mut report = Report {
             failures: Vec::new(),
             listed: true,
         };
+        if self.location == reveal.folder {
+            self.revealed = Some(reveal.folder.clone());
+        }
         // A folder that did not list says why itself.
         if self.error.is_some() || self.location != reveal.folder {
             self.show_report = Some(report);
@@ -167,16 +202,26 @@ impl DirectoryView {
             self.show_hidden = true;
             self.recompute_visible();
         }
+        let (cursor, anchor) = (self.selection.cursor(), self.selection.anchor());
         for (count, name) in found.into_iter().enumerate() {
             let at = self
                 .visible
                 .iter()
                 .position(|&i| self.entries.get(i).is_some_and(|entry| entry.name == name));
             match at {
-                Some(index) if count == 0 => self.selection.click(index, name),
-                Some(index) => self.selection.toggle_click(index, name),
-                None => {}
+                Some(index) if count == 0 && add == Add::Replacing => {
+                    self.selection.click(index, name);
+                }
+                // Toggling what is selected would deselect it.
+                Some(index) if !self.selection.is_selected(&name) => {
+                    self.selection.toggle_click(index, name);
+                }
+                _ => {}
             }
+        }
+        if add == Add::ToSelection && cursor.is_some() {
+            self.selection.set_cursor(cursor);
+            self.selection.set_anchor(anchor);
         }
         // Rows that were hidden may want thumbnails now.
         if unhide { self.thumbnail_event() } else { None }
@@ -223,11 +268,15 @@ mod tests {
         let _ = view.update(Message::RenameResult(sent, Ok(())));
     }
 
+    /// Sorted: the selection is a set, with no order of its own.
     fn selected(view: &DirectoryView) -> Vec<OsString> {
-        view.selected_entries()
+        let mut names: Vec<_> = view
+            .selected_entries()
             .iter()
             .map(|entry| entry.name.clone())
-            .collect()
+            .collect();
+        names.sort();
+        names
     }
 
     fn cursor(view: &DirectoryView) -> Option<OsString> {
@@ -256,6 +305,15 @@ mod tests {
                 assert_eq!(cursor(&view), Some(name.into()));
             }
         }
+    }
+
+    #[test]
+    fn a_late_item_joins_the_selection_and_leaves_the_cursor() {
+        let mut view = listed_view(rows(&["a", "b", "c"]));
+        request(&mut view, "c", &["a", "b", "c"]);
+        let _ = view.update(Message::AlsoShow(vec!["a".into(), "c".into()]));
+        assert_eq!(selected(&view), ["a", "c"]);
+        assert_eq!(cursor(&view), Some("c".into()));
     }
 
     #[test]

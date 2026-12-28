@@ -30,6 +30,9 @@ pub(super) enum Arrival {
 pub(super) struct PendingConnect {
     pub(super) connect: ui::dialogs::connect::Connect,
     arrival: Arrival,
+    /// A newer request has decided where to go since this address arrived:
+    /// connecting still finishes, but the view stays where it is.
+    overtaken: bool,
     /// `None` once the attempt reaches a terminal state (`Connected` or
     /// `Failed`) — clearing it is what stops `App::subscription`'s
     /// `connect_sub` binding, the same "`Option` doubles as the
@@ -45,6 +48,14 @@ pub(super) struct PendingConnect {
     /// `host_key_reply`, for `Message::Connect(connect::Message::
     /// AuthSubmitted/AuthSkipped)`.
     auth_reply: Option<futures::channel::mpsc::Sender<Option<String>>>,
+}
+
+impl PendingConnect {
+    /// A newer request decides where the view goes. A connection the person
+    /// asked for in the window is theirs, and still goes there.
+    pub(super) fn overtake(&mut self) {
+        self.overtaken = self.arrival != Arrival::Dialog;
+    }
 }
 
 impl App {
@@ -91,6 +102,7 @@ impl App {
             connect: ui::dialogs::connect::Connect::new(uri.clone(), servers),
             request: None,
             arrival: Arrival::Dialog,
+            overtaken: false,
             host_key_reply: None,
             auth_reply: None,
         });
@@ -111,6 +123,8 @@ impl App {
     pub(super) fn open_address(&mut self, location: Location, arrival: Arrival) -> Task<Message> {
         let invalid = if !names_a_server(&location) {
             Some(tr!("address-invalid"))
+        } else if has_bad_port(&location) {
+            Some(tr!("address-port"))
         } else if has_bare_colon(&location) {
             Some(tr!("address-colon"))
         } else {
@@ -121,13 +135,17 @@ impl App {
             return Task::none();
         }
         let pooled = self.remote.pooled(&location).is_some();
-        // The address already being connected to, sent again: nothing to do.
-        let connecting = self
-            .pending_connect
-            .as_ref()
-            .and_then(|pending| pending.request.as_ref())
-            .is_some_and(|request| request.location == location);
-        if (connecting && !pooled) || self.turned_down(&location) {
+        // The address already being connected to, sent again: the attempt
+        // goes on, and is the newest request once more.
+        let connecting = self.pending_connect.as_mut().filter(|pending| {
+            let request = pending.request.as_ref();
+            request.is_some_and(|request| request.location == location)
+        });
+        if !pooled && let Some(pending) = connecting {
+            pending.overtaken = false;
+            return Task::none();
+        }
+        if self.turned_down(&location) {
             return Task::none();
         }
         if !remote::can_connect(&location.scheme) {
@@ -185,22 +203,14 @@ impl App {
                 });
                 Task::batch([waiting, probe])
             }
-            Arrival::Reveal if named => self.show_in_folder(location),
+            Arrival::Reveal if named => self.reveal_active(location),
             _ => self.navigate_active(location),
         }
     }
 
-    /// Lists the folder that holds `location` and selects it, as a D-Bus
-    /// "show this item" does; an item that is not there is reported.
-    fn show_in_folder(&mut self, location: Location) -> Task<Message> {
-        let (reveal, listing) = self.reveal_active(location).abortable();
-        self.dbus_listing = listing;
-        reveal
-    }
-
     /// `Message::AddressProbed`'s handling. Dropped silently when a later
     /// address has arrived. A person who has moved on since (gone elsewhere,
-    /// to the Trash, or into a rename) is left alone and told why.
+    /// to the Trash, or into typing a name or a path) is left alone and told why.
     pub(super) fn handle_address_probed(
         &mut self,
         seq: u64,
@@ -213,12 +223,12 @@ impl App {
         }
         let stayed = !self.trash_active
             && ui::explorer::find(&self.views, self.focused)
-                .is_some_and(|view| *view.location() == from && view.rename_state().is_none());
+                .is_some_and(|view| *view.location() == from && !view.is_typing());
         if !stayed {
             self.report_address(&location, tr!("address-moved-on").into());
             Task::none()
         } else if is_file {
-            self.show_in_folder(location)
+            self.reveal_active(location)
         } else {
             self.navigate_active(location)
         }
@@ -382,6 +392,7 @@ impl App {
         };
         let location = request.location.clone();
         let arrival = pending.arrival;
+        let overtaken = pending.overtaken;
         match event {
             remote::ConnectEvent::HostKeyPrompt { prompt, reply } => {
                 pending.host_key_reply = Some(reply);
@@ -399,6 +410,10 @@ impl App {
                 // (see its own doc comment) — `Self::navigate_active`'s
                 // `self.remote.pooled(..)` check is guaranteed to find it.
                 self.pending_connect = None;
+                if overtaken {
+                    self.report_address(&location, tr!("address-overtaken").into());
+                    return Task::none();
+                }
                 match arrival {
                     Arrival::Dialog => self.navigate_active(location),
                     Arrival::Open | Arrival::Reveal => self.arrive(location, arrival),
@@ -451,6 +466,22 @@ fn names_a_server(location: &Location) -> bool {
             && host.len() <= MAX_HOST_BYTES
             && user.is_none_or(|user| user.len() <= MAX_USER_BYTES)
     })
+}
+
+/// Whether what follows the host's one colon, or its closing bracket and a
+/// colon, is no port number. [`split_authority`] leaves such a port in the
+/// host.
+fn has_bad_port(location: &Location) -> bool {
+    let authority = location.authority.as_deref().unwrap_or_default();
+    let (_, host, port) = split_authority(authority);
+    port.is_none()
+        && match host.strip_prefix('[') {
+            Some(rest) => rest
+                .split_once(']')
+                .is_some_and(|(_, after)| after.starts_with(':')),
+            // More colons than one: an IPv6 address without brackets.
+            None => host.matches(':').count() == 1,
+        }
 }
 
 /// Whether the host still holds a `:` once the port is split off and is not
@@ -790,6 +821,22 @@ mod tests {
             assert_eq!(here(&app), from);
         }
 
+        #[test]
+        fn a_late_answer_does_not_drop_a_half_typed_path() {
+            let mut app = app_with("sftp://u@typed.test/");
+            connected(&mut app);
+            let from = here(&app);
+            browse(&mut app, "sftp://u@typed.test/srv");
+            let edit = ui::dirview::Message::Action(skidbladnir::keymap::Action::EditPath);
+            let _ = app.update_view(app.focused, edit);
+            let target = Location::parse("sftp://u@typed.test/srv");
+            let _ = app.handle_address_probed(app.address_seq, from.clone(), target, false);
+            assert_eq!(here(&app), from);
+            assert!(app.focused_view().is_some_and(|view| view.is_typing()));
+            let reason = "you moved on before the server answered";
+            assert_eq!(notices(&app), [notice("typed.test", Some("u"), reason)]);
+        }
+
         const SIZES: [(f32, f32); 4] = [
             (MIN_WINDOW_SIZE.width, MIN_WINDOW_SIZE.height),
             (500.0, 400.0),
@@ -977,6 +1024,39 @@ mod tests {
             }
         }
 
+        /// The same for a short address, which opens by itself in windows
+        /// where the long one does not.
+        #[test]
+        fn a_short_address_notice_that_opens_by_itself_leaves_a_file_row() {
+            let listed = |height: f32| {
+                let mut screen = Screen::new(app(), 900.0, height);
+                let id = screen.app.focused;
+                screen.update(crate::app::directory_message((
+                    id,
+                    ui::dirview::Message::TargetResolved(
+                        Location::local("/nonexistent"),
+                        None,
+                        Ok(vec![entry("first-row.txt")]),
+                    ),
+                )));
+                screen
+            };
+            let whole = listed(4000.0).find("first-row.txt").expect("a row").height;
+            let mut opened = 0;
+            for height in (320..=480).step_by(5) {
+                let mut screen = listed(height as f32);
+                let location = Location::parse("sftp://me@short.test/");
+                screen.app.report_address(&location, "no".to_owned().into());
+                opened += usize::from(screen.find("short.test").is_some());
+                let row = screen.find("first-row.txt").map(|bounds| bounds.height);
+                assert!(
+                    row.is_some_and(|row| row + 0.1 >= whole),
+                    "height {height}: {row:?} of {whole}"
+                );
+            }
+            assert!(opened > 0, "the card never opened by itself");
+        }
+
         #[test]
         fn a_newer_address_notice_shows_its_host_above_older_notices() {
             for (width, height) in SIZES {
@@ -1000,17 +1080,13 @@ mod tests {
         }
 
         /// Addresses whose host and port could be read two ways.
-        const BARE_COLONS: [&str; 10] = [
+        const BARE_COLONS: [&str; 6] = [
             "sftp://u@2001:db8::a:5/",
             "sftp://2001:db8::a/",
             "sftp://::1/",
             "sftp://u@::1:22/",
             "sftp://fe80::1%eth0:22/",
-            "sftp://host:abc/",
-            "sftp://host:/",
-            "sftp://host:99999/",
             "sftp://a:b:22/",
-            "sftp://[::1]:x/",
         ];
 
         #[test]
@@ -1021,6 +1097,23 @@ mod tests {
                 assert!(app.pending_connect.is_none(), "{address}");
                 let said = notices(&app).concat().join(" ");
                 assert!(said.contains("has a colon in it"), "{address}: {said}");
+            }
+        }
+
+        #[test]
+        fn an_outside_address_with_a_port_that_is_no_number_says_so() {
+            for address in [
+                "sftp://host:abc/",
+                "sftp://host:/",
+                "sftp://u@host:99999/",
+                "sftp://[::1]:x/",
+            ] {
+                let mut app = app();
+                browse(&mut app, address);
+                assert!(app.pending_connect.is_none(), "{address}");
+                let said = notices(&app).concat().join(" ");
+                assert!(said.contains("the port"), "{address}: {said}");
+                assert!(!said.contains("colon in it"), "{address}: {said}");
             }
         }
 
