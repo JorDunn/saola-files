@@ -546,8 +546,9 @@ impl DirectoryView {
             }
             if !std::mem::replace(&mut known.doubted, true) {
                 let is_on = |mark: &Option<OsString>| mark.as_ref() == Some(old);
+                let new = &known.sent.new_name;
                 self.selection
-                    .hold(old, is_on(&marks.cursor), is_on(&marks.anchor));
+                    .hold(old, new, is_on(&marks.cursor), is_on(&marks.anchor));
                 if let Some(state) = self.rename.as_mut()
                     && state.original == *old
                 {
@@ -1372,6 +1373,39 @@ mod tests {
         assert_eq!(chosen, ["b", "x"]);
         // The Ctrl+click was the person's last move, so the cursor stays.
         assert_eq!(at_cursor(&view), Some("b".into()));
+    }
+
+    #[tokio::test]
+    async fn the_menu_key_picks_no_neighbour_after_the_selection_is_cleared() {
+        let folder = Folder::new(&names(&["a", "b"]));
+        let (mut view, _result) = held(&folder).await;
+        let _ = view.update(Message::Context(
+            super::super::context::Message::EmptyPressed,
+        ));
+        let close = || Message::Menu(super::super::menu::Message::Close);
+        let _ = view.update(close());
+        let _ = view.update(Message::Action(Action::OpenContextMenu));
+        assert!(chosen(&view).is_empty());
+        let _ = view.update(close());
+        let event = enter(&mut view);
+        assert!(event.is_none(), "{event:?}");
+    }
+
+    #[tokio::test]
+    async fn ctrl_clicks_on_the_listed_new_name_have_the_last_word() {
+        for (clicks, left) in [(1, vec!["x"]), (2, vec![])] {
+            let folder = Folder::new(&names(&["a", "b"]));
+            let (mut view, result) = held(&folder).await;
+            view.modifiers = iced::keyboard::Modifiers::CTRL;
+            for _ in 0..clicks {
+                let row = view.row_of(OsStr::new("x")).expect("a row");
+                let _ = view.update(Message::RowClicked(row));
+                // Not a double-click.
+                view.last_click = None;
+            }
+            let _ = view.update(result);
+            assert_eq!(chosen(&view), left, "{clicks}");
+        }
     }
 
     /// The rows are from before the rename when the person picks one.

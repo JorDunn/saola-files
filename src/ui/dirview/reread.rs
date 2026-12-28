@@ -158,6 +158,7 @@ impl DirectoryView {
                 state.buffer = to.to_string_lossy().into_owned();
             }
             state.original = to.clone();
+            state.unsure = false;
         } else if unknown.contains(name) || renamed.iter().any(|(_, to)| to == name) {
             self.rename = None;
         }
@@ -241,11 +242,12 @@ impl DirectoryView {
         }
         self.newest_landed = self.newest_landed.max(answered);
         self.older_rows = older;
-        let listed = result.is_ok();
-        let (task, event) = self.on_listed(location, result);
-        if listed {
+        // Before the rows are applied, so that what is selected on them, for a
+        // request that waited for this reading, stays selected.
+        if result.is_ok() {
             self.finish_bulk_rename(answered);
         }
+        let (task, event) = self.on_listed(location, result);
         (Task::batch([task, self.read_details()]), event)
     }
 

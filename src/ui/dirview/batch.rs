@@ -6,6 +6,10 @@
 //! long nothing with such a name stays selected, and the cursor and the
 //! Shift anchor leave it. Nothing is selected again afterwards.
 //!
+//! An open rename field on such a name stays while the batch runs. After it,
+//! the field goes on only if file work says where its item went
+//! (`reread.rs`): until then Enter renames nothing, and the listing closes it.
+//!
 //! The watcher reports each step, during the batch or long after it, and a
 //! report that old can be about a name that another file has now. So a
 //! report that involves a name of a batch never renames a row: the view
@@ -48,6 +52,11 @@ impl DirectoryView {
         for (from, to) in moves {
             batch.names.extend([from, to]);
         }
+        if let Some(state) = self.rename.as_mut()
+            && batch.names.contains(&state.original)
+        {
+            state.unsure = true;
+        }
         self.drop_unsure(true);
     }
 
@@ -59,7 +68,23 @@ impl DirectoryView {
         batch.landing = Some(self.readings.wrapping_add(1));
     }
 
-    /// A listing numbered `number` has landed.
+    /// Whether a batch of this folder is running, as far as the view has
+    /// heard.
+    pub(super) fn batch_is_running(&self) -> bool {
+        self.batches
+            .get(&self.location)
+            .is_some_and(|batch| batch.running)
+    }
+
+    /// Whether rows of `dir` asked for as reading `number` can be older than
+    /// the end of its last batch.
+    pub(super) fn predates_a_batch_end(&self, dir: &Location, number: u64) -> bool {
+        self.batches
+            .get(dir)
+            .is_some_and(|batch| batch.landing.is_some_and(|first| number < first))
+    }
+
+    /// A listing numbered `number` has landed, or is about to be applied.
     pub(super) fn finish_bulk_rename(&mut self, number: u64) {
         let landed = self.batches.get(&self.location).is_some_and(|batch| {
             !batch.running && batch.landing.is_some_and(|first| number >= first)
@@ -69,6 +94,10 @@ impl DirectoryView {
         }
         // Picked on rows that were still the old ones.
         self.drop_unsure(true);
+        // Which file the field was opened on can't be told from these rows.
+        if self.rename.as_ref().is_some_and(|state| state.unsure) {
+            self.rename = None;
+        }
         if let Some(batch) = self.batches.get_mut(&self.location) {
             batch.landing = None;
         }
@@ -383,6 +412,102 @@ mod tests {
             .flatten()
             .filter_map(|target| Some(target.path.file_name()?.to_string_lossy().into_owned()))
             .collect()
+    }
+
+    #[test]
+    fn enter_in_a_field_left_open_over_a_batch_renames_nothing() {
+        for typed in [false, true] {
+            for listed in [false, true] {
+                let mut folder = Folder::new(&["a", "b", "c"]);
+                folder.screen.click("b");
+                folder.screen.act(Action::Rename);
+                if typed {
+                    folder.screen.send(Message::RenameChanged("new".into()));
+                }
+                // The undo of a swap: the file that was "b" is now "a".
+                folder.start(&[("a", "b"), ("b", "a")]);
+                folder.end();
+                if listed {
+                    let listing = folder.ask();
+                    folder.screen.land(listing);
+                    assert!(folder.screen.view.rename_state().is_none(), "{typed}");
+                }
+                let event = folder.screen.send(Message::RenameSubmitted);
+                assert!(event.is_none(), "{typed}, {listed}: {event:?}");
+                assert!(folder.screen.view.rename_state().is_none(), "{typed}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_field_on_another_name_is_not_touched_by_a_batch() {
+        let mut folder = Folder::new(&["a", "b", "c"]);
+        folder.screen.click("c");
+        folder.screen.act(Action::Rename);
+        folder.screen.send(Message::RenameChanged("new".into()));
+        folder.start(&[("a", "b"), ("b", "a")]);
+        folder.end();
+        let listing = folder.ask();
+        folder.screen.land(listing);
+        let event = folder.screen.send(Message::RenameSubmitted);
+        assert!(matches!(event, Some(Event::RenameRequested)), "{event:?}");
+    }
+
+    /// Leaves for another folder, then comes back as a "show in folder"
+    /// request for `name` does.
+    fn show_in_folder(folder: &mut Folder, name: &str) {
+        folder.screen.view.expect_target();
+        let entries = folder.disk.entries();
+        let target = Message::TargetResolved(home(), Some(name.into()), Ok(entries));
+        folder.screen.send(target);
+    }
+
+    #[test]
+    fn show_in_folder_selects_what_a_batch_renamed_while_the_view_was_away() {
+        for undone in [false, true] {
+            let mut folder = Folder::new(&["a", "c"]);
+            folder.start(&[("a", "b")]);
+            if undone {
+                folder.step("a", "b");
+                folder.end();
+                let listing = folder.screen.ask(&folder.disk);
+                folder.screen.land(listing);
+                let _ = folder.screen.view.navigate(Location::local("/other"));
+                folder.start(&[("b", "a")]);
+                folder.step("b", "a");
+            } else {
+                let _ = folder.screen.view.navigate(Location::local("/other"));
+                folder.step("a", "b");
+            }
+            folder.end();
+
+            show_in_folder(&mut folder, if undone { "a" } else { "b" });
+            let shown = if undone { "a" } else { "b" };
+            assert_eq!(folder.screen.selected(), [shown], "undone: {undone}");
+            folder.screen.click("c");
+            folder.screen.click(shown);
+            assert_eq!(folder.screen.selected(), [shown], "undone: {undone}");
+        }
+    }
+
+    /// The request was made while the batch ran, so its listing can be from
+    /// the middle of it: it is not the last word on the names.
+    #[test]
+    fn show_in_folder_asked_during_a_batch_waits_for_newer_rows() {
+        let mut folder = Folder::new(&["a", "c"]);
+        folder.start(&[("a", "b")]);
+        let _ = folder.screen.view.navigate(Location::local("/other"));
+        folder.screen.view.expect_target();
+        let old = folder.disk.entries();
+        folder.step("a", "b");
+        folder.end();
+
+        let target = Message::TargetResolved(home(), Some("b".into()), Ok(old));
+        folder.screen.send(target);
+        assert!(folder.screen.view.is_loading(), "listed again");
+        let newer = (folder.screen.view.readings, folder.disk.entries());
+        folder.screen.land(newer);
+        assert_eq!(folder.screen.selected(), ["b"]);
     }
 
     #[test]

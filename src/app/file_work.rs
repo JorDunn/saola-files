@@ -787,6 +787,33 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn a_batch_or_its_undo_that_panics_lets_names_be_picked_again() {
+        for undone in [false, true] {
+            let mut bench = Bench::new(Ending::Panic);
+            // The field that the bench leaves open would take the keys.
+            let _ = bench.view(dirview::Message::RenameCancelled);
+            let moves = vec![("a".into(), "m".into())];
+            let task = if undone {
+                let dir = bench.dir.clone();
+                bench
+                    .app
+                    .undo_stack
+                    .push(undo::UndoEntry::BulkRename { dir, moves });
+                UNDO(&mut bench)
+            } else {
+                bench.app.start_bulk_rename(bench.dir.clone(), moves)
+            };
+            let work = tokio::spawn(result(task));
+            bench.gate.add_permits(1000);
+            assert!(work.await.is_err(), "panicked");
+
+            let _ = bench.view(dirview::Message::Action(Action::SelectAll));
+            let view = bench.app.focused_view().expect("a view");
+            assert_eq!(view.selected_count(), 3, "undone: {undone}");
+        }
+    }
+
     #[test]
     fn the_app_is_free_again_when_the_work_is_thrown_away() {
         for (name, start) in RUNNING {

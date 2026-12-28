@@ -92,6 +92,7 @@ impl DirectoryView {
         // asked for: its rows are not applied, but the request stands.
         if self.target_outdated
             || (location == self.location && self.target_reading < self.newest_landed)
+            || self.predates_a_batch_end(&location, self.target_reading)
         {
             return self.on_target_outdated(location, select);
         }
@@ -106,6 +107,10 @@ impl DirectoryView {
         // These rows land like any other reading's: an older one that is
         // answered later must not replace them.
         self.newest_landed = self.newest_landed.max(self.target_reading);
+        // Before the rows are applied, so that what is selected on them stays.
+        if result.is_ok() {
+            self.finish_bulk_rename(self.target_reading);
+        }
         let Some(reveal) = reveal else {
             self.pending_select = select;
             return self.update(Message::Listed(location, result));
