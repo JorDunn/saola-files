@@ -1,7 +1,7 @@
 # skidbladnir
 
 Skidbladnir, the file manager for
-[Midgard](https://github.com/JorDunn/libmidgard), a Linux desktop environment
+[Midgard](https://github.com/MidgardDesktop/libmidgard), a Linux desktop environment
 built in Rust (iced 0.14 + zbus) targeting the niri Wayland compositor.
 
 An ordinary toplevel window — the first in the DE — drawn as an ivory (or,

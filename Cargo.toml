@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 description = "Skidbladnir, the file manager for the Midgard desktop environment"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/JorDunn/skidbladnir"
+repository = "https://github.com/MidgardDesktop/skidbladnir"
 
 [features]
 # Protocol backends are feature-gated modules in `src/modules/` — users
@@ -350,7 +350,7 @@ rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 # Lucide glyphs, 0.19.0 added `widget::status_bar`, `capacity_meter` and
 # `text::meta` (status bar, issue #23), 0.20.0 added `widget::search_field`.
 # All additive; nothing here needed migrating.
-saola-theme = { git = "https://github.com/JorDunn/saola-theme", tag = "saola-theme-v0.20.0", version = "0.20.0" }
+saola-theme = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "saola-theme-v0.20.0", version = "0.20.0" }
 
 # `modules::local`'s `spawn_blocking` calls (Stage 3 — CLAUDE.md: "One
 # async runtime: iced's tokio executor and zbus's tokio integration share

@@ -43,7 +43,7 @@ body:
       description: >-
         Prefer native "blocked by" links. Where a link cannot be made, add
         one line per blocker in exactly this form, with the full owner/repo.
-      placeholder: "Blocked by: JorDunn/libmidgard#N"
+      placeholder: "Blocked by: MidgardDesktop/libmidgard#N"
   - type: textarea
     id: notes
     attributes:

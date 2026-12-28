@@ -7,7 +7,7 @@ lives in the `github-orchestrator` skill; keep only this repo's facts here.
 
 -   Owner: JorDunn
 -   Project: 2
--   Repo: JorDunn/skidbladnir
+-   Repo: MidgardDesktop/skidbladnir
 -   Promotion: epic
 -   Waiting: #127
 
@@ -81,10 +81,10 @@ legacy mode).
 ### Theme requests
 
 When a task needs something the theme crate (`saola-theme`, now
-`JorDunn/libmidgard`) does not have (token, style, glyph, style-guide
+`MidgardDesktop/libmidgard`) does not have (token, style, glyph, style-guide
 exception):
 
-1.  File an issue in `JorDunn/libmidgard`, label `theme-request`, and add it
+1.  File an issue in `MidgardDesktop/libmidgard`, label `theme-request`, and add it
     to the board.
 2.  Link it as a blocker of the task here (`Blocked by:` body line if the
     native link fails).
@@ -109,7 +109,7 @@ dependency rule in `AGENTS.md`):
 
 | Repo                 | Path                      | Worked by     |
 | -------------------- | ------------------------- | ------------- |
-| `JorDunn/libmidgard` | `~/Developer/saola-theme` | `saola-theme` |
+| `MidgardDesktop/libmidgard` | `~/Developer/saola-theme` | `saola-theme` |
 
 ## Release notes
 
