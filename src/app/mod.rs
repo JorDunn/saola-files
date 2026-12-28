@@ -30,6 +30,7 @@ mod navigation;
 mod pointer_tests;
 mod properties;
 mod remote_open;
+mod reread;
 mod service;
 mod session;
 #[cfg(test)]
@@ -293,6 +294,9 @@ pub(crate) struct App {
     /// why a second paste while one is in flight is dropped rather than
     /// queued.
     active_op: Option<ops::OpRequest>,
+    /// Whether the running operation met something at its destination, which
+    /// it may then have replaced (`reread.rs`).
+    active_op_had_conflict: bool,
     /// The live progress snapshot for `active_op`, accumulated from its
     /// event stream by `Self::handle_op_event`. Always `Some` exactly when
     /// `active_op` is (kept as two `Option`s rather than one combined type
@@ -600,6 +604,7 @@ impl App {
             clipboard: ops::Clipboard::new(),
             op_ids: ops::OpIdSource::default(),
             active_op: None,
+            active_op_had_conflict: false,
             active_op_progress: None,
             pending_conflict: None,
             pending_link_conflict: None,
@@ -721,9 +726,16 @@ impl App {
             Message::OpEvent(event) => {
                 // A finished or cancelled operation changed what is free.
                 let ended = statusbar::op_event_ends_op(&event);
+                // Noted now: the handling lets go of the request.
+                let changed = self.active_op.as_ref().filter(|_| ended).map(|request| {
+                    let had_conflict = std::mem::take(&mut self.active_op_had_conflict);
+                    reread::Changed::by_op(request, had_conflict)
+                });
                 let task = self.handle_op_event(event);
                 if ended {
-                    Task::batch([task, self.refresh_all_free_space()])
+                    let changed = changed.unwrap_or_default();
+                    let listing = self.read_again(&changed, &[]);
+                    Task::batch([task, self.refresh_all_free_space(), listing])
                 } else {
                     task
                 }
@@ -1170,6 +1182,7 @@ mod tests {
             partly: false,
             made_again: Vec::new(),
             bulk_rename: None,
+            renamed: Vec::new(),
         };
         let _ = app.handle_undo_finished(incident, applied);
         assert_eq!(
@@ -1187,6 +1200,7 @@ mod tests {
             partly: true,
             made_again: Vec::new(),
             bulk_rename: None,
+            renamed: Vec::new(),
         };
         let _ = app.handle_undo_finished(core::failure::Incident::mint(), applied);
         assert_eq!(
@@ -1960,6 +1974,7 @@ mod tests {
             partly: false,
             made_again: Vec::new(),
             bulk_rename: None,
+            renamed: Vec::new(),
         };
         let _ = app.handle_undo_finished(incident(), applied(undo::Undone::Reverted));
         assert!(!app.error_notice.is_showing());
@@ -1992,6 +2007,7 @@ mod tests {
                 partly: false,
                 made_again: Vec::new(),
                 bulk_rename: None,
+                renamed: Vec::new(),
             },
         );
         assert!(app.error_notice.is_showing());

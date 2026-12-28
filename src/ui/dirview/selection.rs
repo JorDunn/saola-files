@@ -203,6 +203,26 @@ impl Selection {
         }
     }
 
+    /// Renames that happened together: what was selected under an old name
+    /// is selected under the new one, also when two items swap names. A new
+    /// name that was already selected was about another item.
+    pub fn rename_all(&mut self, pairs: &[(OsString, OsString)]) {
+        // Every name is taken out before any is added.
+        let moved: Vec<OsString> = pairs
+            .iter()
+            .filter(|(from, _)| self.selected.contains(from))
+            .map(|(_, to)| to.clone())
+            .collect();
+        for (from, to) in pairs {
+            self.forget(from);
+            self.forget(to);
+        }
+        if !moved.is_empty() {
+            self.touch();
+            self.selected.extend(moved);
+        }
+    }
+
     /// A watched rename: if `from` was selected, `to` becomes selected in
     /// its place. This is the whole point of keying `selected` by name
     /// instead of by row index — a rename firing mid-burst doesn't have to

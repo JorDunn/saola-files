@@ -314,6 +314,11 @@ impl From<UndoEntry> for UndoStep {
 impl UndoStep {
     /// The folder and `(current, original)` names of a bulk rename, which
     /// the views of the folder are told of before it is undone.
+    /// What this step would undo.
+    pub fn entry(&self) -> &UndoEntry {
+        &self.entry
+    }
+
     pub fn bulk_rename(&self) -> Option<(&Location, &[(OsString, OsString)])> {
         match &self.entry {
             UndoEntry::BulkRename { dir, moves } => Some((dir, moves)),
@@ -513,6 +518,10 @@ pub struct Applied {
     /// The folder of a bulk rename that was undone, whose views have to hear
     /// that it is over.
     pub bulk_rename: Option<Location>,
+    /// `(where it was, where it is now)` of the items known to have been
+    /// renamed, also by an undo that failed part way. Moves between folders
+    /// are not listed.
+    pub renamed: Vec<(Location, Location)>,
 }
 
 /// [`apply`], but also says what the stack has to be told afterwards.
@@ -525,6 +534,7 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
     let known = &step.known;
     // The `async` blocks give `?` something to return from: one arm, not
     // the whole function.
+    let mut renamed = Vec::new();
     let result = match step.entry {
         UndoEntry::Move(record) => return undo_move(&record, known).await,
         UndoEntry::BulkRename { dir, moves } => {
@@ -534,9 +544,13 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
                 ..applied
             };
         }
-        UndoEntry::Rename { from, to } => rename_back(&to, &from, known)
-            .await
-            .map(|()| Undone::Reverted),
+        UndoEntry::Rename { from, to } => {
+            let done = rename_back(&to, &from, known).await;
+            if done.is_ok() {
+                renamed.push((to, from));
+            }
+            done.map(|()| Undone::Reverted)
+        }
         UndoEntry::New { created } => {
             async {
                 let backend = resolve(&created)?;
@@ -570,6 +584,7 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
         partly: false,
         made_again: Vec::new(),
         bulk_rename: None,
+        renamed,
     }
 }
 
@@ -684,6 +699,7 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
         retry: None,
         unsettled,
         bulk_rename: None,
+        renamed: Vec::new(),
     }
 }
 
@@ -882,6 +898,7 @@ async fn undo_bulk_rename(
             partly: false,
             made_again: Vec::new(),
             bulk_rename: None,
+            renamed: Vec::new(),
         };
     };
     // Without the folder there is nothing to undo, now or later. Keeping the
@@ -894,6 +911,7 @@ async fn undo_bulk_rename(
             partly: false,
             made_again: Vec::new(),
             bulk_rename: None,
+            renamed: Vec::new(),
         };
     }
     // The step for `left`, `(name now, original name)`, keeping what is
@@ -944,12 +962,18 @@ async fn undo_bulk_rename(
                     partly: false,
                     made_again: Vec::new(),
                     bulk_rename: None,
+                    renamed: Vec::new(),
                 };
             }
         }
     }
 
     let outcome = bulk_rename::undo(backend.as_ref(), dir, moves, &replaced).await;
+    let renamed = outcome
+        .renamed
+        .iter()
+        .map(|(before, now)| (dir.join(before), dir.join(now)))
+        .collect();
     let retry = (!outcome.remaining.is_empty()).then(|| retry_of(outcome.remaining));
     Applied {
         result: outcome.error.map_or(Ok(Undone::Reverted), Err),
@@ -958,6 +982,7 @@ async fn undo_bulk_rename(
         partly: false,
         made_again: Vec::new(),
         bulk_rename: None,
+        renamed,
     }
 }
 

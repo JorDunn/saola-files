@@ -27,15 +27,22 @@ use skidbladnir::core::failure::{Failure, Operation};
 use skidbladnir::core::fs::create::NewKind;
 use skidbladnir::core::vfs::{Location, VfsError};
 use skidbladnir::tr;
+use skidbladnir::ui::dirview;
 use skidbladnir::ui::explorer::{self, ViewId};
 use skidbladnir::ui::trashview;
 
+use super::reread::Changed;
 use super::{App, Message, directory_task, trash_task};
 
 /// Proof that file work is running; see the module docs. Cloning it (iced
 /// messages must be `Clone`) keeps the work counted until every copy is gone.
 #[derive(Debug, Clone)]
-pub(crate) struct Held(#[allow(dead_code)] Arc<()>);
+pub(crate) struct Held {
+    #[allow(dead_code)]
+    token: Arc<()>,
+    /// What to read again when the work ends (`reread.rs`).
+    changed: Arc<Changed>,
+}
 
 /// `App`'s side of the tracking.
 #[derive(Debug, Default)]
@@ -84,16 +91,32 @@ impl App {
         self.active_op.is_some() || self.file_work.is_running()
     }
 
+    /// Something that changes files is starting.
+    pub(super) fn note_work_start(&mut self) {
+        self.file_work.note_start();
+        for (_, view) in &mut self.views {
+            view.note_work_start();
+        }
+    }
+
     /// Counts `task` as file work until its result has been handled. For
     /// tasks with one result, which is what `Task::perform` makes.
     pub(super) fn hold(&mut self, task: Task<Message>) -> Task<Message> {
+        self.hold_changing(Changed::default(), task)
+    }
+
+    /// [`Self::hold`] for work after which `changed` is read again.
+    pub(super) fn hold_changing(&mut self, changed: Changed, task: Task<Message>) -> Task<Message> {
         if task.units() == 0 {
             return task;
         }
-        self.file_work.note_start();
+        self.note_work_start();
         // The closure owns the `Held` and iced keeps the closure inside the
         // task. `take` moves it into the first (only) result.
-        let mut held = Some(Held(self.file_work.token.clone()));
+        let mut held = Some(Held {
+            token: self.file_work.token.clone(),
+            changed: Arc::new(changed),
+        });
         task.map(move |message| match held.take() {
             Some(held) => Message::FileWorkEnded(held, Box::new(message)),
             None => message,
@@ -102,9 +125,25 @@ impl App {
 
     /// `Message::FileWorkEnded`: deals with the result, then lets go.
     pub(super) fn handle_file_work_ended(&mut self, held: Held, result: Message) -> Task<Message> {
+        let mut changed = Changed::clone(&held.changed);
+        match &result {
+            Message::UndoFinished(_, applied) => changed.renamed_to(applied.renamed.clone()),
+            Message::BulkRenameDone(_, dir, report) => changed.renamed_to(
+                report
+                    .moved
+                    .iter()
+                    .map(|(now, before)| (dir.join(before), dir.join(now))),
+            ),
+            Message::Explorer(explorer::Message::Directory(
+                id,
+                dirview::Message::RenameResult(sent, Ok(())),
+            )) => changed.applied_by(*id, sent.folder().clone()),
+            _ => {}
+        }
+        let before = self.readings();
         let task = self.dispatch(result);
         drop(held);
-        task
+        Task::batch([task, self.read_again(&changed, &before)])
     }
 
     /// The worded notice for a request on `locations` turned down by
@@ -132,8 +171,9 @@ impl App {
             self.report_refusal(Operation::Create, vec![failure]);
             return Task::none();
         }
+        let changed = Changed::folder(view.location().clone());
         let task = directory_task(id, view.create_new(kind));
-        self.hold(task)
+        self.hold_changing(changed, task)
     }
 
     /// `Event::RenameRequested`: the name typed in view `id`'s rename field.
@@ -150,7 +190,9 @@ impl App {
             return Task::none();
         }
         let task = directory_task(id, view.submit_rename());
-        self.hold(task)
+        let sent = view.rename_state().and_then(|state| state.sent.as_ref());
+        let changed = sent.map_or_else(Changed::default, |sent| Changed::items(sent.locations()));
+        self.hold_changing(changed, task)
     }
 
     /// `Message::Trash`: the trash browser's own messages. Restore and Empty

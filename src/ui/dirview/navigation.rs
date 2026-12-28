@@ -36,11 +36,15 @@ impl DirectoryView {
                 self.drop_removed_from(&mut entries);
                 self.listed = true;
                 self.error = None;
+                self.landed = self.landed.wrapping_add(1);
                 let marks = self.marks();
+                let field_row = self.field_row();
                 self.entries = entries;
                 self.doubt_sent_renames(&marks);
+                self.prune_after_work();
                 self.recompute_visible();
                 self.follow(&marks);
+                let field = self.keep_field_focus(field_row);
                 // Only if the list was left scrolled: most folder changes
                 // then start no task.
                 let scrolled = self
@@ -52,13 +56,17 @@ impl DirectoryView {
                     Task::none()
                 };
                 let task = self.apply_pending_select();
-                (Task::batch([top, task]), self.thumbnail_event())
+                let event = self.finish_deferred_target();
+                (
+                    Task::batch([top, task, field]),
+                    event.or_else(|| self.thumbnail_event()),
+                )
             }
             Err(err) => {
                 self.entries.clear();
                 self.recompute_visible();
                 self.error = Some(err);
-                (Task::none(), None)
+                (Task::none(), self.finish_deferred_target())
             }
         }
     }
@@ -80,6 +88,13 @@ impl DirectoryView {
             let list = self.list_if_stopped();
             return (Task::batch([list, self.read_details()]), None);
         }
+        // A newer reading has landed, or files changed after this one was
+        // asked for: its rows are not applied, but the request stands.
+        if self.target_outdated
+            || (location == self.location && self.target_reading < self.newest_landed)
+        {
+            return self.on_target_outdated(location, select);
+        }
         let reveal = self.reveal.take();
         if location != self.location {
             // Leaves the old folder behind like any other change of folder
@@ -88,6 +103,9 @@ impl DirectoryView {
             let _ = self.enter(location.clone());
             self.start_at_top = true;
         }
+        // These rows land like any other reading's: an older one that is
+        // answered later must not replace them.
+        self.newest_landed = self.newest_landed.max(self.target_reading);
         let Some(reveal) = reveal else {
             self.pending_select = select;
             return self.update(Message::Listed(location, result));
@@ -262,7 +280,7 @@ impl DirectoryView {
     /// and reload, without touching either history stack (the caller
     /// already did that) — unlike `navigate`, which is the "went somewhere
     /// new" path and always clears `forward`.
-    fn enter(&mut self, target: Location) -> Task<Message> {
+    pub(super) fn enter(&mut self, target: Location) -> Task<Message> {
         // Back and forward don't ask for the top.
         self.start_at_top = false;
         let expire = self.set_rows_aside();
@@ -326,7 +344,7 @@ impl DirectoryView {
     /// worth an error). When `pending_rename` is also set (Stage 8's New
     /// Folder/New File flow), additionally starts inline-renaming that
     /// same entry — see `pending_rename`'s doc comment.
-    fn apply_pending_select(&mut self) -> Task<Message> {
+    pub(super) fn apply_pending_select(&mut self) -> Task<Message> {
         let Some(name) = self.pending_select.take() else {
             self.pending_rename = false;
             return Task::none();
