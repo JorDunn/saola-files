@@ -551,7 +551,9 @@ mod tests {
 
     // --- source scans: ids exist, no stray literals ---
 
-    use std::path::{Path, PathBuf};
+    use std::collections::BTreeSet;
+    use std::ops::Range;
+    use std::path::{Component, Path, PathBuf};
 
     /// One string literal found in a source file.
     struct Literal {
@@ -563,93 +565,109 @@ mod tests {
         before: String,
     }
 
-    /// Finds the string literals in Rust source, skipping comments and char
-    /// literals. Not a full lexer: enough for this repo's style, and it errs
-    /// on the side of reporting too much.
-    fn literals(source: &str) -> Vec<Literal> {
-        let chars: Vec<char> = source.chars().collect();
-        let mut found = Vec::new();
-        let (mut i, mut line) = (0, 1);
+    /// Rust source taken apart only as far as the scans below need. Not a
+    /// full lexer, but it knows where comments, strings and character literals
+    /// are, so that nothing written inside one is taken for code.
+    struct Lexed {
+        /// The source with every comment, and the inside of every string and
+        /// character literal, turned into spaces. It has as many characters
+        /// and lines as the source, so a position means the same in both.
+        code: Vec<char>,
+        /// The string literals, in order: where each one starts (its `r` or
+        /// its quote) and where its text is.
+        strings: Vec<(usize, Range<usize>)>,
+    }
+
+    fn is_ident(c: char) -> bool {
+        c.is_alphanumeric() || c == '_'
+    }
+
+    /// Turns a range into spaces and leaves its line breaks.
+    fn blank(chars: &mut [char], range: Range<usize>) {
+        for c in chars.get_mut(range).unwrap_or_default() {
+            if *c != '\n' {
+                *c = ' ';
+            }
+        }
+    }
+
+    fn lex(chars: &[char]) -> Lexed {
+        let at = |i: usize| chars.get(i).copied();
+        let mut code = chars.to_vec();
+        let mut strings = Vec::new();
+        let mut i = 0;
         while i < chars.len() {
             match chars[i] {
-                '\n' => {
-                    line += 1;
-                    i += 1;
-                }
-                '/' if chars.get(i + 1) == Some(&'/') => {
+                '/' if at(i + 1) == Some('/') => {
+                    let start = i;
                     while i < chars.len() && chars[i] != '\n' {
                         i += 1;
                     }
+                    blank(&mut code, start..i);
                 }
-                '/' if chars.get(i + 1) == Some(&'*') => {
-                    let mut depth = 0;
+                '/' if at(i + 1) == Some('*') => {
+                    // Block comments nest.
+                    let (start, mut depth) = (i, 0);
                     while i < chars.len() {
-                        if chars[i] == '/' && chars.get(i + 1) == Some(&'*') {
+                        if chars[i] == '/' && at(i + 1) == Some('*') {
                             depth += 1;
                             i += 2;
-                        } else if chars[i] == '*' && chars.get(i + 1) == Some(&'/') {
+                        } else if chars[i] == '*' && at(i + 1) == Some('/') {
                             depth -= 1;
                             i += 2;
                             if depth == 0 {
                                 break;
                             }
                         } else {
-                            if chars[i] == '\n' {
-                                line += 1;
-                            }
                             i += 1;
                         }
                     }
+                    blank(&mut code, start..i);
                 }
                 '\'' => {
-                    // Char literal ('x', '\n', '"') or a lifetime ('a).
-                    if chars.get(i + 1) == Some(&'\\') {
-                        i += 2;
-                        while i < chars.len() && chars[i] != '\'' {
-                            i += 1;
-                        }
-                        i += 1;
-                    } else if chars.get(i + 2) == Some(&'\'') {
-                        i += 3;
+                    // A character literal ('x', '\n', '{') or a lifetime ('a).
+                    let end = if at(i + 1) == Some('\\') {
+                        // Past the quote, the backslash and what it escapes,
+                        // which may be a quote itself.
+                        (i + 3..chars.len()).find(|&j| chars[j] == '\'')
                     } else {
-                        i += 1;
+                        (at(i + 2) == Some('\'')).then_some(i + 2)
+                    };
+                    match end {
+                        Some(end) => {
+                            blank(&mut code, i + 1..end);
+                            i = end + 1;
+                        }
+                        None => i += 1,
                     }
                 }
-                'r' if matches!(chars.get(i + 1), Some('"' | '#'))
-                    && !chars
-                        .get(i.wrapping_sub(1))
-                        .is_some_and(|c| c.is_alphanumeric() || *c == '_') =>
+                // r"..." and r#"..."#, also after the `b` of a byte string or
+                // the `c` of a C string.
+                'r' if matches!(at(i + 1), Some('"' | '#'))
+                    && match chars[..i] {
+                        [.., before, 'b' | 'c'] => !is_ident(before),
+                        [.., before] => !is_ident(before) || matches!(chars[..i], ['b' | 'c']),
+                        [] => true,
+                    } =>
                 {
-                    // Raw string: r"..." or r#"..."#.
-                    let mut j = i + 1;
-                    let mut hashes = 0;
-                    while chars.get(j) == Some(&'#') {
-                        hashes += 1;
-                        j += 1;
+                    let mut quote = i + 1;
+                    while at(quote) == Some('#') {
+                        quote += 1;
                     }
-                    if chars.get(j) != Some(&'"') {
+                    if at(quote) != Some('"') {
+                        // A raw identifier, such as `r#type`.
                         i += 1;
                         continue;
                     }
-                    let start = j + 1;
-                    let mut end = start;
-                    while end < chars.len() {
-                        if chars[end] == '"'
-                            && (0..hashes).all(|k| chars.get(end + 1 + k) == Some(&'#'))
-                        {
-                            break;
-                        }
-                        end += 1;
-                    }
-                    let end = end.min(chars.len());
-                    let text: String = chars[start..end].iter().collect();
-                    let lines_in = text.matches('\n').count();
-                    found.push(Literal {
-                        before: chars[..i].iter().collect(),
-                        text,
-                        line,
-                    });
-                    line += lines_in;
+                    let hashes = quote - i - 1;
+                    let start = quote + 1;
+                    let end = (start..chars.len())
+                        .find(|&end| {
+                            chars[end] == '"' && (1..=hashes).all(|k| at(end + k) == Some('#'))
+                        })
+                        .unwrap_or(chars.len());
+                    blank(&mut code, start..end);
+                    strings.push((i, start..end));
                     i = end + 1 + hashes;
                 }
                 '"' => {
@@ -659,18 +677,91 @@ mod tests {
                         end += if chars[end] == '\\' { 2 } else { 1 };
                     }
                     let end = end.min(chars.len());
-                    let text: String = chars[start..end].iter().collect();
-                    let lines_in = text.matches('\n').count();
-                    found.push(Literal {
-                        before: chars[..i].iter().collect(),
-                        text,
-                        line,
-                    });
-                    line += lines_in;
+                    blank(&mut code, start..end);
+                    strings.push((i, start..end));
                     i = end + 1;
                 }
                 _ => i += 1,
             }
+        }
+        Lexed { code, strings }
+    }
+
+    /// Finds the string literals in Rust source.
+    fn literals(source: &str) -> Vec<Literal> {
+        let chars: Vec<char> = source.chars().collect();
+        let (mut line, mut counted) = (1, 0);
+        lex(&chars)
+            .strings
+            .into_iter()
+            .map(|(start, text)| {
+                line += chars[counted..start].iter().filter(|c| **c == '\n').count();
+                counted = start;
+                Literal {
+                    text: chars[text].iter().collect(),
+                    line,
+                    before: chars[..start].iter().collect(),
+                }
+            })
+            .collect()
+    }
+
+    /// One `#[...]` or `#![...]`.
+    struct Attribute {
+        /// From the `#` to after the `]`.
+        span: Range<usize>,
+        /// `#![...]`, which belongs to what it is written inside.
+        inner: bool,
+        /// What is between the brackets, without whitespace.
+        body: String,
+    }
+
+    impl Attribute {
+        fn name(&self) -> &str {
+            self.body.split(|c| !is_ident(c)).next().unwrap_or_default()
+        }
+    }
+
+    /// The position of the bracket that closes the one at `open`, or the end.
+    fn closing(code: &[char], open: usize) -> usize {
+        let mut depth = 0;
+        for (i, c) in code.iter().enumerate().skip(open) {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        return i;
+                    }
+                }
+                _ => {}
+            }
+        }
+        code.len()
+    }
+
+    /// The attributes of lexed code, in order.
+    fn attributes(code: &[char]) -> Vec<Attribute> {
+        let mut found = Vec::new();
+        let mut i = 0;
+        while i < code.len() {
+            let inner = code.get(i + 1) == Some(&'!');
+            let open = i + 1 + usize::from(inner);
+            if code[i] != '#' || code.get(open) != Some(&'[') {
+                i += 1;
+                continue;
+            }
+            let close = closing(code, open);
+            let end = code.len().min(close + 1);
+            found.push(Attribute {
+                span: i..end,
+                inner,
+                body: code[open + 1..close]
+                    .iter()
+                    .filter(|c| !c.is_whitespace())
+                    .collect(),
+            });
+            i = end;
         }
         found
     }
@@ -709,83 +800,116 @@ mod tests {
         out
     }
 
-    /// Net `{` minus `}` on a line, ignoring braces inside string and char
-    /// literals (good enough to find where a test-only item ends).
-    fn brace_balance(line: &str) -> i32 {
-        let mut balance = 0;
-        let mut chars = line.chars().peekable();
-        while let Some(c) = chars.next() {
+    /// Whether a `cfg` predicate holds in test builds only: `test`, or an
+    /// `all(...)` with such a part. `any(test, ...)` and `not(test)` also
+    /// hold in the program that ships.
+    fn needs_test(predicate: &str) -> bool {
+        if predicate == "test" {
+            return true;
+        }
+        let Some(parts) = predicate
+            .strip_prefix("all(")
+            .and_then(|rest| rest.strip_suffix(')'))
+        else {
+            return false;
+        };
+        let (mut depth, mut start) = (0, 0);
+        for (i, c) in parts.char_indices() {
             match c {
-                '"' => {
-                    while let Some(inner) = chars.next() {
-                        match inner {
-                            '\\' => {
-                                chars.next();
-                            }
-                            '"' => break,
-                            _ => {}
-                        }
+                '(' => depth += 1,
+                ')' => depth -= 1,
+                ',' if depth == 0 => {
+                    if needs_test(&parts[start..i]) {
+                        return true;
                     }
+                    start = i + 1;
                 }
-                '/' if chars.peek() == Some(&'/') => break,
-                '{' => balance += 1,
-                '}' => balance -= 1,
                 _ => {}
             }
         }
-        balance
+        needs_test(&parts[start..])
     }
 
-    /// The production part of a file, with test-only code blanked out.
-    ///
-    /// - A column-0 `#[cfg(test)]` directly followed by `mod tests {` is the
-    ///   trailing test module: it and everything after it is dropped.
-    /// - Any other `#[cfg(test)]` item (a `mod x;` line, or a fn/impl/mod
-    ///   with a body) is dropped on its own; production code after it is
-    ///   still scanned.
-    ///
-    /// Dropped lines become empty lines, so line numbers stay true.
-    fn production_part(source: &str) -> String {
-        let lines: Vec<&str> = source.lines().collect();
-        let mut out = Vec::with_capacity(lines.len());
-        let mut i = 0;
-        while i < lines.len() {
-            if lines[i].trim() != "#[cfg(test)]" {
-                out.push(lines[i]);
-                i += 1;
-                continue;
-            }
-            let trailing_tests = lines[i] == "#[cfg(test)]"
-                && lines.get(i + 1).is_some_and(|next| {
-                    // `mod tests;` ends on its own line and hides nothing
-                    // else, so it is an ordinary item below.
-                    next.trim_start().starts_with("mod tests") && !next.trim_end().ends_with(';')
-                });
-            if trailing_tests {
-                out.extend(std::iter::repeat_n("", lines.len() - i));
-                break;
-            }
-            // Skip the attribute, then the item: up to a `;` line, or until
-            // the braces opened by the item close again.
-            let mut depth = 0;
-            let mut seen_open = false;
-            loop {
-                let line = lines[i];
-                out.push("");
-                i += 1;
-                depth += brace_balance(line);
-                seen_open |= line.contains('{');
-                let ends_item = if seen_open {
-                    depth <= 0
-                } else {
-                    line.trim_end().ends_with(';')
-                };
-                if ends_item || i >= lines.len() {
-                    break;
-                }
+    /// Where the item, field or statement that starts at `from` ends.
+    fn item_end(code: &[char], from: usize) -> usize {
+        // Its first two words say what kind it is. Attributes and the
+        // `(crate)` of a visibility are not words of it.
+        let mut head = code[from..].iter().collect::<String>();
+        while let Some(rest) = head.trim_start().strip_prefix('#') {
+            let chars: Vec<char> = rest.chars().collect();
+            head = chars[chars.len().min(closing(&chars, 0) + 1)..]
+                .iter()
+                .collect();
+        }
+        let mut words = head.trim_start();
+        if let Some(rest) = words.strip_prefix("pub") {
+            words = rest.trim_start();
+            if words.starts_with('(') {
+                words = words.split_once(')').map_or("", |(_, rest)| rest);
             }
         }
-        out.join("\n")
+        let mut words = words
+            .split(|c| !is_ident(c))
+            .filter(|word| !word.is_empty());
+        let (first, second) = (words.next().unwrap_or(""), words.next().unwrap_or(""));
+        // A `;` alone ends these, whatever braces their value has.
+        let to_semicolon = matches!(first, "let" | "static" | "type" | "use")
+            || (first == "const" && second != "fn");
+        // What is not one of these, such as a field, also ends at a comma.
+        let item = to_semicolon
+            || matches!(
+                first,
+                "async"
+                    | "const"
+                    | "enum"
+                    | "extern"
+                    | "fn"
+                    | "impl"
+                    | "macro_rules"
+                    | "mod"
+                    | "struct"
+                    | "trait"
+                    | "unsafe"
+            );
+        let mut depth = 0;
+        for (i, c) in code.iter().enumerate().skip(from) {
+            match c {
+                '(' | '[' | '{' => depth += 1,
+                // The block around the item closes.
+                ')' | ']' | '}' if depth == 0 => return i,
+                ')' | ']' | '}' => {
+                    depth -= 1;
+                    if depth == 0 && *c == '}' && !to_semicolon {
+                        return i + 1;
+                    }
+                }
+                ';' if depth == 0 => return i + 1,
+                ',' if depth == 0 && !item => return i + 1,
+                _ => {}
+            }
+        }
+        code.len()
+    }
+
+    /// The production part of a file, with every `#[cfg(test)]` item blanked
+    /// out. Line breaks stay, so line numbers stay true.
+    fn production_part(source: &str) -> String {
+        let mut chars: Vec<char> = source.chars().collect();
+        let code = lex(&chars).code;
+        let mut dropped = 0;
+        for attribute in attributes(&code) {
+            let test = !attribute.inner
+                && attribute
+                    .body
+                    .strip_prefix("cfg(")
+                    .and_then(|rest| rest.strip_suffix(')'))
+                    .is_some_and(|predicate| needs_test(predicate.trim_end_matches(',')));
+            if test && attribute.span.start >= dropped {
+                dropped = item_end(&code, attribute.span.end);
+                blank(&mut chars, attribute.span.start..dropped);
+            }
+        }
+        chars.into_iter().collect()
     }
 
     /// Whether the text before a literal ends with one of `openers`
@@ -1091,11 +1215,35 @@ mod tests {
                 || text.contains("\\u{"))
     }
 
+    /// Attributes whose texts are for the compiler or for developers. A text
+    /// in any other attribute, such as `#[error("...")]`, may reach a person.
+    const SILENT_ATTRIBUTES: &[&str] = &[
+        "allow",
+        "cfg",
+        "deny",
+        "deprecated",
+        "doc",
+        "expect",
+        "forbid",
+        "ignore",
+        "must_use",
+        "path",
+        "should_panic",
+        "warn",
+    ];
+
     /// The literals of one source file that read like text for a person,
     /// with their line numbers, before the allowlist is applied.
     fn visible_literals(source: &str) -> Vec<(usize, String)> {
+        let production = production_part(source);
+        let chars: Vec<char> = production.chars().collect();
+        let silent: Vec<Range<usize>> = attributes(&lex(&chars).code)
+            .into_iter()
+            .filter(|attribute| SILENT_ATTRIBUTES.contains(&attribute.name()))
+            .map(|attribute| attribute.span)
+            .collect();
         let mut found = Vec::new();
-        for literal in literals(&production_part(source)) {
+        for literal in literals(&production) {
             // Log text, id markers and embedded assets are not
             // user-visible.
             if follows(
@@ -1113,8 +1261,8 @@ mod tests {
             {
                 continue;
             }
-            let line_start = literal.before.rfind('\n').map_or(0, |at| at + 1);
-            if literal.before[line_start..].trim_start().starts_with("#[") {
+            let start = literal.before.chars().count();
+            if silent.iter().any(|span| span.contains(&start)) {
                 continue;
             }
             found.push((literal.line, literal.text));
@@ -1122,48 +1270,155 @@ mod tests {
         found
     }
 
-    /// Whether `source` has a `mod name;` line, with or without visibility.
-    fn declares(source: &str, name: &str) -> bool {
-        source.lines().map(str::trim).any(|line| {
-            let Some(item) = line.strip_suffix(';') else {
-                return false;
-            };
-            let mut words = item.split_whitespace().rev();
-            !line.starts_with("//") && words.next() == Some(name) && words.next() == Some("mod")
-        })
+    /// One `mod name;` of a file.
+    struct Declaration {
+        name: String,
+        /// What `#[path = "..."]` says, when the line has one.
+        path: Option<String>,
+        /// The folders of the `mod x {}` blocks the line is written inside.
+        inline: PathBuf,
+        under_test: bool,
     }
 
-    /// Whether a file (a path from the top of the repository) is compiled for tests
-    /// only: the `mod` line that includes it is under `#[cfg(test)]`, or the
-    /// file with that line is itself test-only. A file or folder name alone
-    /// proves nothing, and a file whose `mod` line is not found is scanned.
-    fn test_only(file: &Path, read: &dyn Fn(&Path) -> Option<String>) -> bool {
-        let (mut module, mut folder) = (file.file_stem(), file.parent());
-        if module.is_some_and(|stem| stem == "mod") {
-            module = folder.and_then(Path::file_name);
-            folder = folder.and_then(Path::parent);
-        }
-        let Some(module) = module.and_then(std::ffi::OsStr::to_str) else {
-            return false;
-        };
-        // The declaring file is the module of the nearest folder that has
-        // one. A folder made by an inline `mod x {}` has none.
-        while let Some(dir) = folder {
-            let parent = [
-                dir.join("mod.rs"),
-                dir.with_extension("rs"),
-                dir.join("lib.rs"),
-            ]
-            .into_iter()
-            .filter(|candidate| candidate != file)
-            .find_map(|candidate| read(&candidate).map(|source| (candidate, source)));
-            if let Some((parent, source)) = parent {
-                return declares(&source, module)
-                    && (!declares(&production_part(&source), module) || test_only(&parent, read));
+    /// The `mod name;` lines of a file.
+    fn declarations(source: &str) -> Vec<Declaration> {
+        let chars: Vec<char> = source.chars().collect();
+        let Lexed { code, strings } = lex(&chars);
+        let production: Vec<char> = production_part(source).chars().collect();
+        let attributes = attributes(&code);
+        let skip_space = |mut i: usize| {
+            while code.get(i).is_some_and(|c| c.is_whitespace()) {
+                i += 1;
             }
-            folder = dir.parent();
+            i
+        };
+        let word = |mut i: usize| {
+            let mut word = String::new();
+            while let Some(c) = code.get(i).filter(|c| is_ident(**c) || **c == '#') {
+                word.push(*c);
+                i += 1;
+            }
+            (word, i)
+        };
+
+        let mut found = Vec::new();
+        // The `mod x {}` blocks around `i`: where each ends, and its folder.
+        let mut blocks: Vec<(usize, String)> = Vec::new();
+        let mut path = None;
+        let mut i = 0;
+        while i < code.len() {
+            blocks.retain(|(end, _)| *end > i);
+            if let Some(attribute) = attributes.iter().find(|a| a.span.start == i) {
+                if attribute.name() == "path" {
+                    path = strings
+                        .iter()
+                        .find(|(start, _)| attribute.span.contains(start))
+                        .map(|(_, text)| chars[text.clone()].iter().collect::<String>());
+                }
+                i = attribute.span.end;
+                continue;
+            }
+            let (first, end) = word(i);
+            if first.is_empty() {
+                if matches!(code[i], ';' | '{' | '}') {
+                    path = None;
+                }
+                i += 1;
+                continue;
+            }
+            if first == "mod" {
+                let (name, end) = word(skip_space(end));
+                let name = name.trim_start_matches("r#").to_owned();
+                let next = skip_space(end);
+                match code.get(next) {
+                    Some(';') => found.push(Declaration {
+                        name,
+                        path: path.take(),
+                        inline: blocks.iter().map(|(_, folder)| folder).collect(),
+                        under_test: production.get(i) != Some(&'m'),
+                    }),
+                    Some('{') => blocks.push((closing(&code, next), path.take().unwrap_or(name))),
+                    _ => {}
+                }
+            }
+            i = end;
         }
-        false
+        found
+    }
+
+    /// `path` with its `.` and `..` parts worked out.
+    fn normalized(path: &Path) -> PathBuf {
+        let mut out = PathBuf::new();
+        for part in path.components() {
+            match part {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    out.pop();
+                }
+                other => out.push(other),
+            }
+        }
+        out
+    }
+
+    /// The files (paths from the top of the repository) that are compiled for
+    /// tests only. The `mod` lines are followed from the crate roots, as the
+    /// compiler follows them: a file is test-only when a line under
+    /// `#[cfg(test)]` leads to it and no other line does. A file or folder
+    /// name alone proves nothing, and a file no line leads to is scanned.
+    fn test_only_files(read: &dyn Fn(&Path) -> Option<String>) -> BTreeSet<PathBuf> {
+        // Each entry: a file, the folder its modules are in, and whether it
+        // was reached through test code.
+        let mut queue: Vec<(PathBuf, PathBuf, bool)> =
+            ["src/lib.rs", "src/main.rs", "explorer/src/lib.rs"]
+                .into_iter()
+                .map(Path::new)
+                .map(|root| {
+                    let folder = root.parent().unwrap_or(root);
+                    (root.to_path_buf(), folder.to_path_buf(), false)
+                })
+                .collect();
+        let mut seen = BTreeSet::new();
+        let (mut shipped, mut tested) = (BTreeSet::new(), BTreeSet::new());
+        while let Some(entry) = queue.pop() {
+            if !seen.insert(entry.clone()) {
+                continue;
+            }
+            let (file, folder, under_test) = entry;
+            if under_test {
+                tested.insert(file.clone());
+            } else {
+                shipped.insert(file.clone());
+            }
+            // One of `name.rs` and `name/mod.rs` is not there.
+            let Some(source) = read(&file) else {
+                continue;
+            };
+            for module in declarations(&source) {
+                let under_test = under_test || module.under_test;
+                let mut base = folder.join(&module.inline);
+                if let Some(path) = module.path {
+                    // Outside any block, a path starts where the file is.
+                    if module.inline.as_os_str().is_empty() {
+                        base = file.parent().map(Path::to_path_buf).unwrap_or_default();
+                    }
+                    let target = normalized(&base.join(path));
+                    let folder = target.parent().map(Path::to_path_buf).unwrap_or_default();
+                    queue.push((target, folder, under_test));
+                } else {
+                    let folder = base.join(&module.name);
+                    let beside = base.join(format!("{}.rs", module.name));
+                    queue.push((beside, folder.clone(), under_test));
+                    queue.push((folder.join("mod.rs"), folder, under_test));
+                }
+            }
+        }
+        tested.difference(&shipped).cloned().collect()
+    }
+
+    /// Whether a file is compiled for tests only, see [`test_only_files`].
+    fn test_only(file: &Path, read: &dyn Fn(&Path) -> Option<String>) -> bool {
+        test_only_files(read).contains(file)
     }
 
     /// Both allowlists as one list of (file suffix, literal).
@@ -1214,6 +1469,8 @@ mod tests {
 
     #[test]
     fn no_user_visible_literals() {
+        let read = |path: &Path| std::fs::read_to_string(repository().join(path)).ok();
+        let skipped = test_only_files(&read);
         let mut sources = Vec::new();
         for file in [
             "src/ui",
@@ -1227,8 +1484,7 @@ mod tests {
         .flat_map(files_under)
         {
             let relative = file.strip_prefix(repository()).unwrap_or(&file);
-            let read = |path: &Path| std::fs::read_to_string(repository().join(path)).ok();
-            if test_only(relative, &read) {
+            if skipped.contains(relative) {
                 continue;
             }
             let Ok(source) = std::fs::read_to_string(&file) else {
@@ -1395,5 +1651,194 @@ fn after() { let a = \"Still seen\"; }
             .map(|l| l.text)
             .collect();
         assert_eq!(texts, ["Still seen"]);
+    }
+
+    /// The texts left in `source` once its test-only code is taken out.
+    fn production_texts(source: &str) -> Vec<String> {
+        literals(&production_part(source))
+            .into_iter()
+            .map(|l| l.text)
+            .collect()
+    }
+
+    #[test]
+    fn a_brace_in_a_character_literal_does_not_end_or_extend_a_test_item() {
+        for c in ["'{'", "'}'", "b'{'", "b'}'"] {
+            let source = format!(
+                "#[cfg(test)]\nfn t<'a>(x: &'a str) {{\n    let c = {c};\n    let d = \"Test only\";\n}}\nfn after() {{ \"Seen after\"; }}\n"
+            );
+            assert_eq!(production_texts(&source), ["Seen after"], "{c}");
+        }
+    }
+
+    #[test]
+    fn a_brace_in_a_string_or_comment_does_not_end_or_extend_a_test_item() {
+        for inside in [
+            "let a = \"first\n}\nlast\";",
+            "let a = \"first\n{\nlast\";",
+            "let a = r#\"one \" }\n\" {{ two\"#;",
+            "let a = br\"\\\"; let b = \"}\";",
+            "let a = b\"}\";",
+            "let a = \"// }\";",
+            "/* { /* nested } */\n } */",
+            "let a = '\\''; let b = '\\\\'; let c = '{';",
+        ] {
+            let source = format!(
+                "#[cfg(test)]\nmod support {{\n    fn t() {{\n        {inside}\n        let d = \"Test only\";\n    }}\n}}\nfn after() {{ \"Seen after\"; }}\n"
+            );
+            assert_eq!(production_texts(&source), ["Seen after"], "{inside}");
+        }
+    }
+
+    #[test]
+    fn a_comment_after_a_test_module_line_hides_nothing_after_it() {
+        for item in [
+            "mod tests; // in tests.rs",
+            "mod tests; /* in tests.rs */",
+            "mod tests /* { */;",
+        ] {
+            let source = format!("#[cfg(test)]\n{item}\nfn after() {{ \"Still seen\"; }}\n");
+            assert_eq!(production_texts(&source), ["Still seen"], "{item}");
+        }
+    }
+
+    #[test]
+    fn code_after_a_test_module_with_a_body_is_read() {
+        let source = "\
+#[cfg(test)]
+mod tests {
+    fn t() { \"Test only\"; }
+}
+fn after() { \"Still seen\"; }
+";
+        assert_eq!(production_texts(source), ["Still seen"]);
+    }
+
+    #[test]
+    fn every_form_of_a_test_only_item_is_left_out() {
+        for item in [
+            "#[cfg(test)] fn t() { \"Test only\"; }",
+            "#[cfg(test)]\nuse crate::{a, b};",
+            "#[cfg(all(test, feature = \"sftp\"))]\nfn t() { \"Test only\"; }",
+            "#[cfg(\n    all(\n        unix,\n        test,\n    )\n)]\nfn t() { \"Test only\"; }",
+            "#[cfg(test)]\n#[expect(\n    dead_code,\n    reason = \"not } shown\"\n)]\nfn t() -> [u8; 2] {\n    \"Test only\";\n}",
+            "#[cfg(test)]\nstatic NAMES: &[&str] = &[\n    \"Test only\",\n];",
+        ] {
+            let source = format!("{item}\nfn after() {{ \"Seen after\"; }}\n");
+            assert_eq!(production_texts(&source), ["Seen after"], "{item}");
+        }
+        // A field ends at its comma, inside the braces of its struct.
+        let source = "\
+struct S {
+    #[cfg(test)]
+    probe: Probe,
+    name: &'static str,
+}
+const C: S = S {
+    #[cfg(test)]
+    probe: probe(\"Test only\"),
+    name: \"Seen field\",
+};
+";
+        assert_eq!(production_texts(source), ["Seen field"]);
+    }
+
+    #[test]
+    fn items_that_ship_are_not_taken_for_test_code() {
+        for attribute in [
+            "#[cfg(not(test))]",
+            "#[cfg(any(test, unix))]",
+            "#[cfg(all(unix, not(test)))]",
+            "#[cfg(feature = \"test\")]",
+            "// #[cfg(test)]",
+        ] {
+            let source = format!("{attribute}\nfn f() {{ \"Seen text\"; }}\n");
+            assert!(
+                production_texts(&source).contains(&"Seen text".to_owned()),
+                "{attribute}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_literal_after_an_attribute_on_its_line_is_reported() {
+        let source = "\
+#[inline] fn a() -> &str { \"Shown first\" }
+#[cfg(unix)] const B: &str = \"Shown second\";
+#![allow(unused)] const C: &str = \"Shown third\";
+#[error(\"Shown by an error\")]
+#[doc = \"Not shown\"]
+#[expect(dead_code, reason = \"Not shown\")]
+#[must_use = \"Not shown\"]
+#[expect(
+    dead_code,
+    reason = \"Not shown [either]\"
+)]
+fn d() {}
+";
+        let texts: Vec<String> = visible_literals(source)
+            .into_iter()
+            .map(|(_, text)| text)
+            .collect();
+        assert_eq!(
+            texts,
+            [
+                "Shown first",
+                "Shown second",
+                "Shown third",
+                "Shown by an error"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_test_module_with_a_path_skips_the_file_it_names_and_no_other() {
+        let sources = [
+            ("src/lib.rs", "mod a;\nmod shared;\n"),
+            (
+                "src/a.rs",
+                "\
+#[cfg(test)]
+#[path = \"support/double.rs\"] // shared with others
+mod fake;
+#[cfg(test)]
+#[path = \"shared.rs\"]
+mod again;
+mod inline {
+    #[cfg(test)]
+    #[path = \"other.rs\"]
+    mod probe;
+}
+",
+            ),
+            ("src/support/double.rs", "mod inner;\n"),
+            ("src/support/inner.rs", ""),
+            ("src/shared.rs", ""),
+            ("src/a/fake.rs", ""),
+            ("src/a/again.rs", ""),
+            ("src/a/inline/other.rs", ""),
+            ("src/a/inline/probe.rs", ""),
+        ];
+        let read = |path: &Path| {
+            sources
+                .iter()
+                .find(|(name, _)| path == Path::new(name))
+                .map(|(_, source)| (*source).to_owned())
+        };
+        for skipped in [
+            "src/support/double.rs",
+            "src/support/inner.rs",
+            "src/a/inline/other.rs",
+        ] {
+            assert!(test_only(Path::new(skipped), &read), "{skipped}");
+        }
+        for scanned in [
+            "src/shared.rs",
+            "src/a/fake.rs",
+            "src/a/again.rs",
+            "src/a/inline/probe.rs",
+        ] {
+            assert!(!test_only(Path::new(scanned), &read), "{scanned}");
+        }
     }
 }
