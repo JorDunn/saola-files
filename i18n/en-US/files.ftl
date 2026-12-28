@@ -83,7 +83,7 @@ menu-no-known-app = No known app for this file type
 
 ## Conflict dialog
 
-conflict-title = "{ $name }" already exists
+conflict-title = “{ $name }” already exists
 conflict-body = { $dest } is already there. What should happen to { $source }?
 conflict-keep-both = Keep both
 conflict-overwrite = Overwrite
@@ -621,32 +621,32 @@ place-trash = Trash
 ## What the undo toast says was done
 
 undo-label-nothing = Nothing to undo
-undo-label-moved = Moved "{ $name }"
+undo-label-moved = Moved “{ $name }”
 undo-label-moved-many =
     { $count ->
         [one] Moved { $count } item
        *[other] Moved { $count } items
     }
-undo-label-renamed = Renamed "{ $name }"
-undo-label-deleted = Deleted "{ $name }"
-undo-label-created = Created "{ $name }"
+undo-label-renamed = Renamed “{ $name }”
+undo-label-deleted = Deleted “{ $name }”
+undo-label-created = Created “{ $name }”
 
 ## What the notice says after an undo, and where
 
-undo-done-moved = Undone: moved "{ $name }" back
+undo-done-moved = Undone: moved “{ $name }” back
 undo-done-moved-many =
     { $count ->
         [one] Undone: moved { $count } item back
        *[other] Undone: moved { $count } items back
     }
-undo-done-renamed = Undone: renamed "{ $name }"
+undo-done-renamed = Undone: renamed “{ $name }”
 undo-done-bulk-rename =
     { $count ->
         [one] Undone: renamed { $count } item
        *[other] Undone: renamed { $count } items
     }
-undo-done-deleted = Undone: deleted "{ $name }"
-undo-done-created = Undone: created "{ $name }"
+undo-done-deleted = Undone: deleted “{ $name }”
+undo-done-created = Undone: created “{ $name }”
 # Added when the folder is not the one on screen. `{ $what }` is one of the
 # sentences above, or one from before the undo; `{ $place }` is one of the
 # `undo-place-` texts.

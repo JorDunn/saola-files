@@ -52,7 +52,7 @@ fn undo_labels() {
         UndoEntry::Move(MoveRecord::of_renames(pairs))
     };
     assert_eq!(moved(0).label(), "Nothing to undo");
-    assert_eq!(moved(1).label(), "Moved \"x.txt\"");
+    assert_eq!(moved(1).label(), "Moved “x.txt”");
     assert_eq!(moved(2).label(), "Moved 2 items");
     assert_eq!(moved(1234).label(), "Moved 1234 items");
 
@@ -60,7 +60,7 @@ fn undo_labels() {
         from: at("/a/{ $name }.txt"),
         to: at("/a/new"),
     };
-    assert_eq!(rename.label(), "Renamed \"{ $name }.txt\"");
+    assert_eq!(rename.label(), "Renamed “{ $name }.txt”");
 
     let dir = scratch("label");
     let name = dir.join(OsString::from_vec(b"b\xff".to_vec()));
@@ -71,14 +71,14 @@ fn undo_labels() {
     };
     let label = deleted.label();
     std::fs::remove_dir_all(&dir).expect("clean up");
-    assert_eq!(label, "Deleted \"b\u{fffd}\"");
+    assert_eq!(label, "Deleted “b\u{fffd}”");
 
     let created = UndoEntry::New { created: at("/") };
-    assert_eq!(created.label(), "Created \"/\"");
+    assert_eq!(created.label(), "Created “/”");
     let created = UndoEntry::NewFile {
         created: at("/a/New File"),
     };
-    assert_eq!(created.label(), "Created \"New File\"");
+    assert_eq!(created.label(), "Created “New File”");
 }
 
 #[tokio::test]

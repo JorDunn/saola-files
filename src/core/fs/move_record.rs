@@ -26,6 +26,11 @@
 //!
 //! A folder that holds only such items isn't made again at its old place
 //! either: it would come back empty.
+//!
+//! **A toast offers an undo only if it takes back all that was moved**
+//! ([`MoveRecord::can_be_undone`]). With one of these two kinds in the Move,
+//! a button could take back only the rest. Ctrl+Z does that, and says what
+//! stayed.
 
 use std::collections::HashSet;
 use std::time::SystemTime;
@@ -78,6 +83,8 @@ pub struct MoveRecord {
     steps: Vec<MoveStep>,
     /// The picked items of which something was moved, for the label.
     items: Vec<Location>,
+    /// The folder the items were moved into, as it was asked for.
+    destination: Option<Location>,
     /// Steps that took something away from its old place.
     taken: usize,
     /// `taken` when the last picked item ended.
@@ -126,10 +133,31 @@ impl MoveRecord {
         let mut record = MoveRecord::default();
         for (from, to) in pairs {
             let item = from.clone();
+            record.destination = record.destination.or_else(|| to.parent());
             record.push(MoveStep::Renamed { from, to, id: None });
             record.end_item(item);
         }
         record
+    }
+
+    /// The Move was asked to put its items into `folder`.
+    pub fn set_destination(&mut self, folder: Location) {
+        self.destination = Some(folder);
+    }
+
+    /// The folder the items were moved into: as it was asked for first, then
+    /// any other paths the Move knows it by. Empty if it was never set.
+    pub fn destination(&self) -> Vec<Location> {
+        let Some(asked) = &self.destination else {
+            return Vec::new();
+        };
+        let mut names = vec![asked.clone()];
+        // Through a link, the steps have the folder's real path instead.
+        let real = self.aliases.iter().filter(|(_, spelled)| spelled == asked);
+        names.extend(real.map(|(real, _)| real.clone()));
+        let others: Vec<_> = names.iter().flat_map(|at| self.other_names(at)).collect();
+        names.extend(others);
+        names
     }
 
     /// A folder that took a link's place is one step, however many originals
@@ -341,6 +369,12 @@ impl MoveRecord {
             }
         }
         plan.replaced.reverse();
+        // A folder the Move made and nothing went into is left alone too, if
+        // there is nothing to bring back: such an undo changes nothing.
+        let removes = |step: &UndoMoveStep| matches!(step, UndoMoveStep::RemoveFolder(_));
+        if plan.steps.iter().all(removes) {
+            plan.steps.clear();
+        }
         plan
     }
 
@@ -406,17 +440,16 @@ impl MoveRecord {
         })
     }
 
-    /// Whether an undo would bring anything back.
+    /// Whether to offer an undo: it would bring something back, and would
+    /// leave nothing where the Move put it.
     pub fn can_be_undone(&self) -> bool {
         self.offers_undo
             .unwrap_or_else(|| self.works_out_to_something())
     }
 
     fn works_out_to_something(&self) -> bool {
-        self.plan()
-            .steps
-            .iter()
-            .any(|step| !matches!(step, UndoMoveStep::RemoveFolder(_)))
+        let plan = self.plan();
+        !plan.steps.is_empty() && plan.copied.is_empty() && plan.replaced.is_empty()
     }
 }
 

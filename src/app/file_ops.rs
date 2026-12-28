@@ -415,9 +415,8 @@ impl App {
     /// Pushes `entry` onto the undo stack and (re)seeds the undo toast
     /// from its label — every push call site in `src/app/` goes through
     /// this one method rather than touching `undo_stack`/`undo_toast`
-    /// separately, keeping `undo_toast`'s "always reflects the current
-    /// top of the stack" invariant (see `App::undo_toast`'s own doc
-    /// comment) in exactly one place.
+    /// separately. An offer in the toast is for the top of the stack, and
+    /// is replaced or taken away by the next push (see `App::undo_toast`).
     ///
     /// The returned task looks up which items the entry is about, so that
     /// undoing it later can't act on others that took their names.
@@ -429,8 +428,8 @@ impl App {
     }
 
     /// [`Self::push_undo`] for a step whose items were looked up before. One
-    /// that can't bring anything back is not offered in a toast; asked for
-    /// with Ctrl+Z, it says why.
+    /// that no undo is offered for ([`undo::UndoEntry::can_be_undone`]) gets
+    /// no toast; asked for with Ctrl+Z, it says why.
     fn push_undo_step(&mut self, step: undo::UndoStep) -> undo::StepId {
         self.undo_toast = step.can_be_undone().then(|| {
             let told = Told::offered(step.entry());

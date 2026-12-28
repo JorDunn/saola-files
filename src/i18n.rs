@@ -312,7 +312,7 @@ mod tests {
     fn messages_with_arguments_keep_their_original_wording() {
         assert_eq!(
             tr!("conflict-title", name = "a b.txt"),
-            "\"a b.txt\" already exists"
+            "“a b.txt” already exists"
         );
         assert_eq!(
             tr!("conflict-body", dest = "/d/x", source = "/s/x"),
