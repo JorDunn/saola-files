@@ -96,6 +96,8 @@ fn walk(root: &Path, at: &Path, found: &mut Vec<String>) {
 #[derive(Clone, Copy)]
 struct Gappy {
     one_disk: bool,
+    /// Another program writes into `a.txt` while it is read.
+    grows: bool,
 }
 
 #[async_trait]
@@ -120,7 +122,11 @@ impl Backend for Gappy {
         LocalBackend::new().metadata(l).await
     }
     async fn read(&self, l: &Location) -> Result<ReadStream, VfsError> {
-        LocalBackend::new().read(l).await
+        let data = LocalBackend::new().read(l).await?;
+        if self.grows && l.path.ends_with("a.txt") {
+            std::fs::write(&l.path, b"contents, and more").unwrap();
+        }
+        Ok(data)
     }
     async fn write(&self, l: &Location) -> Result<WriteSink, VfsError> {
         LocalBackend::new().write(l).await
@@ -227,7 +233,10 @@ async fn run_op(
     sources: &[PathBuf],
     into: &Path,
 ) -> Vec<(Location, VfsError)> {
-    let backend = Gappy { one_disk };
+    let backend = Gappy {
+        one_disk,
+        grows: false,
+    };
     run_on(backend, kind, sources, into, LinkChoice::Cancel).await
 }
 
@@ -485,7 +494,10 @@ async fn a_folder_read_in_part_that_meets_a_link_stays_whole() {
             std::os::unix::fs::symlink(here.0.join("elsewhere"), into.join("mid")).unwrap();
             let mid = here.0.join("src/mid");
 
-            let backend = Gappy { one_disk: false };
+            let backend = Gappy {
+                one_disk: false,
+                grows: false,
+            };
             let errors = run_on(backend, kind, std::slice::from_ref(&mid), &into, choice).await;
 
             assert!(
@@ -510,4 +522,41 @@ async fn a_folder_read_in_part_that_meets_a_link_stays_whole() {
 fn the_reason_says_what_became_of_the_other_items() {
     assert!(tr!("items-left-out-move").contains("both places"));
     assert!(tr!("items-left-out-delete").contains("beside it"));
+}
+
+/// The originals stay anyway, but the copy of one that changed is older than
+/// it, and whoever deletes the originals by hand has to hear of that.
+#[tokio::test]
+async fn a_file_that_changes_inside_a_folder_read_in_part_is_reported_too() {
+    let here = partly_read();
+    let into = here.folder("other");
+    let src = here.0.join("src");
+    let backend = Gappy {
+        one_disk: false,
+        grows: true,
+    };
+
+    let errors = run_on(
+        backend,
+        OpKind::Move,
+        std::slice::from_ref(&src),
+        &into,
+        LinkChoice::Cancel,
+    )
+    .await;
+
+    let changed = VfsError::Other {
+        message: tr!("move-file-changed"),
+    };
+    assert_eq!(
+        errors,
+        [
+            left_out(&src.join("mid"), OpKind::Move),
+            (Location::local(src.join("mid/a.txt")), changed),
+        ]
+    );
+    assert_eq!(
+        std::fs::read(src.join("mid/a.txt")).unwrap(),
+        b"contents, and more"
+    );
 }

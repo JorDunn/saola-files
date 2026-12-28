@@ -173,6 +173,7 @@ copy-identity-unknown = it couldn't be checked whether this is the same file as 
 op-stopped = the operation stopped unexpectedly, so check whether it was done
 # A file in a folder being moved to another disk (src/core/fs/ops.rs).
 move-source-changed = it was changed while it was being moved, so the original was kept
+move-file-changed = it changed while it was being moved, so the original was kept and the copy is older than it
 # A folder pasted into itself or into a folder inside it (src/core/fs/ops.rs).
 copy-into-itself = a folder can't be copied into itself
 move-into-itself = a folder can't be moved into itself

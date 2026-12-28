@@ -66,6 +66,11 @@
 //! same safe copy as a Copy's Overwrite ([`replace_file`]); any other
 //! failure is reported with both files untouched.
 //!
+//! **A Move removes only what it copied.** Each file is looked at just before
+//! it is read and again just before it is removed (`remove_unchanged`). One
+//! that changed or was replaced in between stays, and is reported. The look and
+//! the removal are two calls, so a change in between them is not seen.
+//!
 //! **A folder is never copied or moved into itself**, or into a folder inside
 //! it: the copy would keep finding, and copying, what it had just written.
 //! Two checks, both asking [`Backend::is_inside`] so that a symlink leading
@@ -263,8 +268,8 @@ impl OpRequest {
     }
 
     /// Requests cancellation. Fire-and-forget: the engine notices on its
-    /// next chunk-boundary check and reports back via `OpEvent::Cancelled`
-    /// on its own event stream — there is nothing to await here.
+    /// next chunk-boundary check and says so on its own event stream (see
+    /// [`OpEvent::Cancelled`]) — there is nothing to await here.
     pub fn request_cancel(&self) {
         self.cancel.store(true, Ordering::Relaxed);
     }
@@ -1197,13 +1202,15 @@ struct ExecContext {
     /// Whether sources wait behind the current one.
     more_sources: bool,
     /// The file being copied, as it was before it was read.
-    before: Option<FileEntry>,
+    before: Option<Seen>,
     /// [`OpRequest::contents_only`].
     contents_only: bool,
     errors: Vec<(Location, VfsError)>,
     /// Set when something is left undone because `cancel` was seen (or a
     /// must-deliver event found nobody listening). Nothing more is done after
-    /// that, and the op ends in [`OpEvent::Cancelled`].
+    /// that, and the op ends in [`OpEvent::Cancelled`], or, when something
+    /// had failed, in [`OpEvent::CancelledWithErrors`] and then
+    /// [`OpEvent::Finished`].
     cancelled: bool,
     /// [`OpRequest::dest_dir`].
     dest_dir: Location,
@@ -1233,11 +1240,26 @@ struct OpenFolder {
     partly_read: bool,
 }
 
+/// What a file was when a Move read it.
+struct Seen {
+    entry: FileEntry,
+    /// Tells a replacement of the same size and time apart. `None` where the
+    /// backend can't say (a server).
+    id: Option<FileId>,
+}
+
+impl Seen {
+    async fn new(backend: &dyn Backend, at: &Location, entry: FileEntry) -> Self {
+        let id = backend.identity(at).await.ok().flatten();
+        Seen { entry, id }
+    }
+}
+
 /// Something a Move has copied and still has to remove.
 struct Moved {
     source: Location,
     /// A file as it was before it was copied; `None` for a folder.
-    before: Option<FileEntry>,
+    before: Option<Seen>,
     /// What to write down once it is removed.
     step: Option<MoveStep>,
 }
@@ -1428,7 +1450,9 @@ impl ExecContext {
                 return;
             }
             let size = meta.size;
-            self.before = Some(meta);
+            if self.is_move {
+                self.before = Some(Seen::new(source_backend.as_ref(), &source, meta).await);
+            }
             self.copy_file(source_backend.as_ref(), source, dest, size, link)
                 .await;
         } else if self.open.len() < MAX_WALK_DEPTH {
@@ -1654,21 +1678,24 @@ impl ExecContext {
             };
             let outcome = match &link {
                 Some(link) => self.make_link(&link.path, &dest, size).await,
-                None => {
-                    copy_bytes(
-                        source_backend,
-                        self.dest_backend.as_ref(),
-                        &source,
-                        &dest,
-                        options,
-                        &mut Transfer {
-                            cancel: &self.cancel,
-                            bytes_done: &mut self.bytes_done,
-                            tx: &mut self.tx,
-                        },
-                    )
-                    .await
-                }
+                None => match self.look_before_reading(source_backend, &source).await {
+                    Ok(()) => {
+                        copy_bytes(
+                            source_backend,
+                            self.dest_backend.as_ref(),
+                            &source,
+                            &dest,
+                            options,
+                            &mut Transfer {
+                                cancel: &self.cancel,
+                                bytes_done: &mut self.bytes_done,
+                                tx: &mut self.tx,
+                            },
+                        )
+                        .await
+                    }
+                    Err(err) => Err(err),
+                },
             };
             self.finish_file(source_backend, source, outcome, true)
                 .await;
@@ -1769,21 +1796,24 @@ impl ExecContext {
                         }
                         placed
                     }
-                    None => {
-                        replace_file(
-                            source_backend,
-                            self.dest_backend.as_ref(),
-                            &source,
-                            &dest,
-                            &existing,
-                            &mut Transfer {
-                                cancel: &self.cancel,
-                                bytes_done: &mut self.bytes_done,
-                                tx: &mut self.tx,
-                            },
-                        )
-                        .await
-                    }
+                    None => match self.look_before_reading(source_backend, &source).await {
+                        Ok(()) => {
+                            replace_file(
+                                source_backend,
+                                self.dest_backend.as_ref(),
+                                &source,
+                                &dest,
+                                &existing,
+                                &mut Transfer {
+                                    cancel: &self.cancel,
+                                    bytes_done: &mut self.bytes_done,
+                                    tx: &mut self.tx,
+                                },
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    },
                 };
                 self.finish_file(source_backend, source, outcome, true)
                     .await;
@@ -1816,21 +1846,24 @@ impl ExecContext {
                 };
                 let outcome = match &link {
                     Some(link) => self.make_link(&link.path, &target, size).await,
-                    None => {
-                        copy_bytes(
-                            source_backend,
-                            self.dest_backend.as_ref(),
-                            &source,
-                            &target,
-                            options,
-                            &mut Transfer {
-                                cancel: &self.cancel,
-                                bytes_done: &mut self.bytes_done,
-                                tx: &mut self.tx,
-                            },
-                        )
-                        .await
-                    }
+                    None => match self.look_before_reading(source_backend, &source).await {
+                        Ok(()) => {
+                            copy_bytes(
+                                source_backend,
+                                self.dest_backend.as_ref(),
+                                &source,
+                                &target,
+                                options,
+                                &mut Transfer {
+                                    cancel: &self.cancel,
+                                    bytes_done: &mut self.bytes_done,
+                                    tx: &mut self.tx,
+                                },
+                            )
+                            .await
+                        }
+                        Err(err) => Err(err),
+                    },
                 };
                 // Keep both onto itself keeps both, even for a Move: the
                 // source is the original the copy sits beside.
@@ -1838,6 +1871,23 @@ impl ExecContext {
                     .await;
             }
         }
+    }
+
+    /// Takes the look at `source` that its removal is checked against, for a
+    /// Move. Right before the file is read: it may have waited for an answer
+    /// since it was first looked at, and what changed by then is in the copy.
+    /// (A link copied as a link keeps the first look, from before its target
+    /// was read.)
+    async fn look_before_reading(
+        &mut self,
+        backend: &dyn Backend,
+        source: &Location,
+    ) -> Result<(), VfsError> {
+        if self.is_move {
+            let entry = backend.metadata(source).await?;
+            self.before = Some(Seen::new(backend, source, entry).await);
+        }
+        Ok(())
     }
 
     /// Creates a link to `target` at `dest`, which must be free: anything
@@ -1942,17 +1992,24 @@ impl ExecContext {
             return;
         }
         let step = self.landing.take();
+        let before = self.before.take();
         if self.in_partly_read() {
-            return; // the original stays
+            // The original stays anyway, but a copy that is older than it
+            // has to be said: not where the copy is about to be given up.
+            if self.open.iter().all(|folder| folder.swap.is_none())
+                && let Err(err) = check_unchanged(source_backend, &source, before).await
+            {
+                self.errors.push((source, err));
+            }
+            return;
         }
         if !self.open.is_empty() {
-            let before = self.before.take();
             self.moved.push(Moved {
                 source,
                 before,
                 step,
             });
-        } else if let Err(err) = source_backend.remove(&source).await {
+        } else if let Err(err) = remove_unchanged(source_backend, &source, before).await {
             self.errors.push((source, err));
         } else {
             step.into_iter().for_each(|step| self.record.push(step));
@@ -2035,28 +2092,42 @@ impl ExecContext {
     }
 }
 
-/// Removes `source` after it was copied, unless it is no longer what was
-/// copied: a file that changed since `before` was read, or (with no `before`)
-/// a folder that something else has taken the place of.
+/// Removes `source` after it was copied, unless [`check_unchanged`] says it
+/// is no longer that. The removal follows the last look at once.
 async fn remove_unchanged(
     backend: &dyn Backend,
     source: &Location,
-    before: Option<FileEntry>,
+    before: Option<Seen>,
 ) -> Result<(), VfsError> {
-    let now = backend.metadata(source).await?;
-    let unchanged = match before {
-        Some(before) => {
-            (now.kind, now.size, now.modified) == (before.kind, before.size, before.modified)
+    check_unchanged(backend, source, before).await?;
+    backend.remove(source).await
+}
+
+/// Fails if `source` is no longer what was copied: a file that changed or was
+/// replaced since `before` was taken, or (with no `before`) a folder that
+/// something else has taken the place of. A file is told apart by kind, size,
+/// modification time and, where the backend has one, identity.
+async fn check_unchanged(
+    backend: &dyn Backend,
+    source: &Location,
+    before: Option<Seen>,
+) -> Result<(), VfsError> {
+    let changed = match before {
+        Some(Seen { entry, id }) => {
+            let same_id = backend.identity(source).await.ok().flatten() == id;
+            let now = backend.metadata(source).await?;
+            let same = same_id
+                && (now.kind, now.size, now.modified) == (entry.kind, entry.size, entry.modified);
+            (!same).then(|| crate::tr!("move-file-changed"))
         }
         // `remove` takes a file or link as readily as an empty folder.
-        None => is_real_directory(&now),
+        None => (!is_real_directory(&backend.metadata(source).await?))
+            .then(|| crate::tr!("move-source-changed")),
     };
-    if !unchanged {
-        return Err(VfsError::Other {
-            message: crate::tr!("move-source-changed"),
-        });
+    match changed {
+        Some(message) => Err(VfsError::Other { message }),
+        None => Ok(()),
     }
-    backend.remove(source).await
 }
 
 /// The error for a folder that wasn't read completely, worded for what
@@ -2782,7 +2853,7 @@ struct TreeSize {
 
 /// Delivers `event`, retrying through a full channel rather than dropping
 /// it — for events a consumer must never miss (`Started`, `Conflict`,
-/// `Finished`, `Cancelled`). Unlike `DirEvent`'s progress-style events
+/// `Finished`, `Cancelled`, `CancelledWithErrors`). Unlike `DirEvent`'s progress-style events
 /// (`modules::local`'s `send_or_mark_overflow`, where a later event
 /// supersedes an earlier dropped one), missing a `Conflict` would strand
 /// the op waiting on an answer nobody was ever asked for, and missing
@@ -2815,6 +2886,8 @@ fn try_send_event(tx: &mut mpsc::Sender<OpEvent>, event: OpEvent) {
 
 #[cfg(test)]
 mod cancel_tests;
+#[cfg(test)]
+mod changed_tests;
 #[cfg(test)]
 pub(in crate::core::fs) mod depth_tests;
 #[cfg(test)]
