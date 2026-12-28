@@ -6,7 +6,7 @@
 
 use super::depth_tests::DeepDir;
 use super::*;
-use crate::core::vfs::{DirEvent, ReadStream, WriteSink};
+use crate::core::vfs::{DirEvent, LinkTarget, ReadStream, WriteSink};
 use crate::modules::local::LocalBackend;
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -22,7 +22,8 @@ pub(super) struct Disk {
     /// Whether it can rename, so a Move is on one disk; without it a Move
     /// has to copy, as onto another disk.
     pub(super) one_disk: bool,
-    /// Steps that fail: "read" or "remove", and the end of the path.
+    /// Steps that fail: "read" or "remove", and the end of the path. "cross"
+    /// fails a rename from a path that holds the text, as between two disks.
     pub(super) broken: Vec<(&'static str, String)>,
 }
 
@@ -32,6 +33,17 @@ impl Disk {
         if self.broken.iter().any(broken) {
             return Err(VfsError::PermissionDenied {
                 location: at.display().to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    fn check_same_disk(&self, from: &Path) -> Result<(), VfsError> {
+        let from = from.to_string_lossy();
+        let across = |(did, path): &(&str, String)| *did == "cross" && from.contains(path.as_str());
+        if self.broken.iter().any(across) {
+            return Err(VfsError::CrossDevice {
+                message: "Invalid cross-device link".to_owned(),
             });
         }
         Ok(())
@@ -93,12 +105,22 @@ impl Backend for Disk {
         self.check("identity", &l.path)?;
         LocalBackend::new().identity(l).await
     }
+    async fn real_path(&self, l: &Location) -> Result<Location, VfsError> {
+        LocalBackend::new().real_path(l).await
+    }
+    async fn read_link(&self, l: &Location) -> Result<LinkTarget, VfsError> {
+        LocalBackend::new().read_link(l).await
+    }
+    async fn symlink(&self, target: &Path, link: &Location) -> Result<(), VfsError> {
+        LocalBackend::new().symlink(target, link).await
+    }
     async fn mkdir(&self, l: &Location) -> Result<(), VfsError> {
         let done = LocalBackend::new().mkdir(l).await;
         (self.hook)("mkdir", &l.path);
         done
     }
     async fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        self.check_same_disk(&from.path)?;
         let done = LocalBackend::new().rename(from, to).await;
         if done.is_ok() {
             (self.hook)("renamed", &from.path);
@@ -106,6 +128,7 @@ impl Backend for Disk {
         done
     }
     async fn rename_noreplace(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        self.check_same_disk(&from.path)?;
         let done = LocalBackend::new().rename_noreplace(from, to).await;
         if done.is_ok() {
             (self.hook)("renamed", &from.path);

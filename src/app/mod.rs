@@ -25,6 +25,8 @@ mod file_work;
 mod folders;
 #[cfg(test)]
 mod link_conflict_tests;
+#[cfg(test)]
+mod narrow_tests;
 mod navigation;
 #[cfg(test)]
 mod pointer_tests;
@@ -332,7 +334,7 @@ pub(crate) struct App {
     undo_stack: undo::UndoStack,
     /// The undo toast currently fading in/showing/fading out in the ops
     /// strip, if any — `Self::push_undo` sets this every time it pushes
-    /// onto `undo_stack`, so it always reflects the current top of the
+    /// onto `undo_stack`, so an offer is for the current top of the
     /// stack (see `undo::UndoStack::peek_label`'s own doc comment on why
     /// that invariant needs no extra bookkeeping to hold: undoing always
     /// pops *and* clears this together, in `Self::start_undo`).
@@ -2000,7 +2002,7 @@ mod tests {
         run_active_op(&mut app, ops::ConflictChoice::Skip).await;
         assert!(app.undo_toast.is_some());
         let label = app.undo_stack.peek_label();
-        assert_eq!(label.as_deref(), Some("Moved \"p\""));
+        assert_eq!(label.as_deref(), Some("Moved “p”"));
         paste(&mut app, "file");
         run_active_op(&mut app, ops::ConflictChoice::Overwrite).await;
         assert!(app.undo_toast.is_none(), "nothing to offer");

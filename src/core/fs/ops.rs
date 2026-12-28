@@ -616,6 +616,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
     let mut picked = Picked::new(&request.sources, &request.dest_dir, &names);
     if is_move {
         real_names = names;
+        record.set_destination(request.dest_dir.clone());
         for source in request.sources {
             // Cut and pasted into the folder it is already in: it is where
             // it was asked to go, so there is nothing to move or to ask.

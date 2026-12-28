@@ -2,7 +2,6 @@
 //! back, and in which folder when that isn't the one on screen. An undo can
 //! change a folder nobody is looking at.
 
-use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 
 use crate::core::fs::move_record::MoveRecord;
@@ -35,7 +34,7 @@ enum Place {
     Unknown,
     /// More than one, so none is named.
     Several,
-    /// The folder, then any other paths it is known by.
+    /// The folder, by the name to say, then any other paths it is known by.
     Folder(Vec<Location>),
 }
 
@@ -173,30 +172,14 @@ fn sources(record: &MoveRecord) -> Place {
     spelled(record, first)
 }
 
-/// The folder a Move put its picked items in. One Move has one destination,
-/// so the first step about a picked item, or something in one, tells it.
+/// The folder a Move put its picked items in.
 fn destination(record: &MoveRecord) -> Place {
-    let items: HashSet<&Location> = record.items().iter().collect();
-    for (from, to) in record.moved() {
-        // The steps have real paths; the items are spelled as picked.
-        let spellings = record.other_names(from);
-        for from in spellings.iter().chain([from]) {
-            let mut above = Some(from.clone());
-            // As far below the picked item as `from` is, `to` is below where
-            // that item landed.
-            let mut landed = Some(to.clone());
-            while let (Some(at), Some(there)) = (above, landed) {
-                if items.contains(&at) {
-                    return there
-                        .parent()
-                        .map_or(Place::Unknown, |folder| spelled(record, folder));
-                }
-                above = at.parent();
-                landed = there.parent();
-            }
-        }
+    let names = record.destination();
+    if names.is_empty() {
+        Place::Unknown
+    } else {
+        Place::Folder(names)
     }
-    Place::Unknown
 }
 
 /// `folder` with the other paths the Move knows it by.
@@ -239,6 +222,7 @@ mod tests {
             });
             record.end_item(at(from));
         }
+        record.set_destination(at("/home/dest"));
         UndoEntry::Move(record)
     }
 
@@ -255,11 +239,11 @@ mod tests {
         let entry = renamed();
         assert_eq!(
             whole(&Told::offered(&entry), Some(&docs)),
-            "Renamed \"a.txt\""
+            "Renamed “a.txt”"
         );
         assert_eq!(
             whole(&Told::undone(&entry), Some(&docs)),
-            "Undone: renamed \"a.txt\""
+            "Undone: renamed “a.txt”"
         );
     }
 
@@ -270,11 +254,11 @@ mod tests {
         for on_screen in [Some(&home), None] {
             assert_eq!(
                 whole(&Told::offered(&entry), on_screen),
-                "Renamed \"a.txt\" in “docs”"
+                "Renamed “a.txt” in “docs”"
             );
             assert_eq!(
                 whole(&Told::undone(&entry), on_screen),
-                "Undone: renamed \"a.txt\" in “docs”"
+                "Undone: renamed “a.txt” in “docs”"
             );
         }
     }
@@ -295,8 +279,8 @@ mod tests {
             ],
         };
         for (entry, said) in [
-            (created, "Undone: created \"n\" in “docs”"),
-            (folder, "Undone: created \"n\" in “docs”"),
+            (created, "Undone: created “n” in “docs”"),
+            (folder, "Undone: created “n” in “docs”"),
             (bulk, "Undone: renamed 2 items in “docs”"),
         ] {
             assert_eq!(whole(&Told::undone(&entry), None), said);
@@ -310,14 +294,14 @@ mod tests {
         let entry = moved(&[("/home/src/a", "/home/dest/a")]);
         let (src, dest) = (at("/home/src"), at("/home/dest"));
         let offered = Told::offered(&entry);
-        assert_eq!(whole(&offered, Some(&src)), "Moved \"a\" to “dest”");
-        assert_eq!(whole(&offered, Some(&dest)), "Moved \"a\"");
+        assert_eq!(whole(&offered, Some(&src)), "Moved “a” to “dest”");
+        assert_eq!(whole(&offered, Some(&dest)), "Moved “a”");
         let undone = Told::undone(&entry);
         assert_eq!(
             whole(&undone, Some(&dest)),
-            "Undone: moved \"a\" back to “src”"
+            "Undone: moved “a” back to “src”"
         );
-        assert_eq!(whole(&undone, Some(&src)), "Undone: moved \"a\" back");
+        assert_eq!(whole(&undone, Some(&src)), "Undone: moved “a” back");
     }
 
     /// A merge moves what is in the picked folder, not the folder.
@@ -330,8 +314,9 @@ mod tests {
             id: None,
         });
         record.end_item(at("/home/src/d"));
+        record.set_destination(at("/home/dest"));
         let offered = Told::offered(&UndoEntry::Move(record));
-        assert_eq!(whole(&offered, None), "Moved \"d\" to “dest”");
+        assert_eq!(whole(&offered, None), "Moved “d” to “dest”");
     }
 
     /// The record has real paths; the view may be in a folder through a link.
@@ -345,8 +330,9 @@ mod tests {
         });
         record.end_item(at("/home/src/a"));
         record.add_alias(at("/disk/dest"), at("/home/link"));
+        record.set_destination(at("/home/link"));
         let offered = Told::offered(&UndoEntry::Move(record));
-        assert_eq!(whole(&offered, Some(&at("/home/link"))), "Moved \"a\"");
+        assert_eq!(whole(&offered, Some(&at("/home/link"))), "Moved “a”");
     }
 
     #[test]
@@ -365,14 +351,14 @@ mod tests {
         };
         assert_eq!(
             whole(&Told::undone(&entry), None),
-            "Undone: created \"x\" in “www” on me@host:22"
+            "Undone: created “x” in “www” on me@host:22"
         );
         let root = UndoEntry::New {
             created: server("/n"),
         };
         assert_eq!(
             whole(&Told::offered(&root), None),
-            "Created \"n\" in “/” on me@host:22"
+            "Created “n” in “/” on me@host:22"
         );
         // The same path on this computer is another folder.
         assert!(whole(&Told::offered(&root), Some(&at("/"))).contains("on me@host"));
@@ -397,11 +383,11 @@ mod tests {
         };
         assert_eq!(
             whole(&Told::offered(&entry), None),
-            "Deleted \"x\" from “docs”"
+            "Deleted “x” from “docs”"
         );
         assert_eq!(
             whole(&Told::undone(&entry), Some(&Location::local(&docs))),
-            "Undone: deleted \"x\""
+            "Undone: deleted “x”"
         );
         let _ = std::fs::remove_dir_all(root);
     }
@@ -413,6 +399,6 @@ mod tests {
             to: server("/srv/folder/other"),
         };
         let said = Told::offered(&entry).sentence(None, &|_| "~".to_owned());
-        assert_eq!(said, "Renamed \"~\" in “~” on ~");
+        assert_eq!(said, "Renamed “~” in “~” on ~");
     }
 }
