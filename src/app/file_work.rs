@@ -316,6 +316,12 @@ mod tests {
         }
         async fn metadata(&self, location: &Location) -> Result<FileEntry, VfsError> {
             // The three files are in the folder `/srv` and nowhere else.
+            if location.path == std::path::Path::new("/srv") {
+                return Ok(FileEntry {
+                    kind: EntryKind::Directory,
+                    ..file("srv")
+                });
+            }
             let name = location
                 .path
                 .file_name()
@@ -808,6 +814,9 @@ mod tests {
             bench.gate.add_permits(1000);
             assert!(work.await.is_err(), "panicked");
 
+            // The next message ends the batch, and the folder is listed again.
+            let next = bench.view(dirview::Message::Action(Action::Refresh));
+            crate::app::tests::settle(&mut bench.app, next).await;
             let _ = bench.view(dirview::Message::Action(Action::SelectAll));
             let view = bench.app.focused_view().expect("a view");
             assert_eq!(view.selected_count(), 3, "undone: {undone}");
