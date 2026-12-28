@@ -52,9 +52,20 @@ pub enum Message {
 pub enum MenuAnchor {
     /// Where the pointer was when the user right-clicked.
     Pointer(Point),
-    /// The cursor row (Menu key / Shift+F10); resolved to a rectangle at
-    /// view time because the row's position needs the theme's sizes.
+    /// The cursor row (Menu key / Shift+F10), where it was when the menu
+    /// opened; resolved to a rectangle at view time because the row's
+    /// position needs the theme's sizes.
     CursorRow,
+}
+
+/// What [`cursor_row_anchor`] needs, as it was when a menu opened beside the
+/// cursor row.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct CursorPlace {
+    mode: View,
+    cursor: Option<usize>,
+    scroll_y: f32,
+    columns: usize,
 }
 
 impl DirectoryView {
@@ -143,7 +154,19 @@ impl DirectoryView {
         self.menu_open = true;
         self.open_with_open = false;
         self.menu_anchor = Some(anchor);
+        self.menu_row = (anchor == MenuAnchor::CursorRow).then(|| self.cursor_place());
         self.remember_menu_items();
+    }
+
+    fn cursor_place(&self) -> CursorPlace {
+        CursorPlace {
+            mode: self.view_mode,
+            cursor: self.selection.cursor(),
+            scroll_y: self
+                .scroll
+                .map_or(0.0, |viewport| viewport.absolute_offset().y.max(0.0)),
+            columns: super::grid::columns_for_width(self.listing_width()),
+        }
     }
 
     /// Where the open popover is anchored, in the view's own frame, or
@@ -153,14 +176,16 @@ impl DirectoryView {
     pub fn menu_anchor_rect(&self, sizes: &Sizes) -> Option<Rectangle> {
         match self.menu_anchor? {
             MenuAnchor::Pointer(point) => Some(Rectangle::new(point, Size::ZERO)),
-            MenuAnchor::CursorRow => Some(cursor_row_anchor(
-                self.view_mode,
-                self.selection.cursor(),
-                self.scroll
-                    .map_or(0.0, |viewport| viewport.absolute_offset().y.max(0.0)),
-                super::grid::columns_for_width(self.listing_width()),
-                sizes,
-            )),
+            MenuAnchor::CursorRow => {
+                let place = self.menu_row.unwrap_or_else(|| self.cursor_place());
+                Some(cursor_row_anchor(
+                    place.mode,
+                    place.cursor,
+                    place.scroll_y,
+                    place.columns,
+                    sizes,
+                ))
+            }
         }
     }
 }
