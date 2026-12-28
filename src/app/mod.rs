@@ -196,7 +196,7 @@ pub(crate) enum Message {
     ThumbnailHoldOver(Location, u64),
     /// An undo finished (`start_undo`): the incident minted when it
     /// started, and what came of it.
-    UndoFinished(core::failure::Incident, undo::Applied),
+    UndoFinished(core::failure::Incident, Box<undo::Applied>),
     /// Which items a pushed undo entry is about (`push_undo`).
     UndoIdentified(undo::StepId, undo::Identities),
 }
@@ -806,7 +806,7 @@ impl App {
                 self.handle_thumbnail_hold_over(location, serial)
             }
             Message::UndoFinished(incident, applied) => {
-                self.handle_undo_finished(incident, applied)
+                self.handle_undo_finished(incident, *applied)
             }
             Message::UndoIdentified(id, identities) => {
                 self.undo_stack.record(id, identities);

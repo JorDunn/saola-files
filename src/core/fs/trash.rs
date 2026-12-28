@@ -109,7 +109,8 @@ pub struct TrashId {
     folder: Option<(u64, u64)>,
     /// Which folder `files` led to, through any link: only when that one can
     /// be read again is an item missing from it gone.
-    items_folder: Option<Identity>,
+    /// Boxed to keep a `TrashId`, which undo entries hold, small.
+    items_folder: Option<Box<Identity>>,
     halves: Halves,
 }
 
@@ -210,7 +211,7 @@ impl TrashId {
             return false;
         };
         self.items_folder.is_some()
-            && followed(folder) == self.items_folder
+            && followed(folder).as_ref() == self.items_folder.as_deref()
             && fs::read_dir(folder).is_ok()
     }
 
@@ -545,7 +546,7 @@ fn trash_to(path: &Path, target: TrashTarget, zone: &TimeZone) -> Result<TrashId
         topdir: target.topdir,
     };
     id.folder = folder_identity(id.trash_folder());
-    id.items_folder = id.files_path.parent().and_then(followed);
+    id.items_folder = id.files_path.parent().and_then(followed).map(Box::new);
     id.halves = Halves::of(id.trash_folder());
     Ok(id)
 }
@@ -623,7 +624,7 @@ fn list_folder(trash: &Path, topdir: Option<&Path>) -> Result<Vec<TrashedItem>, 
     names_in(&info_dir)?;
 
     let (folder, halves) = (folder_identity(trash), Halves::of(trash));
-    let items_folder = followed(&files_dir);
+    let items_folder = followed(&files_dir).map(Box::new);
     let mut items = Vec::new();
     let mut unread = None;
     for name in names {
@@ -670,7 +671,7 @@ fn list_folder(trash: &Path, topdir: Option<&Path>) -> Result<Vec<TrashedItem>, 
                 record_path,
                 deletion_date,
                 folder,
-                items_folder,
+                items_folder: items_folder.clone(),
                 halves,
             },
         });

@@ -359,7 +359,7 @@ impl App {
             None => Task::none(),
         };
         let undo = Task::perform(undo::apply_step(step), move |applied| {
-            Message::UndoFinished(incident, applied)
+            Message::UndoFinished(incident, Box::new(applied))
         });
         Task::batch([told, undo])
     }

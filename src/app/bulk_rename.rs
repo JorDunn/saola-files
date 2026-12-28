@@ -497,7 +497,9 @@ mod tests {
             made_again: Vec::new(),
         };
         let incident = batch.app.new_incident();
-        let _ = batch.app.update(Message::UndoFinished(incident, applied));
+        let _ = batch
+            .app
+            .update(Message::UndoFinished(incident, Box::new(applied)));
         assert!(batch.app.focused_view().expect("a view").is_loading());
         batch.list(&[("a", 1), ("b", 2), ("c", 3)]);
 
