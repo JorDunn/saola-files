@@ -933,3 +933,86 @@ fn a_name_of_wide_letters_is_painted_inside_the_undo_notice() {
         );
     }
 }
+
+/// Names that are read right to left, one to six words long.
+fn mixed_names() -> Vec<String> {
+    [
+        "משפחה שלום עולם דוח שנתי סיכום",
+        "تقرير المبيعات السنوي فاتورة العملاء الشهرية",
+    ]
+    .iter()
+    .flat_map(|words| {
+        let words: Vec<&str> = words.split(' ').collect();
+        (1..=words.len()).map(move |count| format!("{} 2026.docx", words[..count].join(" ")))
+    })
+    .collect()
+}
+
+/// Such a name can be laid out wider than its box, over the button beside it.
+#[test]
+fn a_right_to_left_name_is_painted_inside_the_undo_notice() {
+    let folder = Folder::new(0);
+    let mut screen = screen("list", &folder.shown, 3, (420.0, 360.0));
+    for name in mixed_names() {
+        for width in [420.0, 460.0, 500.0, 560.0, 640.0] {
+            screen.resize(width, 360.0);
+            let label = tr!("undo-label-renamed", name = name.as_str());
+            // Shown a second ago: faded in.
+            let shown = std::time::Instant::now() - std::time::Duration::from_secs(1);
+            screen.app.undo_toast = Some(Toast::new(label, shown));
+            screen.draw_again();
+            let words = screen.find_starting("Renamed").expect("the notice");
+            // From the words' room to the button's label, level with every
+            // line.
+            let undo = screen.text_bounds(&tr!("undo-button")).expect("Undo");
+            let beside = Rectangle {
+                x: words.x + words.width + 1.0,
+                width: undo.x - 1.0 - (words.x + words.width + 1.0),
+                ..words
+            };
+            assert!(beside.width >= 2.0, "{width}: no room to look at");
+            let painted = screen.pixels(beside);
+            let ground = &painted[..4];
+            assert!(
+                painted.chunks(4).all(|p| p == ground),
+                "{width}: {name:?} painted past {words:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_reason_with_a_right_to_left_path_keeps_its_card_inside_the_listing() {
+    let folder = Folder::new(0);
+    let names: Vec<OsString> = mixed_names().into_iter().map(Into::into).collect();
+    for view in ["grid", "list"] {
+        for size in SIZES {
+            let mut screen = screen_of(view, &folder.shown, &names, size);
+            for n in [0, 3, 5, 9] {
+                rename(&mut screen, n);
+                let path = folder.shown.join(&names[n]).display().to_string();
+                for reason in [
+                    VfsError::NotFound {
+                        location: path.clone(),
+                    },
+                    VfsError::PermissionDenied {
+                        location: path.clone(),
+                    },
+                ] {
+                    let message = reason.to_string();
+                    enter(&mut screen, "new", Some(VfsError::Other { message }));
+                    let _ = std::fs::rename(folder.shown.join("new"), folder.shown.join(&names[n]));
+                    let listing = card_area(&mut screen, view);
+                    let (words, text) = card(&mut screen).expect("a card");
+                    assert!(
+                        words.x >= listing.x - 0.5
+                            && words.x + words.width <= listing.x + listing.width + 0.5,
+                        "{view} {size:?}: {text:?} at {words:?} in {listing:?}"
+                    );
+                }
+                send(&mut screen, dirview::Message::RenameCancelled);
+                screen.draw_again();
+            }
+        }
+    }
+}

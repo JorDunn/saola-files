@@ -76,11 +76,11 @@ impl FittedSentence<'_> {
         let (size, font) = (self.size, self.font);
         // Half a line over, for rounding.
         let most = LineHeight::default().to_absolute(Pixels(size)).0 * (self.lines + 0.5);
+        // A line that holds both directions of writing can be laid out wider
+        // than the width, so the height alone doesn't tell.
         let fits = |text: &str| {
-            Paragraph::with_text(wrapped(text, size, font, width))
-                .min_bounds()
-                .height
-                <= most
+            let taken = Paragraph::with_text(wrapped(text, size, font, width)).min_bounds();
+            taken.height <= most && taken.width <= width + 0.5
         };
         if fits(whole) {
             return whole.to_owned();
@@ -202,5 +202,39 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedSentence<'_
 impl<'a, Message: 'a> From<FittedSentence<'a>> for Element<'a, Message> {
     fn from(sentence: FittedSentence<'a>) -> Self {
         Element::new(sentence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A line that holds both directions of writing can be laid out wider
+    /// than its box while it is no taller than it may be.
+    #[test]
+    fn a_name_read_the_other_way_is_shortened_until_it_fits_the_width() {
+        let (size, font) = (13.0, Font::DEFAULT);
+        let names = [
+            "משפחה שלום עולם דוח שנתי סיכום הנהלה",
+            "تقرير المبيعات السنوي فاتورة العملاء الشهرية",
+            "گزارش فروش سالانه شرکت خانواده پرونده",
+        ];
+        for words in names {
+            let words: Vec<&str> = words.split(' ').collect();
+            for count in 1..=words.len() {
+                let name = format!("{} 2026.docx", words[..count].join(" "));
+                let sentence =
+                    FittedSentence::new(|cut| format!("Renamed \"{}\"", cut(&name)), size, font)
+                        .lines(2);
+                for width in (150..=450).step_by(4) {
+                    let width = width as f32;
+                    let shown = sentence.fit(&sentence.with_names_of(MOST_NAME), width);
+                    let taken = Paragraph::with_text(wrapped(&shown, size, font, width))
+                        .min_bounds()
+                        .width;
+                    assert!(taken <= width + 0.5, "{taken} of {width}: {shown:?}");
+                }
+            }
+        }
     }
 }
