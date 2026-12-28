@@ -134,10 +134,10 @@ mod tests {
     use super::super::test_support::*;
     use super::super::{Event, context, menu};
     use super::*;
-    use crate::config::{CustomAction, SortKey, View};
+    use crate::action::Action;
     use crate::core::fs::entry::FileEntry;
     use crate::core::vfs::VfsError;
-    use crate::keymap::Action;
+    use crate::options::{MenuAction, SortKey, View};
 
     type Step = fn(&mut DirectoryView);
 
@@ -310,9 +310,9 @@ mod tests {
             for (how, open) in openers {
                 let mut view = listed_view(rows());
                 view.view_mode = mode;
-                view.actions = vec![CustomAction {
+                view.actions = vec![MenuAction {
                     name: "Act".to_owned(),
-                    exec: "act %F".to_owned(),
+                    token: "act %F".to_owned(),
                     mimetypes: Vec::new(),
                     schemes: Vec::new(),
                 }];

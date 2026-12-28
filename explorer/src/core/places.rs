@@ -19,7 +19,6 @@ use std::ffi::OsString;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
-use crate::config::SavedServer;
 use crate::core::vfs::Location;
 use crate::tr;
 
@@ -47,6 +46,13 @@ pub struct Place {
     pub label: String,
     pub location: Location,
     pub kind: PlaceKind,
+}
+
+/// A saved remote location, as the host remembers it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SavedServer {
+    pub name: String,
+    pub uri: String,
 }
 
 /// The well-known XDG user directories, as parsed from `user-dirs.dirs`.
@@ -234,7 +240,7 @@ pub fn format_bookmarks(bookmarks: &[Bookmark]) -> String {
 /// The `file://<percent-encoded-path>` address of a local file; `None` for
 /// anything else, whose path means nothing on this computer. Encodes the raw
 /// path bytes, so a name that is not UTF-8 survives.
-pub(crate) fn file_uri(location: &Location) -> Option<String> {
+pub fn file_uri(location: &Location) -> Option<String> {
     location.is_local().then(|| {
         let bytes = location.path.as_os_str().as_bytes();
         format!("file://{}", encode_percent(bytes))
@@ -247,7 +253,7 @@ pub(crate) fn file_uri(location: &Location) -> Option<String> {
 ///
 /// Takes bytes as well as text: a list from another program can hold a name
 /// that is not UTF-8 without escaping it.
-pub(crate) fn parse_file_uri(uri: impl AsRef<[u8]>) -> Option<PathBuf> {
+pub fn parse_file_uri(uri: impl AsRef<[u8]>) -> Option<PathBuf> {
     let rest = uri.as_ref().strip_prefix(b"file://")?;
     let (host, path) = rest.split_at(rest.iter().position(|&byte| byte == b'/')?);
     (host.is_empty() || host.eq_ignore_ascii_case(b"localhost"))

@@ -6,15 +6,15 @@ use std::time::SystemTime;
 
 use iced::Task;
 
-use crate::config::Config;
+use crate::action::Action;
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::Location;
-use crate::keymap::Action;
+use crate::options::ViewOptions;
 
 use super::{DirectoryView, Event, Message, SentRename};
 
-pub(super) fn config() -> Config {
-    Config::default()
+pub(super) fn config() -> ViewOptions {
+    ViewOptions::default()
 }
 
 pub(super) fn file(name: &str) -> FileEntry {

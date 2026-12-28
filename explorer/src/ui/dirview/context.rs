@@ -26,7 +26,7 @@ use iced::keyboard;
 use iced::{Point, Rectangle, Size, Task};
 use midgard::theme::Sizes;
 
-use crate::config::View;
+use crate::options::View;
 
 use super::{DirectoryView, Event};
 

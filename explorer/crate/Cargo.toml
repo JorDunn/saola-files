@@ -1,0 +1,311 @@
+[package]
+name = "skidbladnir-explorer"
+version = "0.1.0"
+edition = "2024"
+description = "Skidbladnir's directory view, sidebar and file access, for embedding in another program"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/MidgardDesktop/skidbladnir"
+# Used by path or git only, never released by itself (see release-plz.toml).
+publish = false
+
+# This manifest is alone in its folder on purpose; the sources are beside it.
+# Cargo leaves every folder that holds a Cargo.toml out of the package around
+# it, and release-plz only counts a commit for the app when it touches a file
+# of the app's package. With the manifest in `explorer/`, a fix in the library
+# would start no release and be missing from the changelog.
+[lib]
+path = "../src/lib.rs"
+
+[features]
+# Each protocol's optional dependencies land in the same PR as its module in
+# `src/modules/`. The app has a feature of the same name that turns it on.
+default = ["sftp"]
+sftp = ["dep:russh", "dep:russh-sftp"]
+
+[dependencies]
+
+# The rule for the app's dependencies holds here too: each has a dated survey
+# comment, and they are alphabetical, one per line. Those that say
+# `workspace = true` have theirs in the root Cargo.toml.
+
+async-trait = { workspace = true }
+
+# `Backend::caps()` (src/core/vfs.rs, Stage 3). Surveyed 2026-08-08: the
+# alternative is a hand-rolled `struct Caps { watch: bool, trash: bool, ... }`
+# with six `bool` fields — bitflags gives `contains`/`|`/`Debug` for free and
+# is the ecosystem-standard shape for "what can this backend do" capability
+# sets (this exact use case). Already present transitively (pulled in by
+# other deps at 1.3 and 2.x), so this just makes it a direct, versioned
+# dependency instead of an implicit one. `iced_core::keyboard::Modifiers`
+# (already in the dependency graph) is itself built on bitflags 2.x, so
+# there's no version-fragmentation cost.
+bitflags = "2"
+
+# `i18n` (issue #12) — the message catalogue runtime. Surveyed 2026-11-19;
+# full comparison in docs/decisions/i18n.md. `fluent-templates` and
+# `i18n-embed` both wrap this crate and add loader, directory-walking and
+# locale-detection layers that an English-only embedded catalogue does not
+# need; `rust-i18n` has no plural grammar; `gettext-rs` binds C `libintl`
+# (not pure Rust). The low-level crate gives us Fluent plurals and selectors
+# in a pure-Rust package, and lets us turn off the bidi isolation marks so
+# English output is unchanged.
+fluent-bundle = "0.16"
+
+futures = { workspace = true }
+
+iced = { workspace = true }
+
+image = { workspace = true }
+
+# `core::thumbs` — reading a WebP's EXIF orientation under a size limit.
+# `image`'s WebP decoder allocates whatever size the EXIF chunk claims and
+# does not pass its limits down. Surveyed 2026-12-26: `image-webp` (chosen)
+# is the decoder `image` already uses, pure Rust, so no new code enters the
+# build, and its `set_memory_limit` covers the read. Checking the chunk size
+# by hand would mean a second RIFF parser; leaving WebP unrotated would lose
+# the feature for that format.
+image-webp = "0.2"
+
+# `LocalBackend::watch()` (Stage 5, src/modules/local.rs) — the inotify
+# backend CLAUDE.md's "signal, never poll" rule calls for on Linux local
+# watching. Surveyed 2026-08-09: `notify` (cross-platform, wraps inotify/
+# FSEvents/ReadDirectoryChangesW behind one trait) was the obvious
+# alternative, and ships its own debouncer (`notify-debouncer-mini`) that
+# would have done this stage's MOVED_FROM/TO cookie-pairing for us — but
+# Saola only ever runs on Linux (niri is Wayland-only, see this crate's
+# top-level docs), so the cross-platform abstraction buys nothing, and its
+# `Event` type doesn't expose the raw rename `cookie` this stage's pairing
+# logic reads directly. `inotify` (hannobraun's crate) is the thin,
+# idiomatic wrapper CLAUDE.md's own wording ("inotify for local watching")
+# points at: `Event::cookie` and `EventMask::Q_OVERFLOW` are both
+# first-class, and its default `stream` feature bridges to the *existing*
+# shared tokio runtime's `AsyncFd`/timer drivers (iced_futures already
+# turns on tokio's `rt`/`rt-multi-thread`/`time`; `stream` only adds `net`
+# for `AsyncFd` — no second runtime, per CLAUDE.md's "one async runtime").
+inotify = "0.11"
+
+# Local-time file dates (`core::fs::format`, `core::fs::trash`). Surveyed
+# 2026-12-26, all pure Rust: `jiff` (chosen) reads `TZ`, `/etc/localtime`
+# and the system's zone database, handles the repeated and skipped hour, and
+# takes a zone as a value, so tests need no environment variables. `chrono`
+# reads the system zone too but needs `iana-time-zone` beside it and hands
+# zones out as a type, not a value, unless `chrono-tz` bundles a database.
+# `tz-rs` is small, but naming a zone and formatting are left to the caller.
+# `time` cannot read zone rules: its `local-offset` calls libc and refuses in
+# multi-threaded programs. Default features off so that no database is
+# compiled in: the system's is the one that is kept up to date.
+jiff = { version = "1.1", default-features = false, features = [
+    "std",
+    "tz-system",
+    "tzdb-zoneinfo",
+] }
+
+libmidgard = { workspace = true }
+
+# `core::thumbs` (Stage 11) — writing the freedesktop thumbnail spec's
+# required `tEXt` metadata chunks (`Thumb::URI`/`Thumb::MTime`) and reading
+# them back to validate a cached entry. Surveyed 2026-08-09: `image`'s own
+# PNG encoder (`image::codecs::png`) has no API for writing arbitrary
+# `tEXt` chunks at all — it only encodes pixel data — so satisfying the
+# spec's metadata requirement needs the lower-level `png` crate directly,
+# which `Encoder::add_text_chunk`/`Decoder`'s `Info::uncompressed_latin1_
+# text` expose exactly what's needed. Already resident transitively at
+# 0.18.1 (`image`'s own `png` feature, part of its `default-formats`), so
+# — same as the `image` entry above — this is an explicit direct dependency
+# for a crate already in the resolved graph, not a new download.
+png = "0.18"
+
+# Bulk rename's find/replace (`core::fs::bulk_rename`). Surveyed 2026-11-20:
+#
+# 1. **`regex` (chosen)** — pure Rust, linear-time (no catastrophic
+#    backtracking on a user-typed pattern), and its `regex::bytes` API
+#    matches on `&[u8]`: a filename is bytes on Unix, so a non-UTF-8 name is
+#    searched and rewritten with every byte outside the match preserved,
+#    which AGENTS.md's OsString discipline requires. Pure Rust (AGENTS.md's
+#    pure-Rust rule); new to the graph, adding `regex-syntax`,
+#    `regex-automata` and `aho-corasick`, all from the same maintainers.
+# 2. **`fancy-regex`** — adds look-around/backreferences, but backtracks
+#    (a typo could hang the dialog) and only matches `&str`, so it cannot
+#    touch a name that is not valid UTF-8. Ruled out.
+# 3. **Hand-rolled glob/substring only** — covers the literal mode, but the
+#    issue asks for regex and re-implementing one is worse than depending on
+#    the standard crate.
+#
+# Features: the default set (Unicode tables, perf literals) is what makes
+# `\w`/`(?i)` behave on non-ASCII names; the size cost is accepted.
+regex = "1"
+
+# `modules::sftp` (Stage 14, `feature = "sftp"`) — the file manager's one
+# remote protocol backend. Surveyed 2026-08-10, three real candidates:
+#
+# 1. **`russh` (chosen)** — a pure-Rust SSH client/server implementation
+#    (Apache-2.0), paired with `russh-sftp` for the SFTP subsystem layered
+#    on top of it. "Pure-Rust SSH" has a real maturity question attached —
+#    it is not the wire-compatible-with-every-openssh-quirk depth that 20+
+#    years of C OpenSSH has, and its crate history is genuinely tangled:
+#    `russh` began as a fork of the abandoned `thrussh` (Pierre-Étienne
+#    Meunier's crate, itself the base a few other forks — `Eugeny/russh`,
+#    now `warp-tech/russh`, is the actively maintained lineage this pins
+#    to), and it depends on an *internal fork* of the `ssh-key` crate
+#    (`internal-russh-forked-ssh-key`, pulled in transitively — not named
+#    directly in this file) rather than upstream `RustCrypto/ssh-key`,
+#    which is a yellow flag for how cleanly it tracks upstream security
+#    fixes. Weighed against that: it's actively maintained (warp-tech, the
+#    Warp terminal company, ships it in production for their own SSH
+#    client), has no `unsafe` FFI surface at all (unlike option 2 below),
+#    integrates directly with the *existing* shared tokio runtime
+#    (CLAUDE.md's "one async runtime" rule — no subprocess, no second
+#    event loop), and — decisively — ships `russh::keys::known_hosts`
+#    (`check_known_hosts_path`/`learn_known_hosts_path`) implementing the
+#    exact OpenSSH `~/.ssh/known_hosts` format (including hashed
+#    `|1|salt|hash` host entries) out of the box, which is precisely the
+#    first-contact host-key verification this stage's done criteria need
+#    and neither of the alternatives below hands over for free.
+#
+# 2. **`openssh-sftp-client` + a spawned system `ssh`** — shells out to the
+#    user's real, already-configured OpenSSH client (`ssh -s sftp`, or
+#    `ssh -oBatchMode -oControlMaster` for connection reuse) and speaks
+#    SFTP over its stdio. This is the PLAN.md-documented fallback and the
+#    *safer* choice in one specific sense: it inherits OpenSSH's own
+#    `~/.ssh/config` (Host aliases, ProxyJump, IdentityFile selection —
+#    all the configuration Jordan may already have tuned) and its
+#    already-battle-tested known_hosts/host-key UX for free, since it's
+#    the same `ssh` binary a terminal `ssh` invocation would use. It loses
+#    on two fronts that matter more for *this* stage specifically: (a)
+#    first-contact host-key trust becomes an *interactive TTY prompt on
+#    the spawned child's stderr* (OpenSSH's `StrictHostKeyChecking=ask`
+#    talks to a controlling terminal, not a pipe) — making it prompt
+#    through *our* GUI dialog instead of a native terminal means either
+#    setting `StrictHostKeyChecking=no` (silently trusts every host key,
+#    unacceptable) or re-implementing the known_hosts dance ourselves
+#    anyway via `ssh-keyscan`/manual file parsing, which is most of
+#    option 1's own host-key code with none of its channel plumbing; and
+#    (b) password auth has the same problem — batch-mode `ssh` refuses to
+#    prompt on a non-TTY, so password auth would need `sshpass`-style
+#    stdin injection (fragile, and `sshpass` itself warns its own approach
+#    is insecure) or an askpass helper script, both meaningfully more
+#    moving parts than `russh::client::Handle::authenticate_password`
+#    being an ordinary async method call. **This remains the documented
+#    fallback design** (`modules/sftp.rs`'s own module doc comment notes
+#    where to cut over) if `russh`'s maturity becomes a real operational
+#    problem later — the module boundary (CLAUDE.md: "the app doesn't
+#    care") means switching backends never touches `core::vfs::Backend`'s
+#    trait shape, `core::remote::RemoteManager`, or `ui::dialogs::connect`.
+#
+# 3. **`thrussh` directly** — the abandoned ancestor `russh` itself forked
+#    from; last published years ago, no realistic path to fixes for
+#    anything found since. Ruled out immediately; not a real candidate,
+#    just the historical reason `russh`'s own git history looks the way
+#    it does.
+#
+# `default-features = false` on `russh`, keeping only `flate2` (its own
+# default) back on explicitly — SFTP over a real network genuinely
+# benefits from transport compression the way local disk I/O never does;
+# the other opt-in features (`legacy-ed25519-pkcs8-parser`, `dsa`,
+# `async-trait`) are all either dead cryptography or a Rust-version compat
+# shim this crate's MSRV doesn't need (native `async fn` in traits, per
+# CLAUDE.md's "iced 0.14 gotchas" section's own posture on avoiding
+# `async_trait` where it isn't required — `core::vfs::Backend` needs it for
+# `dyn`-safety, `russh::client::Handler`/`russh_sftp::client::Handler` do
+# not, since neither is ever boxed as a trait object here).
+russh = { version = "0.52", optional = true, default-features = false, features = [
+    "flate2",
+] }
+
+# The SFTP (SSH File Transfer Protocol) subsystem client, layered on top of
+# an already-authenticated `russh` session (`Channel::request_subsystem(
+# true, "sftp")`, then `SftpSession::new` over that channel's byte stream —
+# see `modules::sftp`'s module doc comment for the full handshake). Same
+# survey/date as `russh` above; the two are a matched pair from the same
+# maintainer (`warp-tech`), not independently chosen. **Disclosed gap**:
+# every path-taking method on `russh_sftp::client::SftpSession` takes
+# `impl Into<String>`, not raw bytes — unlike `modules::local` (which
+# preserves non-UTF8 filenames losslessly via `OsStrExt`/`symlink_metadata`,
+# see that module's own tests), a remote filename that isn't valid UTF-8
+# cannot round-trip through this crate's API at all. So the app lists such
+# items and refuses to act on them (`modules::sftp::wire_text`).
+# What the crate would need (read in 2.4.0, 2026-12-27):
+# - received: `src/buf.rs:25` decodes every string with `from_utf8_lossy`,
+#   so the bytes are gone; it would have to keep them;
+# - the packets hold `String`: `protocol/file.rs:8` (`File::filename`, used
+#   by listings, readlink and realpath), `open.rs`, `opendir.rs`, `lstat.rs`,
+#   `stat.rs`, `setstat.rs`, `mkdir.rs`, `rmdir.rs`, `remove.rs`,
+#   `rename.rs`, `readlink.rs`, `realpath.rs` and `symlink.rs`, and the paths
+#   in `extensions.rs`; they would have to hold bytes;
+# - the calls: `client/rawsession.rs` and `client/session.rs` take
+#   `Into<String>`, `canonicalize` and `read_link` return `String`, and so
+#   does `DirEntry::file_name` (`client/fs/dir.rs:16`);
+# - file and folder handles, which the server chooses and may fill with any
+#   bytes, are `String` too: `protocol/handle.rs:7` (received), and `read.rs`,
+#   `write.rs`, `readdir.rs`, `close.rs`, `fstat.rs`, `fsetstat.rs` and
+#   `extensions.rs` (sent back).
+# Sending needs nothing more: `ser.rs` can already write a byte string.
+russh-sftp = { version = "2.4", optional = true, default-features = true }
+
+# `Backend::statfs` on the local backend (`modules::local`) needs one
+# `statvfs(2)` call, and this crate has no `unsafe` and no libc binding.
+# Surveyed 2026-11-19:
+# 1. **`rustix` (chosen)** — safe wrappers over Linux syscalls; its default
+#    `linux_raw` backend issues the syscall directly, so there is no C
+#    library or build script involved (pure Rust). `fs::statvfs(path)`
+#    returns a plain struct of block counts. `statvfs` is not in `std`, so
+#    some crate is needed. rustix 1.x on Linux uses its `linux_raw` backend,
+#    which depends only on `bitflags` and `linux-raw-sys` (no libc, no cc,
+#    no `-sys` crate), so it meets the pure-Rust rule. It was already in the
+#    lock file at 1.1.4 through other crates, so no new crate or version is
+#    compiled. The feature list (`fs`, `std`) documents what this crate
+#    uses; it does not shrink the build, because cargo unifies rustix's
+#    features across every crate that depends on it.
+#    Added 2026-12-26: `renameat2(2)` with `RENAME_NOREPLACE` for
+#    `Backend::rename_noreplace` (`fs::renameat_with`), also absent from
+#    `std` and covered by the same `fs` feature; same reasons.
+# 2. **`libc::statvfs`** — works, but needs an `unsafe` block and a
+#    zeroed out-struct, against the no-panic/no-surprise posture here.
+# 3. **`nix`** — safe `statvfs` too, but a larger API surface (and a libc
+#    dependency) than the one call needed.
+# 4. **`fs2`/`fs4` (`available_space`)** — fs4 would work, but is another
+#    crate for one number and only reports available space, not total/free.
+rustix = { version = "1", default-features = false, features = ["fs", "std"] }
+
+tokio = { workspace = true }
+
+# `i18n` (issue #12) — `LanguageIdentifier`, which `FluentBundle::new` takes.
+# Surveyed 2026-11-19: no alternative (fluent-bundle's own locale type); it
+# is already in the graph through fluent-bundle, this names it directly.
+# No `macros` feature: the proc-macro `langid!` is not needed for one parse.
+unic-langid = "0.9"
+
+# Graphemes (what a reader sees as one character), so shortening a file name
+# never splits an accent from its letter or a joined emoji
+# (`ui/display_name.rs`). Surveyed 2026-12-27: `unicode-segmentation` is the
+# Unicode rules (UAX #29) in pure Rust and is already in the build through
+# iced's text stack (`cosmic-text`). Hand-written rules would be large and go
+# stale; `icu_segmenter` does the same with much more data and is not already
+# built; `midgard::overflow` cuts between `char`s by design.
+unicode-segmentation = "1.12"
+
+# `core::mime::MimeDb` (Stage 6, src/core/mime.rs) — mimetype resolution for
+# icon selection and default-app lookup. Surveyed 2026-08-09 per PLAN.md's
+# stated choice ("use the `xdg-mime` crate if its license passes the
+# survey-essay check, else hand-parse `/usr/share/mime/globs2` plus a 4 KiB
+# sniff"): `xdg-mime` (ebassi/xdg-mime-rs) is Apache-2.0, which is fully
+# compatible with this crate's `MIT OR Apache-2.0` — the license passes
+# outright, so hand-rolling glob2 weighting, magic-byte offset/mask
+# matching, and the alias/subclass tables (~2000 lines in the real crate)
+# would just be reinventing what a compatibly-licensed, actively-maintained
+# crate (last pushed 2025-08-11) already gets right. It walks
+# `$XDG_DATA_HOME/mime`/`$XDG_DATA_DIRS/mime` itself at construction time —
+# the one place `core::mime` touches the filesystem, and it's a system
+# database load (same category as `config.rs` reading `files.toml`), not
+# "file access" in the VFS sense CLAUDE.md's "all file access goes through a
+# `Backend`" rule is about. No feature flags to trim (the crate has none);
+# its transitive deps (`glob`, `mime`, `nom`, `dirs-next`, `unicase`) are
+# small, single-purpose parsing/path crates, not a heavy pull.
+xdg-mime = "0.4"
+
+zbus = { workspace = true }
+
+[dev-dependencies]
+iced_test = { workspace = true }
+# As in the root Cargo.toml: a runtime for the tests, and the paused clock.
+tokio = { version = "1", features = ["rt", "macros", "test-util", "time"] }

@@ -99,7 +99,7 @@ struct DebounceState {
 /// the next keystroke" posture, just with an explicit flush deadline
 /// instead of an inert buffer, since here nothing else is going to prompt
 /// the flush once the burst goes quiet.
-pub(crate) fn debounced(
+pub fn debounced(
     events: BoxStream<'static, DirEvent>,
 ) -> impl Stream<Item = Vec<DirEvent>> + 'static {
     stream::unfold(
@@ -325,7 +325,7 @@ impl DirectoryView {
 mod tests {
     use super::super::test_support::*;
     use super::*;
-    use crate::keymap::Action;
+    use crate::action::Action;
     use std::ffi::{OsStr, OsString};
 
     fn created(name: &str) -> DirEvent {

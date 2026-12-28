@@ -237,8 +237,8 @@ mod tests {
     use super::super::SentRename;
     use super::super::test_support::*;
     use super::*;
+    use crate::action::Action;
     use crate::core::fs::entry::FileEntry;
-    use crate::keymap::Action;
 
     fn home() -> Location {
         Location::local("/home")

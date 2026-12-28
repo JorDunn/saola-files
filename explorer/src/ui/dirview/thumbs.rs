@@ -6,11 +6,11 @@ use iced::widget::scrollable;
 use iced::{Size, Task};
 use midgard::theme::SIZES;
 
-use crate::config::View;
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::core::vfs::{Caps, Location};
+use crate::options::View;
 
 use super::{DirectoryView, Event, Message, ThumbCandidate, grid, list};
 

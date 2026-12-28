@@ -22,11 +22,11 @@ use midgard::style::pane_grid::PaneTheme;
 use midgard::theme::Sizes;
 use midgard::{Chrome, ColorExt, Theme, convert, style};
 
-use crate::config::SortKey;
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::fs::format::{format_system_time, human_size};
 use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
+use crate::options::SortKey;
 use crate::ui::fitted_line::{FittedLine, natural_width};
 use crate::{tr, tr_static};
 

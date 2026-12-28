@@ -3,7 +3,7 @@
 //! session.rs` can save and restore them without reaching into private
 //! fields.
 
-use crate::core::state::FolderPrefs;
+use crate::options::FolderPrefs;
 
 use super::DirectoryView;
 
@@ -50,7 +50,7 @@ impl DirectoryView {
 mod tests {
     use super::super::test_support::*;
     use super::*;
-    use crate::config::{SortKey, View};
+    use crate::options::{SortKey, View};
 
     #[test]
     fn prefs_round_trip_through_the_view() {

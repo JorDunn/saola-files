@@ -6,9 +6,9 @@ use std::ffi::{OsStr, OsString};
 
 use iced::Task;
 
-use crate::config::SortKey;
 use crate::core::fs::entry::FileEntry;
 use crate::core::fs::sort;
+use crate::options::SortKey;
 
 use super::{DirectoryView, Event, Message};
 
@@ -147,8 +147,8 @@ pub(super) fn is_hidden_name(name: &OsStr) -> bool {
 mod tests {
     use super::super::test_support::*;
     use super::*;
+    use crate::action::Action;
     use crate::core::vfs::Location;
-    use crate::keymap::Action;
 
     #[test]
     fn listing_sorts_dirs_first_and_hides_dotfiles_by_default() {

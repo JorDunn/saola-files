@@ -9,11 +9,11 @@
 //!
 //! Every control here emits a [`crate::ui::dirview::Message`] directly —
 //! there is no separate `header::Message`. Most controls send
-//! `Message::Action(keymap::Action)`: a click on the Back button does
+//! `Message::Action(action::Action)`: a click on the Back button does
 //! *exactly* what Alt+Left does, so both input paths funnel through the
 //! same `Action` vocabulary and the same `DirectoryView::apply_action`
 //! match arm (CLAUDE.md's messages rule — keyboard resolves through
-//! `keymap::Action` — extended here to "mouse-driven equivalents of a
+//! `action::Action` — extended here to "mouse-driven equivalents of a
 //! keyboard action reuse that same `Action`", not a second vocabulary).
 
 use iced::widget::{button, container, row, text};
@@ -22,9 +22,9 @@ use midgard::icon::{self, Icon};
 use midgard::theme::PADDINGS;
 use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
-use crate::config::View;
+use crate::action::Action;
 use crate::core::vfs::Caps;
-use crate::keymap::Action;
+use crate::options::View;
 use crate::tr;
 use crate::ui::breadcrumbs;
 use crate::ui::dirview::{self, DirectoryView};

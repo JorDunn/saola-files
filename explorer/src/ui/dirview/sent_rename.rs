@@ -603,8 +603,8 @@ mod tests {
 
     use super::super::test_support::*;
     use super::super::{DirectoryView, Event, Message, SentRename};
+    use crate::action::Action;
     use crate::core::vfs::{DirEvent, Location};
-    use crate::keymap::Action;
 
     /// A folder on disk holding empty files, removed on drop.
     struct Folder(PathBuf);

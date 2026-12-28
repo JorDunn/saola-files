@@ -546,12 +546,13 @@ impl App {
         // A server address asked for on the command line, opened once `App`
         // exists (it needs the connect dialog).
         let mut address = None;
+        let options = config.view_options();
         let (mut view, task) = match args.start() {
             cli::Start::Select(select) => {
-                ui::dirview::DirectoryView::open_select(select, fallback, &config)
+                ui::dirview::DirectoryView::open_select(select, fallback, &options)
             }
             cli::Start::Target(target) => {
-                ui::dirview::DirectoryView::open_target(target, fallback, &config)
+                ui::dirview::DirectoryView::open_target(target, fallback, &options)
             }
             cli::Start::Address { location, reveal } => {
                 let arrival = if reveal {
@@ -562,7 +563,7 @@ impl App {
                 address = Some((location, arrival));
                 // Where the window waits, and stays if the server can't
                 // be reached.
-                ui::dirview::DirectoryView::open(fallback, &config)
+                ui::dirview::DirectoryView::open(fallback, &options)
             }
             cli::Start::LastSession => {
                 // Nothing asked for: reopen where the last session ended.
@@ -573,7 +574,7 @@ impl App {
                     }
                     None => fallback,
                 };
-                ui::dirview::DirectoryView::open(start, &config)
+                ui::dirview::DirectoryView::open(start, &options)
             }
         };
 
@@ -1722,8 +1723,7 @@ mod tests {
             "New File (2)".into(),
             Ok(()),
         );
-        let mut view =
-            ui::dirview::DirectoryView::new(Location::local(&root), &config::Config::default());
+        let mut view = ui::dirview::DirectoryView::new(Location::local(&root), &Default::default());
         let (_, event) = view.update(created);
         let _ = app.handle_directory_event(app.focused, event.expect("a Created event"));
 

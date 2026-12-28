@@ -2,17 +2,16 @@
 //! comparison plus dirs-first grouping, shared by every sort key. No I/O,
 //! no iced — just [`std::cmp::Ordering`], unit-tested inline.
 //!
-//! Reuses [`crate::config::SortKey`] rather than defining a parallel enum:
-//! `config.rs` has no iced dependency either, so a directory view's `sort`
-//! field, `files.toml`'s knob, and these comparators all speak the same
-//! type end to end.
+//! Reuses [`crate::options::SortKey`] rather than defining a parallel enum:
+//! a directory view's `sort` field, the app's `files.toml` knob, and these
+//! comparators all speak the same type end to end.
 
 use std::cmp::Ordering;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crate::config::SortKey;
 use crate::core::fs::entry::{EntryKind, FileEntry};
+use crate::options::SortKey;
 
 /// Byte-wise "natural order" comparison: runs of ASCII digits compare by
 /// numeric value (so `"img2"` sorts before `"img10"`), everything else

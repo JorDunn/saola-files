@@ -2,13 +2,17 @@
 //! never a literal at the call site. `core/` and `modules/` call it directly;
 //! it depends on neither iced nor `ui/`.
 //!
+//! There is one catalogue for the library and the app, so that an id means the
+//! same everywhere; the app's `tr!` is this one, re-exported. The library
+//! needs nothing from the app to show its texts.
+//!
 //! English only for now (`i18n/en-US/files.ftl`, embedded in the binary).
 //! The survey behind the choice of Fluent is in `docs/decisions/i18n.md`.
 //!
 //! # Using it
 //!
 //! ```ignore
-//! use skidbladnir::tr;
+//! use skidbladnir_explorer::tr;
 //!
 //! tr!("menu-copy");                                     // plain message
 //! tr!("conflict-title", name = name.to_string_lossy()); // with arguments
@@ -18,8 +22,9 @@
 //!
 //! Ids must be string *literals* so the tests can find them: one test
 //! checks every id used in the source exists in the catalogue, another
-//! fails if a user-visible literal appears in `src/ui/`, `src/app/`,
-//! `src/core/` or `src/modules/`.
+//! fails if a user-visible literal appears in the app's `src/ui/`,
+//! `src/app/` or `src/core/`, or in the library's `ui/`, `core/` or
+//! `modules/`.
 //! Where an id has to live in a `static` table (the context menu), wrap it
 //! in [`msg!`] — it returns the literal unchanged but marks it for the
 //! tests — and resolve it later with [`lookup`].
@@ -51,7 +56,7 @@ use unic_langid::LanguageIdentifier;
 pub use fluent_bundle::FluentArgs as Args;
 
 /// The English catalogue, compiled into the binary.
-const EN_US: &str = include_str!("../i18n/en-US/files.ftl");
+const EN_US: &str = include_str!("../../i18n/en-US/files.ftl");
 
 // Teaching note: `OnceLock` is a cell that can be written exactly once and
 // then read from any thread without locking. The bundle is built the first
@@ -684,12 +689,22 @@ mod tests {
         }
     }
 
+    /// The top folder of the repository, two above this crate's manifest.
+    /// The catalogue holds the app's texts too, so its sources are read as
+    /// well as the library's.
+    fn repository() -> &'static Path {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .ancestors()
+            .nth(2)
+            .expect("the manifest is in explorer/crate")
+    }
+
+    /// The Rust files under a folder of the repository. A folder without any
+    /// has moved, and would go unread without this check.
     fn files_under(relative: &str) -> Vec<PathBuf> {
         let mut out = Vec::new();
-        rust_files(
-            &Path::new(env!("CARGO_MANIFEST_DIR")).join(relative),
-            &mut out,
-        );
+        rust_files(&repository().join(relative), &mut out);
+        assert!(!out.is_empty(), "no Rust files in {relative}");
         out.sort();
         out
     }
@@ -842,7 +857,7 @@ mod tests {
     fn every_message_id_used_in_code_exists_in_the_catalogue() {
         let mut checked = 0;
         let mut missing = Vec::new();
-        for file in files_under("src") {
+        for file in ["src", "explorer/src"].into_iter().flat_map(files_under) {
             if file.ends_with("i18n.rs") {
                 continue;
             }
@@ -1118,7 +1133,7 @@ mod tests {
         })
     }
 
-    /// Whether a file (a path from the crate root) is compiled for tests
+    /// Whether a file (a path from the top of the repository) is compiled for tests
     /// only: the `mod` line that includes it is under `#[cfg(test)]`, or the
     /// file with that line is itself test-only. A file or folder name alone
     /// proves nothing, and a file whose `mod` line is not found is scanned.
@@ -1200,13 +1215,19 @@ mod tests {
     #[test]
     fn no_user_visible_literals() {
         let mut sources = Vec::new();
-        for file in ["src/ui", "src/app", "src/core", "src/modules"]
-            .into_iter()
-            .flat_map(files_under)
+        for file in [
+            "src/ui",
+            "src/app",
+            "src/core",
+            "explorer/src/ui",
+            "explorer/src/core",
+            "explorer/src/modules",
+        ]
+        .into_iter()
+        .flat_map(files_under)
         {
-            let manifest = Path::new(env!("CARGO_MANIFEST_DIR"));
-            let relative = file.strip_prefix(manifest).unwrap_or(&file);
-            let read = |path: &Path| std::fs::read_to_string(manifest.join(path)).ok();
+            let relative = file.strip_prefix(repository()).unwrap_or(&file);
+            let read = |path: &Path| std::fs::read_to_string(repository().join(path)).ok();
             if test_only(relative, &read) {
                 continue;
             }

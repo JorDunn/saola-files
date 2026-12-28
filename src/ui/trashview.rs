@@ -72,7 +72,7 @@ use crate::core::fs::format::format_record_date;
 use crate::core::fs::trash::{self, DiskTrash, TrashId, TrashedItem, Undeleted, WatchedFolder};
 use crate::core::udisks::Mount;
 use crate::core::vfs::{Location, VfsError};
-use crate::ui::dirview::watch::debounced;
+use crate::ui::dirview::debounced;
 use crate::ui::display_name;
 use crate::ui::fitted_line::FittedLine;
 use crate::{tr, tr_static};
@@ -1173,13 +1173,18 @@ fn item_row<'a>(
     container(content).width(Fill).into()
 }
 
+// The library is built without its own test code here.
+#[cfg(test)]
+#[path = "../../explorer/src/modules/local/probe.rs"]
+mod probe;
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[tokio::test]
     async fn leaving_and_reopening_the_trash_view_leaves_no_watch_behind() {
-        use crate::modules::local::probe::instances_watching;
+        use super::probe::instances_watching;
 
         let trash_dir = std::env::temp_dir().join(format!(
             "skidbladnir-trash-watch-{}-{}",

@@ -15,8 +15,8 @@ use iced::{Center, Element, Fill};
 use midgard::icon::Icon;
 use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
+use crate::action::Action;
 use crate::core::vfs::Location;
-use crate::keymap::Action;
 use crate::tr_static;
 use crate::ui::dirview::{self, DirectoryView};
 

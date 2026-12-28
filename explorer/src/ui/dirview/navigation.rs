@@ -8,9 +8,9 @@ use std::path::PathBuf;
 
 use iced::Task;
 
-use crate::config::Config;
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::{Location, VfsError};
+use crate::options::ViewOptions;
 use crate::tr;
 
 use super::left_out::{list_marking, marked};
@@ -161,8 +161,8 @@ impl DirectoryView {
     /// "no CLI target, no `--select`" startup path, and the general
     /// "build a view pointed here" constructor `explorer`/future-tabs
     /// code can reuse.
-    pub fn open(location: Location, config: &Config) -> (Self, Task<Message>) {
-        let mut view = Self::new(location, config);
+    pub fn open(location: Location, options: &ViewOptions) -> (Self, Task<Message>) {
+        let mut view = Self::new(location, options);
         let task = view.load();
         (view, task)
     }
@@ -177,10 +177,10 @@ impl DirectoryView {
     pub fn open_target(
         target: OsString,
         fallback: Location,
-        config: &Config,
+        options: &ViewOptions,
     ) -> (Self, Task<Message>) {
         let probed = Location::local(PathBuf::from(&target));
-        let mut view = Self::new(probed.clone(), config);
+        let mut view = Self::new(probed.clone(), options);
         view.loading = true;
         view.expect_target();
 
@@ -221,7 +221,7 @@ impl DirectoryView {
     pub fn open_select(
         select: PathBuf,
         fallback: Location,
-        config: &Config,
+        options: &ViewOptions,
     ) -> (Self, Task<Message>) {
         let (location, pending_select) = match (select.parent(), select.file_name()) {
             (Some(parent), Some(name)) if !parent.as_os_str().is_empty() => (
@@ -230,7 +230,7 @@ impl DirectoryView {
             ),
             _ => (fallback, None),
         };
-        let mut view = Self::new(location, config);
+        let mut view = Self::new(location, options);
         view.pending_select = pending_select;
         let task = view.load();
         (view, task)
@@ -410,7 +410,7 @@ fn parse_typed_location(input: &str) -> Location {
 mod tests {
     use super::super::test_support::*;
     use super::*;
-    use crate::keymap::Action;
+    use crate::action::Action;
     use std::ffi::OsStr;
 
     #[test]

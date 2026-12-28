@@ -253,8 +253,8 @@ mod tests {
 
     use super::super::test_support::*;
     use super::super::{DirectoryView, Message};
+    use crate::action::Action;
     use crate::core::vfs::{DirEvent, Location, VfsError};
-    use crate::keymap::Action;
 
     /// A folder on disk, removed on drop.
     struct Folder(PathBuf);

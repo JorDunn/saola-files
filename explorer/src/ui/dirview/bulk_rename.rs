@@ -61,7 +61,7 @@ impl DirectoryView {
 mod tests {
     use super::super::test_support::{file, listed_view};
     use super::*;
-    use crate::keymap::Action;
+    use crate::action::Action;
 
     #[test]
     fn several_selected_rows_bubble_a_request_in_view_order() {

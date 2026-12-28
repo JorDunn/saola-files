@@ -2,7 +2,7 @@
 //! `extend_*`), plus `row_step` — how far one vertical step moves in the
 //! current presentation.
 
-use crate::config::View;
+use crate::options::View;
 
 use super::{DirectoryView, grid};
 

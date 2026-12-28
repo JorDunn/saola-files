@@ -4,9 +4,9 @@
 
 use iced::{Task, keyboard};
 
-use crate::config::View;
+use crate::action::Action;
 use crate::core::fs::create::NewKind;
-use crate::keymap::Action;
+use crate::options::View;
 use crate::ui::breadcrumbs;
 
 use super::{DeleteMode, DirectoryView, Event, Message};
@@ -110,7 +110,7 @@ impl DirectoryView {
                     }
                     return (Task::none(), None);
                 }
-                match self.keymap.resolve(&key, modifiers) {
+                match self.shortcuts.resolve(&key, modifiers) {
                     // A held shortcut asks for one new folder, not one for
                     // every repeat.
                     Some(Action::NewFolder) if repeat => (Task::none(), None),

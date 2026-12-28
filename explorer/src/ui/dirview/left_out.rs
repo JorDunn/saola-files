@@ -42,11 +42,11 @@ mod tests {
     use super::super::DirectoryView;
     use super::super::test_support::{config, file};
     use super::*;
-    use crate::config::View;
     use crate::core::apps::AppsDb;
     use crate::core::mime::MimeDb;
     use crate::core::thumbs::ThumbCache;
     use crate::modules::local::LocalBackend;
+    use crate::options::View;
     use crate::tr;
 
     fn home() -> Location {

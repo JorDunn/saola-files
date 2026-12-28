@@ -328,7 +328,7 @@ mod tests {
 
     #[test]
     fn rows_hidden_by_the_filter_are_not_counted_or_summed() {
-        use crate::keymap::Action;
+        use crate::action::Action;
         let mut view = listed_view(vec![
             sized("a", 1),
             sized("b", 2),

@@ -4702,6 +4702,23 @@ name = "skidbladnir"
 version = "0.2.0"
 dependencies = [
  "async-trait",
+ "futures",
+ "iced",
+ "iced_test",
+ "image",
+ "libmidgard",
+ "skidbladnir-explorer",
+ "tokio",
+ "toml",
+ "wl-clipboard-rs",
+ "zbus",
+]
+
+[[package]]
+name = "skidbladnir-explorer"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
  "bitflags 2.13.1",
  "fluent-bundle",
  "futures",
@@ -4718,10 +4735,8 @@ dependencies = [
  "russh-sftp",
  "rustix 1.1.4",
  "tokio",
- "toml",
  "unic-langid",
  "unicode-segmentation",
- "wl-clipboard-rs",
  "xdg-mime",
  "zbus",
 ]

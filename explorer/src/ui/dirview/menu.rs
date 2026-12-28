@@ -154,7 +154,7 @@ impl DirectoryView {
         }
         (
             Task::none(),
-            Some(Event::RunCustomAction(action.exec.clone(), targets)),
+            Some(Event::RunCustomAction(action.token.clone(), targets)),
         )
     }
 
@@ -346,7 +346,7 @@ impl DirectoryView {
 mod tests {
     use super::super::test_support::*;
     use super::*;
-    use crate::keymap::Action;
+    use crate::action::Action;
     use std::ffi::{OsStr, OsString};
 
     #[test]

@@ -387,8 +387,8 @@ pub fn event_without_view(message: Message) -> Option<Event> {
 mod tests {
     use super::super::test_support::*;
     use super::*;
+    use crate::action::Action;
     use crate::core::fs::entry::EntryKind;
-    use crate::keymap::Action;
     use iced::keyboard;
 
     fn entry(name: &str) -> FileEntry {

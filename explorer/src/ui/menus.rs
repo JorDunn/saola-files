@@ -63,11 +63,11 @@ use midgard::icon::Icon;
 use midgard::widget::{self as saola_widget, Emphasis};
 use midgard::{Chrome, ColorExt, Theme, convert, style};
 
-use crate::config::CustomAction;
 use crate::core::apps::{AppsDb, DesktopEntry};
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::mime::MimeDb;
 use crate::core::vfs::{Caps, Location};
+use crate::options::MenuAction;
 use crate::{msg, tr_static};
 
 use super::anchored::Anchored;
@@ -375,10 +375,10 @@ fn popover_container<'a>(
 
 /// Whether `action` applies to a selection with resolved `mimetype` at
 /// `scheme` — empty `mimetypes`/`schemes` means "applies everywhere" (per
-/// `config.rs`'s own documented `[[action]]` semantics). Pure and total,
-/// so it's unit-tested directly against `CustomAction` fixtures rather
+/// [`MenuAction`]'s own docs). Pure and total,
+/// so it's unit-tested directly against `MenuAction` fixtures rather
 /// than needing a real `DirectoryView`/`MimeDb`.
-pub(super) fn action_applies(action: &CustomAction, mimetype: &str, scheme: &str) -> bool {
+pub(super) fn action_applies(action: &MenuAction, mimetype: &str, scheme: &str) -> bool {
     let mime_ok = action.mimetypes.is_empty()
         || action
             .mimetypes
@@ -388,9 +388,9 @@ pub(super) fn action_applies(action: &CustomAction, mimetype: &str, scheme: &str
     mime_ok && scheme_ok
 }
 
-/// Matches a config-file mimetype pattern against a resolved mimetype.
-/// Supports the `"text/*"`-style top-level wildcard `config.rs`'s own
-/// module docs show as an example; anything else is an exact match.
+/// Matches a mimetype pattern of the host's against a resolved mimetype.
+/// Supports the `"text/*"`-style top-level wildcard [`MenuAction`]'s docs
+/// show as an example; anything else is an exact match.
 fn mime_pattern_matches(pattern: &str, mimetype: &str) -> bool {
     match pattern.strip_suffix("/*") {
         Some(top) => mimetype.split('/').next() == Some(top),
@@ -530,10 +530,10 @@ mod tests {
         );
     }
 
-    fn action(mimetypes: &[&str], schemes: &[&str]) -> CustomAction {
-        CustomAction {
+    fn action(mimetypes: &[&str], schemes: &[&str]) -> MenuAction {
+        MenuAction {
             name: "Test action".to_owned(),
-            exec: "true".to_owned(),
+            token: "true".to_owned(),
             mimetypes: mimetypes.iter().map(|s| s.to_string()).collect(),
             schemes: schemes.iter().map(|s| s.to_string()).collect(),
         }

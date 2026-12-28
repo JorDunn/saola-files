@@ -59,7 +59,8 @@ fn showing(folder: &Path) -> App {
         core::state::Store::default(),
     )
     .0;
-    app.views[0].1 = ui::dirview::DirectoryView::new(Location::local(folder), &config);
+    app.views[0].1 =
+        ui::dirview::DirectoryView::new(Location::local(folder), &config.view_options());
     app
 }
 

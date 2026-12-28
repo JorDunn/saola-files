@@ -178,9 +178,9 @@ mod tests {
     use super::super::test_support::*;
     use super::super::{Event, Message, context, menu};
     use super::*;
+    use crate::action::Action;
     use crate::core::fs::entry::FileEntry;
     use crate::core::vfs::{DirEvent, VfsError};
-    use crate::keymap::Action;
 
     /// A folder on disk. Each file has a number that stays with it through
     /// renames, shown as the file's size.

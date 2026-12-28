@@ -163,9 +163,9 @@ mod tests {
     use super::super::test_support::*;
     use super::super::{Event, Message, context, menu};
     use super::*;
+    use crate::action::Action;
     use crate::core::fs::create::NewKind;
     use crate::core::vfs::{DirEvent, VfsError};
-    use crate::keymap::Action;
 
     fn other() -> Location {
         Location::local("/other")
@@ -390,7 +390,7 @@ mod tests {
             for message in [
                 Message::ListingResized(iced::Size::new(800.0, 600.0)),
                 Message::Action(Action::ToggleHidden),
-                Message::HeaderClicked(crate::config::SortKey::Size),
+                Message::HeaderClicked(crate::options::SortKey::Size),
                 Message::Watch(vec![DirEvent::Removed("b".into())]),
             ] {
                 let (_, event) = view.update(message.clone());

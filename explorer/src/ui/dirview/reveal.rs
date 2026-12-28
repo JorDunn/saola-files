@@ -17,7 +17,7 @@ use iced::widget::scrollable::AbsoluteOffset;
 use iced::{Rectangle, Task, Vector};
 use midgard::theme::{SIZES, Sizes};
 
-use crate::config::View;
+use crate::options::View;
 
 use super::{DirectoryView, grid};
 

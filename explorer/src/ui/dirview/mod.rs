@@ -82,7 +82,7 @@ pub mod summary;
 mod test_support;
 mod thumbs;
 mod typeahead;
-pub(crate) mod watch;
+mod watch;
 
 pub use reread::Replaced;
 
@@ -95,7 +95,7 @@ use iced::widget::{Id, Space, column, container, scrollable};
 use iced::{Element, Size, Subscription, Task, keyboard};
 use midgard::{Chrome, Theme};
 
-use crate::config::{Config, CustomAction, SortKey, View};
+use crate::action::{Action, AppAction, Shortcuts};
 use crate::core::apps::AppsDb;
 use crate::core::failure::{Failure, Incident, Operation};
 use crate::core::fs::create::NewKind;
@@ -103,7 +103,7 @@ use crate::core::fs::entry::FileEntry;
 use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::core::vfs::{Caps, DirEvent, Location, VfsError};
-use crate::keymap::{Action, AppAction, Keymap};
+use crate::options::{MenuAction, SortKey, View, ViewOptions};
 use crate::tr;
 use crate::ui::menus;
 use crate::ui::right_click::RightClick;
@@ -116,6 +116,7 @@ pub use left_out::{list_marking, marked};
 pub use note::NOTE_ID;
 pub use rename::{RENAME_INPUT_ID, event_without_view};
 pub use sent_rename::SentRename;
+pub use watch::debounced;
 
 /// Messages this view's `update` consumes. `Listed`/`TargetResolved`
 /// arrive from the backend calls `load`/`open_target`/`open_select` kick
@@ -274,9 +275,8 @@ pub enum Event {
     /// "its parent" (a file was targeted) by the view, per the stage's own
     /// wording ("a file opens the terminal in its parent dir").
     OpenTerminal(Location, bool),
-    /// A config-defined `[[action]]` was invoked: its raw `exec` string
-    /// (field-code expansion is the owner's job, same as `Activated`) and
-    /// the targets it should run against.
+    /// One of the host's own context-menu rows was picked: its
+    /// [`MenuAction::token`], and the targets it should run against.
     RunCustomAction(String, Vec<Location>),
     /// Ctrl+C / the context menu's Copy: put these locations on the app's
     /// internal clipboard (`core::fs::ops::Clipboard`, which lives on
@@ -449,12 +449,12 @@ pub struct DirectoryView {
     /// at that position — and by Ctrl/Shift clicks, which are selection
     /// edits, not activation attempts.
     last_click: Option<(usize, std::time::Instant)>,
-    /// Config-defined `[[action]]`s, cloned once at construction —
+    /// The host's own context-menu rows, cloned once at construction —
     /// `ui::menus`'s context menu filters/renders these by index
     /// (`menu::Message::CustomActionRequested`). Small and static for the
     /// life of the view, unlike `MimeDb`/`AppsDb` (real per-App caches —
     /// see `Self::view`'s parameters), so a per-view clone is fine.
-    actions: Vec<CustomAction>,
+    actions: Vec<MenuAction>,
     /// Whether the header overflow button's context menu is open —
     /// `ui::menus::overlay` reads this to decide whether to stack it over
     /// the ordinary content.
@@ -486,9 +486,8 @@ pub struct DirectoryView {
     /// outlasted its timer.
     hold_timed: u64,
     hold_noticed: u64,
-    /// The resolved shortcut table (`files.toml`'s `[keys]` over the
-    /// defaults), shared with every other view through one `Arc`.
-    keymap: Arc<Keymap>,
+    /// The host's shortcuts, shared with its other views.
+    shortcuts: Arc<dyn Shortcuts>,
     /// Whether the rows shown are not all there is: the listing left out
     /// items that could not be read.
     left_out: bool,
@@ -564,20 +563,20 @@ pub struct DirectoryView {
 }
 
 impl DirectoryView {
-    /// A view pointed at `location`, with `config`'s defaults, not yet
+    /// A view pointed at `location`, as `options` say, not yet
     /// loaded — call [`Self::load`] (or use [`Self::open_target`]/
     /// [`Self::open_select`]) to actually fetch its listing.
-    pub fn new(location: Location, config: &Config) -> Self {
+    pub fn new(location: Location, options: &ViewOptions) -> Self {
         DirectoryView {
             location,
             entries: Vec::new(),
             visible: Vec::new(),
             shown: Vec::new(),
             selection: selection::Selection::new(),
-            sort: config.sort,
-            sort_descending: config.sort_descending,
-            show_hidden: config.show_hidden,
-            view_mode: config.view,
+            sort: options.sort,
+            sort_descending: options.sort_descending,
+            show_hidden: options.show_hidden,
+            view_mode: options.view,
             history: Vec::new(),
             forward: Vec::new(),
             path_edit: None,
@@ -589,7 +588,7 @@ impl DirectoryView {
             pending_select: None,
             modifiers: keyboard::Modifiers::empty(),
             last_click: None,
-            actions: config.actions.clone(),
+            actions: options.actions.clone(),
             menu_open: false,
             open_with_open: false,
             rename: None,
@@ -600,7 +599,7 @@ impl DirectoryView {
             hold_notice_after: sent_rename::HOLD_NOTICE_AFTER,
             hold_timed: 0,
             hold_noticed: 0,
-            keymap: Arc::clone(&config.keys),
+            shortcuts: Arc::clone(&options.shortcuts),
             left_out: false,
             listed: false,
             menu_anchor: None,
@@ -715,9 +714,9 @@ impl DirectoryView {
         self.open_with_open
     }
 
-    /// The config-defined `[[action]]`s — `ui::menus` filters/renders
+    /// The host's own context-menu rows — `ui::menus` filters/renders
     /// these by index.
-    pub fn actions(&self) -> &[CustomAction] {
+    pub fn actions(&self) -> &[MenuAction] {
         &self.actions
     }
 
