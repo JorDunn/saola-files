@@ -73,6 +73,8 @@ use crate::core::fs::trash::{self, DiskTrash, TrashId, TrashedItem, Undeleted, W
 use crate::core::udisks::Mount;
 use crate::core::vfs::{Location, VfsError};
 use crate::ui::dirview::watch::debounced;
+use crate::ui::display_name;
+use crate::ui::fitted_line::FittedLine;
 use crate::{tr, tr_static};
 
 /// The two fixed cells at the tail of a trash row. Layout-specific to this
@@ -141,6 +143,37 @@ fn label_unit_budget(view_width: f32, font: f32, pill_gap: f32, icon_row: f32) -
     let available =
         view_width - 2.0 * pill_gap - icon_row - 3.0 * pill_gap - DATE_COLUMN - RESTORE_COLUMN;
     midgard::overflow::unit_budget(available, font)
+}
+
+/// How a trash row is laid out, by the width of the list.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum RowLayout {
+    /// The date and Restore under the name and the old path, which are this
+    /// wide.
+    Stacked(f32),
+    /// Restore at the end of the row, the date still under the path.
+    RestoreAtEnd(f32),
+    /// Name and path, date, Restore: one column each.
+    Columns,
+}
+
+/// The name and path keep `sizes.window_sidebar` before anything goes beside
+/// them, Restore first, then the date: so they never get narrower as the
+/// window gets wider. Outside [`RowLayout::Columns`] they are shown whole, in
+/// as many lines as that takes.
+fn row_layout(list_width: f32, pill_gap: f32, icon_row: f32, name_min: f32) -> RowLayout {
+    // The row without its labels: padding, glyph and the gap after it.
+    let room = (list_width - 3.0 * pill_gap - icon_row).max(0.0);
+    let restore = RESTORE_COLUMN + pill_gap;
+    let date = DATE_COLUMN + pill_gap;
+    let labels = room.min(name_min);
+    if room >= name_min + restore + date {
+        RowLayout::Columns
+    } else if room >= name_min + restore {
+        RowLayout::RestoreAtEnd(labels)
+    } else {
+        RowLayout::Stacked(labels)
+    }
 }
 
 /// How long a disk may take to answer before the view says that its trash is
@@ -740,6 +773,12 @@ impl TrashView {
             // a differently-shaped tree, and they change with *state*, not
             // with width.
             iced::widget::responsive(move |size| {
+                let layout = row_layout(
+                    size.width,
+                    t.sizes.pill_gap,
+                    t.sizes.icon_row,
+                    t.sizes.window_sidebar,
+                );
                 let name_units = label_unit_budget(
                     size.width,
                     t.typography.roles.body.size,
@@ -755,7 +794,7 @@ impl TrashView {
                 let rows: Vec<Element<'a, Message>> = self
                     .items
                     .iter()
-                    .map(|item| item_row(t, item, name_units, path_units))
+                    .map(|item| item_row(t, item, layout, name_units, path_units))
                     .collect();
                 scrollable(column(rows).width(Fill))
                     .style(style::scrollable::rest(t, Chrome::Window))
@@ -983,13 +1022,15 @@ fn confirm_strip<'a>(t: &'a Theme, question: String) -> Element<'a, Message> {
 
 /// One trash row: glyph, the two label lines, the deletion stamp, Restore.
 ///
-/// `name_units`/`path_units` are the two width budgets `view` measured for
+/// Laid out as `layout` says. In columns, `name_units`/`path_units` are the
+/// two width budgets `view` measured for
 /// this frame (see [`label_unit_budget`]) — the row is handed them rather
 /// than deriving them itself, so every row in a frame elides against the
 /// same measurement.
 fn item_row<'a>(
     t: &'a Theme,
     item: &'a TrashedItem,
+    layout: RowLayout,
     name_units: usize,
     path_units: usize,
 ) -> Element<'a, Message> {
@@ -1007,53 +1048,58 @@ fn item_row<'a>(
         t.ground(Chrome::Window).text.primary.into_iced(),
     );
 
-    let name = item
-        .original_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| item.original_path.display().to_string());
+    // A line break or a change of direction in a name would upset the row.
+    let name = display_name::readable(
+        item.original_path
+            .file_name()
+            .unwrap_or(item.original_path.as_os_str()),
+    );
+    let path = display_name::readable(item.original_path.as_os_str());
+    let secondary = t.ground(Chrome::Window).text.secondary.into_iced();
 
-    // Two belts for one job on both lines, the same pairing `list.rs` and
-    // `grid.rs` draw at their own labels.
+    // In columns both lines are cut to their cell. `truncate` is the style
+    // guide's answer to text that doesn't fit (§7: cut at a width limit,
+    // exactly one `…`, no motion), spending its budget in UAX #11 width
+    // units. That count is only an estimate, for wide letters and for the
+    // mono face above all, so [`FittedLine`] also measures the line and cuts
+    // it again where it would run into the date.
     //
-    // `truncate` is the style guide's honest answer to text that doesn't
-    // fit (§7: cut at a width limit, exactly one `…` — one glyph, never
-    // three dots — and no motion), spending its budget in UAX #11 width
-    // units so a CJK name or path lands at about the same pixel width as a
-    // Latin one instead of running twice as long.
+    // In the narrower layouts both are whole, wrapped as far as it takes.
     //
-    // `Wrapping::None` is the hard guarantee for what a unit-counted budget
-    // still can't see — the spread *within* narrow characters (`mmmm` vs
-    // `llll`), and, on the path line, that the mono face's advance runs a
-    // little wider than the design language's 0.55 em average (calibrated
-    // for the proportional UI face; there is no mono-specific budget
-    // upstream yet, and inventing a local fudge factor here would be
-    // exactly the local restyling CLAUDE.md forbids). Without it a long
-    // name became two lines and the row grew taller than its neighbours;
-    // with it the residue is at worst a few pixels of lean into the gap
-    // before the date cell.
-    //
-    // Only the *rendering* is shortened. `item.original_path` and
-    // `item.id` are untouched, so Restore still keys off the real path —
-    // nothing downstream ever sees an elided string.
-    let name_text = text(midgard::overflow::truncate(&name, name_units))
-        .size(t.typography.roles.body.size)
-        .font(convert::ui_font(t))
-        .wrapping(iced::widget::text::Wrapping::None);
-    let original = text(midgard::overflow::truncate(
-        &item.original_path.display().to_string(),
-        path_units,
-    ))
-    .size(t.typography.roles.secondary.size)
-    .font(convert::mono_font(t))
-    .color(t.ground(Chrome::Window).text.secondary.into_iced())
-    .wrapping(iced::widget::text::Wrapping::None);
-    let labels = column![name_text, original].spacing(2.0).width(Fill);
+    // Only the *rendering* is changed. `item.original_path` and `item.id`
+    // are untouched, so Restore still keys off the real path.
+    let (name_text, original): (Element<'a, Message>, Element<'a, Message>) =
+        if layout == RowLayout::Columns {
+            let name = FittedLine::new(
+                midgard::overflow::truncate(&name, name_units),
+                t.typography.roles.body.size,
+                convert::ui_font(t),
+            );
+            let path = FittedLine::new(
+                midgard::overflow::truncate(&path, path_units),
+                t.typography.roles.secondary.size,
+                convert::mono_font(t),
+            );
+            (name.into(), path.color(secondary).into())
+        } else {
+            let name = text(name)
+                .size(t.typography.roles.body.size)
+                .font(convert::ui_font(t))
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph);
+            let path = text(path)
+                .size(t.typography.roles.secondary.size)
+                .font(convert::mono_font(t))
+                .color(secondary)
+                .width(Fill)
+                .wrapping(text::Wrapping::WordOrGlyph);
+            (name.into(), path.into())
+        };
 
     let date = text(format_record_date(&item.deletion_date))
         .size(t.typography.roles.secondary.size)
         .font(convert::mono_font(t))
-        .color(t.ground(Chrome::Window).text.secondary.into_iced());
+        .color(secondary);
 
     let restore_content = row![
         icon::icon(
@@ -1071,23 +1117,38 @@ fn item_row<'a>(
     let restore = button(restore_content)
         .style(style::button::bare(t, Chrome::Window))
         .padding(PADDINGS.strip)
-        .width(Length::Fixed(RESTORE_COLUMN))
         .on_press_with(|| Message::RestoreRequested(item.id.clone()));
 
-    // The date and Restore cells are pinned to their declared widths (see
-    // `DATE_COLUMN`/`RESTORE_COLUMN`): `label_unit_budget` subtracts exactly
-    // these two numbers, so the layout has to actually spend exactly these
-    // two numbers or the budget would be arithmetic about a row that never
-    // existed.
-    let content = row![
-        icon,
-        labels,
-        container(date).width(Length::Fixed(DATE_COLUMN)),
-        restore
-    ]
-    .spacing(t.sizes.pill_gap)
-    .align_y(Center)
-    .padding([t.sizes.pill_gap / 2.0, t.sizes.pill_gap]);
+    let labels = column![name_text, original].spacing(2.0);
+    // The date and Restore cells at the end are pinned to their declared
+    // widths (see `DATE_COLUMN`/`RESTORE_COLUMN`): `label_unit_budget` and
+    // `row_layout` count on exactly these two numbers.
+    let content = match layout {
+        RowLayout::Columns => row![
+            icon,
+            labels.width(Fill),
+            container(date).width(Length::Fixed(DATE_COLUMN)),
+            restore.width(Length::Fixed(RESTORE_COLUMN)),
+        ]
+        .align_y(Center),
+        RowLayout::RestoreAtEnd(width) => row![
+            icon,
+            labels.push(date).width(width),
+            Space::new().width(Fill),
+            restore.width(Length::Fixed(RESTORE_COLUMN)),
+        ]
+        .align_y(Center),
+        RowLayout::Stacked(width) => row![icon, labels.push(date).push(restore).width(width)],
+    };
+    // Rows of many lines need more room between them.
+    let between = if layout == RowLayout::Columns {
+        t.sizes.pill_gap / 2.0
+    } else {
+        t.sizes.pill_gap
+    };
+    let content = content
+        .spacing(t.sizes.pill_gap)
+        .padding([between, t.sizes.pill_gap]);
 
     container(content).width(Fill).into()
 }
@@ -1181,6 +1242,26 @@ mod tests {
         assert!(path_budget(866.0) < path_budget(1732.0));
     }
 
+    /// One pixel at a time: Restore goes beside the labels, then the date,
+    /// neither comes back, and the labels never get narrower.
+    #[test]
+    fn a_wider_row_never_narrows_the_labels_or_takes_a_column_back() {
+        let (mut labels, mut step) = (0.0_f32, 0);
+        for width in 0..1400 {
+            let list = width as f32;
+            let (now, stage) = match row_layout(list, 8.0, 16.0, 200.0) {
+                RowLayout::Stacked(labels) => (labels, 0),
+                RowLayout::RestoreAtEnd(labels) => (labels, 1),
+                // The row less padding, glyph, the two cells and the gaps.
+                RowLayout::Columns => (list - 40.0 - 112.0 - 176.0, 2),
+            };
+            assert!(now >= labels, "{width}: {now} after {labels}");
+            assert!(stage >= step, "{width}: {stage} after {step}");
+            (labels, step) = (now, stage);
+        }
+        assert_eq!(step, 2);
+    }
+
     #[test]
     fn label_budgets_never_fall_below_the_floor() {
         // A window squeezed under the two fixed cells drives `available`
@@ -1196,9 +1277,8 @@ mod tests {
 
     #[test]
     fn a_narrow_trash_column_elides_both_lines() {
-        // 435 px is the same "app squeezed to a third of a niri column"
-        // width `ui::dirview::list`'s tests use — see that test's comment
-        // for why it is a measured number rather than a token sum.
+        // 435 px of columns, the narrowest the budget is asked about in
+        // these tests (a list that narrow is now stacked and not cut).
         //
         // available = 435 − 16 − 16 − 24 − 168 − 104 = 107
         // name: 107 / 7.425 = 14.4 → 14 units
