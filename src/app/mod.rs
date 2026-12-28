@@ -25,6 +25,8 @@ mod file_work;
 mod folders;
 #[cfg(test)]
 mod link_conflict_tests;
+#[cfg(test)]
+mod narrow_tests;
 mod navigation;
 #[cfg(test)]
 mod pointer_tests;
