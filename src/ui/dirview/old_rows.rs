@@ -66,6 +66,7 @@ impl DirectoryView {
             self.awaited_target = AwaitedTarget::Overtaken;
         }
         self.end_reveal(tr!("show-reason-left"));
+        self.revealed = None;
         self.rows_ready = false;
         self.sent_renames.reports_lost();
         // A new watch has no late reports about a batch that is done.

@@ -14,6 +14,7 @@ use iced_test::runtime::{Action, task};
 use midgard::{Theme, convert};
 
 use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
+use skidbladnir::core::fs::ops;
 use skidbladnir::core::fs::undo::UndoEntry;
 use skidbladnir::core::fs::undo_told::Told;
 use skidbladnir::core::vfs::{Location, VfsError};
@@ -24,7 +25,7 @@ use skidbladnir::ui::explorer;
 use skidbladnir::{cli, config, core, tr};
 
 use super::test_support::Screen;
-use super::{App, Message, directory_message, directory_task};
+use super::{App, MIN_WINDOW_SIZE, Message, directory_message, directory_task};
 
 /// Small windows and the usual one.
 const SIZES: [(f32, f32); 4] = [
@@ -947,4 +948,36 @@ fn a_name_of_wide_letters_is_painted_inside_the_undo_notice() {
             "{shown:?}"
         );
     }
+}
+
+#[test]
+fn the_conflict_question_scrolls_to_its_last_control() {
+    let mut app = App::new(
+        config::Config::default(),
+        cli::Cli::default(),
+        core::state::Store::default(),
+    )
+    .0;
+    // Long enough that the card is taller than the smallest window.
+    let folder = Location::local(format!("/{}", "a-rather-long-folder-name/".repeat(8)));
+    let _ = app.update(Message::OpEvent(ops::OpEvent::Conflict {
+        conflict: ops::Conflict {
+            source: folder.join("from.txt"),
+            dest: folder.join("to.txt"),
+        },
+        reply: iced::futures::channel::mpsc::channel(1).0,
+    }));
+    let mut screen = Screen::new(app, MIN_WINDOW_SIZE.width, MIN_WINDOW_SIZE.height);
+    let apply = tr!("conflict-apply-to-all");
+    let in_view = |screen: &mut Screen| {
+        let (bounds, visible) = screen.find_bounds(&apply).expect("the checkbox");
+        visible.is_some_and(|shown| shown.height + 0.5 >= bounds.height)
+    };
+    assert!(!in_view(&mut screen), "the card is meant to be too tall");
+    let middle = iced::Point::new(MIN_WINDOW_SIZE.width / 2.0, MIN_WINDOW_SIZE.height / 2.0);
+    screen.move_to(middle);
+    screen.event(Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -100.0 },
+    }));
+    assert!(in_view(&mut screen), "the checkbox can't be reached");
 }

@@ -436,8 +436,10 @@ pub fn view<'a>(t: &'a Theme, slot: &'a Slot) -> Element<'a, Message> {
         // Long sentences make tall strips. Together they leave the list's
         // header and a row free, and scroll when that is not enough. An open
         // Details list that was asked for may cover those too.
-        let kept_free =
-            (size.height - (BODY_STRIPS - 1) as f32 * t.sizes.ops_strip).max(t.sizes.ops_strip);
+        // The body above them: the toolbar, the column header and a row,
+        // with the gaps above, between and below.
+        let body = t.sizes.window_header + 2.0 * t.sizes.list_row + 3.0 * t.sizes.island_gap;
+        let kept_free = (size.height - body).max(t.sizes.ops_strip);
 
         // A card nobody asked for opens only if it can show all of itself
         // above its own strip: the first lines of a long host alone could
@@ -1104,6 +1106,15 @@ mod tests {
         assert_eq!(open(&slot), [true, false]);
         toggle_newest(&mut slot);
         assert_eq!(open(&slot), [false, false]);
+    }
+
+    #[test]
+    fn what_opened_by_itself_closes_under_a_newer_notice() {
+        let mut slot = Slot::default();
+        report_new(&mut slot, Operation::OpenAddress, "host");
+        assert!(slot.notice().is_some_and(Notice::is_expanded));
+        report_new(&mut slot, Operation::Copy, "a");
+        assert!(!slot.notices().any(Notice::is_expanded));
     }
 
     #[test]

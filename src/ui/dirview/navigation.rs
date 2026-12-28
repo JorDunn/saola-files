@@ -15,6 +15,7 @@ use crate::tr;
 
 use super::left_out::{list_marking, marked};
 use super::old_rows::AwaitedTarget;
+use super::show::Add;
 use super::{DirectoryView, Event, Message};
 
 impl DirectoryView {
@@ -119,7 +120,7 @@ impl DirectoryView {
             return self.update(Message::Listed(location, result));
         };
         let (task, event) = self.update(Message::Listed(location, result));
-        let event = self.select_revealed(reveal).or(event);
+        let event = self.select_revealed(reveal, Add::Replacing).or(event);
         (task, event)
     }
 

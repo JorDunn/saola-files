@@ -292,16 +292,16 @@ impl From<UndoEntry> for UndoStep {
 impl UndoStep {
     /// The folder and `(current, original)` names of a bulk rename, which
     /// the views of the folder are told of before it is undone.
-    /// What this step would undo.
-    pub fn entry(&self) -> &UndoEntry {
-        &self.entry
-    }
-
     pub fn bulk_rename(&self) -> Option<(&Location, &[(OsString, OsString)])> {
         match &self.entry {
             UndoEntry::BulkRename { dir, moves } => Some((dir, moves)),
             _ => None,
         }
+    }
+
+    /// What this step would undo.
+    pub fn entry(&self) -> &UndoEntry {
+        &self.entry
     }
 
     pub fn label(&self) -> String {
