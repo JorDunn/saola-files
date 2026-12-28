@@ -136,6 +136,9 @@ impl Cache {
 /// Messages after which the free space may have changed: a listing landed
 /// (navigation, F5, reload after an operation) or a watch batch arrived.
 pub(super) fn is_refresh_signal(message: &Message) -> bool {
+    if let Message::LeftOut(reading) = message {
+        return is_refresh_signal(reading);
+    }
     matches!(
         message,
         Message::Listed(..)

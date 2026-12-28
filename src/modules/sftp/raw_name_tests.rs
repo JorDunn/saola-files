@@ -21,6 +21,12 @@ use crate::modules::local::LocalBackend;
 enum Node {
     File(Vec<u8>),
     Folder,
+    /// A folder that can be listed but not entered (mode 0444). OpenSSH
+    /// then lists nothing, without an error, and refuses to look inside.
+    Shut,
+    /// Like [`Node::Shut`], but the server answers a look inside with a
+    /// plain failure, so nothing says why the listing is empty.
+    Mute,
 }
 
 /// What the server holds, by the exact bytes of the path.
@@ -85,6 +91,7 @@ fn put_attrs(out: &mut Vec<u8>, node: &Node) {
     let (size, mode): (u64, u32) = match node {
         Node::File(contents) => (contents.len() as u64, 0o100_644),
         Node::Folder => (0, 0o040_755),
+        Node::Shut | Node::Mute => (0, 0o040_444),
     };
     // Size (1) and permissions (4) are present.
     out.extend(5u32.to_be_bytes());
@@ -95,6 +102,7 @@ fn put_attrs(out: &mut Vec<u8>, node: &Node) {
 const OK: u32 = 0;
 const EOF: u32 = 1;
 const NO_SUCH_FILE: u32 = 2;
+const DENIED: u32 = 3;
 const FAILURE: u32 = 4;
 
 /// Where `/d/leads-astray` really is.
@@ -113,6 +121,23 @@ fn answer(kind: u8, mut asked: Fields, tree: &mut Tree, listed: &mut bool) -> (u
             .is_some_and(|rest| rest.starts_with(b"/"))
     };
     let first = asked.string();
+    let behind = |shut: Node| {
+        tree.iter()
+            .any(|(path, node)| *node == shut && is_inside(&first, path))
+    };
+    if matches!(kind, 7 | 17) {
+        if behind(Node::Shut) {
+            return status(DENIED);
+        }
+        if behind(Node::Mute) {
+            return status(FAILURE);
+        }
+    }
+    // A look at "." inside a folder is a look at the folder.
+    let first = match first.strip_suffix(b"/.") {
+        Some(folder) if matches!(kind, 7 | 17) => folder.to_vec(),
+        _ => first,
+    };
     match kind {
         // open
         3 => {
@@ -173,7 +198,10 @@ fn answer(kind: u8, mut asked: Fields, tree: &mut Tree, listed: &mut bool) -> (u
         }),
         // opendir
         11 => {
-            if tree.get(&first) != Some(&Node::Folder) {
+            if !matches!(
+                tree.get(&first),
+                Some(Node::Folder | Node::Shut | Node::Mute)
+            ) {
                 return status(NO_SUCH_FILE);
             }
             *listed = false;
@@ -183,7 +211,9 @@ fn answer(kind: u8, mut asked: Fields, tree: &mut Tree, listed: &mut bool) -> (u
         }
         // readdir: everything at once, then the end
         12 => {
-            if std::mem::replace(listed, true) {
+            if std::mem::replace(listed, true)
+                || matches!(tree.get(&first), Some(Node::Shut | Node::Mute))
+            {
                 return status(EOF);
             }
             let children: Vec<_> = tree
@@ -593,4 +623,121 @@ async fn a_listing_says_that_it_left_an_item_out() {
     let (listed, left_out) = server.backend.list_reporting_gaps(&at("/d")).await.unwrap();
     assert_eq!(listed.len(), 1);
     assert!(left_out);
+}
+
+/// `/d` with a folder that can't be entered, between two files.
+fn with_a_shut_folder() -> Tree {
+    tree(&[
+        (b"/d", Node::Folder),
+        (b"/d/a.txt", file("a")),
+        (b"/d/shut", Node::Shut),
+        (b"/d/shut/x", file("x")),
+        (b"/d/z.txt", file("z")),
+        (b"/empty", Node::Folder),
+        (b"/out", Node::Folder),
+    ])
+}
+
+#[tokio::test]
+async fn a_server_folder_that_cannot_be_entered_is_not_taken_for_an_empty_one() {
+    let server = Server::holding(with_a_shut_folder()).await;
+    let backend = &server.backend;
+    let listing = backend.list_reporting_gaps(&at("/d/shut")).await;
+    assert_eq!(listing.unwrap(), (Vec::new(), true));
+    let listing = backend.list_reporting_gaps(&at("/empty")).await;
+    assert_eq!(listing.unwrap(), (Vec::new(), false));
+    assert!(!backend.list_reporting_gaps(&at("/d")).await.unwrap().1);
+}
+
+#[tokio::test]
+async fn work_on_a_server_folder_names_what_was_left_out_and_keeps_it() {
+    let here = LocalDir::new("shut");
+    let into = Location::local(&here.0);
+    for (kind, message) in [
+        (OpKind::Copy, tr!("items-left-out-copy")),
+        (OpKind::Move, tr!("items-left-out-move")),
+        (OpKind::Delete, tr!("items-left-out-delete")),
+    ] {
+        let server = Server::holding(with_a_shut_folder()).await;
+        let _ = std::fs::remove_dir_all(here.0.join("d"));
+        let errors = server.run(kind, vec![at("/d")], into.clone()).await;
+        assert_eq!(
+            errors,
+            [(at("/d/shut"), VfsError::Other { message })],
+            "{kind:?}"
+        );
+        let now = server.now();
+        assert!(now.contains_key(&b"/d/shut/x"[..]), "{kind:?}");
+        // What is outside that folder is moved and deleted as ever.
+        let gone = kind != OpKind::Copy;
+        assert_eq!(!now.contains_key(&b"/d/a.txt"[..]), gone, "{kind:?}");
+        assert_eq!(here.0.join("d/a.txt").exists(), kind != OpKind::Delete);
+    }
+}
+
+#[tokio::test]
+async fn an_upload_of_a_folder_that_cannot_be_entered_says_so() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let here = LocalDir::new("upload-shut");
+    let shut = here.0.join("shut");
+    std::fs::create_dir(&shut).unwrap();
+    std::fs::write(shut.join("x"), "x").unwrap();
+    let mode = |bits| {
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    mode(0o444);
+    let root = std::fs::metadata(shut.join("x")).is_ok(); // root may enter
+    let server = Server::holding(two_alike()).await;
+
+    let sources = vec![Location::local(&shut)];
+    let errors = server.run(OpKind::Move, sources, at("/out")).await;
+    // Before any assertion, so that a failure leaves nothing behind.
+    mode(0o755);
+
+    if !root {
+        let message = tr!("items-left-out-move");
+        assert_eq!(
+            errors,
+            [(Location::local(&shut), VfsError::Other { message })]
+        );
+        assert!(shut.join("x").exists());
+        assert!(server.now().contains_key(&b"/out/shut"[..]));
+    }
+}
+
+#[tokio::test]
+async fn an_empty_server_folder_that_cannot_be_entered_can_still_be_deleted() {
+    let server = Server::holding(tree(&[
+        (b"/d", Node::Folder),
+        (b"/d/shut", Node::Shut),
+        (b"/out", Node::Folder),
+    ]))
+    .await;
+    let errors = server.run(OpKind::Delete, vec![at("/d")], at("/out")).await;
+    assert_eq!(errors, []);
+    assert_eq!(server.now(), tree(&[(b"/out", Node::Folder)]));
+}
+
+#[tokio::test]
+async fn a_look_inside_that_fails_is_not_taken_for_an_empty_folder() {
+    let held = tree(&[
+        (b"/d", Node::Folder),
+        (b"/d/mute", Node::Mute),
+        (b"/d/mute/x", file("x")),
+        (b"/out", Node::Folder),
+    ]);
+    let here = LocalDir::new("mute");
+    for (kind, message) in [
+        (OpKind::Copy, tr!("items-left-out-copy")),
+        (OpKind::Move, tr!("items-left-out-move")),
+        (OpKind::Delete, tr!("items-left-out-delete")),
+    ] {
+        let server = Server::holding(held.clone()).await;
+        let _ = std::fs::remove_dir_all(here.0.join("d"));
+        let into = Location::local(&here.0);
+        let errors = server.run(kind, vec![at("/d")], into).await;
+        let left_out = (at("/d/mute"), VfsError::Other { message });
+        assert_eq!(errors, [left_out], "{kind:?}");
+        assert_eq!(server.now(), held, "{kind:?}");
+    }
 }

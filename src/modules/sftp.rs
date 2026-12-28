@@ -198,12 +198,12 @@ impl Backend for SftpBackend {
         let path = wire_path(location)?;
         let entries = self
             .sftp
-            .read_dir(path)
+            .read_dir(path.clone())
             .await
             .map_err(|err| sftp_error(location, err))?;
         let mut name_of = listed_names();
         let mut left_out = false;
-        let listed = entries
+        let listed: Vec<_> = entries
             .filter(|entry| {
                 // Drops empty names and names with a "/" (the crate has
                 // already dropped "." and ".."): none is a real child, and
@@ -217,6 +217,19 @@ impl Backend for SftpBackend {
             })
             .map(|entry| entry_from_metadata(name_of(entry.file_name()), &entry.metadata()))
             .collect();
+        // A server may leave out, without a word, what it can't look at:
+        // OpenSSH's lists a folder that can't be entered (mode 0444) as
+        // empty. Looking at "." inside it is refused there, which tells the
+        // two apart. Only an empty listing needs the extra round trip. Any
+        // failure counts, a lost connection too: the folder is then not known
+        // to be empty.
+        //
+        // What this can't see: a server that drops some items and sends the
+        // others.
+        if listed.is_empty() && !left_out {
+            let inside = self.sftp.symlink_metadata(format!("{path}/.")).await;
+            left_out = inside.is_err();
+        }
         Ok((listed, left_out))
     }
 

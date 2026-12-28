@@ -184,6 +184,8 @@ pub(super) fn view<'a>(
     if drawn.entries.is_empty() {
         let message = if state.loading {
             tr_static!("status-loading")
+        } else if state.left_out {
+            tr_static!("dirview-left-out")
         } else {
             tr_static!("dirview-empty")
         };

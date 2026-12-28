@@ -222,3 +222,51 @@ async fn a_file_changed_while_the_conflict_was_being_answered_is_moved_as_it_now
         );
     }
 }
+
+/// Both reasons to keep an original, in one Move to another disk: a folder
+/// that can't be read, and beside it a file that changes while it is copied.
+#[tokio::test]
+async fn a_folder_that_cannot_be_read_and_a_changed_file_beside_it_both_stay() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = fixture(&["d/a", "d/grows", "d/shut/x", "d/z"]);
+    let shut = dir.at("src/d/shut");
+    let mode = |bits| {
+        std::fs::set_permissions(&shut, std::fs::Permissions::from_mode(bits)).unwrap();
+    };
+    mode(0o444);
+    let may_enter = std::fs::metadata(shut.join("x")).is_ok(); // root may
+
+    let request = request(&dir, OpKind::Move, &["d"]);
+    let disk = changing(&dir, "read", "d/grows", Change::Grow);
+    let events = run_on(disk, request, ConflictChoice::Skip).await;
+    // Before any assertion, so that a failure leaves nothing locked.
+    mode(0o755);
+    if may_enter {
+        return;
+    }
+
+    let Some(OpEvent::Finished { errors, .. }) = events.last() else {
+        panic!("{events:?}");
+    };
+    let message = |text: String| VfsError::Other { message: text };
+    let expected = [
+        (
+            Location::local(&shut),
+            message(crate::tr!("items-left-out-move")),
+        ),
+        (
+            Location::local(dir.at("src/d/grows")),
+            message(crate::tr!("move-file-changed")),
+        ),
+    ];
+    assert_eq!(errors, &expected);
+    assert!(exists(&dir, "src/d/shut/x"));
+    assert_eq!(
+        read(&dir, "src/d/grows").as_deref(),
+        Some("changed, and longer")
+    );
+    assert!(!exists(&dir, "src/d/a"));
+    assert!(!exists(&dir, "src/d/z"));
+    assert!(exists(&dir, "out/d/a"));
+    assert!(exists(&dir, "out/d/z"));
+}
