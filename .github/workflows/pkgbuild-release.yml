@@ -34,8 +34,8 @@ jobs:
         run: |
           # The PKGBUILD's source URL and folder name use the new repository
           # name, so one made before the repository is renamed cannot be built.
-          if [ "$GITHUB_REPOSITORY" != "JorDunn/skidbladnir" ]; then
-            echo "This repository is $GITHUB_REPOSITORY, not JorDunn/skidbladnir." \
+          if [ "$GITHUB_REPOSITORY" != "MidgardDesktop/skidbladnir" ]; then
+            echo "This repository is $GITHUB_REPOSITORY, not MidgardDesktop/skidbladnir." \
               "Rename it, then run this workflow by hand for tag $TAG." >&2
             exit 1
           fi

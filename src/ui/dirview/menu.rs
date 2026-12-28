@@ -76,6 +76,12 @@ impl DirectoryView {
     /// `update`'s `dirview::Message::Menu` arm: one line per menu message,
     /// each delegating to its handler below.
     pub(super) fn on_menu(&mut self, message: Message) -> (Task<ViewMessage>, Option<Event>) {
+        // Every other row is a choice made in the popover. One made just
+        // before it closed for its changed items must not reach the new ones.
+        let choice = !matches!(message, Message::Open | Message::Close | Message::Swallow);
+        if choice && self.menu_is_outdated() {
+            return (Task::none(), None);
+        }
         match message {
             Message::Open => self.on_open_menu(),
             Message::Close => self.on_close_menu(),
@@ -105,6 +111,7 @@ impl DirectoryView {
         self.open_with_open = false;
         // The header button, not a click or key: legacy top-right anchor.
         self.menu_anchor = None;
+        self.remember_menu_items();
         (Task::none(), None)
     }
 

@@ -39,6 +39,7 @@ dirview-column-modified = Date modified
 dirview-rename-placeholder = Name
 dirview-rename-invalid = Enter a valid name
 dirview-rename-taken = That name is taken
+dirview-rename-inexact = This name can’t be shown exactly. If you change it, its unusual characters will be replaced by “�”.
 
 # The names a new folder / file is created with, before the user renames it.
 dirview-new-folder-name = New Folder
@@ -50,10 +51,9 @@ dirview-name-with-counter = { $base } ({ $n })
 ## Errors that surface in the UI
 
 error-no-backend = no backend for scheme "{ $scheme }"
-error-create-failed = creating { $location } failed
+error-create-left = { $reason }, and a file may be left under that name
 error-trash-internal = internal error talking to the trash: { $detail }
 error-op-busy = another file operation is still running
-error-too-deep = this folder is nested too deeply to delete safely, so it was left alone
 error-unsafe-entry-name = a folder entry has a name that cannot be used safely, so it was skipped
 error-unsupported-trash = moving items to the trash
 
@@ -85,6 +85,19 @@ conflict-overwrite = Overwrite
 conflict-skip = Skip
 conflict-apply-to-all = Apply to all conflicts in this operation
 
+# A folder is pasted where a link has its name (src/ui/dialogs/link_conflict.rs).
+# The name comes last: in a small window the end of a long one is cut off.
+link-conflict-title = A link has this name: “{ $name }”
+# `$target` is where the link leads.
+link-conflict-body = You are pasting a folder with the same name into { $folder }. The link leads to { $target }.
+link-conflict-body-unknown = You are pasting a folder with the same name into { $folder }. It can't be read where the link leads.
+link-conflict-about-merge = Merge puts the files into the folder the link leads to and keeps the link.
+# Instead of the line above, when the link leads to a folder that won't do.
+link-conflict-no-merge = Merge isn't possible: that folder can't be read, or it is, holds or is inside the one you are pasting.
+link-conflict-about-overwrite = Overwrite replaces the link with your folder. What it leads to stays unchanged.
+link-conflict-merge = Merge
+link-conflict-apply-to-all = Do this for every folder that meets a link
+
 ## Connect dialog
 
 connect-title = Connect to Server
@@ -94,7 +107,7 @@ connect-enter-uri = Enter a server URI, e.g. sftp://user@host/path
 connect-no-saved-servers = No saved servers yet — add a [[server]] entry to files.toml.
 connect-saved-servers = SAVED SERVERS
 connect-connect = Connect
-connect-host-key-title = { $host }:{ $port } presented a new host key
+connect-host-key-heading = This server presented a new host key
 connect-host-key-detail =
     { $key_type } { $fingerprint }
     This server has never been connected to before. Only trust it if you recognize this fingerprint.
@@ -102,10 +115,18 @@ connect-trust = Trust & Connect
 connect-dont-trust = Don't Trust
 connect-passphrase-for = Passphrase for { $path }
 connect-passphrase-placeholder = Passphrase
-connect-password-for = Password for { $user }
+connect-password-heading = Password for this server
 connect-password-placeholder = Password
 connect-submit = Submit
 connect-skip-key = Skip This Key
+connect-port = Port { $port }
+connect-server-label = Server
+connect-user-label = User
+address-colon = the server name has a colon in it, so where the port starts is not clear
+address-connect-cancelled = the connection was cancelled
+address-moved-on = you moved on before the server answered
+address-invalid = it isn't a server address that can be opened
+address-unsupported = this version can't open { $scheme } addresses
 
 ## Confirming a permanent delete
 
@@ -128,6 +149,11 @@ progress-trashing = Moving to Trash… { $done } of { $total }
 progress-trashing-named = Moving { $name } to Trash… { $done } of { $total }
 progress-deleting = Deleting… { $done } of { $total }
 progress-deleting-named = Deleting { $name }… { $done } of { $total }
+# Finishes "Couldn't copy “x”: ...", and the same for moving.
+cancel-partial-left = it was cancelled, and the partial copy “{ $name }” couldn't be removed
+# A move to another disk, after the copy: the folder's originals are removed.
+progress-removing-originals = Removing the copied originals… { $done } of { $total }. Cancel won't stop this, only later items.
+progress-removing-originals-last = Removing the copied originals… { $done } of { $total }. This can't be cancelled.
 progress-downloading = Downloading… { $done } of { $total }
 progress-downloading-named = Downloading { $name }… { $done } of { $total }
 
@@ -141,12 +167,40 @@ copy-identity-unknown = it couldn't be checked whether this is the same file as 
 # Copy, move, trash or delete died without saying how it went
 # (src/core/fs/ops.rs, `run`).
 op-stopped = the operation stopped unexpectedly, so check whether it was done
+# A file in a folder being moved to another disk (src/core/fs/ops.rs).
+move-source-changed = it was changed while it was being moved, so the original was kept
 # A folder pasted into itself or into a folder inside it (src/core/fs/ops.rs).
 copy-into-itself = a folder can't be copied into itself
 move-into-itself = a folder can't be moved into itself
 # The same, when it can't be told whether the destination is inside the
 # folder; `$reason` is why the check failed.
 copy-into-itself-unknown = it couldn't be checked whether the destination is inside this folder, so it was left where it is ({ $reason })
+# Copying a link itself, not what it leads to (src/core/fs/ops.rs), to a place
+# that has no links.
+copy-link-unsupported = this is a link, and links can't be saved there
+# A server answered that it made a link, but nothing is there.
+copy-link-missing = the link was reported as made, but it isn't there
+# The same, when it is there for all we know but can't be looked at; `$name` is
+# the link that was made.
+copy-link-unchecked = the link “{ $name }” was made, but it couldn't be checked afterwards ({ $reason })
+# A folder meets a link of the same name (src/core/fs/ops/links.rs). The link
+# appeared just now, so nobody was asked:
+link-in-the-way = a link named “{ $name }” has appeared there; paste again to choose what to do with it
+# It changed after the person was asked:
+link-changed = the link “{ $name }” was changed in the meantime, so nothing was done with it; paste again to choose
+# Merge was the answer.
+link-merge-into-itself = the link leads to this folder, into it or to a folder around it, so they can't be merged
+# Overwrite was the answer. First what stops it before anything is changed:
+link-overwrite-unsupported = a link can't be replaced safely there, because items there can't be renamed
+link-overwrite-path-unknown = the link was not replaced, because the server doesn't say where its folders really are
+# Not all of the folder could be copied, for the reasons beside this one.
+link-overwrite-incomplete = not everything in it could be copied, so the link “{ $name }” was kept and the copy removed
+# `$new` and `$old` are the names the folder and the link have now.
+link-overwrite-stranded = the folder couldn't take the place of the link “{ $name }”, and it isn't certain that the link is back; look for the folder under “{ $new }” and for the link under “{ $old }”
+# The folder is in place, but the link it replaced couldn't be removed.
+link-kept = it is in place, but the old link couldn't be removed and is still there as “{ $old }”
+# Keep both, but every "(copy)" name up to 999 is in use.
+copy-names-taken = no free name for a second “{ $name }” was found
 # A rename that only changes upper and lower case on a case-insensitive folder
 # goes through a temporary name (src/modules/local.rs) and got stuck there.
 rename-stranded = the new name couldn't be set, and neither could the old one; the item is saved as “{ $temp }”
@@ -181,6 +235,7 @@ properties-size-and-count =
         [one] { $count } item
        *[other] { $count } items
     }
+properties-size-partial = { $size } (some items could not be read)
 properties-items-selected = { $count } items selected
 properties-location = Location
 properties-kind = Kind
@@ -205,10 +260,34 @@ undo-bulk-rename-skipped =
        *[other] { $count } items have changed since they were renamed, so they were left as they are (starting with “{ $name }”)
     }
 
+undo-folder-gone = the folder “{ $name }” isn't there any more
+undo-item-replaced = “{ $name }” has been replaced since then, so it was left alone
+undo-item-unsure = “{ $name }” may be a different item by now, so it was left alone
+# What an undo of a move leaves where it is.
+undo-move-copied =
+    { $count ->
+        [one] “{ $name }” was copied to another place and its original removed, so it was left where it is
+       *[other] { $count } items were copied to another place and their originals removed, so they were left where they are (starting with “{ $name }”)
+    }
+undo-move-replaced =
+    { $count ->
+        [one] “{ $name }” replaced another item when it was moved, so it was left where it is
+       *[other] { $count } items replaced others when they were moved, so they were left where they are (starting with “{ $name }”)
+    }
+# Two picked folders with one name were put together, say, and something in them was replaced or copied.
+undo-move-tangled = that move replaced or copied items that it had moved itself, so nothing was put back
+# A folder, or a link that leads to one, was changed or taken away while the move was running, by another program or by the move itself. Or it couldn't be looked up.
+undo-move-unsure = a folder or link on the way to the moved items changed during the move or couldn't be looked up, so it isn't certain where they belong and nothing was put back
+# Beside the reason for the first of several items.
+undo-move-left = { $count } items in all were not put back
+# What `{ $name }` is now leads to another folder.
+undo-folder-elsewhere = “{ $name }” leads to another folder now, so nothing was put into it
 undo-new-file-changed = “{ $name }” is no longer empty and there is no trash here, so it was left alone
 undo-new-file-not-trashed = “{ $name }” couldn't be moved to the trash, so it was left where it is ({ $reason })
 undo-new-folder-not-empty = the folder “{ $name }” isn't empty, so it was left alone
 undo-new-replaced = “{ $name }” is no longer what was created, so it was left alone
+# Two reasons for one undo.
+undo-reasons = { $first }; { $second }
 notice-undo-kept-in-trash = “{ $name }” was moved to the trash because it was no longer empty.
 notice-undo-kept-in-trash-many =
     { $count ->
@@ -294,6 +373,8 @@ trash-empty-button = Empty Trash
 trash-confirm-empty = Permanently delete everything in the trash?
 trash-files-changed = files changed in the meantime; check the list and try again
 trash-restore = Restore
+# Finishes "Couldn't delete “x”: ..." after Empty Trash.
+trash-item-too-deep = its folders are nested too deeply, so it can be restored but not emptied from this app
 
 ## Failures
 ##
@@ -306,6 +387,7 @@ failure-copy = Couldn't copy “{ $name }”: { $reason }.
 failure-move-to = Couldn't move “{ $name }” to “{ $destination }”: { $reason }.
 failure-move = Couldn't move “{ $name }”: { $reason }.
 failure-rename-to = Couldn't rename “{ $name }” to “{ $destination }”: { $reason }.
+failure-rename-in = Couldn't rename “{ $name }” to “{ $destination }” in “{ $folder }”: { $reason }.
 failure-rename = Couldn't rename “{ $name }”: { $reason }.
 failure-trash = Couldn't move “{ $name }” to the trash: { $reason }.
 failure-delete = Couldn't delete “{ $name }”: { $reason }.
@@ -316,10 +398,22 @@ failure-open-with = Couldn't open “{ $name }” with { $destination }: { $reas
 failure-open-terminal = Couldn't open a terminal in “{ $name }”: { $reason }.
 failure-run-action = Couldn't run “{ $name }”: { $reason }.
 failure-undo = Couldn't undo that: { $reason }.
+# Some items went back and some didn't.
+failure-undo-partly = That was undone only in part: { $reason }.
+# A file name inside a reason, such as “a.txt” already exists.
+failure-quoted-name = “{ $name }”
 failure-restore = Couldn't restore “{ $name }” from the trash: { $reason }.
 failure-restore-unnamed = Couldn't restore an item from the trash: { $reason }.
 failure-empty-trash = Couldn't empty the trash: { $reason }.
 failure-clipboard = Couldn't share the copied items with other apps: { $reason }.
+# Under the errors of an operation that was also cancelled. `{ $name }` is
+# the folder things were going to.
+notice-cancelled-copy = You cancelled the copy. What it had copied by then is in “{ $name }”, and the rest was not copied.
+notice-cancelled-move = You cancelled the move. What it had moved or copied by then is in “{ $name }”, and the rest is where it was.
+notice-cancelled-delete = You cancelled the delete. What it had not reached is still there.
+notice-cancelled-trash = You cancelled moving to the trash. What it had not reached is where it was.
+failure-show = Couldn't show “{ $name }”: { $reason }.
+failure-show-unnamed = Couldn't show what was asked for: { $reason }.
 
 failure-reason-permission-denied = permission denied
 failure-reason-not-found = it no longer exists
@@ -336,6 +430,17 @@ failure-reason-program-missing = the app couldn't be found
 failure-reason-other = { $message }
 failure-reason-unknown = something went wrong
 failure-reason-unsupported = this location doesn't support { $operation }
+
+## Why another program's "show in folder" request wasn't carried out. Each
+## completes a failure-show sentence.
+
+show-reason-connecting = the connection dialog is open. Finish or cancel it, then ask again
+show-reason-left = you went elsewhere before it was listed
+show-reason-missing = there is no item with that name in the folder
+show-reason-not-connected = that server isn't connected
+show-reason-one-folder = only one folder can be shown at a time
+show-reason-typing = a name or an address is being typed. Finish or cancel it, then ask again
+show-reason-unreadable = the address can't be read
 
 failure-summary-copy =
     { $count ->
@@ -377,10 +482,22 @@ failure-summary-restore =
         [one] { $count } item couldn't be restored
        *[other] { $count } items couldn't be restored
     }
+failure-summary-show =
+    { $count ->
+        [one] { $count } item couldn't be shown
+       *[other] { $count } items couldn't be shown
+    }
 failure-summary-other =
     { $count ->
         [one] { $count } thing went wrong
        *[other] { $count } things went wrong
+    }
+failure-address = Couldn't open a server address.
+failure-address-reason = Reason: { $reason }.
+failure-summary-address =
+    { $count ->
+        [one] { $count } server address couldn't be opened
+       *[other] { $count } server addresses couldn't be opened
     }
 
 ## Error notice
@@ -476,10 +593,16 @@ vfs-permission-denied = You don't have permission to open { $location }
 vfs-already-exists = { $location } already exists
 vfs-not-a-folder = { $location } isn't a folder
 vfs-is-a-folder = { $location } is a folder
+# These two finish "Couldn't copy “x”: ...", and the same for moving, deleting
+# and emptying the trash.
+vfs-too-deep = its folders are nested too deeply
+vfs-path-too-long = a name in it, or a path, is too long
 vfs-unsupported = This location doesn't support { $operation }
 
 # The `{ $operation }` of the two "doesn't support" sentences.
 vfs-operation-links = creating links
+vfs-operation-read-links = reading links
+vfs-operation-real-path = finding the real path
 vfs-operation-permissions = changing permissions
 vfs-operation-free-space = reporting free space
 vfs-operation-other = that operation
@@ -494,6 +617,9 @@ vfs-write-failed = writing { $location } failed
 remote-cancelled = connection cancelled
 remote-not-compiled = no backend for scheme "{ $scheme }" (this build was compiled without it)
 sftp-connection-lost = { $location }: the connection to the server was lost
+# Finishes "Couldn't copy “x”: ...", and stands alone when a folder can't open.
+# At most 115 characters, so that it is whole in a small window.
+sftp-name-not-exact = a name isn’t UTF-8 or has “�”, so it can’t be matched. Rename it there with another program, or here to upload
 sftp-unreachable = could not reach { $host }:{ $port }: { $detail }
 sftp-timed-out = timed out connecting to { $host }:{ $port }
 sftp-subsystem-failed = sftp subsystem on { $host } failed to start: { $detail }

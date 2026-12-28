@@ -366,6 +366,12 @@ impl TrashView {
             .into()
         };
 
+        // While "Empty the trash?" is asked, the list it is about takes no
+        // pointer. The stack is there either way, so that asking doesn't
+        // change the tree's shape and lose how far the list is scrolled.
+        let shield = self.confirming_empty.then(crate::ui::shield::clear);
+        let body = crate::ui::layers::over(body, shield);
+
         // `sizes.island_gap` between the toolbar island and the listing
         // below it — the identical seam `ui::explorer::view` puts between
         // `ui::header`'s toolbar and the directory view, so switching to

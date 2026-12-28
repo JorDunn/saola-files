@@ -11,7 +11,7 @@ use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::Location;
 use crate::keymap::Action;
 
-use super::{DirectoryView, Event, Message};
+use super::{DirectoryView, Event, Message, SentRename};
 
 pub(super) fn config() -> Config {
     Config::default()
@@ -70,6 +70,15 @@ pub(super) fn listed_view(entries: Vec<FileEntry>) -> DirectoryView {
     view
 }
 
+/// Types `to` into the open rename field and sends it. Nothing runs: the
+/// test says how it ended with `Message::RenameResult`.
+pub(super) fn send_rename(view: &mut DirectoryView, to: &str) -> SentRename {
+    let _ = view.update(Message::RenameChanged(to.to_owned()));
+    let _ = view.submit_rename();
+    let sent = view.rename_state().and_then(|state| state.sent.clone());
+    sent.expect("a rename was sent")
+}
+
 impl DirectoryView {
     /// Test-only shim: `apply_action` is private (only reached via
     /// `Message::Keyboard` normally), but driving it directly keeps
@@ -80,4 +89,50 @@ impl DirectoryView {
     ) -> (Task<Message>, Option<Event>) {
         self.apply_action(action)
     }
+}
+
+/// The selected names, sorted.
+pub(super) fn selected(view: &DirectoryView) -> Vec<String> {
+    let mut names: Vec<String> = view
+        .selection
+        .selected_names()
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// The name on the cursor row.
+pub(super) fn cursor_name(view: &DirectoryView) -> Option<String> {
+    let row = view.selection.cursor()?;
+    view.entry_at(row)
+        .map(|entry| entry.display_name().into_owned())
+}
+
+/// The name on the Shift anchor row.
+pub(super) fn anchor_name(view: &DirectoryView) -> Option<String> {
+    let row = view.selection.anchor()?;
+    view.entry_at(row)
+        .map(|entry| entry.display_name().into_owned())
+}
+
+/// One action through `update`, as a key press delivers it.
+pub(super) fn act(view: &mut DirectoryView, action: Action) {
+    let _ = view.update(Message::Action(action));
+}
+
+/// The Menu key, then "Move to Trash": the names the app is asked to trash.
+pub(super) fn menu_trash(view: &mut DirectoryView) -> Vec<String> {
+    act(view, Action::OpenContextMenu);
+    let (_, event) = view.update(Message::Menu(super::menu::Message::DeleteRequested));
+    let Some(Event::DeleteRequested(targets, _)) = event else {
+        panic!("expected DeleteRequested, got {event:?}");
+    };
+    let mut names: Vec<String> = targets
+        .iter()
+        .filter_map(|target| target.path.file_name())
+        .map(|name| name.to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
 }

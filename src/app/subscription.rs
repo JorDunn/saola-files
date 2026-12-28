@@ -8,7 +8,10 @@
 
 use iced::Subscription;
 
+use skidbladnir::core::remote::{ConnectEvent, ConnectId};
 use skidbladnir::{cli, integration, ui};
+
+use integration::dbus::{Activation, Gate};
 
 use super::{App, KeyboardTarget, Message, directory_message};
 
@@ -43,7 +46,8 @@ impl App {
             // `ConfirmDelete` listens for the question's own few keys.
             KeyboardTarget::FocusedView
             | KeyboardTarget::ConfirmDelete
-            | KeyboardTarget::NoticeOnly => iced::keyboard::listen().map(Message::Keyboard),
+            | KeyboardTarget::Dialog(_)
+            | KeyboardTarget::NoticeOnly => super::escape::keyboard_subscription(),
             KeyboardTarget::Nobody => Subscription::none(),
         };
 
@@ -111,7 +115,13 @@ impl App {
             .pending_connect
             .as_ref()
             .and_then(|pending| pending.request.as_ref())
-            .map(|request| ui::dialogs::connect::subscription(request).map(Message::ConnectEvent))
+            .map(|request| {
+                // Tagged with the attempt's id, so an event still queued from
+                // an abandoned attempt can't be read as the next one's.
+                ui::dialogs::connect::subscription(request)
+                    .with(request.id)
+                    .map(connect_message)
+            })
             .unwrap_or_else(Subscription::none);
 
         // Stage 15: the D-Bus activation surface (`org.freedesktop.
@@ -121,7 +131,7 @@ impl App {
         // activation` (which never changes after `Self::new`) rather than
         // being unconditional. See `integration::dbus::subscription`'s own
         // doc comment for the full acquire-or-forward handshake this runs.
-        let dbus = dbus_subscription(&self.activation);
+        let dbus = dbus_subscription(&self.activation, &self.dbus_gate);
 
         Subscription::batch([
             keyboard,
@@ -138,9 +148,19 @@ impl App {
     }
 }
 
+/// `(id, event)` as a [`Message`] (a plain function, as `Subscription::map`
+/// requires; see the watch streams above).
+fn connect_message((id, event): (ConnectId, ConnectEvent)) -> Message {
+    Message::ConnectEvent(id, event)
+}
+
 /// The D-Bus stream. A function of its own because `app::service` runs it
 /// before there is an `App`; built the same way in both places, iced sees
 /// one subscription and keeps the same worker (and bus names) running.
-pub(super) fn dbus_subscription(activation: &cli::Cli) -> Subscription<Message> {
-    Subscription::run_with(activation.clone(), integration::dbus::subscription).map(Message::Dbus)
+pub(super) fn dbus_subscription(cli: &cli::Cli, gate: &Gate) -> Subscription<Message> {
+    let activation = Activation {
+        cli: cli.clone(),
+        gate: gate.clone(),
+    };
+    Subscription::run_with(activation, integration::dbus::subscription).map(Message::Dbus)
 }

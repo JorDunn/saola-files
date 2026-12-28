@@ -8,6 +8,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 
 use crate::core::fs::format::human_size;
+use crate::core::fs::move_record::MoveRecord;
 use crate::core::fs::trash;
 use crate::core::fs::undo::{self, UndoEntry};
 use crate::core::places::{self, UserDirs};
@@ -46,8 +47,9 @@ fn sidebar_places() {
 #[test]
 fn undo_labels() {
     let at = |path: &str| Location::local(PathBuf::from(path));
-    let moved = |count: usize| UndoEntry::Move {
-        pairs: vec![(at("/a/x.txt"), at("/b/x.txt")); count],
+    let moved = |count: usize| {
+        let pairs = vec![(at("/a/x.txt"), at("/b/x.txt")); count];
+        UndoEntry::Move(MoveRecord::of_renames(pairs))
     };
     assert_eq!(moved(0).label(), "Nothing to undo");
     assert_eq!(moved(1).label(), "Moved \"x.txt\"");
@@ -144,6 +146,11 @@ fn vfs_errors() {
         (
             VfsError::CrossDevice { message: message() },
             "the backend's words",
+        ),
+        (VfsError::TooDeep, "its folders are nested too deeply"),
+        (
+            VfsError::PathTooLong,
+            "a name in it, or a path, is too long",
         ),
         (
             VfsError::Other { message: message() },

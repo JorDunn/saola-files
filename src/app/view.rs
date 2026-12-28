@@ -19,6 +19,44 @@ use skidbladnir::{core, tr_static, ui};
 
 use super::{App, Message};
 
+/// Every dialog, lowest first, which is the order they are drawn in. The
+/// permanent-delete question is above the others: it also gets the keys
+/// first (`App::keyboard_target`).
+///
+/// A new dialog is a new variant, so that the pointer test
+/// (`app::pointer_tests`) opens it too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Modal {
+    Properties,
+    Connect,
+    Conflict,
+    LinkConflict,
+    BulkRename,
+    ConfirmDelete,
+    /// "Empty the trash?", inline above the Trash list.
+    EmptyTrash,
+}
+
+impl Modal {
+    pub(super) fn all() -> impl Iterator<Item = Modal> {
+        std::iter::successors(Some(Modal::Properties), |modal| modal.next())
+    }
+
+    /// The dialog above this one. Written as a `match` so that a new variant
+    /// does not compile until it has a place here.
+    fn next(self) -> Option<Modal> {
+        match self {
+            Modal::Properties => Some(Modal::Connect),
+            Modal::Connect => Some(Modal::Conflict),
+            Modal::Conflict => Some(Modal::LinkConflict),
+            Modal::LinkConflict => Some(Modal::BulkRename),
+            Modal::BulkRename => Some(Modal::ConfirmDelete),
+            Modal::ConfirmDelete => Some(Modal::EmptyTrash),
+            Modal::EmptyTrash => None,
+        }
+    }
+}
+
 impl App {
     pub(crate) fn view(&self) -> Element<'_, Message> {
         let t = &self.theme;
@@ -102,118 +140,131 @@ impl App {
         // --- features (alphabetical) ---
         let with_layers = ui::layers::over(with_progress, layers);
 
-        // The dialogs, lowest first. Each layer is empty while closed, and
-        // goes through `modal`, which keeps typing from what is under it.
-        let with_properties = ui::layers::modal(with_layers, self.properties_layer());
-        let with_connect = ui::layers::modal(with_properties, self.connect_layer());
-        let with_conflict = ui::layers::modal(with_connect, self.conflict_layer());
-        // Bulk rename (a modal, so above the other dialogs).
-        let with_bulk_rename = ui::layers::modal(with_conflict, self.bulk_rename_layer());
-        // The permanent-delete question, above everything: it also gets the
-        // keys first (`App::keyboard_target`).
-        let with_confirm_delete = ui::layers::modal(with_bulk_rename, self.confirm_delete_layer());
+        // The dialogs, lowest first: [`Modal`] is the list of them. Each
+        // goes through `ui::layers::modal`, open or closed, which keeps
+        // typing from what is under an open one.
+        let with_dialogs = Modal::all().fold(with_layers, |below, modal| {
+            ui::layers::modal(below, self.modal_layer(modal))
+        });
 
         ui::window::view(
             t,
             self.surface,
             tr_static!("window-title"),
-            with_confirm_delete,
+            with_dialogs,
             Message::Window,
         )
     }
 
+    /// What the dialog `modal` draws: nothing while it is closed.
+    fn modal_layer(&self, modal: Modal) -> Vec<Element<'_, Message>> {
+        match modal {
+            Modal::Properties => self.properties_layer(),
+            Modal::Connect => self.connect_layer(),
+            Modal::Conflict => self.conflict_layer(),
+            Modal::LinkConflict => self.link_conflict_layer(),
+            Modal::BulkRename => self.bulk_rename_layer(),
+            Modal::ConfirmDelete => self.confirm_delete_layer(),
+            // Asked inline by the Trash view, which draws it itself.
+            Modal::EmptyTrash => Vec::new(),
+        }
+    }
+
     /// The properties dialog (Stage 13) is a modal too, but — unlike the
     /// conflict dialog — has a sane dismiss default (there's no decision
-    /// to force), so its scrim closes it instead of swallowing the
-    /// click into a no-op.
+    /// to force), so a press on its scrim closes it.
     fn properties_layer(&self) -> Vec<Element<'_, Message>> {
-        let Some(pending) = &self.pending_properties else {
-            return Vec::new();
-        };
         let t = &self.theme;
-        let scrim = iced::widget::mouse_area(
-            iced::widget::container(iced::widget::Space::new())
-                .style(saola_theme::style::container::scrim(
+        match &self.pending_properties {
+            Some(pending) => {
+                let scrim = ui::shield::scrim(
                     t,
-                    saola_theme::style::container::ScrimKind::Modal,
-                ))
+                    Some(Message::Properties(
+                        ui::dialogs::properties::Message::CloseRequested,
+                    )),
+                );
+                let dialog = iced::widget::container(
+                    ui::dialogs::properties::view(t, &self.mime_db, &pending.properties)
+                        .map(Message::Properties),
+                )
                 .width(Fill)
-                .height(Fill),
-        )
-        .on_press(Message::Properties(
-            ui::dialogs::properties::Message::CloseRequested,
-        ));
-        let dialog = iced::widget::container(
-            ui::dialogs::properties::view(t, &self.mime_db, &pending.properties)
-                .map(Message::Properties),
-        )
-        .width(Fill)
-        .height(Fill)
-        .align_x(iced::alignment::Horizontal::Center)
-        .align_y(iced::alignment::Vertical::Center);
-        vec![scrim.into(), dialog.into()]
+                .height(Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Center);
+                vec![scrim, dialog.into()]
+            }
+            None => Vec::new(),
+        }
     }
 
     /// The connect dialog (Stage 14) is a modal with the same "sane
     /// dismiss default" posture as properties: its scrim closes it
-    /// (`Self::close_connect_dialog`'s cancel-and-clear, not a Noop
-    /// swallow) — there's always a reasonable "never mind" for a
+    /// (`Self::close_connect_dialog`'s cancel-and-clear) — there's always a reasonable "never mind" for a
     /// connect attempt, unlike the conflict dialog's forced decision.
     fn connect_layer(&self) -> Vec<Element<'_, Message>> {
-        let Some(pending) = &self.pending_connect else {
-            return Vec::new();
-        };
         let t = &self.theme;
-        let scrim = iced::widget::mouse_area(
-            iced::widget::container(iced::widget::Space::new())
-                .style(saola_theme::style::container::scrim(
+        match &self.pending_connect {
+            Some(pending) => {
+                let scrim = ui::shield::scrim(
                     t,
-                    saola_theme::style::container::ScrimKind::Modal,
-                ))
+                    Some(Message::Connect(
+                        ui::dialogs::connect::Message::CancelRequested,
+                    )),
+                );
+                let dialog = iced::widget::container(
+                    ui::dialogs::connect::view(t, &pending.connect).map(Message::Connect),
+                )
                 .width(Fill)
-                .height(Fill),
-        )
-        .on_press(Message::Connect(
-            ui::dialogs::connect::Message::CancelRequested,
-        ));
-        let dialog = iced::widget::container(
-            ui::dialogs::connect::view(t, &pending.connect).map(Message::Connect),
-        )
-        .width(Fill)
-        .height(Fill)
-        .align_x(iced::alignment::Horizontal::Center)
-        .align_y(iced::alignment::Vertical::Center);
-        vec![scrim.into(), dialog.into()]
+                .height(Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Center);
+                vec![scrim, dialog.into()]
+            }
+            None => Vec::new(),
+        }
     }
 
-    /// The conflict dialog is a true modal: stacked over everything
-    /// else with a scrim that swallows clicks (`Message::Noop` — see
-    /// its doc comment) rather than closing on an outside click, since
-    /// there is no sane default resolution to fall back to.
-    fn conflict_layer(&self) -> Vec<Element<'_, Message>> {
-        let Some(pending) = &self.pending_conflict else {
-            return Vec::new();
-        };
+    /// The question about a folder that meets a link. A press on its scrim
+    /// does nothing, like the conflict dialog's.
+    fn link_conflict_layer(&self) -> Vec<Element<'_, Message>> {
         let t = &self.theme;
-        let scrim = iced::widget::mouse_area(
-            iced::widget::container(iced::widget::Space::new())
-                .style(saola_theme::style::container::scrim(
-                    t,
-                    saola_theme::style::container::ScrimKind::Modal,
-                ))
+        match &self.pending_link_conflict {
+            Some(pending) => {
+                let scrim = ui::shield::scrim(t, None);
+                let dialog = iced::widget::container(
+                    ui::dialogs::link_conflict::view(t, &pending.conflict, pending.apply_to_all)
+                        .map(Message::LinkConflict),
+                )
                 .width(Fill)
-                .height(Fill),
-        )
-        .on_press(Message::Noop);
-        let dialog = iced::widget::container(
-            ui::dialogs::conflict::view(t, &pending.conflict, pending.apply_to_all)
-                .map(Message::Conflict),
-        )
-        .width(Fill)
-        .height(Fill)
-        .align_x(iced::alignment::Horizontal::Center)
-        .align_y(iced::alignment::Vertical::Center);
-        vec![scrim.into(), dialog.into()]
+                .height(Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Center);
+                vec![scrim, dialog.into()]
+            }
+            None => Vec::new(),
+        }
+    }
+
+    /// The conflict dialog is a true modal: a press on its scrim does
+    /// nothing, rather than closing it, since there is no sane default
+    /// resolution to fall back to.
+    fn conflict_layer(&self) -> Vec<Element<'_, Message>> {
+        let t = &self.theme;
+        match &self.pending_conflict {
+            Some(pending) => {
+                let scrim = ui::shield::scrim(t, None);
+                let dialog = iced::widget::container(
+                    ui::dialogs::conflict::view(t, &pending.conflict, pending.apply_to_all)
+                        .map(Message::Conflict),
+                )
+                .width(Fill)
+                .height(Fill)
+                .align_x(iced::alignment::Horizontal::Center)
+                .align_y(iced::alignment::Vertical::Center);
+                vec![scrim, dialog.into()]
+            }
+            None => Vec::new(),
+        }
     }
 }
 
@@ -236,11 +287,13 @@ mod tests {
     use skidbladnir::keymap::Action;
     use skidbladnir::ui::dialogs::connect::Phase;
     use skidbladnir::ui::dialogs::{
-        bulk_rename, confirm_delete, conflict, connect, progress, properties, undo_toast,
+        bulk_rename, confirm_delete, conflict, connect, link_conflict, progress, properties,
+        undo_toast,
     };
     use skidbladnir::ui::dirview::{self, menu};
     use skidbladnir::{cli, config, core, tr};
 
+    use super::Modal;
     use crate::app::test_support::Screen;
     use crate::app::{App, KeyboardTarget, Message, directory_message};
 
@@ -380,8 +433,8 @@ mod tests {
 
     #[derive(Clone, Copy, PartialEq)]
     enum Kind {
-        /// A dialog that takes the focus away (delete question) or to a
-        /// field of its own (bulk rename).
+        /// A dialog that takes the focus to a field of its own (bulk
+        /// rename).
         Modal,
         /// A dialog after which the field under it has the keys again.
         ModalKeepingFocus,
@@ -408,7 +461,7 @@ mod tests {
     const LAYERS: &[Layer] = &[
         Layer {
             name: "delete question",
-            kind: Kind::Modal,
+            kind: Kind::ModalKeepingFocus,
             open: |screen| {
                 let _ = screen.app.ask_to_delete(vec![folder()]);
                 draw(screen);
@@ -448,6 +501,30 @@ mod tests {
             open: ask_about_a_conflict,
             is_open: |app| app.pending_conflict.is_some(),
             close: answer_the_conflict,
+        },
+        Layer {
+            name: "link conflict",
+            kind: Kind::ModalKeepingFocus,
+            open: |screen| {
+                let (reply, _) = futures::channel::mpsc::channel(1);
+                let location = Location::local("/nonexistent");
+                let _ = screen.app.handle_op_event(ops::OpEvent::LinkConflict {
+                    conflict: ops::LinkConflict {
+                        source: location.clone(),
+                        dest: location,
+                        leads_to: None,
+                        merge: ops::MergeOffer::Possible,
+                    },
+                    reply,
+                });
+                draw(screen);
+            },
+            is_open: |app| app.pending_link_conflict.is_some(),
+            close: |screen| {
+                screen.update(Message::LinkConflict(
+                    link_conflict::Message::ChoiceSelected(ops::LinkChoice::Cancel),
+                ))
+            },
         },
         Layer {
             name: "bulk rename",
@@ -533,6 +610,7 @@ mod tests {
                     bytes_done: 0,
                     bytes_total: 1,
                     downloading: false,
+                    removing: None,
                 });
                 draw(screen);
             },
@@ -555,10 +633,7 @@ mod tests {
                 (layer.open)(&mut screen);
                 assert!((layer.is_open)(&screen.app), "{name} opened");
                 // A new dialog can't be listed as something milder.
-                let modal = matches!(
-                    screen.app.keyboard_target(),
-                    KeyboardTarget::Nobody | KeyboardTarget::ConfirmDelete
-                );
+                let modal = screen.app.keyboard_target() != KeyboardTarget::FocusedView;
                 assert_eq!(modal, layer.kind != Kind::Other, "{name}");
                 let open = offset(&mut screen);
                 (layer.close)(&mut screen);
@@ -578,6 +653,21 @@ mod tests {
             }
         }
         assert!(moved.is_empty(), "{moved:#?}");
+    }
+
+    /// `LAYERS` is written by hand; this holds it to the list of dialogs.
+    #[test]
+    fn every_dialog_is_listed_as_a_layer() {
+        // "Empty the trash?" is inline in the Trash view, whose own tests
+        // cover it.
+        for modal in Modal::all().filter(|modal| *modal != Modal::EmptyTrash) {
+            let listed = LAYERS.iter().any(|layer| {
+                let mut screen = scrolled(false);
+                (layer.open)(&mut screen);
+                !screen.app.modal_layer(modal).is_empty()
+            });
+            assert!(listed, "{modal:?}");
+        }
     }
 
     #[test]
@@ -652,8 +742,12 @@ mod tests {
                 assert_eq!(field_text(&screen), Some(typed.clone()), "{name}");
                 assert_eq!(view_of(&screen).location(), &folder(), "{name}");
                 assert!(screen.app.active_op.is_none(), "{name}");
-                screen.press(Named::Escape, Modifiers::empty());
-                assert_eq!(field_text(&screen), Some(typed.clone()), "{name}: Esc");
+                // Enter may have answered the question (Cancel is the
+                // default); Esc then belongs to the field again.
+                if (layer.is_open)(&screen.app) {
+                    screen.press(Named::Escape, Modifiers::empty());
+                    assert_eq!(field_text(&screen), Some(typed.clone()), "{name}: Esc");
+                }
 
                 (layer.close)(&mut screen);
                 draw(&mut screen);

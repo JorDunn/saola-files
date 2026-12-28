@@ -11,7 +11,7 @@ pkgver=@PKGVER@
 pkgrel=1
 pkgdesc='Skidbladnir, the file manager for the Midgard desktop environment (niri, Wayland)'
 arch=('x86_64' 'aarch64')
-url='https://github.com/JorDunn/skidbladnir'
+url='https://github.com/MidgardDesktop/skidbladnir'
 license=('MIT OR Apache-2.0')
 # The package was called saola-files. For a package you build and install
 # yourself it is `conflicts` that does the work: pacman asks whether to remove

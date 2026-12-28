@@ -53,6 +53,7 @@ use iced::{Element, Task};
 use skidbladnir::core::failure::{Failure, Incident, Operation};
 use skidbladnir::core::fs::ops::{self, OpKind};
 use skidbladnir::core::vfs::{Location, VfsError};
+use skidbladnir::tr;
 use skidbladnir::ui;
 use skidbladnir::ui::dialogs::error_notice;
 
@@ -211,7 +212,16 @@ impl App {
             Trash::EmptyResult(incident, Ok(undeleted)) if !undeleted.is_empty() => {
                 let failures = undeleted
                     .iter()
-                    .map(|item| Failure::new(item.name.clone(), item.error.clone()))
+                    .map(|item| {
+                        // Restoring is one rename, however deep the item is.
+                        let error = match &item.error {
+                            VfsError::TooDeep => VfsError::Other {
+                                message: tr!("trash-item-too-deep"),
+                            },
+                            other => other.clone(),
+                        };
+                        Failure::new(item.name.clone(), error)
+                    })
                     .collect();
                 self.report_failures(*incident, Operation::Delete, failures);
             }
@@ -337,7 +347,7 @@ mod tests {
     fn a_refused_undo_never_hides_a_failure() {
         assert_refusal_never_hides_a_failure(
             |app| {
-                app.push_undo(undo::UndoEntry::New {
+                let _ = app.push_undo(undo::UndoEntry::New {
                     created: Location::local("/nonexistent/x"),
                 });
             },
@@ -877,5 +887,344 @@ mod tests {
             screen.app.report_new(operation, vec![failure]);
         }
         assert!(screen.find_starting("Couldn't copy “precious”").is_some());
+    }
+
+    // --- what is wrong is never cut off ---
+
+    use iced::{Event, window as iced_window};
+    use skidbladnir::core::failure::{describe, naming_only_the_file};
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    /// Names that have broken a notice, or could.
+    fn nasty_names() -> Vec<(&'static str, OsString)> {
+        let page = "“We were not ready”: how a small town rebuilt its library after \
+                    the flood, one shelf at a time - The Daily Herald.html";
+        let mut not_utf8 = vec![0xCF; 60];
+        not_utf8.extend_from_slice(b".txt");
+        vec![
+            ("short", "a.txt".into()),
+            ("saved web page", page.into()),
+            (
+                "longer saved web page",
+                format!("“{page}” — {page}")
+                    .chars()
+                    .take(200)
+                    .collect::<String>()
+                    .into(),
+            ),
+            (
+                "unbalanced quotes",
+                format!("”{}“", "x”y“".repeat(30)).into(),
+            ),
+            (
+                "a message",
+                "permission denied: something with that name already exists (os error 28).txt"
+                    .into(),
+            ),
+            ("not UTF-8", OsStr::from_bytes(&not_utf8).to_owned()),
+            ("wide letters", format!("{}.txt", "設".repeat(80)).into()),
+            (
+                "wide Latin letters",
+                format!("{}.txt", "W".repeat(200)).into(),
+            ),
+            ("Hebrew", format!("{}.txt", "שלום עולם ".repeat(10)).into()),
+            (
+                "Arabic",
+                format!("{}.txt", "مرحبا بالعالم ".repeat(8)).into(),
+            ),
+            ("255 bytes", format!("{}.tar.gz", "n".repeat(248)).into()),
+        ]
+    }
+
+    /// One notice to show: what failed, and how its sentence ends.
+    struct Told {
+        operation: Operation,
+        failure: Failure,
+        /// The words that must be there whole.
+        reason: &'static str,
+        /// Whether every name in it can be shortened when it is drawn, or
+        /// was short already, so that it keeps to three lines.
+        keeps_to_three_lines: bool,
+    }
+
+    /// Every way a name gets into a notice.
+    fn notices_naming(name: &OsStr) -> Vec<Told> {
+        let shown = name.to_string_lossy();
+        let folder = "/home/someone/My Documents/Old work from last year/Drafts to sort";
+        let path = format!("{folder}/{shown}");
+        let denied = || VfsError::PermissionDenied {
+            location: path.clone(),
+        };
+        let other = |message: String| VfsError::Other { message };
+        let told = |operation, failure, reason, keeps_to_three_lines| Told {
+            operation,
+            failure,
+            reason,
+            keeps_to_three_lines,
+        };
+        let undo = |err: VfsError| Failure::new("", naming_only_the_file(err));
+        vec![
+            told(
+                Operation::Trash,
+                Failure::new(name, denied()),
+                "” to the trash: permission denied.",
+                true,
+            ),
+            told(
+                Operation::Delete,
+                Failure::new(name, denied()),
+                "”: permission denied.",
+                true,
+            ),
+            told(
+                Operation::Copy,
+                Failure::new(name, denied()).to(name),
+                "”: permission denied.",
+                true,
+            ),
+            told(
+                Operation::Delete,
+                Failure::new(
+                    name,
+                    other(format!("{path}: Directory not empty (os error 39)")),
+                ),
+                "”: Directory not empty (os error 39).",
+                true,
+            ),
+            told(
+                Operation::Undo,
+                undo(VfsError::AlreadyExists {
+                    location: path.clone(),
+                }),
+                "” already exists.",
+                true,
+            ),
+            // Worded further down with the whole path in it, spaces and all:
+            // nothing is cut, and the strip grows.
+            told(
+                Operation::Undo,
+                Failure::new(
+                    "",
+                    other(format!("internal error working on {path}: task panicked")),
+                ),
+                ": task panicked.",
+                false,
+            ),
+            told(
+                Operation::Undo,
+                Failure::new(
+                    "",
+                    other(format!(
+                        "“a” couldn't be moved to the trash, so it was left where it is \
+                         (couldn't create a trash directory on {folder} (no space left))"
+                    )),
+                ),
+                "(no space left)).",
+                false,
+            ),
+        ]
+    }
+
+    /// How tall `text` really is when wrapped to `width`: a widget squeezed
+    /// by its parent is laid out in less, and draws over what is below.
+    fn needed_height(screen: &Screen, text: &str, width: f32) -> f32 {
+        use iced::advanced::text::{self as core_text, Paragraph as _};
+        type Paragraph = <iced::Renderer as core_text::Renderer>::Paragraph;
+        let theme = &screen.app.theme;
+        Paragraph::with_text(core_text::Text {
+            content: text,
+            bounds: iced::Size::new(width, f32::INFINITY),
+            size: iced::Pixels(theme.typography.size.secondary),
+            line_height: Default::default(),
+            font: saola_theme::convert::ui_font(theme),
+            align_x: core_text::Alignment::Default,
+            align_y: iced::alignment::Vertical::Top,
+            shaping: iced::widget::text::Shaping::Advanced,
+            wrapping: iced::widget::text::Wrapping::WordOrGlyph,
+        })
+        .min_bounds()
+        .height
+    }
+
+    /// The drawn headlines, newest first, each whole and inside a strip of
+    /// its own that nothing else overlaps.
+    fn assert_whole_and_apart(screen: &mut Screen, told: &[&Told], when: &str) {
+        screen.event(Event::Window(iced_window::Event::Focused));
+        let drawn = screen.texts_starting("Couldn't ");
+        assert!(!drawn.is_empty(), "{when}: no notice");
+        let line = screen.app.theme.typography.size.secondary * 1.3;
+        let mut strips: Vec<iced::Rectangle> = Vec::new();
+        // The last reported is drawn on top.
+        for ((bounds, text), told) in drawn.iter().zip(told.iter().rev()) {
+            assert!(
+                text.ends_with(told.reason),
+                "{when}: {text:?} lost its reason"
+            );
+            let needed = needed_height(screen, text, bounds.width);
+            assert!(
+                bounds.height >= needed - 0.5,
+                "{when}: needs {needed}, has {bounds:?}: {text:?}"
+            );
+            if told.keeps_to_three_lines {
+                assert!(bounds.height <= line * 3.5, "{when}: {bounds:?} {text:?}");
+            }
+            let least = screen.app.theme.sizes.ops_strip;
+            let strip = screen
+                .strip_around(*bounds, least)
+                .unwrap_or_else(|| panic!("{when}: {bounds:?} leaves its strip: {text:?}"));
+            for other in &strips {
+                assert!(
+                    strip
+                        .intersection(other)
+                        .is_none_or(|over| over.height < 0.5),
+                    "{when}: {strip:?} is over {other:?}"
+                );
+            }
+            strips.push(strip);
+        }
+    }
+
+    fn show(screen: &mut Screen, told: &[&Told]) {
+        screen.app.error_notice = Default::default();
+        for told in told {
+            screen
+                .app
+                .report_new(told.operation, vec![told.failure.clone()]);
+        }
+    }
+
+    fn widths() -> impl Iterator<Item = f32> {
+        (0..=17).map(|step| 420.0 + 40.0 * step as f32)
+    }
+
+    #[test]
+    fn a_notice_keeps_its_reason_whole_at_every_width() {
+        let mut screen = Screen::new(app(), 420.0, 720.0);
+        for (what, name) in nasty_names() {
+            for told in notices_naming(&name) {
+                show(&mut screen, &[&told]);
+                for width in widths().step_by(2) {
+                    screen.resize(width, 720.0);
+                    let when = format!("{what}, {:?}, {width}", told.operation);
+                    assert_whole_and_apart(&mut screen, &[&told], &when);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn several_long_notices_never_overlap() {
+        let mut screen = Screen::new(app(), 420.0, 720.0);
+        for (what, name) in nasty_names() {
+            let all = notices_naming(&name);
+            for three in [[0, 1, 2], [3, 4, 5], [6, 2, 0]] {
+                let told: Vec<&Told> = three.iter().filter_map(|&at| all.get(at)).collect();
+                show(&mut screen, &told);
+                for width in widths().step_by(3) {
+                    for height in [360.0, 720.0] {
+                        screen.resize(width, height);
+                        let when = format!("{what}, {three:?}, {width}x{height}");
+                        assert_whole_and_apart(&mut screen, &told, &when);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn the_newest_long_notice_can_be_read_in_a_small_window() {
+        for (what, name) in nasty_names() {
+            for (width, height) in [
+                (1100.0, 720.0),
+                (700.0, 420.0),
+                (480.0, 360.0),
+                (420.0, 360.0),
+            ] {
+                let told = notices_naming(&name).swap_remove(1);
+                let mut screen = Screen::new(app(), width, height);
+                show(&mut screen, &[&told]);
+                screen.event(Event::Window(iced_window::Event::Focused));
+                let drawn = screen.texts_starting("Couldn't ");
+                let (_, text) = drawn.first().expect("a notice");
+                let ground = saola_theme::ColorExt::into_iced(screen.app.theme.palette.paper);
+                screen.assert_readable(text, ground, &format!("{what}, {width}x{height}"));
+            }
+        }
+    }
+
+    #[test]
+    fn details_lines_are_whole_and_clear_of_the_scrollbar() {
+        for (width, height) in [(1100.0, 720.0), (480.0, 360.0), (420.0, 360.0)] {
+            let mut screen = Screen::new(app(), width, height);
+            let failures: Vec<Failure> = nasty_names()
+                .into_iter()
+                .map(|(_, name)| {
+                    Failure::new(
+                        name.clone(),
+                        VfsError::PermissionDenied {
+                            location: name.to_string_lossy().into_owned(),
+                        },
+                    )
+                })
+                .collect();
+            screen.app.report_new(Operation::Delete, failures);
+            let id = screen.app.error_notice.notice().expect("a notice").id();
+            screen.update(Message::ErrorNotice(error_notice::Message::ToggleDetails(
+                id,
+            )));
+            screen.event(Event::Window(iced_window::Event::Focused));
+            let lines = screen.texts_starting("Couldn't delete ");
+            assert_eq!(lines.len(), error_notice::MAX_DETAIL_LINES, "{width}");
+            let scrollables = screen.scroll_bounds();
+            let mut above = 0.0;
+            let end = lines.last().map_or(0.0, |(line, _)| line.y + line.height);
+            let mut scrolls = false;
+            for (line, text) in lines {
+                assert!(text.ends_with("”: permission denied."), "{width}: {text}");
+                assert!(line.y >= above, "{width}: {text} is over the line above");
+                above = line.y + line.height;
+                // The list the line is in: the narrowest that spans it.
+                let list = scrollables
+                    .iter()
+                    .filter(|list| list.x <= line.x && line.x < list.x + list.width)
+                    .filter(|list| list.y <= line.y)
+                    .min_by(|a, b| a.width.total_cmp(&b.width))
+                    .expect("a list");
+                // A list that does not overflow draws no scrollbar.
+                if end > list.y + list.height {
+                    scrolls = true;
+                    assert!(
+                        line.x + line.width < list.x + list.width - 1.0,
+                        "{width}: {line:?} runs under the scrollbar of {list:?}"
+                    );
+                }
+            }
+            assert_eq!(scrolls, width < 1000.0, "{width}");
+        }
+    }
+
+    #[test]
+    fn a_name_is_shortened_only_as_far_as_the_width_needs() {
+        let name = format!("{}.tar.gz", "quarterly-report-".repeat(6));
+        let failure = Failure::new(
+            &name,
+            VfsError::PermissionDenied {
+                location: name.clone(),
+            },
+        );
+        let whole = describe(Operation::Delete, &failure);
+        let mut screen = Screen::new(app(), 1100.0, 720.0);
+        screen.app.report_new(Operation::Delete, vec![failure]);
+        let mut kept = Vec::new();
+        for width in [1100.0, 420.0, 300.0] {
+            screen.resize(width, 720.0);
+            screen.event(Event::Window(iced_window::Event::Focused));
+            let drawn = screen.texts_starting("Couldn't ").remove(0).1;
+            assert!(drawn.contains(".tar.gz”: permission denied."), "{drawn}");
+            kept.push(drawn);
+        }
+        assert_eq!(kept[0], whole, "there is room for all of it");
+        assert!(kept[2].len() < whole.len(), "{}", kept[2]);
     }
 }

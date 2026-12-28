@@ -74,6 +74,17 @@
 //! caller's `ShowItems`/`ShowFolders` and our own forwarded CLI target go
 //! through the exact same code path server-side.
 //!
+//! # Ending the process
+//!
+//! A method call must never be answered with success and then dropped
+//! because the process was about to end. [`Gate`] sees to it. A call is
+//! accepted (and answered with success) only while the gate is open, and
+//! the gate counts what it accepted against what the app has taken. Before
+//! the app ends, [`Gate::retire`] gives up both names, so D-Bus starts the
+//! app anew for the next caller, and then closes the gate, unless something
+//! was accepted meanwhile: then the names are taken back and the app stays.
+//! A call that reaches a closed gate is answered with an error.
+//!
 //! # `file://` URIs: percent-encoded, to survive D-Bus's UTF-8-only wire
 //!
 //! D-Bus `String` arguments are guaranteed valid UTF-8 by the wire
@@ -113,15 +124,20 @@
 //! `Builder` always ORs it in regardless (per its own doc comment), which
 //! is the one part of the surprising default that's actually what we want.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
+
 use futures::channel::mpsc;
+use futures::future::{BoxFuture, FutureExt};
 use futures::stream::{BoxStream, StreamExt};
 use zbus::fdo::RequestNameFlags;
 
-use crate::cli::Cli;
+use crate::cli::{Cli, Start};
 use crate::core::fs::entry::EntryKind;
 use crate::core::vfs::Location;
 use crate::modules;
@@ -164,6 +180,127 @@ pub enum Event {
     /// locations (every URI that decoded successfully; a partially
     /// garbled call still shows properties for the items it could read).
     Properties(Vec<Location>),
+    /// The further items of a `ShowItems` or `ShowFolders` call that named
+    /// several. It follows the call's `Reveal` or `Browse`.
+    AlsoAsked(Vec<Location>),
+    /// The addresses of a call that name nothing on this computer or on a
+    /// server, so the person can be told.
+    Unreadable(Vec<String>),
+}
+
+/// How long to wait for the bus while ending. A bus that does not answer
+/// must not keep the window open.
+const BUS_WAIT: Duration = Duration::from_secs(2);
+
+/// Decides whether a method call is taken or the process ends, so that the
+/// two never cross (module docs, "Ending the process"). The D-Bus handlers
+/// and the app each hold a clone.
+#[derive(Clone, Default)]
+pub struct Gate(Arc<Mutex<GateState>>);
+
+#[derive(Default)]
+struct GateState {
+    /// Events the handlers have put in the channel.
+    accepted: u64,
+    /// Events the app has taken out of it.
+    delivered: u64,
+    /// The process is ending: nothing more is accepted.
+    closed: bool,
+    /// The connection that holds the names, once it does.
+    bus: Option<zbus::Connection>,
+}
+
+impl Gate {
+    /// A poisoned lock still holds usable counters.
+    fn state(&self) -> MutexGuard<'_, GateState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The app has taken one [`Event`].
+    pub fn delivered(&self) {
+        self.state().delivered += 1;
+    }
+
+    /// Puts `event` in the app's channel, or says why not. The lock is held
+    /// while sending, so the gate can't close in between.
+    fn accept(&self, sink: &mut impl EventSink, event: Event) -> zbus::fdo::Result<()> {
+        let mut state = self.state();
+        if state.closed || !sink.emit(event) {
+            // Text for the calling program, so it is not in the catalogue.
+            return Err(zbus::fdo::Error::Failed(
+                "the file manager can't take this request now".to_owned(),
+            ));
+        }
+        state.accepted += 1;
+        Ok(())
+    }
+
+    /// Call before ending the process. `None`: no names are held and nothing
+    /// is on its way to the app, so end now. Otherwise the future says whether to end (`true`) or to stay
+    /// because a request came in (`false`).
+    pub fn retire(&self) -> Option<BoxFuture<'static, bool>> {
+        // Read now, not inside the future: a request the app takes while the
+        // names are being released must still count.
+        let (bus, seen) = {
+            let mut state = self.state();
+            let seen = state.delivered;
+            match state.bus.clone() {
+                Some(bus) => (bus, seen),
+                None => {
+                    // The names are claimed a moment before the connection
+                    // is recorded, so a call can already have been taken.
+                    if state.accepted != seen {
+                        return Some(futures::future::ready(false).boxed());
+                    }
+                    state.closed = true;
+                    return None;
+                }
+            }
+        };
+        let gate = self.clone();
+        Some(
+            async move {
+                // Our own name first: D-Bus starts the app anew once the
+                // standard name is free, and that start must not find ours
+                // still taken.
+                let release = async {
+                    let _ = bus.release_name(FILES_NAME).await;
+                    let _ = bus.release_name(FDO_NAME).await;
+                };
+                let _ = tokio::time::timeout(BUS_WAIT, release).await;
+                let end = {
+                    let mut state = gate.state();
+                    let end = state.accepted == seen;
+                    state.closed |= end;
+                    end
+                };
+                if !end {
+                    let claim = async {
+                        let flags = RequestNameFlags::DoNotQueue.into();
+                        let _ = bus.request_name_with_flags(FILES_NAME, flags).await;
+                        claim_fdo_name(&bus).await;
+                    };
+                    let _ = tokio::time::timeout(BUS_WAIT, claim).await;
+                }
+                end
+            }
+            .boxed(),
+        )
+    }
+}
+
+/// What the D-Bus subscription is built from. iced tells subscriptions apart
+/// by hashing this, and only the arguments count.
+#[derive(Clone)]
+pub struct Activation {
+    pub cli: Cli,
+    pub gate: Gate,
+}
+
+impl Hash for Activation {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.cli.hash(state);
+    }
 }
 
 /// The seam this stage's "interface logic behind a trait with a fake bus"
@@ -173,17 +310,16 @@ pub enum Event {
 /// what a method call would have sent — no zbus connection, no bus, no
 /// executor involved.
 trait EventSink {
-    fn emit(&mut self, event: Event);
+    /// Whether the event was taken.
+    fn emit(&mut self, event: Event) -> bool;
 }
 
 impl EventSink for mpsc::Sender<Event> {
-    fn emit(&mut self, event: Event) {
-        // A full channel means `App` fell behind processing D-Bus events
-        // (vanishingly unlikely at this volume) — CLAUDE.md's
-        // bounded-bridging rule says drop rather than block, so a D-Bus
-        // method call still returns promptly either way, never hanging
-        // the caller on a slow/wedged UI thread.
-        let _ = self.try_send(event);
+    fn emit(&mut self, event: Event) -> bool {
+        // Never blocks (CLAUDE.md's bounded-bridging rule). Each event is
+        // sent through a sender of its own, which has a free slot, so this
+        // fails only when the app's end of the channel has gone.
+        self.try_send(event).is_ok()
     }
 }
 
@@ -196,20 +332,38 @@ impl EventSink for mpsc::Sender<Event> {
 /// workaround.
 struct FileManager1Handler {
     events: mpsc::Sender<Event>,
+    gate: Gate,
+}
+
+impl FileManager1Handler {
+    /// Sends what one call asks for. A sender of its own per event, which
+    /// always has a free slot in the channel.
+    fn accept(&self, events: impl IntoIterator<Item = Event>) -> zbus::fdo::Result<()> {
+        for event in events {
+            self.gate.accept(&mut self.events.clone(), event)?;
+        }
+        Ok(())
+    }
 }
 
 #[zbus::interface(name = "org.freedesktop.FileManager1")]
 impl FileManager1Handler {
-    async fn show_items(&self, uris: Vec<String>, _startup_id: String) {
-        self.events.clone().emit(reveal_event(&uris));
+    async fn show_items(&self, uris: Vec<String>, _startup_id: String) -> zbus::fdo::Result<()> {
+        self.accept(call_events(reveal_event(&uris), &uris))
     }
 
-    async fn show_folders(&self, uris: Vec<String>, _startup_id: String) {
-        self.events.clone().emit(browse_event(&uris));
+    async fn show_folders(&self, uris: Vec<String>, _startup_id: String) -> zbus::fdo::Result<()> {
+        self.accept(call_events(browse_event(&uris), &uris))
     }
 
-    async fn show_item_properties(&self, uris: Vec<String>, _startup_id: String) {
-        self.events.clone().emit(properties_event(&uris));
+    async fn show_item_properties(
+        &self,
+        uris: Vec<String>,
+        _startup_id: String,
+    ) -> zbus::fdo::Result<()> {
+        let mut events = vec![properties_event(&uris)];
+        events.extend(unreadable_event(&uris));
+        self.accept(events)
     }
 }
 
@@ -218,24 +372,49 @@ impl FileManager1Handler {
 /// it.
 struct Files1Handler {
     events: mpsc::Sender<Event>,
+    gate: Gate,
 }
 
 #[zbus::interface(name = "io.nodetwo.Midgard.Files1")]
 impl Files1Handler {
-    async fn activate(&self) {
-        self.events.clone().emit(Event::Raise);
+    async fn activate(&self) -> zbus::fdo::Result<()> {
+        self.gate.accept(&mut self.events.clone(), Event::Raise)
     }
+}
+
+/// All the events of one `ShowItems` or `ShowFolders` call: `first`, then
+/// what else the call named.
+fn call_events(first: Event, uris: &[String]) -> Vec<Event> {
+    let mut locations = uris.iter().filter_map(|uri| decode_file_uri(uri));
+    let head = locations.next();
+    // The same address twice is one item.
+    let mut rest: Vec<Location> = Vec::new();
+    for location in locations {
+        if Some(&location) != head.as_ref() && !rest.contains(&location) {
+            rest.push(location);
+        }
+    }
+    let mut events = vec![first];
+    if !rest.is_empty() {
+        events.push(Event::AlsoAsked(rest));
+    }
+    events.extend(unreadable_event(uris));
+    events
+}
+
+fn unreadable_event(uris: &[String]) -> Option<Event> {
+    let unreadable: Vec<String> = uris
+        .iter()
+        .filter(|uri| decode_file_uri(uri).is_none())
+        .cloned()
+        .collect();
+    (!unreadable.is_empty()).then_some(Event::Unreadable(unreadable))
 }
 
 /// [`DbusHandler::show_items`]'s decode step, pulled out as a pure
 /// function so it's testable without an interface dispatch at all. The
-/// *first* URI that decodes to something is what gets revealed — this
-/// app has exactly one tab (CLAUDE.md's tabs seam is still a `Vec` of one
-/// — see `ui::explorer`'s docs), so a multi-URI `ShowItems` call (Nautilus
-/// et al. support selecting several siblings at once) can only ever act
-/// on one of them; the rest are silently dropped rather than erroring the
-/// whole call out. Flagged as a real limitation for whichever future
-/// stage adds tabs, not treated as good enough forever.
+/// *first* URI that decodes to something picks the folder shown: the window
+/// has one view. [`call_events`] sends the others along.
 fn reveal_event(uris: &[String]) -> Event {
     match uris.iter().find_map(|uri| decode_file_uri(uri)) {
         Some(location) => Event::Reveal(location),
@@ -243,8 +422,8 @@ fn reveal_event(uris: &[String]) -> Event {
     }
 }
 
-/// [`DbusHandler::show_folders`]'s decode step — same "first usable URI,
-/// rest dropped" posture as [`reveal_event`], same reason.
+/// [`DbusHandler::show_folders`]'s decode step: the first usable URI, as in
+/// [`reveal_event`].
 fn browse_event(uris: &[String]) -> Event {
     match uris.iter().find_map(|uri| decode_file_uri(uri)) {
         Some(location) => Event::Browse(location),
@@ -287,20 +466,30 @@ fn encode_file_uri(path: &Path) -> String {
 /// The inverse of [`encode_file_uri`], plus leniency for callers that
 /// aren't us: a bare local path with no `file://` prefix at all (some
 /// tools pass plain paths despite the spec calling for URIs) is accepted
-/// unmodified, and any other `scheme://` is handed to [`Location::parse`]
+/// unmodified, and any other `scheme://` is read by [`Location::from_address`]
 /// as-is (see the module doc comment's scope note on why a *remote*
 /// authority is never one of our own percent-encoded byte strings, so
 /// there's nothing to decode there). An empty result either way is `None`
 /// — nothing to reveal or browse to.
 fn decode_file_uri(uri: &str) -> Option<Location> {
-    let Some(rest) = uri.strip_prefix("file://") else {
-        if uri.contains("://") {
-            return Some(Location::parse(uri));
+    let Some(rest) = uri.strip_prefix("file:") else {
+        // Only a real `scheme://` prefix makes an address; a local path may
+        // hold `://` further in.
+        if let Some(address) = Location::from_address(OsStr::new(uri)) {
+            return Some(address);
         }
         return (!uri.is_empty()).then(|| Location::local(PathBuf::from(uri)));
     };
-    let bytes = percent_decode(rest.as_bytes());
-    (!bytes.is_empty()).then(|| Location::local(PathBuf::from(OsString::from_vec(bytes))))
+    // `file:/path` is as valid as `file:///path`.
+    let rest = rest.strip_prefix("//").unwrap_or(rest);
+    let mut bytes = percent_decode(rest.as_bytes());
+    // `file://host/path`: only this computer's own name is a local path.
+    if bytes.starts_with(b"localhost/") {
+        bytes.drain(..b"localhost".len());
+    }
+    bytes
+        .starts_with(b"/")
+        .then(|| Location::local(PathBuf::from(OsString::from_vec(bytes))))
 }
 
 /// Decodes `%XX` escapes byte-for-byte (not as `&str`), so a percent-
@@ -349,29 +538,28 @@ fn hex_value(digit: u8) -> Option<u8> {
 /// session bus can't be reached at all — logs once and idles (CLAUDE.md:
 /// "Bus unavailable ⇒ run standalone, log once, never crash").
 ///
-/// A free function taking `&Cli`, matching `core::remote::connect`'s own
-/// shape — `main.rs`'s `App::subscription` passes this directly as
+/// A free function taking `&Activation`, matching `core::remote::connect`'s
+/// own shape — `App::subscription` passes this directly as
 /// `Subscription::run_with`'s builder (`fn(&D) -> S`, the documented iced
-/// 0.14 gotcha), keyed on `App::activation` (a `Cli` clone taken once at
-/// `App::new`, never touched again — see that field's doc comment for why
-/// `Cli` derives `Hash` only to satisfy this bound, not to meaningfully
-/// distinguish values).
-pub fn subscription(cli: &Cli) -> BoxStream<'static, Event> {
+/// 0.14 gotcha). The activation is hashed by its arguments only, which never
+/// change after `App::new`, so iced keeps the one worker running.
+pub fn subscription(activation: &Activation) -> BoxStream<'static, Event> {
     let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     // `tokio::spawn` schedules onto whatever runtime is already driving
     // the current task — here, iced's own (this function only ever runs
     // as a `Subscription`'s worker, which iced spawns on its runtime) —
     // never a second one; see the module doc comment's "one async
     // runtime" section.
-    tokio::spawn(worker(cli.clone(), tx));
+    tokio::spawn(worker(activation.clone(), tx));
     rx.boxed()
 }
 
 /// The worker [`subscription`] spawns — see [`Acquired`]'s three arms for
 /// the whole decision tree.
-async fn worker(cli: Cli, tx: mpsc::Sender<Event>) {
-    match acquire(zbus::connection::Builder::session(), tx).await {
-        Acquired::Primary(connection) => {
+async fn worker(activation: Activation, tx: mpsc::Sender<Event>) {
+    let session = zbus::connection::Builder::session;
+    match join(session, &activation, tx).await {
+        Joined::Primary(connection) => {
             // Holding `connection` here — inside a future that never
             // resolves — is what keeps its `ObjectServer` (and the
             // background socket-reader task zbus spawned for it) alive
@@ -382,21 +570,52 @@ async fn worker(cli: Cli, tx: mpsc::Sender<Event>) {
             let _connection = connection;
             std::future::pending::<()>().await;
         }
-        Acquired::Taken => {
-            // `forward` always ends the process (see its own doc
-            // comment); this is unreachable in practice, but doesn't
-            // assume that by falling off the end of the function.
-            forward(cli).await;
-        }
-        Acquired::Unavailable => {
+        // The running instance has it: there is no window this process was
+        // ever going to show (see the module doc comment's accepted
+        // window-flash tradeoff).
+        Joined::Forwarded => std::process::exit(0),
+        Joined::Unavailable => {
             eprintln!("skidbladnir: session bus unavailable — D-Bus integration disabled");
             std::future::pending::<()>().await;
         }
     }
 }
 
+enum Joined {
+    Primary(zbus::Connection),
+    Forwarded,
+    Unavailable,
+}
+
+/// Becomes the primary instance, or hands the arguments to the one that is.
+/// If that one turns the call down because it is ending, this process takes
+/// its place, so a launch is not lost. `bus` says which bus to join.
+async fn join<'a>(
+    bus: impl Fn() -> zbus::Result<zbus::connection::Builder<'a>>,
+    activation: &Activation,
+    events: mpsc::Sender<Event>,
+) -> Joined {
+    let gate = &activation.gate;
+    match acquire(bus(), events.clone(), gate).await {
+        Acquired::Primary(connection) => Joined::Primary(connection),
+        Acquired::Unavailable => Joined::Unavailable,
+        Acquired::Taken => {
+            let Err(err) = try_forward(bus(), &activation.cli).await else {
+                return Joined::Forwarded;
+            };
+            match acquire(bus(), events, gate).await {
+                Acquired::Primary(connection) => Joined::Primary(connection),
+                _ => {
+                    eprintln!("skidbladnir: couldn't reach the running instance: {err}");
+                    Joined::Forwarded
+                }
+            }
+        }
+    }
+}
+
 /// The outcome of trying to become the primary instance.
-enum Acquired {
+pub enum Acquired {
     /// This process now owns [`FILES_NAME`] and is serving both
     /// interfaces on this connection.
     Primary(zbus::Connection),
@@ -409,27 +628,15 @@ enum Acquired {
 
 /// `bus` says which bus to join: [`worker`] passes the session bus, the
 /// tests a private one.
-async fn acquire(
+pub async fn acquire(
     bus: zbus::Result<zbus::connection::Builder<'_>>,
     events: mpsc::Sender<Event>,
+    gate: &Gate,
 ) -> Acquired {
-    match try_build(bus, &events).await {
+    match try_build(bus, &events, gate).await {
         Ok(connection) => {
-            // Best-effort, decoupled from the outcome above: also claim
-            // the standard `FileManager1` name so external tools that
-            // don't know about `io.nodetwo.Midgard.Files1` can reach us too.
-            // No flags at all: no replacement (same reasoning as
-            // `try_build`'s comment), and *queue* when another file manager
-            // holds the name. When that one quits, the name comes here. If
-            // it did not, D-Bus would start a second `skidbladnir
-            // --dbus-service` for the next call, which would find this
-            // instance running and exit without having answered.
-            // (`BitFlags::default()` is not empty; see the gotcha above.
-            // Two different flags and-ed together are.) A failure is
-            // silently accepted; the app's own `io.nodetwo.Midgard.Files1`
-            // surface above is unaffected either way.
-            let no_flags = RequestNameFlags::DoNotQueue & RequestNameFlags::ReplaceExisting;
-            let _ = connection.request_name_with_flags(FDO_NAME, no_flags).await;
+            claim_fdo_name(&connection).await;
+            gate.state().bus = Some(connection.clone());
             Acquired::Primary(connection)
         }
         Err(zbus::Error::NameTaken) => Acquired::Taken,
@@ -437,11 +644,27 @@ async fn acquire(
     }
 }
 
+/// Best-effort, decoupled from the app's own name: also claim the standard
+/// `FileManager1` name so external tools that don't know about
+/// `io.nodetwo.Midgard.Files1` can reach us too. No flags at all: no
+/// replacement (same reasoning as `try_build`'s comment), and *queue* when
+/// another file manager holds the name. When that one quits, the name comes
+/// here. If it did not, D-Bus would start a second `skidbladnir
+/// --dbus-service` for the next call, which would find this instance running
+/// and exit without having answered. (`BitFlags::default()` is not empty;
+/// see the gotcha above. Two different flags and-ed together are.) A failure
+/// is silently accepted; the app's own surface is unaffected either way.
+async fn claim_fdo_name(connection: &zbus::Connection) {
+    let no_flags = RequestNameFlags::DoNotQueue & RequestNameFlags::ReplaceExisting;
+    let _ = connection.request_name_with_flags(FDO_NAME, no_flags).await;
+}
+
 /// Builds the primary connection: requests [`FILES_NAME`] and serves both
 /// interfaces at their respective paths.
 async fn try_build(
     bus: zbus::Result<zbus::connection::Builder<'_>>,
     events: &mpsc::Sender<Event>,
+    gate: &Gate,
 ) -> zbus::Result<zbus::Connection> {
     bus?.name(FILES_NAME)?
         // See the module doc comment's "verified zbus gotcha" section:
@@ -456,12 +679,14 @@ async fn try_build(
             FILES_PATH,
             Files1Handler {
                 events: events.clone(),
+                gate: gate.clone(),
             },
         )?
         .serve_at(
             FDO_PATH,
             FileManager1Handler {
                 events: events.clone(),
+                gate: gate.clone(),
             },
         )?
         .build()
@@ -487,22 +712,13 @@ trait FileManager1 {
     async fn show_folders(&self, uris: &[&str], startup_id: &str) -> zbus::Result<()>;
 }
 
-/// The secondary-instance role: connect to the session bus and forward
-/// `cli`'s invocation to whichever process owns [`FILES_NAME`], then end
-/// this process. Never returns — every path, including a connection or
-/// call failure, ends in [`std::process::exit`]: there is no window this
-/// process was ever going to show (see the module doc comment's accepted
-/// window-flash tradeoff — the *other* window is the one that's about to
-/// come to front), so there is nothing sensible left to fall back to.
-async fn forward(cli: Cli) -> ! {
-    if let Err(err) = try_forward(&cli).await {
-        eprintln!("skidbladnir: couldn't reach the running instance: {err}");
-    }
-    std::process::exit(0)
-}
-
-async fn try_forward(cli: &Cli) -> zbus::Result<()> {
-    let connection = zbus::Connection::session().await?;
+/// The secondary-instance role: forwards `cli`'s invocation to whichever
+/// process owns [`FILES_NAME`].
+async fn try_forward(
+    bus: zbus::Result<zbus::connection::Builder<'_>>,
+    cli: &Cli,
+) -> zbus::Result<()> {
+    let connection = bus?.build().await?;
     match forward_plan(cli).await {
         ForwardPlan::Activate => Files1Proxy::new(&connection).await?.activate().await,
         ForwardPlan::ShowItems(uri) => {
@@ -535,13 +751,23 @@ enum ForwardPlan {
 /// [`probe_is_dir`], so [`plan_for_target`] (the actual precedence logic)
 /// stays pure and is what the tests below exercise directly.
 async fn forward_plan(cli: &Cli) -> ForwardPlan {
-    if let Some(select) = &cli.select {
-        return ForwardPlan::ShowItems(encode_file_uri(&absolute(select)));
-    }
-    let Some(target) = &cli.target else {
-        return ForwardPlan::Activate;
+    let path = match cli.start() {
+        // A server address goes over as written, less any password: it is
+        // not a path to make absolute or to probe here.
+        Start::Address { location, reveal } => {
+            let uri = location.to_string();
+            return if reveal {
+                ForwardPlan::ShowItems(uri)
+            } else {
+                ForwardPlan::ShowFolders(uri)
+            };
+        }
+        Start::Select(select) => {
+            return ForwardPlan::ShowItems(encode_file_uri(&absolute(&select)));
+        }
+        Start::LastSession => return ForwardPlan::Activate,
+        Start::Target(target) => absolute(Path::new(&target)),
     };
-    let path = absolute(Path::new(target));
     let is_dir = probe_is_dir(&path).await;
     plan_for_target(path, is_dir)
 }
@@ -592,16 +818,53 @@ fn absolute(path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
+#[path = "private_bus.rs"]
+mod private_bus;
+
+#[cfg(test)]
 mod tests {
+    use super::private_bus::PrivateBus;
     use super::*;
 
     impl EventSink for Vec<Event> {
-        fn emit(&mut self, event: Event) {
+        fn emit(&mut self, event: Event) -> bool {
             self.push(event);
+            true
         }
     }
 
     // -- file:// URI encode/decode -----------------------------------------
+
+    #[tokio::test]
+    async fn a_server_address_is_forwarded_as_written_without_its_password() {
+        let cli = Cli {
+            target: Some(OsString::from("sftp://bob:hunter2@host/srv")),
+            ..Cli::default()
+        };
+        let uri = "sftp://bob@host/srv".to_owned();
+        assert_eq!(forward_plan(&cli).await, ForwardPlan::ShowFolders(uri));
+        let cli = Cli {
+            select: Some(PathBuf::from("sftp://host/a")),
+            ..Cli::default()
+        };
+        let uri = "sftp://host/a".to_owned();
+        assert_eq!(forward_plan(&cli).await, ForwardPlan::ShowItems(uri));
+    }
+
+    #[test]
+    fn a_local_path_holding_the_scheme_separator_stays_local() {
+        for path in ["/home/me/a://b", "./x://y"] {
+            assert_eq!(decode_file_uri(path), Some(Location::local(path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_password_sent_over_the_bus_is_dropped() {
+        let uris = ["sftp://bob:hunter2@host/srv".to_owned()];
+        let expected = Location::parse("sftp://bob@host/srv");
+        assert_eq!(browse_event(&uris), Event::Browse(expected.clone()));
+        assert_eq!(reveal_event(&uris), Event::Reveal(expected));
+    }
 
     #[test]
     fn encode_decode_round_trips_an_ascii_path() {
@@ -716,12 +979,14 @@ mod tests {
     #[tokio::test]
     async fn show_items_emits_reveal() {
         let (tx, _rx) = mpsc::channel(1);
-        let handler = FileManager1Handler { events: tx };
+        let gate = Gate::default();
+        let handler = FileManager1Handler { events: tx, gate };
         // Call the generated interface method directly — no `ObjectServer`,
         // no connection, nothing but the struct itself.
         handler
             .show_items(vec!["file:///a".to_owned()], String::new())
-            .await;
+            .await
+            .expect("accepted");
         // The real channel already round-tripped correctly above (this
         // stays a smoke test for the wiring); the decode logic itself is
         // covered exhaustively by `reveal_event`'s own tests.
@@ -781,62 +1046,6 @@ mod tests {
 
     // -- against a private bus ----------------------------------------------
 
-    /// A `dbus-daemon` of the test's own, never the session bus. It offers
-    /// no services to start, so a name without an owner is an error.
-    struct PrivateBus {
-        daemon: std::process::Child,
-        address: String,
-        dir: PathBuf,
-    }
-
-    impl PrivateBus {
-        /// `test` names the scratch directory. `None` where `dbus-daemon`
-        /// is not installed.
-        fn start(test: &str) -> Option<Self> {
-            use std::io::BufRead;
-            let dir = std::env::temp_dir().join(format!("skid-{test}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("a scratch directory");
-            let config = dir.join("bus.conf");
-            let text = format!(
-                "<busconfig><type>session</type><listen>unix:dir={}</listen>\
-                 <policy context=\"default\"><allow send_destination=\"*\"/>\
-                 <allow receive_sender=\"*\"/><allow own=\"*\"/></policy></busconfig>",
-                dir.display()
-            );
-            std::fs::write(&config, text).expect("the bus configuration is written");
-            let mut daemon = std::process::Command::new("dbus-daemon")
-                .arg("--nofork")
-                .arg("--print-address")
-                .arg(format!("--config-file={}", config.display()))
-                .stdout(std::process::Stdio::piped())
-                .spawn()
-                .inspect_err(|_| drop(std::fs::remove_dir_all(&dir)))
-                .ok()?;
-            let mut address = String::new();
-            let stdout = daemon.stdout.take().expect("stdout is piped");
-            std::io::BufReader::new(stdout)
-                .read_line(&mut address)
-                .expect("the bus prints its address");
-            Some(PrivateBus {
-                daemon,
-                address: address.trim().to_owned(),
-                dir,
-            })
-        }
-
-        fn builder(&self) -> zbus::Result<zbus::connection::Builder<'_>> {
-            zbus::connection::Builder::address(self.address.as_str())
-        }
-    }
-
-    impl Drop for PrivateBus {
-        fn drop(&mut self) {
-            let _ = self.daemon.kill();
-            let _ = self.daemon.wait();
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
     #[tokio::test]
     async fn the_running_app_answers_once_another_file_manager_quits() {
         let Some(bus) = PrivateBus::start("queue") else {
@@ -847,7 +1056,7 @@ mod tests {
         other.request_name(FDO_NAME).await.unwrap();
 
         let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
-        let Acquired::Primary(_app) = acquire(bus.builder(), tx).await else {
+        let Acquired::Primary(_app) = acquire(bus.builder(), tx, &Gate::default()).await else {
             panic!("nobody else holds {FILES_NAME}");
         };
         // The other file manager keeps the name while it runs...
@@ -883,10 +1092,213 @@ mod tests {
             return;
         };
         let (tx, _rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
-        let first = acquire(bus.builder(), tx.clone()).await;
+        let gate = Gate::default();
+        let first = acquire(bus.builder(), tx.clone(), &gate).await;
         assert!(matches!(first, Acquired::Primary(_)));
-        let second = acquire(bus.builder(), tx).await;
+        let second = acquire(bus.builder(), tx, &gate).await;
         assert!(matches!(second, Acquired::Taken));
+    }
+
+    // -- ending the process ----------------------------------------------------
+
+    async fn show_folders(caller: &zbus::Connection) -> zbus::Result<()> {
+        caller
+            .call_method(
+                Some(FILES_NAME),
+                FDO_PATH,
+                Some(FDO_NAME),
+                "ShowFolders",
+                &(vec!["file:///etc"], ""),
+            )
+            .await
+            .map(drop)
+    }
+
+    /// Whether anybody holds each of the two names.
+    async fn owned(caller: &zbus::Connection) -> [bool; 2] {
+        let bus = zbus::fdo::DBusProxy::new(caller).await.unwrap();
+        let mut held = [false; 2];
+        for (name, held) in [FILES_NAME, FDO_NAME].into_iter().zip(&mut held) {
+            *held = bus.name_has_owner(name.try_into().unwrap()).await.unwrap();
+        }
+        held
+    }
+
+    /// A primary instance on a private bus, and a program that calls it.
+    async fn serving(
+        bus: &PrivateBus,
+    ) -> (
+        Gate,
+        zbus::Connection,
+        mpsc::Receiver<Event>,
+        zbus::Connection,
+    ) {
+        let (tx, rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let gate = Gate::default();
+        let Acquired::Primary(app) = acquire(bus.builder(), tx, &gate).await else {
+            panic!("nobody else holds {FILES_NAME}");
+        };
+        let caller = bus.builder().unwrap().build().await.unwrap();
+        (gate, app, rx, caller)
+    }
+
+    #[tokio::test]
+    async fn an_ending_app_gives_up_both_names_and_turns_calls_down() {
+        let Some(bus) = PrivateBus::start("retire") else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let (gate, app, _rx, caller) = serving(&bus).await;
+        assert!(gate.retire().expect("it holds the names").await);
+        assert_eq!(owned(&caller).await, [false, false]);
+
+        // A call that was already on its way to this connection.
+        let late = caller
+            .call_method(
+                app.unique_name().map(|name| name.as_str()),
+                FDO_PATH,
+                Some(FDO_NAME),
+                "ShowFolders",
+                &(vec!["file:///etc"], ""),
+            )
+            .await;
+        assert!(late.is_err(), "answered with success and lost: {late:?}");
+    }
+
+    #[tokio::test]
+    async fn a_request_the_app_has_not_taken_calls_the_end_off() {
+        let Some(bus) = PrivateBus::start("call-off") else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let (gate, _app, mut rx, caller) = serving(&bus).await;
+        show_folders(&caller).await.expect("accepted");
+
+        assert!(!gate.retire().expect("it holds the names").await);
+        assert_eq!(owned(&caller).await, [true, true], "both taken back");
+        assert!(rx.next().await.is_some(), "the request is still there");
+        show_folders(&caller).await.expect("still accepting");
+
+        gate.delivered();
+        gate.delivered();
+        assert!(gate.retire().expect("it holds the names").await);
+    }
+
+    #[tokio::test]
+    async fn a_request_taken_while_the_names_are_released_calls_the_end_off() {
+        let Some(bus) = PrivateBus::start("meanwhile") else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let (gate, _app, _rx, caller) = serving(&bus).await;
+        let retire = gate.retire().expect("it holds the names");
+        show_folders(&caller).await.expect("accepted");
+        gate.delivered();
+        assert!(!retire.await);
+    }
+
+    #[test]
+    fn with_no_names_held_the_end_is_immediate_and_nothing_more_is_taken() {
+        let gate = Gate::default();
+        assert!(gate.retire().is_none());
+        let mut sink: Vec<Event> = Vec::new();
+        assert!(gate.accept(&mut sink, Event::Raise).is_err());
+        assert!(sink.is_empty());
+    }
+
+    #[test]
+    fn a_call_taken_before_the_connection_is_recorded_calls_the_end_off() {
+        let gate = Gate::default();
+        let mut sink: Vec<Event> = Vec::new();
+        gate.accept(&mut sink, Event::Raise).expect("accepted");
+        let off = gate.retire().expect("something is on its way");
+        assert_eq!(off.now_or_never(), Some(false));
+        gate.delivered();
+        assert!(gate.retire().is_none());
+    }
+
+    #[test]
+    fn a_file_address_with_one_slash_is_a_path_and_with_none_is_unreadable() {
+        assert_eq!(
+            decode_file_uri("file:/etc/a%20b"),
+            Some(Location::local("/etc/a b"))
+        );
+        assert_eq!(decode_file_uri("file:foo"), None);
+        assert_eq!(decode_file_uri("file:"), None);
+    }
+
+    #[test]
+    fn the_same_address_twice_is_one_item() {
+        let uris = ["file:///a", "file:///a/", "file:/a"].map(str::to_owned);
+        assert_eq!(
+            call_events(browse_event(&uris), &uris),
+            [Event::Browse(Location::local("/a"))]
+        );
+    }
+
+    /// An instance that is ending: it still has the name when the second
+    /// launch looks, and has gone when the call arrives.
+    struct Ending;
+
+    #[zbus::interface(name = "io.nodetwo.Midgard.Files1")]
+    impl Ending {
+        async fn activate(
+            &self,
+            #[zbus(connection)] connection: &zbus::Connection,
+        ) -> zbus::fdo::Result<()> {
+            let _ = connection.release_name(FILES_NAME).await;
+            Err(zbus::fdo::Error::Failed("ending".to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_launch_an_ending_instance_turns_down_takes_its_place() {
+        let Some(bus) = PrivateBus::start("take-over") else {
+            eprintln!("skipped: dbus-daemon is not installed");
+            return;
+        };
+        let _ending = bus
+            .builder()
+            .unwrap()
+            .serve_at(FILES_PATH, Ending)
+            .unwrap()
+            .name(FILES_NAME)
+            .unwrap()
+            .build()
+            .await
+            .unwrap();
+        let (tx, _rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
+        let activation = Activation {
+            cli: Cli::default(),
+            gate: Gate::default(),
+        };
+        let joined = join(|| bus.builder(), &activation, tx).await;
+        assert!(matches!(joined, Joined::Primary(_)));
+    }
+
+    // -- several and unreadable addresses ----------------------------------------
+
+    #[test]
+    fn a_call_passes_on_every_address_it_names() {
+        let uris = [
+            "file:///a/x",
+            "file:///a/y",
+            "file://elsewhere/z",
+            "file://",
+        ]
+        .map(str::to_owned);
+        assert_eq!(
+            call_events(reveal_event(&uris), &uris),
+            [
+                Event::Reveal(Location::local("/a/x")),
+                Event::AlsoAsked(vec![Location::local("/a/y")]),
+                Event::Unreadable(vec!["file://elsewhere/z".to_owned(), "file://".to_owned()]),
+            ]
+        );
+        assert_eq!(
+            decode_file_uri("file://localhost/etc"),
+            Some(Location::local("/etc"))
+        );
     }
 
     // -- forwarding precedence ------------------------------------------------

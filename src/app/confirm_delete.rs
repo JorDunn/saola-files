@@ -75,23 +75,13 @@ impl App {
     }
 
     /// The question's scrim and card, drawn over everything while it is
-    /// open. The scrim doesn't close it on a click. It is `opaque`, not a
-    /// `mouse_area` with only a left press: that would let a right-click
-    /// through, and a context menu could open behind the question.
+    /// open. The scrim doesn't close it on a click.
     pub(super) fn confirm_delete_layer(&self) -> Vec<iced::Element<'_, Message>> {
         let Some(pending) = &self.pending_delete else {
             return Vec::new();
         };
         let t = &self.theme;
-        let scrim = iced::widget::opaque(
-            iced::widget::container(iced::widget::Space::new())
-                .style(saola_theme::style::container::scrim(
-                    t,
-                    saola_theme::style::container::ScrimKind::Modal,
-                ))
-                .width(iced::Fill)
-                .height(iced::Fill),
-        );
+        let scrim = skidbladnir::ui::shield::scrim(t, None);
         let card = iced::widget::container(dialog::view(t, pending).map(Message::ConfirmDelete))
             .width(iced::Fill)
             .height(iced::Fill)
@@ -802,7 +792,7 @@ mod tests {
                 })
                 .collect()
         }
-        let keyboard = hashes(iced::keyboard::listen().map(Message::Keyboard));
+        let keyboard = hashes(crate::app::escape::keyboard_subscription());
         let listens = |app: &App| hashes(app.subscription()).contains(&keyboard[0]);
 
         let mut app = app();

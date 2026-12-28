@@ -13,12 +13,13 @@
 //! `core::fs::ops`'s engine: it's one `Backend::rename_noreplace` call, already
 //! `async` and already cheap (same-directory, no streaming, no conflict
 //! prompt — a name collision just surfaces as an inline error and leaves
-//! the field open to retry, see `mod.rs`'s `Message::RenameResult`). Wiring
+//! the field open to retry, see `sent_rename.rs`). Wiring
 //! it through the ops engine's progress/conflict machinery for a single
 //! metadata-only call would be ceremony with no payoff.
 //!
 //! The `impl DirectoryView` block below holds the rename/New Folder/New
-//! File methods and their `Message::Rename*`/`CreateResult` arms.
+//! File methods and their `Message::Rename*`/`CreateResult` arms. What
+//! happens to a rename once it is sent is in `sent_rename.rs`.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -29,12 +30,14 @@ use crate::core::failure::{Failure, Incident, Operation};
 use crate::core::fs::create::{self, NewKind};
 use crate::core::fs::entry::FileEntry;
 use crate::core::vfs::{Location, VfsError};
-use crate::tr;
+use crate::{tr, tr_static};
 
 // A module importing itself by name: the methods below moved here from
 // `mod.rs`, where they spelled these items `rename::RenameState` etc.;
 // this keeps those paths resolving unchanged.
+use super::note::Note;
 use super::rename;
+use super::sent_rename::SentRename;
 use super::{DirectoryView, Event, Message};
 
 /// Widget id for the inline rename `text_input`. Shared between "who
@@ -50,11 +53,10 @@ pub struct RenameState {
     /// The entry's name *before* editing — what `Message::RenameSubmitted`
     /// compares the typed text against (typing the same name back is a
     /// no-op, not a rename) and what the eventual `Backend::rename_noreplace` call's
-    /// `from` half is built from. Never touched again after
-    /// `RenameState::new` — renaming what a stale index would have pointed
-    /// at is exactly what this avoids: the target is fixed by name at the
+    /// `from` half is built from. The target is fixed by name at the
     /// moment F2/"Rename…" is pressed, not re-resolved from a row position
-    /// that could shift under a concurrent watch event.
+    /// that could shift under a concurrent watch event. It changes only when
+    /// an earlier rename of the same item ends while the field is open.
     pub original: OsString,
     /// The live `text_input` buffer.
     pub buffer: String,
@@ -64,6 +66,13 @@ pub struct RenameState {
     /// (CLAUDE.md's capability-honest posture: EACCES is a normal
     /// Tuesday). Cleared the moment the buffer changes again.
     pub error: Option<String>,
+    /// The rename this field sent that is still running. What is typed
+    /// meanwhile is not part of it.
+    pub sent: Option<SentRename>,
+    /// A running rename of this field's item, set when the rows no longer
+    /// show which file has the old name. A field without it, opened on that
+    /// name later, is about another file.
+    pub(super) follows: Option<Incident>,
 }
 
 impl RenameState {
@@ -73,7 +82,20 @@ impl RenameState {
             original,
             buffer,
             error: None,
+            sent: None,
+            follows: None,
         }
+    }
+
+    /// The name that Enter would give the item.
+    pub(super) fn typed(&self) -> &OsStr {
+        OsStr::new(self.buffer.trim())
+    }
+
+    /// Whether the field still reads as the item's name does. Compared as
+    /// shown, because a name that is not valid text can't be typed back.
+    pub(super) fn is_untouched(&self) -> bool {
+        self.buffer == self.original.to_string_lossy()
     }
 }
 
@@ -121,12 +143,36 @@ async fn rename_item(from: &Location, to: &Location) -> Result<(), VfsError> {
 }
 
 impl DirectoryView {
+    /// What the open rename field must say before Enter: the name of its
+    /// item is not text, so the field shows “�” where it has other bytes, and
+    /// a changed name is saved as it is shown.
+    ///
+    /// Not for a server item, whose rename is refused with its own reason.
+    pub(super) fn rename_warning(&self) -> Option<&'static str> {
+        let state = self.rename.as_ref()?;
+        (self.location.is_local() && state.original.to_str().is_none())
+            .then(|| tr_static!("dirview-rename-inexact"))
+    }
+
+    /// What is said beside the open name field, wherever it is (`note.rs`).
+    /// This is the one source of those words. Why a name was refused goes
+    /// before the warning about the name, which returns with the next change.
+    pub(super) fn rename_note(&self) -> Option<Note> {
+        let state = self.rename.as_ref()?;
+        let text = state.error.as_deref().or_else(|| self.rename_warning())?;
+        let folder = self.location.to_string();
+        let name = state.original.to_string_lossy().into_owned();
+        Some(Note::new(text, [folder, name]))
+    }
+
     /// `update`'s `Message::RenameChanged` arm, moved here verbatim.
     pub(super) fn on_rename_changed(&mut self, value: String) -> (Task<Message>, Option<Event>) {
         if let Some(state) = self.rename.as_mut() {
             state.buffer = value;
             state.error = None;
         }
+        // It has the focus.
+        self.refocus_on_scroll = false;
         (Task::none(), None)
     }
 
@@ -134,46 +180,6 @@ impl DirectoryView {
     pub(super) fn on_rename_cancelled(&mut self) -> (Task<Message>, Option<Event>) {
         self.rename = None;
         (Task::none(), None)
-    }
-
-    /// `update`'s `Message::RenameResult` arm, moved here verbatim.
-    pub(super) fn on_rename_result(
-        &mut self,
-        dir_location: Location,
-        old_name: OsString,
-        result: Result<(), VfsError>,
-    ) -> (Task<Message>, Option<Event>) {
-        if dir_location != self.location {
-            // A later navigation raced ahead of this response.
-            return (Task::none(), None);
-        }
-        match result {
-            Ok(()) => {
-                if let Some(state) = self.rename.take() {
-                    let new_name = OsString::from(state.buffer.trim());
-                    let from = dir_location.join(&old_name);
-                    let to = dir_location.join(&new_name);
-                    self.rename_entry_by_name(&old_name, new_name.clone());
-                    self.selection.rename(&old_name, new_name);
-                    self.recompute_visible();
-                    (Task::none(), Some(Event::Renamed(from, to)))
-                } else {
-                    (Task::none(), None)
-                }
-            }
-            Err(err) => {
-                if let Some(state) = self.rename.as_mut() {
-                    // Short on purpose: the field's error has room for a
-                    // few words, and the usual "<path> already exists"
-                    // would be cut off before it says what is wrong.
-                    state.error = Some(match err {
-                        VfsError::AlreadyExists { .. } => tr!("dirview-rename-taken"),
-                        other => other.to_string(),
-                    });
-                }
-                (Task::none(), None)
-            }
-        }
     }
 
     /// `update`'s `Message::CreateResult` arm, moved here verbatim.
@@ -186,27 +192,18 @@ impl DirectoryView {
         result: Result<(), VfsError>,
     ) -> (Task<Message>, Option<Event>) {
         // A late result is judged by where the create was attempted, not
-        // where the view is now: a failure is reported either way, but a
-        // success must not select or rename anything in the wrong folder.
+        // where the view is now: both outcomes reach the owner either way,
+        // but nothing is selected or renamed in the wrong folder.
         let in_place = dir_location == self.location;
-        match result {
-            // Succeeded after the user moved on: nothing visible to do.
-            Ok(()) if !in_place => (Task::none(), None),
-            Ok(()) => {
-                let created = dir_location.join(&name);
-                self.pending_select = Some(name);
-                self.pending_rename = true;
-                (self.load(), Some(Event::Created(created, kind)))
-            }
-            Err(err) => {
-                eprintln!("skidbladnir: could not create {name:?} in {dir_location}: {err}");
-                let failure = Failure::new(name, err).into_folder(&dir_location);
-                (
-                    Task::none(),
-                    Some(Event::Failed(incident, Operation::Create, vec![failure])),
-                )
-            }
-        }
+        let event = create_outcome(incident, &dir_location, kind, name.clone(), result);
+        let task = if in_place && matches!(event, Event::Created(..)) {
+            self.pending_select = Some(name);
+            self.pending_rename = true;
+            self.load()
+        } else {
+            Task::none()
+        };
+        (task, Some(event))
     }
 
     // ── Stage 8: rename / new folder / new file helpers ─────────────────
@@ -231,6 +228,8 @@ impl DirectoryView {
         self.rename = Some(rename::RenameState::new(name));
         self.menu_open = false;
         self.open_with_open = false;
+        // One field at a time, so that one Esc closes what is being typed in.
+        self.path_edit = None;
         Task::batch([
             iced::widget::operation::focus(rename::RENAME_INPUT_ID),
             iced::widget::operation::select_all(rename::RENAME_INPUT_ID),
@@ -252,13 +251,18 @@ impl DirectoryView {
         let Some(mut state) = self.rename.take() else {
             return (Task::none(), None);
         };
+        // While a rename of this item runs, its old name is a change too.
+        let renaming = state.sent.is_some();
+        if !renaming && state.is_untouched() {
+            return (Task::none(), None);
+        }
         let trimmed = state.buffer.trim().to_owned();
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
             state.error = Some(tr!("dirview-rename-invalid"));
             self.rename = Some(state);
             return (Task::none(), None);
         }
-        if trimmed == state.original.to_string_lossy() {
+        if !renaming && trimmed == state.original.to_string_lossy() {
             return (Task::none(), None);
         }
         self.rename = Some(state);
@@ -271,35 +275,26 @@ impl DirectoryView {
         // Stays `Some` (not cleared) while the async call is in flight, so
         // the row stays in edit mode showing what was just submitted —
         // `Message::RenameResult` is what finally clears it, on success.
-        let Some(state) = self.rename.as_ref() else {
+        let Some(state) = self.rename.as_mut() else {
             return Task::none();
         };
-        let trimmed = state.buffer.trim().to_owned();
-
-        let from = self.location.join(&state.original);
-        let to = self.location.join(&trimmed);
-        let dir_location = self.location.clone();
-        let old_name = state.original.clone();
+        let sent = SentRename {
+            id: Incident::mint(),
+            dir: self.location.clone(),
+            old_name: state.original.clone(),
+            new_name: state.typed().to_owned(),
+        };
+        state.sent = Some(sent.clone());
+        self.sent_renames.sent(sent.clone());
+        let from = sent.dir.join(&sent.old_name);
+        let to = sent.dir.join(&sent.new_name);
 
         Task::perform(
             async move { rename_item(&from, &to).await },
-            move |result| Message::RenameResult(dir_location.clone(), old_name.clone(), result),
+            // `Task::perform` wants a closure it could call again, so the
+            // record is copied out of it rather than moved.
+            move |result| Message::RenameResult(sent.clone(), result),
         )
-    }
-
-    /// Renames `old_name` to `new_name` in `entries` in place, if present
-    /// — the optimistic local half of a successful `Message::RenameResult`
-    /// (no re-list round trip needed; a later watch event reconciling the
-    /// same change, if the backend emits one, is a harmless no-op layered
-    /// on top).
-    fn rename_entry_by_name(&mut self, old_name: &OsStr, new_name: OsString) {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.name.as_os_str() == old_name)
-        {
-            entry.name = new_name;
-        }
     }
 
     /// `Action::NewFolder`/the context menu's New Folder/New File, once the
@@ -339,6 +334,39 @@ impl DirectoryView {
                 Message::CreateResult(incident, dir_for_message.clone(), kind, name, result)
             },
         )
+    }
+}
+
+/// What the owner is told of a finished New File or New Folder: what to
+/// record for undo, or what to report. It needs no view, so the owner calls
+/// it too when the view that asked has been closed
+/// ([`event_without_view`]).
+fn create_outcome(
+    incident: Incident,
+    dir: &Location,
+    kind: NewKind,
+    name: OsString,
+    result: Result<(), VfsError>,
+) -> Event {
+    match result {
+        Ok(()) => Event::Created(dir.join(&name), kind),
+        Err(err) => {
+            eprintln!("skidbladnir: could not create {name:?} in {dir}: {err}");
+            let failure = Failure::new(name, err).into_folder(dir);
+            Event::Failed(incident, Operation::Create, vec![failure])
+        }
+    }
+}
+
+/// What the owner must still be told of `message` when the view it is for
+/// has been closed. Everything else about a closed view is dropped.
+pub fn event_without_view(message: Message) -> Option<Event> {
+    match message {
+        Message::CreateResult(incident, dir, kind, name, result) => {
+            Some(create_outcome(incident, &dir, kind, name, result))
+        }
+        Message::RenameResult(sent, result) => Some(sent.outcome_without_view(result)),
+        _ => None,
     }
 }
 
@@ -487,20 +515,23 @@ mod tests {
     }
 
     #[test]
-    fn rename_result_for_a_stale_directory_is_dropped() {
+    fn rename_result_for_another_directory_is_recorded_but_not_shown() {
         let mut view = listed_view(vec![file("a")]);
         let _ = view.apply_action_for_test(Action::MoveCursorDown);
         let _ = view.apply_action_for_test(Action::Rename);
+        let sent = send_rename(&mut view, "b");
         let _ = view.navigate(Location::local("/elsewhere"));
+        let elsewhere = Location::local("/elsewhere");
+        let _ = view.update(Message::Listed(elsewhere, Ok(vec![file("a")])));
 
-        let (_, event) = view.update(Message::RenameResult(
-            Location::local("/home"),
-            OsString::from("a"),
-            Ok(()),
-        ));
-        assert!(event.is_none());
-        // `navigate` already cleared `rename`; the stale result must not
-        // resurrect or otherwise touch it.
+        let (_, event) = view.update(Message::RenameResult(sent, Ok(())));
+        assert!(
+            matches!(&event, Some(Event::Renamed(from, to))
+                if *from == Location::local("/home/a") && *to == Location::local("/home/b")),
+            "{event:?}"
+        );
+        // This folder's own `a` is another file.
+        assert_eq!(view.entries, [file("a")]);
         assert!(view.rename_state().is_none());
     }
 
@@ -509,13 +540,9 @@ mod tests {
         let mut view = listed_view(vec![file("a")]);
         let _ = view.apply_action_for_test(Action::MoveCursorDown);
         let _ = view.apply_action_for_test(Action::Rename);
-        let _ = view.update(Message::RenameChanged("a-renamed".to_owned()));
+        let sent = send_rename(&mut view, "a-renamed");
 
-        let (_, event) = view.update(Message::RenameResult(
-            Location::local("/home"),
-            OsString::from("a"),
-            Ok(()),
-        ));
+        let (_, event) = view.update(Message::RenameResult(sent, Ok(())));
         // Stage 10: a successful rename bubbles `Event::Renamed` so `App`
         // can push it onto the undo stack.
         match event {
@@ -536,11 +563,10 @@ mod tests {
         let mut view = listed_view(vec![file("a")]);
         let _ = view.apply_action_for_test(Action::MoveCursorDown);
         let _ = view.apply_action_for_test(Action::Rename);
-        let _ = view.update(Message::RenameChanged("b".to_owned()));
+        let sent = send_rename(&mut view, "b");
 
         let (_, event) = view.update(Message::RenameResult(
-            Location::local("/home"),
-            OsString::from("a"),
+            sent,
             Err(VfsError::AlreadyExists {
                 location: "/home/b".to_owned(),
             }),
@@ -665,7 +691,7 @@ mod tests {
     }
 
     #[test]
-    fn create_result_for_a_stale_directory_is_dropped() {
+    fn a_create_that_ends_after_leaving_is_recorded_but_not_shown() {
         let mut view = listed_view(vec![]);
         let _ = view.navigate(Location::local("/elsewhere"));
         let (_, event) = view.update(Message::CreateResult(
@@ -675,9 +701,14 @@ mod tests {
             OsString::from("New Folder"),
             Ok(()),
         ));
-        assert!(event.is_none());
+        assert!(
+            matches!(&event, Some(Event::Created(made, NewKind::Folder))
+                if *made == Location::local("/home/New Folder")),
+            "{event:?}"
+        );
         assert_eq!(view.location(), &Location::local("/elsewhere"));
         assert!(view.rename_state().is_none());
+        assert_eq!(view.pending_select, None);
     }
 
     /// A fresh folder on disk for one test.
@@ -800,12 +831,185 @@ mod tests {
         ));
         let _ = view.apply_action_for_test(Action::MoveCursorDown);
         let _ = view.apply_action_for_test(Action::Rename);
-        let _ = view.update(Message::RenameChanged("b".to_owned()));
-        let (_, event) = view.update(Message::RenameResult(here, OsString::from("a"), result));
+        let sent = send_rename(&mut view, "b");
+        let (_, event) = view.update(Message::RenameResult(sent, result));
         assert!(event.is_none());
         let state = view.rename_state().expect("the field stays open");
         assert_eq!(state.buffer, "b", "the typed name is kept");
         assert_eq!(state.error.as_deref(), Some("That name is taken"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ── the cursor and Shift anchor stay on a renamed file ──────────────
+
+    /// F2 on `from`, type `to`, and the backend says it worked.
+    fn rename_inline(view: &mut DirectoryView, from: &str, to: &str) {
+        let _ = view.start_rename_named(OsString::from(from));
+        let sent = send_rename(view, to);
+        let _ = view.update(Message::RenameResult(sent, Ok(())));
+    }
+
+    /// Rows `a`, `b`, `c`, with `a` under the cursor and selected.
+    fn on_a() -> DirectoryView {
+        let mut view = listed_view(vec![file("a"), file("b"), file("c")]);
+        act(&mut view, Action::MoveCursorDown);
+        view
+    }
+
+    #[test]
+    fn an_inline_rename_keeps_the_cursor_and_anchor_on_the_file() {
+        let mut view = on_a();
+        rename_inline(&mut view, "a", "a2");
+        assert_eq!(cursor_name(&view).as_deref(), Some("a2"));
+        assert_eq!(anchor_name(&view).as_deref(), Some("a2"));
+        assert_eq!(selected(&view), ["a2"]);
+        assert_eq!(menu_trash(&mut view), ["a2"]);
+    }
+
+    #[test]
+    fn shift_down_after_an_inline_rename_starts_at_the_renamed_file() {
+        let mut view = on_a();
+        rename_inline(&mut view, "a", "a2");
+        act(&mut view, Action::ExtendSelectionDown);
+        assert_eq!(selected(&view), ["a2", "b"]);
+    }
+
+    #[test]
+    fn the_cursor_follows_a_renamed_file_to_its_new_sort_position() {
+        let mut view = on_a();
+        rename_inline(&mut view, "a", "z");
+        assert_eq!(cursor_name(&view).as_deref(), Some("z"));
+        assert_eq!(anchor_name(&view).as_deref(), Some("z"));
+        assert_eq!(menu_trash(&mut view), ["z"]);
+    }
+
+    #[test]
+    fn an_inline_rename_to_a_hidden_name_moves_the_cursor_to_the_next_row() {
+        let mut view = on_a();
+        rename_inline(&mut view, "a", ".a");
+        assert!(selected(&view).is_empty());
+        assert_eq!(cursor_name(&view).as_deref(), Some("b"));
+        assert_eq!(anchor_name(&view).as_deref(), Some("b"));
+        assert_eq!(menu_trash(&mut view), ["b"]);
+    }
+
+    #[test]
+    fn a_rename_the_watcher_reports_before_the_result_keeps_the_cursor() {
+        let mut view = on_a();
+        let _ = view.start_rename_named(OsString::from("a"));
+        let sent = send_rename(&mut view, "z");
+        let _ = view.update(Message::Watch(vec![crate::core::vfs::DirEvent::Renamed {
+            from: OsString::from("a"),
+            to: OsString::from("z"),
+        }]));
+        let _ = view.update(Message::RenameResult(sent, Ok(())));
+        assert_eq!(cursor_name(&view).as_deref(), Some("z"));
+        assert_eq!(selected(&view), ["z"]);
+    }
+
+    /// A listing shows the new name before the result comes.
+    #[test]
+    fn a_new_hidden_name_listed_before_the_result_is_not_selected() {
+        let mut view = on_a();
+        let _ = view.start_rename_named(OsString::from("a"));
+        let sent = send_rename(&mut view, ".a");
+        let listing = vec![file(".a"), file("b"), file("c")];
+        let _ = view.update(Message::Listed(Location::local("/home"), Ok(listing)));
+        let _ = view.update(Message::RenameResult(sent, Ok(())));
+        assert!(selected(&view).is_empty());
+    }
+
+    #[test]
+    fn a_failed_rename_does_not_select_an_item_hidden_meanwhile() {
+        let mut view = listed_view(vec![file(".a"), file("b")]);
+        act(&mut view, Action::ToggleHidden);
+        act(&mut view, Action::MoveCursorDown); // ".a"
+        let _ = view.start_rename_named(OsString::from(".a"));
+        let sent = send_rename(&mut view, "z");
+        // Doubted, so held: a listing shows both names.
+        let listing = vec![file(".a"), file("b"), file("z")];
+        let _ = view.update(Message::Listed(Location::local("/home"), Ok(listing)));
+        act(&mut view, Action::ToggleHidden);
+        let refused = VfsError::Other {
+            message: "no".to_string(),
+        };
+        let _ = view.update(Message::RenameResult(sent, Err(refused)));
+        assert!(selected(&view).is_empty());
+    }
+
+    // ── names that are not UTF-8, on real files ─────────────────────────
+
+    /// A view of a new folder that holds one file called `name`, with the
+    /// rename field open on it.
+    fn renaming_on_disk(test: &str, name: &OsStr) -> (std::path::PathBuf, DirectoryView) {
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-rename-bytes-{test}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(name), b"body").unwrap();
+        let mut entry = entry("");
+        entry.name = name.to_owned();
+        let mut view = listed_view(vec![entry]);
+        view.location = Location::local(&root);
+        let _ = view.start_rename_named(name.to_owned());
+        (root, view)
+    }
+
+    fn names_on_disk(root: &std::path::Path) -> Vec<OsString> {
+        std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    fn odd_name() -> &'static OsStr {
+        std::os::unix::ffi::OsStrExt::from_bytes(b"caf\xe9.txt")
+    }
+
+    #[test]
+    fn enter_on_an_unedited_odd_name_renames_nothing() {
+        let (root, mut view) = renaming_on_disk("unedited", odd_name());
+
+        let (_, event) = view.on_rename_submitted();
+
+        assert!(event.is_none());
+        assert!(view.rename.is_none());
+        assert_eq!(names_on_disk(&root), [odd_name()]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn the_field_warns_before_it_replaces_the_bytes_of_a_name() {
+        let (root, mut view) = renaming_on_disk("edited", odd_name());
+        let warning = crate::tr!("dirview-rename-inexact");
+        assert_eq!(view.rename_warning(), Some(warning.as_str()));
+
+        let _ = view.on_rename_changed("caf\u{FFFD}.md".to_owned());
+        assert_eq!(view.rename_warning(), Some(warning.as_str()));
+        let (_, event) = view.on_rename_submitted();
+        assert!(matches!(event, Some(Event::RenameRequested)));
+        let state = view.rename.as_ref().unwrap();
+        let from = view.location.join(&state.original);
+        let to = view.location.join(state.typed());
+        rename_item(&from, &to).await.unwrap();
+
+        assert_eq!(names_on_disk(&root), ["caf\u{FFFD}.md"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_name_that_really_holds_the_replacement_character_has_no_warning() {
+        let name = OsStr::new("caf\u{FFFD}.txt");
+        let (root, view) = renaming_on_disk("real", name);
+
+        assert_eq!(view.rename_warning(), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_warning_says_that_the_odd_characters_are_replaced() {
+        let warning = crate::tr!("dirview-rename-inexact");
+        assert!(warning.contains("will be replaced"), "{warning}");
     }
 }

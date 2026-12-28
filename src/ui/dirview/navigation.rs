@@ -32,11 +32,15 @@ impl DirectoryView {
         self.rows_ready = result.is_ok();
         let to_top = std::mem::take(&mut self.start_at_top);
         match result {
-            Ok(entries) => {
+            Ok(mut entries) => {
+                self.drop_removed_from(&mut entries);
                 self.listed = true;
                 self.error = None;
+                let marks = self.marks();
                 self.entries = entries;
+                self.doubt_sent_renames(&marks);
                 self.recompute_visible();
+                self.follow(&marks);
                 // Only if the list was left scrolled: most folder changes
                 // then start no task.
                 let scrolled = self
@@ -52,7 +56,7 @@ impl DirectoryView {
             }
             Err(err) => {
                 self.entries.clear();
-                self.visible.clear();
+                self.recompute_visible();
                 self.error = Some(err);
                 (Task::none(), None)
             }
@@ -69,6 +73,14 @@ impl DirectoryView {
         if std::mem::take(&mut self.awaited_target) == AwaitedTarget::Overtaken {
             return (Task::none(), None);
         }
+        // Something may have been opened for typing while the folder was
+        // being listed. Leaving now would throw it away.
+        if self.reveal.is_some() && self.is_typing() {
+            self.end_reveal(tr!("show-reason-typing"));
+            let list = self.list_if_stopped();
+            return (Task::batch([list, self.read_details()]), None);
+        }
+        let reveal = self.reveal.take();
         if location != self.location {
             // Leaves the old folder behind like any other change of folder
             // (selection, rename, menus). The task would fetch the listing
@@ -76,8 +88,13 @@ impl DirectoryView {
             let _ = self.enter(location.clone());
             self.start_at_top = true;
         }
-        self.pending_select = select;
-        self.update(Message::Listed(location, result))
+        let Some(reveal) = reveal else {
+            self.pending_select = select;
+            return self.update(Message::Listed(location, result));
+        };
+        let (task, event) = self.update(Message::Listed(location, result));
+        let event = self.select_revealed(reveal).or(event);
+        (task, event)
     }
 
     /// `update`'s `Message::BreadcrumbClicked` arm, moved here verbatim.
@@ -205,6 +222,7 @@ impl DirectoryView {
         self.forward.clear();
         self.location = location;
         self.selection.clear();
+        self.shown.clear();
         self.pending_select = None;
         self.error = None;
         self.path_edit = None;
@@ -249,6 +267,7 @@ impl DirectoryView {
         let expire = self.set_rows_aside();
         self.location = target;
         self.selection.clear();
+        self.shown.clear();
         self.pending_select = None;
         self.error = None;
         self.path_edit = None;
@@ -269,10 +288,18 @@ impl DirectoryView {
         )
     }
 
+    /// Lists the current folder, for a view whose first listing was stopped.
+    pub fn list_again(&mut self) -> Task<Message> {
+        // A stopped listing of the start target never answers.
+        self.awaited_target = AwaitedTarget::default();
+        self.load()
+    }
+
     /// Fetch `self.location`'s listing.
     pub(super) fn load(&mut self) -> Task<Message> {
         self.loading = true;
         self.listed = false;
+        let number = self.number_listing();
         let location_for_task = self.location.clone();
         let location_for_message = self.location.clone();
         Task::perform(
@@ -288,7 +315,7 @@ impl DirectoryView {
                     }),
                 }
             },
-            move |result| Message::Listed(location_for_message.clone(), result),
+            move |result| Message::Read(number, location_for_message, result),
         )
     }
 
@@ -517,5 +544,46 @@ mod tests {
                 path: PathBuf::from("/"),
             }
         );
+    }
+
+    // ── a new folder does not take over the old folder's cursor ─────────
+
+    /// The cursor on `c`, in a folder holding `a`, `b`, `c`.
+    fn cursor_on_c() -> DirectoryView {
+        let mut view = listed_view(vec![file("a"), file("b"), file("c")]);
+        for _ in 0..3 {
+            act(&mut view, Action::MoveCursorDown);
+        }
+        view
+    }
+
+    /// Lands a listing whose own `c` is not the first row.
+    fn list(view: &mut DirectoryView, path: &str) {
+        let entries = vec![file("a9"), file("c"), file("x")];
+        let _ = view.update(Message::Listed(Location::local(path), Ok(entries)));
+    }
+
+    #[test]
+    fn a_new_folder_does_not_look_for_the_old_cursor_name() {
+        let mut view = cursor_on_c();
+        let _ = view.navigate(Location::local("/other"));
+        list(&mut view, "/other");
+        assert_eq!(cursor_name(&view).as_deref(), Some("a9"));
+    }
+
+    #[test]
+    fn going_back_does_not_look_for_the_old_cursor_name() {
+        let mut view = listed_view(vec![]);
+        let _ = view.navigate(Location::local("/other"));
+        let _ = view.update(Message::Listed(
+            Location::local("/other"),
+            Ok(vec![file("a"), file("b"), file("c")]),
+        ));
+        for _ in 0..3 {
+            act(&mut view, Action::MoveCursorDown);
+        }
+        act(&mut view, Action::HistoryBack);
+        list(&mut view, "/home");
+        assert_eq!(cursor_name(&view).as_deref(), Some("a9"));
     }
 }
