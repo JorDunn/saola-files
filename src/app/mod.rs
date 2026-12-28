@@ -433,6 +433,9 @@ pub(crate) struct App {
     /// The bulk-rename dialog currently showing, if any. A modal: listed
     /// in [`App::keyboard_target`].
     pending_bulk_rename: Option<PendingBulkRename>,
+    /// The folder of a bulk rename, or of the undo of one, that the views
+    /// have not been told is over (`bulk_rename.rs`).
+    unfinished_batch: Option<Location>,
     /// `files.toml`'s `confirm-permanent-delete` knob.
     confirm_permanent_delete: bool,
     /// The permanent-delete question currently showing, if any, holding the
@@ -633,6 +636,7 @@ impl App {
             // --- features (alphabetical) ---
             address_seq: 0,
             pending_bulk_rename: None,
+            unfinished_batch: None,
             confirm_permanent_delete: config.confirm_permanent_delete,
             pending_delete: None,
             dbus_gate: integration::dbus::Gate::default(),
@@ -671,7 +675,9 @@ impl App {
     }
 
     pub(crate) fn update(&mut self, message: Message) -> Task<Message> {
-        let task = self.dispatch(message);
+        // Before the message, so that it acts on names that are free again.
+        let ended = self.end_lost_batch();
+        let task = Task::batch([ended, self.dispatch(message)]);
         // The one place every change of folder passes, however it was asked
         // for and whether or not the new folder has anything to thumbnail.
         self.forget_left_folder();

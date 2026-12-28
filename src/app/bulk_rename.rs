@@ -7,13 +7,21 @@
 //!    checks the backend can rename in place (`Caps::RENAME_IN_PLACE`) and
 //!    opens the dialog, or words a failure if it can't.
 //! 2. The dialog is pure state (`ui::dialogs::bulk_rename`); Apply hands back
-//!    the `(old, new)` pairs and [`App::handle_bulk_rename_message`] tells
-//!    the views of the folder and spawns [`run`] as a task. One incident is minted here, when the action starts,
-//!    so everything that fails in the batch is one notice.
+//!    the `(old, new)` pairs. [`App::start_bulk_rename`] tells every view,
+//!    wherever it is, which names of the folder are about to change
+//!    (`dirview::Message::BulkRenameStarted`), and spawns [`run`] as a task.
+//!    One incident is minted here, when the action starts, so everything
+//!    that fails in the batch is one notice.
 //! 3. [`App::handle_bulk_rename_done`] reports failures, pushes ONE
-//!    `UndoEntry::BulkRename` for whatever changed, tells the views of the
-//!    folder what was renamed and re-lists them. Views on a backend without
-//!    `Caps::WATCH` also follow the renames at once (`reread.rs`).
+//!    `UndoEntry::BulkRename` for whatever changed, tells every view that
+//!    the batch is over (`BulkRenameEnded`) and has those on the folder list
+//!    it again. Views on a backend without `Caps::WATCH` also follow the
+//!    renames at once (`reread.rs`).
+//!
+//! The undo of a batch tells the views the same two things (`file_ops.rs`).
+//! A batch or an undo whose task ends without a result (a panic) is ended by
+//! [`App::end_lost_batch`]: the views keep its names unpickable until they
+//! hear that it is over.
 //!
 //! The dialog is a modal: it is listed in `App::keyboard_target`, so keys
 //! don't reach the directory behind it.
@@ -144,6 +152,7 @@ impl App {
         // Views of the folder stop trusting the names until it has ended.
         let started = ui::dirview::Message::BulkRenameStarted(dir.clone(), moves.clone());
         let told = self.tell_all_views(started);
+        self.unfinished_batch = Some(dir.clone());
         let batch = Task::perform(run(dir.clone(), moves), move |report| {
             Message::BulkRenameDone(incident, dir.clone(), report)
         });
@@ -187,10 +196,25 @@ impl App {
     /// A bulk rename or its undo is over: tells every view, then lists the
     /// folder again where it is shown.
     pub(super) fn bulk_rename_ended(&mut self, dir: Location) -> Task<Message> {
+        self.unfinished_batch = None;
         let ended = ui::dirview::Message::BulkRenameEnded(dir.clone());
         let ended = self.tell_all_views(ended);
         let listed = self.tell_views_of(&dir, ui::dirview::Message::Action(Action::Refresh));
         Task::batch([ended, listed])
+    }
+
+    /// Ends the batch whose task is gone without a result (it panicked), so
+    /// that the views let its names go. Nothing reports such an end, so the
+    /// app looks before it acts on the next message: the batch counted as
+    /// file work for as long as its task lived.
+    pub(super) fn end_lost_batch(&mut self) -> Task<Message> {
+        if self.file_work_busy() {
+            return Task::none();
+        }
+        match self.unfinished_batch.take() {
+            Some(dir) => self.bulk_rename_ended(dir),
+            None => Task::none(),
+        }
     }
 
     /// Sends `message` to every view.
@@ -553,6 +577,34 @@ mod tests {
             assert_eq!(batch.selected(), [1, 2, 3], "a file there: {is_file}");
         }
         let _ = std::fs::remove_file(&place);
+    }
+
+    #[tokio::test]
+    async fn a_real_undo_of_a_bulk_rename_lets_names_be_picked_again() {
+        let place = std::env::temp_dir().join(format!(
+            "skidbladnir-bulk-undone-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&place).unwrap();
+        std::fs::write(place.join("b"), b"").unwrap();
+        let mut batch = Batch::on(place.to_str().expect("a plain path"));
+        batch.app.undo_stack.push(undo::UndoEntry::BulkRename {
+            dir: batch.dir.clone(),
+            moves: pairs(&[("b", "a")]),
+        });
+
+        let undo = batch.app.start_undo();
+        crate::app::tests::settle(&mut batch.app, undo).await;
+        assert!(place.join("a").exists(), "it was undone");
+
+        batch.list(&[("a", 1), ("b", 2), ("c", 3)]);
+        batch.act(Action::SelectAll);
+        assert_eq!(batch.selected(), [1, 2, 3]);
+        let _ = std::fs::remove_dir_all(&place);
     }
 
     #[test]

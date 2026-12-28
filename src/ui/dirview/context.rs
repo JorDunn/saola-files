@@ -120,8 +120,10 @@ impl DirectoryView {
         }
         if let Some(index) = self.selection.cursor()
             && let Some(name) = self.entry_at(index).map(|entry| entry.name.clone())
-            // While an item is held, the cursor's row is a neighbour's.
+            // While an item is held, the cursor's row is a neighbour's, and
+            // stays one if the person lets the item go without moving.
             && !self.selection.is_holding()
+            && !self.selection.stands_in_for_held(&name)
             && !self.selection.is_selected(&name)
         {
             self.selection.click(index, name);

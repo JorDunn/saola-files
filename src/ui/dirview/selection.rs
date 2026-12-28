@@ -34,6 +34,9 @@ pub struct Selection {
     /// cursor's own item went. The person never pointed at it, so no key
     /// acts on it until they move.
     stray: Option<OsString>,
+    /// The stray row is there in place of a held item. Unlike `held` this
+    /// lasts until the person moves, also when they let the item go.
+    stray_for_held: bool,
 }
 
 /// An item that has lost its name for a moment: a rename of it is running,
@@ -42,7 +45,12 @@ pub struct Selection {
 #[derive(Debug, Clone)]
 pub struct Held {
     name: OsString,
+    /// The name the running rename gives it.
+    new_name: OsString,
     selected: bool,
+    /// The person has Ctrl+clicked the new name, so what they left there is
+    /// not to be changed.
+    chosen_by_hand: bool,
     /// Whether the cursor and the anchor were on it.
     pub cursor: bool,
     pub anchor: bool,
@@ -87,8 +95,9 @@ impl Selection {
     }
 
     /// Takes `name` out of the selection until it is known which file it
-    /// was. `cursor` and `anchor` say whether those were on it.
-    pub fn hold(&mut self, name: &OsStr, cursor: bool, anchor: bool) {
+    /// was. `new_name` is what the running rename calls it. `cursor` and
+    /// `anchor` say whether those were on it.
+    pub fn hold(&mut self, name: &OsStr, new_name: &OsStr, cursor: bool, anchor: bool) {
         let selected = self.is_selected(name);
         self.forget(name);
         if anchor {
@@ -97,12 +106,15 @@ impl Selection {
         // The row the cursor stays on may be another file's now.
         if cursor {
             self.stray = Some(name.to_owned());
+            self.stray_for_held = true;
         }
         if selected || cursor || anchor {
             self.holds = self.holds.wrapping_add(1);
             self.held = Some(Held {
                 name: name.to_owned(),
+                new_name: new_name.to_owned(),
                 selected,
+                chosen_by_hand: false,
                 cursor,
                 anchor,
             });
@@ -130,15 +142,22 @@ impl Selection {
         self.stray.as_deref() == Some(name)
     }
 
+    /// Whether the cursor is on `name` only because a held item had to be
+    /// left: not a row to pick for the person.
+    pub fn stands_in_for_held(&self, name: &OsStr) -> bool {
+        self.stray_for_held && self.is_stray(name)
+    }
+
     /// The person has put the cursor on row `index`.
     pub fn place_cursor(&mut self, index: usize) {
-        self.stray = None;
+        self.forget_stray();
         self.cursor = Some(index);
     }
 
     /// The view is in another folder: nothing here was lost.
     pub fn forget_stray(&mut self) {
         self.stray = None;
+        self.stray_for_held = false;
     }
 
     /// What was held for `name`; `None` once the person has selected
@@ -152,9 +171,9 @@ impl Selection {
     pub fn put_back(&mut self, held: &Held, name: OsString) {
         // The cursor is going back to its own item.
         if held.cursor && self.is_stray(&name) {
-            self.stray = None;
+            self.forget_stray();
         }
-        if held.selected {
+        if held.selected && !(held.chosen_by_hand && name == held.new_name) {
             self.touch();
             self.selected.insert(name);
         }
@@ -195,6 +214,9 @@ impl Selection {
     /// A held item stays held, to join this selection when it has a name
     /// again, unless the click is on the name it was held under: then the
     /// person has said what they want of that name.
+    /// Clicks on the name the running rename gives it keep the hold, so that
+    /// a failed rename still finds the item, but what they leave under that
+    /// name stands.
     pub fn toggle_click(&mut self, index: usize, name: OsString) {
         self.touch();
         self.held.take_if(|held| held.name == name);
@@ -202,6 +224,7 @@ impl Selection {
             // The cursor and the anchor have left it.
             held.cursor = false;
             held.anchor = false;
+            held.chosen_by_hand |= held.new_name == name;
         }
         if !self.selected.remove(&name) {
             self.selected.insert(name);
@@ -380,7 +403,7 @@ mod tests {
     fn holding() -> Selection {
         let mut selection = Selection::new();
         selection.click(0, name("a"));
-        selection.hold(&name("a"), true, true);
+        selection.hold(&name("a"), &name("x"), true, true);
         assert!(selection.waiting_for().is_some());
         selection
     }

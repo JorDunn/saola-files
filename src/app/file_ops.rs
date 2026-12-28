@@ -475,6 +475,7 @@ impl App {
         // The views stop trusting the names, as for the rename itself.
         let told = match step.bulk_rename() {
             Some((dir, moves)) => {
+                self.unfinished_batch = Some(dir.clone());
                 let started = skidbladnir::ui::dirview::Message::BulkRenameStarted(
                     dir.clone(),
                     moves.to_vec(),

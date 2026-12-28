@@ -316,6 +316,12 @@ mod tests {
         }
         async fn metadata(&self, location: &Location) -> Result<FileEntry, VfsError> {
             // The three files are in the folder `/srv` and nowhere else.
+            if location.path == std::path::Path::new("/srv") {
+                return Ok(FileEntry {
+                    kind: EntryKind::Directory,
+                    ..file("srv")
+                });
+            }
             let name = location
                 .path
                 .file_name()
@@ -784,6 +790,36 @@ mod tests {
             bench.gate.add_permits(1000);
             assert!(work.await.is_err(), "{name} panicked");
             assert!(!bench.app.file_work_busy(), "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_batch_or_its_undo_that_panics_lets_names_be_picked_again() {
+        for undone in [false, true] {
+            let mut bench = Bench::new(Ending::Panic);
+            // The field that the bench leaves open would take the keys.
+            let _ = bench.view(dirview::Message::RenameCancelled);
+            let moves = vec![("a".into(), "m".into())];
+            let task = if undone {
+                let dir = bench.dir.clone();
+                bench
+                    .app
+                    .undo_stack
+                    .push(undo::UndoEntry::BulkRename { dir, moves });
+                UNDO(&mut bench)
+            } else {
+                bench.app.start_bulk_rename(bench.dir.clone(), moves)
+            };
+            let work = tokio::spawn(result(task));
+            bench.gate.add_permits(1000);
+            assert!(work.await.is_err(), "panicked");
+
+            // The next message ends the batch, and the folder is listed again.
+            let next = bench.view(dirview::Message::Action(Action::Refresh));
+            crate::app::tests::settle(&mut bench.app, next).await;
+            let _ = bench.view(dirview::Message::Action(Action::SelectAll));
+            let view = bench.app.focused_view().expect("a view");
+            assert_eq!(view.selected_count(), 3, "undone: {undone}");
         }
     }
 

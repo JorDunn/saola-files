@@ -250,6 +250,19 @@ mod tests {
     }
 
     #[test]
+    fn enter_opens_nothing_on_the_row_the_cursor_moved_to_from_a_hidden_file() {
+        let mut view = with_hidden_shown();
+        act(&mut view, Action::MoveCursorDown); // ".a"
+        act(&mut view, Action::ToggleHidden);
+        let (_, event) = view.apply_action_for_test(Action::Descend);
+        assert!(event.is_none(), "{event:?}");
+
+        act(&mut view, Action::MoveCursorDown); // the person's own row
+        let (_, event) = view.apply_action_for_test(Action::Descend);
+        assert!(matches!(event, Some(Event::Activated(_))), "{event:?}");
+    }
+
+    #[test]
     fn the_nearest_row_can_be_above_the_cursor() {
         let mut view = listed_view(vec![file("a"), file("b"), file("c"), file("d")]);
         for _ in 0..3 {
