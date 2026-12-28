@@ -10,7 +10,8 @@
 //! resolves for the location's scheme at all) produce an empty stream here
 //! — those backends' whole live-update story stays refresh-on-navigate +
 //! F5 (CLAUDE.md), which `ui::header`'s conditional refresh button and the
-//! existing `Action::Refresh` already cover; nothing else to wire up.
+//! existing `Action::Refresh` already cover. The app also reads them again
+//! after file work (`src/app/reread.rs`); there is nothing else to wire up.
 //!
 //! The `impl DirectoryView` block at the bottom holds the receiving end:
 //! `apply_watch_events` and the `Message::WatchRefreshed` arm.
@@ -98,7 +99,9 @@ struct DebounceState {
 /// the next keystroke" posture, just with an explicit flush deadline
 /// instead of an inert buffer, since here nothing else is going to prompt
 /// the flush once the burst goes quiet.
-fn debounced(events: BoxStream<'static, DirEvent>) -> impl Stream<Item = Vec<DirEvent>> + 'static {
+pub(crate) fn debounced(
+    events: BoxStream<'static, DirEvent>,
+) -> impl Stream<Item = Vec<DirEvent>> + 'static {
     stream::unfold(
         DebounceState {
             events,

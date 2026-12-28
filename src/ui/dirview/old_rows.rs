@@ -71,6 +71,7 @@ impl DirectoryView {
         // A new watch has no late reports about a batch that is done.
         self.batches.retain(|_, batch| batch.is_active());
         self.summary.forget_listing();
+        self.target_deferred = false;
         self.details.leave();
         let entries = std::mem::take(&mut self.entries);
         let visible = std::mem::take(&mut self.visible);
@@ -135,6 +136,11 @@ impl DirectoryView {
     /// that going elsewhere first cancels it.
     pub fn expect_target(&mut self) {
         self.awaited_target = AwaitedTarget::Awaited;
+        // Its listing is a reading too, and can be overtaken like one.
+        self.readings = self.readings.wrapping_add(1);
+        self.target_reading = self.readings;
+        self.target_outdated = false;
+        self.target_deferred = false;
     }
 
     /// Drops a target still on its way, because a newer request decides

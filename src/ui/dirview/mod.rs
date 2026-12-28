@@ -81,7 +81,9 @@ pub mod summary;
 mod test_support;
 mod thumbs;
 mod typeahead;
-mod watch;
+pub(crate) mod watch;
+
+pub use reread::Replaced;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -510,6 +512,24 @@ pub struct DirectoryView {
     listings: Vec<(Location, Weak<u64>)>,
     /// The reads of the details of files that changed (`details.rs`).
     details: details::DetailsReads,
+    /// Answers of readings numbered below this are out of date: asked for
+    /// before file work or a rename ended (`reread.rs`).
+    oldest_wanted: u64,
+    /// The rows are from a reading that a newer one had already passed,
+    /// applied while a rename ran.
+    older_rows: bool,
+    /// How many listings have landed, and how many had when the last file
+    /// work started.
+    landed: u64,
+    landed_before_work: u64,
+    /// The next listing follows file work, so it drops what is gone.
+    prune_next: bool,
+    /// The number of the listing awaited as `Message::TargetResolved`,
+    /// whether its folder has changed since it was asked for, and whether
+    /// the request now waits for a newer listing.
+    target_reading: u64,
+    target_outdated: bool,
+    target_deferred: bool,
     /// The list is being scrolled to the open rename field, which gets the
     /// focus when that is reported; see `sent_rename.rs`.
     refocus_on_scroll: bool,
@@ -576,6 +596,14 @@ impl DirectoryView {
             newest_landed: 0,
             listings: Vec::new(),
             details: details::DetailsReads::default(),
+            oldest_wanted: 0,
+            older_rows: false,
+            landed: 0,
+            landed_before_work: 0,
+            prune_next: false,
+            target_reading: 0,
+            target_outdated: false,
+            target_deferred: false,
             reveal: None,
             show_report: None,
             refocus_on_scroll: false,

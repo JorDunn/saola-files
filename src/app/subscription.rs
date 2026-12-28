@@ -1,6 +1,7 @@
 //! `App::subscription`: every live stream the app listens to (keyboard,
 //! directory watch, udisks mounts, op progress, undo-toast tick, size
-//! count, connect handshake, D-Bus), gated on the state that needs it.
+//! count, connect handshake, D-Bus, trash watch), gated on the state that
+//! needs it.
 //!
 //! A feature with its own stream adds a `fn <feature>_subscription(&self)
 //! -> Subscription<Message>` in its own `src/app/<feature>.rs` and one
@@ -144,6 +145,7 @@ impl App {
             dbus,
             // --- features (alphabetical) ---
             self.session_subscription(),
+            self.trash_subscription(),
         ])
     }
 }

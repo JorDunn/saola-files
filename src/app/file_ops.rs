@@ -14,6 +14,7 @@ use core::vfs::{Caps, Location, VfsError};
 use skidbladnir::{core, modules, tr, ui};
 
 use super::failures::{self, failed};
+use super::reread::Changed;
 use super::{App, Message, file_work};
 
 /// See `App::pending_conflict`'s doc comment.
@@ -102,6 +103,8 @@ impl App {
                 return self.push_undo(undo::UndoEntry::Move(record));
             }
             ops::OpEvent::Conflict { conflict, reply } => {
+                // The item at the destination may be replaced (`reread.rs`).
+                self.active_op_had_conflict = true;
                 self.pending_conflict = Some(PendingConflict {
                     conflict,
                     reply,
@@ -109,6 +112,8 @@ impl App {
                 });
             }
             ops::OpEvent::LinkConflict { conflict, reply } => {
+                // The item at the destination may be replaced (`reread.rs`).
+                self.active_op_had_conflict = true;
                 self.pending_link_conflict = Some(PendingLinkConflict {
                     conflict,
                     reply,
@@ -138,6 +143,7 @@ impl App {
                 self.active_op_progress = None;
                 self.pending_conflict = None;
                 self.pending_link_conflict = None;
+                return self.reload_shown_trash();
             }
             ops::OpEvent::Cancelled => {
                 self.incidents
@@ -146,6 +152,7 @@ impl App {
                 self.active_op_progress = None;
                 self.pending_conflict = None;
                 self.pending_link_conflict = None;
+                return self.reload_shown_trash();
             }
         }
         Task::none()
@@ -280,7 +287,7 @@ impl App {
             self.report_refusal(operation, failures);
             return Task::none();
         }
-        self.file_work.note_start();
+        self.note_work_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
         self.active_op = Some(ops::OpRequest::new(id, kind, sources, dest_dir));
@@ -316,8 +323,8 @@ impl App {
     /// Every undo request (shortcut, toast button) comes through here. The
     /// undo counts as file work until [`Self::handle_undo_finished`] is done.
     pub(super) fn start_undo(&mut self) -> Task<Message> {
-        let undo = self.undo_newest();
-        self.hold(undo)
+        let (changed, told, undo) = self.undo_newest();
+        Task::batch([told, self.hold_changing(changed, undo)])
     }
 
     /// Ctrl+Z / the undo toast's own "Undo" button: pops the most recent
@@ -328,7 +335,7 @@ impl App {
     /// entry just popped (`Self::push_undo`'s invariant). A failure is
     /// worded to stderr, the same posture every other backend failure in
     /// this file already takes.
-    fn undo_newest(&mut self) -> Task<Message> {
+    fn undo_newest(&mut self) -> (Changed, Task<Message>, Task<Message>) {
         // Undo moves files, so it waits for whatever else is moving or
         // removing them. An undo during a delete could put a file into the
         // folder being deleted, or swap names so the wrong file goes; one
@@ -340,13 +347,14 @@ impl App {
                 message: tr!("error-op-busy"),
             };
             self.report_refusal(Operation::Undo, vec![Failure::new(OsString::new(), busy)]);
-            return Task::none();
+            return (Changed::default(), Task::none(), Task::none());
         }
         let Some(step) = self.undo_stack.pop_step() else {
-            return Task::none();
+            return (Changed::default(), Task::none(), Task::none());
         };
         self.undo_toast = None;
         let incident = self.new_incident();
+        let changed = Changed::by_undo(step.entry());
         // The views stop trusting the names, as for the rename itself.
         let told = match step.bulk_rename() {
             Some((dir, moves)) => {
@@ -361,7 +369,8 @@ impl App {
         let undo = Task::perform(undo::apply_step(step), move |applied| {
             Message::UndoFinished(incident, Box::new(applied))
         });
-        Task::batch([told, undo])
+        // `told` is apart: what is held must be the undo's own result.
+        (changed, told, undo)
     }
 
     /// `Message::UndoFinished`: word a failure, say when a new file was kept
@@ -381,7 +390,13 @@ impl App {
             partly,
             made_again,
             bulk_rename,
+            trashed,
+            renamed: _,
         } = applied;
+        // Before the trash is read again: its disk may be known by this only.
+        if let Some(id) = trashed {
+            self.trash_view.note_trashed(&id);
+        }
         self.undo_stack.recognise(&made_again);
         match result {
             Ok(undo::Undone::Reverted) => {}
@@ -409,10 +424,11 @@ impl App {
         if let Some(step) = retry {
             self.push_undo_step(step);
         }
-        match bulk_rename {
+        let renamed = match bulk_rename {
             Some(dir) => self.bulk_rename_ended(dir),
             None => Task::none(),
-        }
+        };
+        Task::batch([renamed, self.reload_shown_trash()])
     }
 
     /// `Event::DeleteRequested`'s handling: submits a trash or delete op to
@@ -433,8 +449,8 @@ impl App {
     ///
     /// The view is not edited optimistically: the local backend's
     /// `Caps::WATCH` stream reports the removals and the rows follow (see
-    /// `DirectoryView::apply_watch_events`); a backend without `WATCH`
-    /// refreshes on navigate or F5.
+    /// `DirectoryView::apply_watch_events`); a folder on a backend without
+    /// `WATCH` is read again when the op ends (`reread.rs`).
     ///
     /// One incident covers the whole op: five failures are one notice, "5
     /// items couldn't be ...".
@@ -479,7 +495,7 @@ impl App {
     /// Hands a trash or delete to the ops engine. The caller has already
     /// checked [`Self::file_work_busy`] and, for a delete, has its answer.
     pub(super) fn submit_removal(&mut self, kind: ops::OpKind, locations: Vec<Location>) {
-        self.file_work.note_start();
+        self.note_work_start();
         let id = self.op_ids.alloc();
         self.incidents.begin_op(id);
         self.active_op = Some(ops::OpRequest::removal(id, kind, locations));
