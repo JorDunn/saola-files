@@ -74,18 +74,11 @@ impl App {
         Task::none()
     }
 
-    /// The question, stacked over `below` when it is open. The scrim doesn't
-    /// close it on a click.
-    pub(super) fn with_confirm_delete<'a>(
-        &'a self,
-        below: iced::Element<'a, Message>,
-    ) -> iced::Element<'a, Message> {
-        // Still a stack when closed. iced matches widget state to the tree by
-        // shape, so going from a bare `below` to a stack would throw away
-        // everything the window remembers, such as how far the list is
-        // scrolled.
+    /// The question's scrim and card, drawn over everything while it is
+    /// open. The scrim doesn't close it on a click.
+    pub(super) fn confirm_delete_layer(&self) -> Vec<iced::Element<'_, Message>> {
         let Some(pending) = &self.pending_delete else {
-            return iced::widget::stack![below].into();
+            return Vec::new();
         };
         let t = &self.theme;
         let scrim = skidbladnir::ui::shield::scrim(t, None);
@@ -94,7 +87,7 @@ impl App {
             .height(iced::Fill)
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(iced::alignment::Vertical::Center);
-        iced::widget::stack![below, scrim, card].into()
+        vec![scrim, card.into()]
     }
 }
 

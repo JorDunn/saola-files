@@ -14,6 +14,7 @@ pub mod explorer;
 pub mod fitted_sentence;
 pub mod fresh_pointer;
 pub mod header;
+pub mod layers;
 pub mod menu_placement;
 pub mod menus;
 pub mod pinned_footer;

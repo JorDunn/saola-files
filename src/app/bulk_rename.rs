@@ -213,15 +213,12 @@ impl App {
         Task::batch(tasks)
     }
 
-    /// The modal layer for the bulk-rename dialog, stacked over `below`
-    /// when it is open. A press on its scrim does nothing, where it might
-    /// close: a half-typed pattern shouldn't vanish on a stray click.
-    pub(super) fn with_bulk_rename<'a>(
-        &'a self,
-        below: iced::Element<'a, Message>,
-    ) -> iced::Element<'a, Message> {
+    /// The modal layer for the bulk-rename dialog, empty while closed. A
+    /// press on its scrim does nothing, where it might close: a half-typed
+    /// pattern shouldn't vanish on a stray click.
+    pub(super) fn bulk_rename_layer(&self) -> Vec<iced::Element<'_, Message>> {
         let Some(pending) = &self.pending_bulk_rename else {
-            return below;
+            return Vec::new();
         };
         let t = &self.theme;
         let scrim = skidbladnir::ui::shield::scrim(t, None);
@@ -236,7 +233,7 @@ impl App {
         .height(iced::Fill)
         .align_x(iced::alignment::Horizontal::Center)
         .align_y(iced::alignment::Vertical::Center);
-        iced::widget::stack![below, scrim, card].into()
+        vec![scrim, card.into()]
     }
 }
 
