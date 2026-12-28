@@ -57,8 +57,8 @@ error-trash-internal = internal error talking to the trash: { $detail }
 error-op-busy = another file operation is still running
 error-unsafe-entry-name = a folder entry has a name that cannot be used safely, so it was skipped
 items-left-out-copy = some items in it could not be read, so they were not copied
-items-left-out-move = some items in it could not be read, so it was not removed from here
-items-left-out-delete = some items in it could not be read, so nothing in it was deleted
+items-left-out-move = some items in it could not be read, so it was not removed from here, and what was copied from it is now in both places
+items-left-out-delete = some items in it could not be read, so nothing in it was deleted, but items beside it may have been
 error-unsupported-trash = moving items to the trash
 
 ## Context menu

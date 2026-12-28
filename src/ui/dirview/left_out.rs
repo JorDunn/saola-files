@@ -29,13 +29,20 @@ pub fn marked(reading: Message, left_out: bool) -> Message {
 
 #[cfg(test)]
 mod tests {
+    use std::ffi::OsString;
     use std::os::unix::fs::PermissionsExt as _;
+    use std::path::PathBuf;
+
+    use futures::StreamExt as _;
+    use iced::Task;
+    use iced_test::runtime::{Action, task};
 
     use saola_theme::{Surface, Theme};
 
     use super::super::DirectoryView;
     use super::super::test_support::{config, file};
     use super::*;
+    use crate::config::View;
     use crate::core::apps::AppsDb;
     use crate::core::mime::MimeDb;
     use crate::core::thumbs::ThumbCache;
@@ -62,15 +69,87 @@ mod tests {
 
     #[test]
     fn a_listing_with_gaps_is_said_under_the_rows_and_in_an_empty_folder() {
-        for rows in [vec![file("a")], Vec::new()] {
-            let mut view = DirectoryView::new(home(), &config());
-            let _ = view.update(partial(home(), rows));
-            assert!(says_it(&view));
+        for mode in [View::List, View::Grid] {
+            for rows in [vec![file("a")], Vec::new()] {
+                let mut config = config();
+                config.view = mode;
+                let mut view = DirectoryView::new(home(), &config);
+                let _ = view.update(partial(home(), rows));
+                assert!(says_it(&view), "{mode:?}");
 
-            // Read completely again: nothing is said any more.
-            let _ = view.update(Message::Listed(home(), Ok(vec![file("a")])));
-            assert!(!says_it(&view));
+                // Read completely again: nothing is said any more.
+                let _ = view.update(Message::Listed(home(), Ok(vec![file("a")])));
+                assert!(!says_it(&view), "{mode:?}");
+            }
         }
+    }
+
+    /// The free space is read again after any listing, partial ones too.
+    #[test]
+    fn a_partial_listing_counts_as_a_new_listing() {
+        let mut view = DirectoryView::new(home(), &config());
+        let before = view.refresh_epoch();
+        let _ = view.update(partial(home(), vec![file("a")]));
+        assert_ne!(view.refresh_epoch(), before);
+    }
+
+    /// A folder of mode 0444 holding one file, opened again and removed when
+    /// the test ends. `None` for root, who may enter it all the same.
+    struct Shut(PathBuf);
+
+    impl Shut {
+        fn new(label: &str) -> Option<Self> {
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos();
+            let name = format!("skidbladnir-{label}-{}-{nanos}", std::process::id());
+            let shut = Shut(std::env::temp_dir().join(name));
+            std::fs::create_dir(&shut.0).unwrap();
+            std::fs::write(shut.0.join("a"), b"a").unwrap();
+            std::fs::set_permissions(&shut.0, std::fs::Permissions::from_mode(0o444)).unwrap();
+            std::fs::metadata(shut.0.join("a")).is_err().then_some(shut)
+        }
+    }
+
+    impl Drop for Shut {
+        fn drop(&mut self) {
+            let open = std::fs::Permissions::from_mode(0o755);
+            let _ = std::fs::set_permissions(&self.0, open);
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    /// Runs `task` and hands the view what it answers.
+    async fn run(view: &mut DirectoryView, reading: Task<Message>) {
+        let mut stream = task::into_stream(reading).expect("a reading");
+        while let Some(action) = stream.next().await {
+            if let Action::Output(message) = action {
+                let _ = view.update(message);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn loading_a_folder_that_cannot_be_entered_says_so() {
+        let Some(shut) = Shut::new("load") else {
+            return;
+        };
+        let mut view = DirectoryView::new(Location::local(&shut.0), &config());
+        let reading = view.load();
+        run(&mut view, reading).await;
+        assert!(says_it(&view));
+    }
+
+    #[tokio::test]
+    async fn starting_at_a_folder_that_cannot_be_entered_says_so() {
+        let Some(shut) = Shut::new("target") else {
+            return;
+        };
+        let target = OsString::from(&shut.0);
+        let (mut view, reading) = DirectoryView::open_target(target, home(), &config());
+        run(&mut view, reading).await;
+        assert!(says_it(&view));
     }
 
     #[test]

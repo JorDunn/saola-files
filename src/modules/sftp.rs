@@ -220,16 +220,15 @@ impl Backend for SftpBackend {
         // A server may leave out, without a word, what it can't look at:
         // OpenSSH's lists a folder that can't be entered (mode 0444) as
         // empty. Looking at "." inside it is refused there, which tells the
-        // two apart. Only an empty listing needs the extra round trip.
+        // two apart. Only an empty listing needs the extra round trip. Any
+        // failure counts, a lost connection too: the folder is then not known
+        // to be empty.
         //
         // What this can't see: a server that drops some items and sends the
-        // others, or one that answers this look with something else.
+        // others.
         if listed.is_empty() && !left_out {
             let inside = self.sftp.symlink_metadata(format!("{path}/.")).await;
-            left_out = matches!(
-                inside.map_err(|err| sftp_error(location, err)),
-                Err(VfsError::PermissionDenied { .. })
-            );
+            left_out = inside.is_err();
         }
         Ok((listed, left_out))
     }

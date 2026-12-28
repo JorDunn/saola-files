@@ -503,3 +503,11 @@ async fn a_folder_read_in_part_that_meets_a_link_stays_whole() {
         }
     }
 }
+
+/// The notice names only the folder, so the sentence says what became of
+/// the rest.
+#[test]
+fn the_reason_says_what_became_of_the_other_items() {
+    assert!(tr!("items-left-out-move").contains("both places"));
+    assert!(tr!("items-left-out-delete").contains("beside it"));
+}

@@ -1038,7 +1038,18 @@ async fn remove_tree(state: &mut RemovalState, backend: &dyn Backend, source: Lo
             let failures_before = state.failure_count();
             match backend.list_reporting_gaps(&location).await {
                 // Nothing in a folder that wasn't read completely is removed.
-                Ok((_, true)) => state.fail(location, items_left_out(OpKind::Delete)),
+                // With nothing listed there may also be nothing in it: the
+                // folder alone is tried, and `remove` takes only an empty one.
+                Ok((children, true)) => {
+                    if state.is_cancelled() {
+                        return;
+                    }
+                    if children.is_empty() && backend.remove(&location).await.is_ok() {
+                        state.item_done();
+                    } else {
+                        state.fail(location, items_left_out(OpKind::Delete));
+                    }
+                }
                 Ok((children, false)) => open.push(OpenRemoval {
                     location,
                     children: children.into_iter(),

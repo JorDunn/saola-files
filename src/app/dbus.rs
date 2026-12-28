@@ -584,6 +584,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn revealing_in_a_folder_that_cannot_be_entered_says_items_were_left_out() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let folder = Folder::new("shut", &["a"]);
+        let mode = |bits| {
+            std::fs::set_permissions(&folder.0, std::fs::Permissions::from_mode(bits))
+                .expect("a mode");
+        };
+        mode(0o444);
+        // Root may enter it all the same.
+        let may_enter = std::fs::metadata(folder.0.join("a")).is_ok();
+
+        let mut app = app();
+        let reveal = app.reveal_active(folder.item("a"));
+        settle(&mut app, reveal).await;
+        // Before any assertion, so that a failure leaves nothing behind.
+        mode(0o755);
+
+        assert_eq!(here(&app), folder.here());
+        let theme = saola_theme::Theme::saola();
+        let mime = core::mime::MimeDb::default();
+        let thumbs = core::thumbs::ThumbCache::new(1);
+        let apps = core::apps::AppsDb::build(&[], &[]);
+        let view = app.focused_view().expect("a view");
+        let drawn = view.view(
+            &theme,
+            saola_theme::Surface::Paper,
+            &mime,
+            &thumbs,
+            &apps,
+            false,
+        );
+        let said = iced_test::simulator(drawn)
+            .find(skidbladnir::tr!("dirview-left-out").as_str())
+            .is_ok();
+        assert_eq!(said, !may_enter);
+    }
+
+    #[tokio::test]
     async fn an_unreadable_address_is_reported() {
         let mut app = app();
         request(&mut app, Event::Unreadable(vec!["file://".to_owned()])).await;

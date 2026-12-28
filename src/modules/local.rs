@@ -196,9 +196,19 @@ where
 /// The entries, and whether one of them had to be left out.
 fn list_blocking(location: &Location) -> Result<(Vec<FileEntry>, bool), VfsError> {
     let read_dir = fs::read_dir(&location.path).map_err(|err| io_error(location, err))?;
+    Ok(examine(location, read_dir))
+}
+
+/// The entries behind `items`, and whether one of them had to be left out.
+/// Apart from [`list_blocking`] so that a test can delete an item between the
+/// two steps.
+fn examine(
+    location: &Location,
+    items: impl Iterator<Item = io::Result<fs::DirEntry>>,
+) -> (Vec<FileEntry>, bool) {
     let mut entries = Vec::new();
     let mut left_out = false;
-    for item in read_dir {
+    for item in items {
         let item = match item {
             Ok(item) => item,
             Err(err) => {
@@ -227,7 +237,7 @@ fn list_blocking(location: &Location) -> Result<(Vec<FileEntry>, bool), VfsError
         };
         entries.push(entry_from_metadata(item.file_name(), &meta));
     }
-    Ok((entries, left_out))
+    (entries, left_out)
 }
 
 fn metadata_blocking(location: &Location) -> Result<FileEntry, VfsError> {
@@ -1100,6 +1110,29 @@ fn send_or_mark_overflow(tx: &mut mpsc::Sender<DirEvent>, overflowed: &mut bool,
 
 #[cfg(test)]
 mod tests {
+    /// An item deleted after its name was read is gone, not left out.
+    #[test]
+    fn an_item_that_vanishes_while_listed_does_not_count_as_left_out() {
+        let dir = std::env::temp_dir().join(format!(
+            "skidbladnir-vanished-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("a"), b"a").unwrap();
+        let items = std::fs::read_dir(&dir).unwrap().inspect(|item| {
+            std::fs::remove_file(item.as_ref().unwrap().path()).unwrap();
+        });
+
+        let listed = super::examine(&super::Location::local(&dir), items);
+        std::fs::remove_dir(&dir).unwrap();
+
+        assert_eq!(listed, (Vec::new(), false));
+    }
+
     use super::*;
     use std::os::unix::ffi::OsStrExt;
 
