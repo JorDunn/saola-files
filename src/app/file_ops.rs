@@ -9,6 +9,7 @@ use iced::Task;
 
 use core::clipboard_interop::{self, Held, SystemClipboard};
 use core::failure::{Failure, Incident, Operation};
+use core::fs::undo_told::Told;
 use core::fs::{ops, undo};
 use core::vfs::{Caps, Location, VfsError};
 use skidbladnir::{core, modules, tr, ui};
@@ -431,9 +432,10 @@ impl App {
     /// that can't bring anything back is not offered in a toast; asked for
     /// with Ctrl+Z, it says why.
     fn push_undo_step(&mut self, step: undo::UndoStep) -> undo::StepId {
-        self.undo_toast = step
-            .can_be_undone()
-            .then(|| ui::dialogs::undo_toast::Toast::new(step.label(), std::time::Instant::now()));
+        self.undo_toast = step.can_be_undone().then(|| {
+            let told = Told::offered(step.entry());
+            ui::dialogs::undo_toast::Toast::new(told, std::time::Instant::now())
+        });
         self.undo_stack.push(step)
     }
 
@@ -470,6 +472,8 @@ impl App {
             return (Changed::default(), Task::none(), Task::none());
         };
         self.undo_toast = None;
+        // Taken now: the step is moved into the task.
+        self.undoing = Some(Told::undone(step.entry()));
         let incident = self.new_incident();
         let changed = Changed::by_undo(step.entry());
         // The views stop trusting the names, as for the rename itself.
@@ -516,6 +520,16 @@ impl App {
             self.trash_view.note_trashed(&id);
         }
         self.undo_stack.recognise(&made_again);
+        // Only a whole undo is said to be done: one that failed, or did a
+        // part, has a notice of its own. An offer made since the undo started
+        // is newer and stays.
+        if let Some(told) = self.undoing.take()
+            && result.is_ok()
+            && self.undo_toast.is_none()
+        {
+            let now = std::time::Instant::now();
+            self.undo_toast = Some(ui::dialogs::undo_toast::Toast::new(told, now));
+        }
         match result {
             Ok(undo::Undone::Reverted) => {}
             Ok(undo::Undone::KeptInTrash(name)) => {

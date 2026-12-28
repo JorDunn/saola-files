@@ -36,6 +36,8 @@ use midgard::icon::{self, Icon};
 use midgard::theme::PADDINGS;
 use midgard::{Chrome, ColorExt, Theme, convert, motion, style};
 
+use crate::core::fs::undo_told::Told;
+use crate::core::vfs::Location;
 use crate::tr;
 use crate::ui::fitted_sentence::FittedSentence;
 
@@ -58,22 +60,31 @@ pub enum Message {
     UndoClicked,
 }
 
-/// One undo toast's state: a frozen label (built once at push time from
-/// `core::fs::undo::UndoEntry::label` — this module never sees an
-/// `UndoEntry` itself, matching `ui::dialogs::progress`'s own "translate
-/// once in `App`, render the translation" split) and when it was shown.
+/// One undo toast's state: what it tells, taken from the undo entry when the
+/// toast was made, and when it was shown. It offers to undo something, or
+/// says what has just been undone.
 #[derive(Debug, Clone)]
 pub struct Toast {
-    label: String,
+    told: Told,
     shown_at: Instant,
 }
 
 impl Toast {
-    pub fn new(label: String, now: Instant) -> Self {
+    pub fn new(told: Told, now: Instant) -> Self {
         Toast {
-            label,
+            told,
             shown_at: now,
         }
+    }
+
+    /// Whether this says what has been undone, and so offers nothing.
+    pub fn is_undone(&self) -> bool {
+        self.told.is_undone()
+    }
+
+    /// The whole text, as it reads with `on_screen` in view.
+    pub fn sentence(&self, on_screen: Option<&Location>) -> String {
+        self.told.sentence(on_screen, &str::to_owned)
     }
 
     /// True once the toast has fully lived out `motion::toast_total` —
@@ -99,7 +110,8 @@ pub fn subscription(has_toast: bool) -> Subscription<Message> {
 
 /// Renders the toast: the §6 notification card kit (a `notification_card`
 /// backdrop, a leading `icon_tile`, and a bottom-edge `life_rule` countdown)
-/// around a rotate-ccw icon, the frozen label, and an "Undo" button —
+/// around a rotate-ccw icon, the text, and an "Undo" button (none once the
+/// undo is done: there is no redo) —
 /// `App::view` only calls this while `App::undo_toast` is `Some`, mirroring
 /// `ui::dialogs::progress::view`'s own "no empty rendering to keep honest
 /// here, the caller decides" posture.
@@ -120,7 +132,12 @@ pub fn subscription(has_toast: bool) -> Subscription<Message> {
 /// rule stayed opaque — a toast that was two-thirds faded by eye still had
 /// a solid icon chip and a crisp countdown line, which read as chrome that
 /// outlived the thing it belonged to.
-pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Message> {
+pub fn view<'a>(
+    t: &'a Theme,
+    toast: &'a Toast,
+    on_screen: Option<&'a Location>,
+    now: Instant,
+) -> Element<'a, Message> {
     let elapsed = now.saturating_duration_since(toast.shown_at);
     let alpha = motion::toast_alpha(t, elapsed);
     let life = motion::life_fraction(t, elapsed);
@@ -139,28 +156,31 @@ pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Mes
         .align_x(Center)
         .align_y(Center);
 
-    // The strip has room for two lines; a long name is cut in its middle
-    // until the whole label keeps to them. The card gives the text its colour.
+    // The strip has room for two lines; long names are cut in their middles
+    // until the whole text keeps to them. The card gives it its colour.
     let label = FittedSentence::new(
-        |cut| cut(&toast.label),
+        move |cut| toast.told.sentence(on_screen, cut),
         t.typography.roles.secondary.size,
         convert::ui_font(t),
     )
     .lines(2);
 
-    let undo = button(
-        text(tr!("undo-button"))
-            .size(t.typography.roles.secondary.size)
-            .font(convert::ui_font(t))
-            .color(accent_text),
-    )
-    .style(style::button::bare(t, Chrome::Window))
-    .padding(PADDINGS.strip)
-    .on_press(Message::UndoClicked);
+    let undo = (!toast.is_undone()).then(|| {
+        button(
+            text(tr!("undo-button"))
+                .size(t.typography.roles.secondary.size)
+                .font(convert::ui_font(t))
+                .color(accent_text),
+        )
+        .style(style::button::bare(t, Chrome::Window))
+        .padding(PADDINGS.strip)
+        .on_press(Message::UndoClicked)
+    });
 
     // The label takes what the button leaves, so it can't push the button
     // out of the strip.
-    let body = row![icon_tile, container(label).width(Fill), undo]
+    let body = row![icon_tile, container(label).width(Fill)]
+        .push(undo)
         .spacing(t.sizes.pill_gap)
         .align_y(Center)
         .width(Fill);
@@ -194,6 +214,12 @@ pub fn view<'a>(t: &'a Theme, toast: &'a Toast, now: Instant) -> Element<'a, Mes
 mod tests {
     use super::*;
 
+    fn told() -> Told {
+        Told::offered(&crate::core::fs::undo::UndoEntry::New {
+            created: Location::local("/nonexistent/a"),
+        })
+    }
+
     fn theme() -> Theme {
         Theme::classic(midgard::theme::Mode::Light)
     }
@@ -201,7 +227,7 @@ mod tests {
     #[test]
     fn a_fresh_toast_is_not_expired() {
         let now = Instant::now();
-        let toast = Toast::new("Moved \"a.txt\"".to_owned(), now);
+        let toast = Toast::new(told(), now);
         assert!(!toast.expired(&theme(), now));
     }
 
@@ -209,7 +235,7 @@ mod tests {
     fn a_toast_expires_once_its_total_lifetime_has_passed() {
         let theme = theme();
         let now = Instant::now();
-        let toast = Toast::new("Moved \"a.txt\"".to_owned(), now);
+        let toast = Toast::new(told(), now);
         let total = Duration::from_millis(motion::toast_total(&theme).into());
         assert!(toast.expired(&theme, now + total));
         assert!(!toast.expired(&theme, now + total / 2));

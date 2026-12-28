@@ -125,8 +125,13 @@ impl App {
             (None, Some(toast)) => ui::layers::under(
                 body,
                 Some(
-                    ui::dialogs::undo_toast::view(t, toast, std::time::Instant::now())
-                        .map(Message::UndoToast),
+                    ui::dialogs::undo_toast::view(
+                        t,
+                        toast,
+                        self.folder_on_screen(),
+                        std::time::Instant::now(),
+                    )
+                    .map(Message::UndoToast),
                 ),
             ),
             (None, None) => self.with_status_bar(body),
@@ -146,6 +151,12 @@ impl App {
         });
 
         ui::window::view(t, tr_static!("window-title"), with_dialogs, Message::Window)
+    }
+
+    /// The folder whose items are listed; none while the trash is shown.
+    pub(super) fn folder_on_screen(&self) -> Option<&core::vfs::Location> {
+        let view = self.focused_view().filter(|_| !self.trash_active);
+        view.map(ui::dirview::DirectoryView::location)
     }
 
     /// What the dialog `modal` draws: nothing while it is closed.
@@ -255,6 +266,7 @@ mod tests {
     use super::Modal;
     use crate::app::test_support::Screen;
     use crate::app::{App, KeyboardTarget, Message, directory_message};
+    use skidbladnir::core::fs::undo_told::Told;
 
     fn entry(name: String) -> FileEntry {
         FileEntry {
@@ -548,8 +560,12 @@ mod tests {
             name: "undo notice",
             kind: Kind::Other,
             open: |screen| {
-                screen.app.undo_toast =
-                    Some(undo_toast::Toast::new("Moved".to_owned(), Instant::now()));
+                screen.app.undo_toast = Some(undo_toast::Toast::new(
+                    Told::offered(&core::fs::undo::UndoEntry::New {
+                        created: core::vfs::Location::local("/nonexistent/x"),
+                    }),
+                    Instant::now(),
+                ));
                 draw(screen);
             },
             is_open: |app| app.undo_toast.is_some(),

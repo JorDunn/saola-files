@@ -79,6 +79,7 @@ use crate::core::fs::create::NewKind;
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::move_record::{MoveRecord, RemovedFolder, UndoMoveStep};
 use crate::core::fs::trash::{self, TrashId};
+use crate::core::fs::undo_told::Told;
 use crate::core::vfs::{Backend, Caps, FileId, Location, VfsError};
 use crate::tr;
 
@@ -199,36 +200,15 @@ impl UndoEntry {
         }
     }
 
-    /// Short, human-facing wording for the undo toast — built from the
-    /// entry's own data rather than anything re-derived at render time, so
-    /// `ui::dialogs::undo_toast` never needs to pattern-match the variant
-    /// itself (the same "translate once, render the translation" split
-    /// `ui::dialogs::progress`'s own module doc comment describes for
-    /// `OpEvent` vs. `Progress`).
+    /// Short, human-facing wording of what an undo would take back, without
+    /// the folder: [`Told`] words it, and the notice adds the folder.
     pub fn label(&self) -> String {
-        match self {
-            UndoEntry::Move(record) => match record.items() {
-                [] => tr!("undo-label-nothing"), // defensive — never pushed empty
-                [from] => tr!("undo-label-moved", name = display_name(from)),
-                many => tr!("undo-label-moved-many", count = many.len()),
-            },
-            UndoEntry::Rename { from, .. } => tr!("undo-label-renamed", name = display_name(from)),
-            UndoEntry::BulkRename { moves, .. } => tr!("undo-bulk-rename", count = moves.len()),
-            UndoEntry::Trash { original, .. } => {
-                tr!("undo-label-deleted", name = display_name(original))
-            }
-            UndoEntry::New { created } | UndoEntry::NewFile { created } => {
-                tr!("undo-label-created", name = display_name(created))
-            }
-        }
+        Told::offered(self).what(&str::to_owned)
     }
 }
 
-/// The file/dir name a [`UndoEntry::label`] shows — `to_string_lossy` is
-/// fine here (CLAUDE.md's OsString discipline: "`to_string_lossy` only at
-/// view time", and a toast label is exactly view time), falling back to
-/// the full `Location`'s own `Display` for the vanishingly unlikely case
-/// of a path with no final component at all.
+/// A file or folder name for a reason (`to_string_lossy` only at view time),
+/// or the whole location for a path with no last part.
 fn display_name(location: &Location) -> String {
     location
         .path
