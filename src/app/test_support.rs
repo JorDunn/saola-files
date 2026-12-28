@@ -36,6 +36,10 @@ pub(super) struct Screen {
     cache: Cache,
     renderer: iced::Renderer,
     cursor: mouse::Cursor,
+    /// The time every picture is drawn at. Taken before any field can have
+    /// the focus: a field counts its caret's blinks from then, and
+    /// `Instant` subtraction stops at zero, so the caret is always shown.
+    drawn_at: std::time::Instant,
 }
 
 impl Screen {
@@ -53,6 +57,7 @@ impl Screen {
             cache: Cache::new(),
             renderer,
             cursor: mouse::Cursor::Unavailable,
+            drawn_at: std::time::Instant::now(),
         };
         screen.redraw();
         screen
@@ -610,7 +615,18 @@ impl Screen {
         };
         let cursor = self.cursor;
         let size = Size::new(self.size.width as u32, self.size.height as u32);
+        // A button learns that the pointer is over it from a redraw, and
+        // forgets with the view: without one here nothing would light up.
+        // What the redraw would send was dealt with by [`Self::redraw`].
+        let redraw = Event::Window(window::Event::RedrawRequested(self.drawn_at));
         let pixels = self.with_ui(|ui, renderer| {
+            let _ = ui.update(
+                std::slice::from_ref(&redraw),
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
             ui.draw(renderer, &theme, &style, cursor);
             renderer.screenshot(size, 1.0, iced::Color::BLACK)
         });
