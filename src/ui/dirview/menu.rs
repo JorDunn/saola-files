@@ -117,9 +117,7 @@ impl DirectoryView {
 
     /// [`Message::Close`]'s handler.
     pub(super) fn on_close_menu(&mut self) -> (Task<ViewMessage>, Option<Event>) {
-        self.menu_open = false;
-        self.open_with_open = false;
-        (Task::none(), None)
+        (self.close_popover(), None)
     }
 
     /// [`Message::OpenSelected`]'s handler.

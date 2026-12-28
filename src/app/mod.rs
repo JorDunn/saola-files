@@ -1182,6 +1182,7 @@ mod tests {
         );
         let incident = core::failure::Incident::mint();
         let applied = undo::Applied {
+            log: None,
             result: Err(taken.to_string()),
             retry: None,
             unsettled: Vec::new(),
@@ -1201,6 +1202,7 @@ mod tests {
             "Couldn't undo that: /home/a.txt already exists."
         );
         let applied = undo::Applied {
+            log: None,
             result: Err(taken.to_string()),
             retry: None,
             unsettled: Vec::new(),
@@ -1730,6 +1732,70 @@ mod tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    /// What a process writes to its log can only be read from outside it, so
+    /// this test starts itself again and reads what the second run wrote.
+    #[tokio::test]
+    async fn a_failed_undo_is_logged_once_with_the_full_path() {
+        const CHILD: &str = "SKIDBLADNIR_TEST_UNDO_LOG_IN";
+        if let Some(root) = std::env::var_os(CHILD) {
+            fail_two_undos(std::path::Path::new(&root)).await;
+            return;
+        }
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-undo-log-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&root).unwrap();
+        let module = module_path!().split_once("::").expect("a crate name").1;
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg(format!(
+                "{module}::a_failed_undo_is_logged_once_with_the_full_path"
+            ))
+            .args(["--exact", "--nocapture"])
+            .env(CHILD, &root)
+            .output()
+            .unwrap();
+        let log = String::from_utf8_lossy(&child.stderr);
+        assert!(child.status.success(), "{log}");
+        for name in ["renamed back", "made and filled"] {
+            let path = root.join(name).display().to_string();
+            let lines = log.lines().filter(|line| line.contains(name)).count();
+            assert_eq!(lines, 1, "{name}: {log}");
+            assert!(log.contains(&path), "{name}: {log}");
+        }
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Two undos that fail: of a rename, because something has the old name,
+    /// and of a New Folder that has something in it by now.
+    async fn fail_two_undos(root: &std::path::Path) {
+        let old = root.join("renamed back");
+        std::fs::write(root.join("new"), b"").unwrap();
+        std::fs::write(&old, b"theirs").unwrap();
+        let filled = root.join("made and filled");
+        std::fs::create_dir(&filled).unwrap();
+        std::fs::write(filled.join("kept"), b"precious").unwrap();
+        for entry in [
+            undo::UndoEntry::Rename {
+                from: Location::local(&old),
+                to: Location::local(root.join("new")),
+            },
+            undo::UndoEntry::New {
+                created: Location::local(&filled),
+            },
+        ] {
+            let mut app = app();
+            app.undo_stack.push(entry);
+            let task = app.start_undo();
+            settle(&mut app, task).await;
+            assert!(app.error_notice.is_showing(), "the undo failed");
+        }
+    }
+
     /// Runs `task` to its end and hands every message it causes to the app.
     /// (`Screen::run` drops whatever has to wait, such as disk work.)
     pub(super) async fn settle(app: &mut App, task: Task<Message>) {
@@ -1976,6 +2042,7 @@ mod tests {
         let mut app = app();
         let incident = core::failure::Incident::mint;
         let applied = |undone| undo::Applied {
+            log: None,
             result: Ok(undone),
             retry: None,
             unsettled: Vec::new(),
@@ -2010,6 +2077,7 @@ mod tests {
         let _ = app.handle_undo_finished(
             core::failure::Incident::mint(),
             undo::Applied {
+                log: None,
                 result: Err("stuck".to_owned()),
                 retry: Some(retry.clone().into()),
                 unsettled: Vec::new(),

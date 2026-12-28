@@ -451,9 +451,7 @@ impl App {
     /// call starts (see `undo::UndoStack::pop`'s doc comment — there is no
     /// redo to put a failed entry back for) and clears `undo_toast`
     /// unconditionally, since whatever it was showing is necessarily the
-    /// entry just popped (`Self::push_undo`'s invariant). A failure is
-    /// worded to stderr, the same posture every other backend failure in
-    /// this file already takes.
+    /// entry just popped (`Self::push_undo`'s invariant).
     fn undo_newest(&mut self) -> (Changed, Task<Message>, Task<Message>) {
         // Undo moves files, so it waits for whatever else is moving or
         // removing them. An undo during a delete could put a file into the
@@ -495,7 +493,8 @@ impl App {
         (changed, told, undo)
     }
 
-    /// `Message::UndoFinished`: word a failure, say when a new file was kept
+    /// `Message::UndoFinished`: word a failure and write it to the log (the
+    /// one place a failed undo is logged), say when a new file was kept
     /// in the trash because something had been written to it, and put back the entry for
     /// whatever a stuck bulk-rename undo left away from its original names.
     /// After a refused undo, older entries that would act on the same names
@@ -514,6 +513,7 @@ impl App {
             bulk_rename,
             trashed,
             renamed: _,
+            log,
         } = applied;
         // Before the trash is read again: its disk may be known by this only.
         if let Some(id) = trashed {
@@ -539,7 +539,10 @@ impl App {
                 self.report_failures(incident, Operation::UndoKeptInTrash, vec![notice]);
             }
             Err(err) => {
-                eprintln!("skidbladnir: couldn't undo: {err}");
+                eprintln!(
+                    "skidbladnir: couldn't undo: {}",
+                    log.as_deref().unwrap_or(&err)
+                );
                 let operation = if partly {
                     Operation::UndoPartly
                 } else {

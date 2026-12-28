@@ -54,7 +54,7 @@ use jiff::tz::TimeZone;
 
 pub use disks::{DiskTrash, list_disk};
 
-use crate::core::failure;
+use crate::core::failure::{self, UndoError};
 use crate::core::fs::MAX_WALK_DEPTH;
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::format::local_zone;
@@ -322,14 +322,18 @@ pub fn restore(id: &TrashId) -> Result<PathBuf, VfsError> {
 /// [`restore`] for a person: the error is a phrase that says whether the
 /// item is still in the trash. The plain error goes to the log.
 pub fn restore_or_explain(id: &TrashId) -> Result<PathBuf, VfsError> {
-    try_restore(id).map_err(|refusal| {
-        eprintln!(
-            "skidbladnir: couldn't restore {}: {refusal:?}",
-            id.files_path.display()
-        );
-        VfsError::Other {
-            message: refusal.words(id),
-        }
+    restore_or_reason(id).map_err(|why| {
+        eprintln!("skidbladnir: couldn't restore: {}", why.log);
+        VfsError::Other { message: why.said }
+    })
+}
+
+/// [`restore_or_explain`] that writes nothing to the log: the caller does,
+/// with [`UndoError::log`].
+pub(crate) fn restore_or_reason(id: &TrashId) -> Result<PathBuf, UndoError> {
+    try_restore(id).map_err(|refusal| UndoError {
+        log: format!("{}: {refusal:?}", id.files_path.display()),
+        said: refusal.words(id),
     })
 }
 
