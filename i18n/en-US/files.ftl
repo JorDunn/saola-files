@@ -130,6 +130,7 @@ connect-user-label = User
 address-colon = the server name has a colon in it, so where the port starts is not clear
 address-connect-cancelled = the connection was cancelled
 address-moved-on = you moved on before the server answered
+address-overtaken = a newer request came before the server answered
 address-port = the port after the server name is not a number up to 65535
 address-invalid = it isn't a server address that can be opened
 address-unsupported = this version can't open { $scheme } addresses

@@ -30,6 +30,9 @@ pub(super) enum Arrival {
 pub(super) struct PendingConnect {
     pub(super) connect: ui::dialogs::connect::Connect,
     arrival: Arrival,
+    /// A newer request has decided where to go since this address arrived:
+    /// connecting still finishes, but the view stays where it is.
+    overtaken: bool,
     /// `None` once the attempt reaches a terminal state (`Connected` or
     /// `Failed`) — clearing it is what stops `App::subscription`'s
     /// `connect_sub` binding, the same "`Option` doubles as the
@@ -45,6 +48,14 @@ pub(super) struct PendingConnect {
     /// `host_key_reply`, for `Message::Connect(connect::Message::
     /// AuthSubmitted/AuthSkipped)`.
     auth_reply: Option<futures::channel::mpsc::Sender<Option<String>>>,
+}
+
+impl PendingConnect {
+    /// A newer request decides where the view goes. A connection the person
+    /// asked for in the window is theirs, and still goes there.
+    pub(super) fn overtake(&mut self) {
+        self.overtaken = self.arrival != Arrival::Dialog;
+    }
 }
 
 impl App {
@@ -91,6 +102,7 @@ impl App {
             connect: ui::dialogs::connect::Connect::new(uri.clone(), servers),
             request: None,
             arrival: Arrival::Dialog,
+            overtaken: false,
             host_key_reply: None,
             auth_reply: None,
         });
@@ -123,13 +135,17 @@ impl App {
             return Task::none();
         }
         let pooled = self.remote.pooled(&location).is_some();
-        // The address already being connected to, sent again: nothing to do.
-        let connecting = self
-            .pending_connect
-            .as_ref()
-            .and_then(|pending| pending.request.as_ref())
-            .is_some_and(|request| request.location == location);
-        if (connecting && !pooled) || self.turned_down(&location) {
+        // The address already being connected to, sent again: the attempt
+        // goes on, and is the newest request once more.
+        let connecting = self.pending_connect.as_mut().filter(|pending| {
+            let request = pending.request.as_ref();
+            request.is_some_and(|request| request.location == location)
+        });
+        if !pooled && let Some(pending) = connecting {
+            pending.overtaken = false;
+            return Task::none();
+        }
+        if self.turned_down(&location) {
             return Task::none();
         }
         if !remote::can_connect(&location.scheme) {
@@ -376,6 +392,7 @@ impl App {
         };
         let location = request.location.clone();
         let arrival = pending.arrival;
+        let overtaken = pending.overtaken;
         match event {
             remote::ConnectEvent::HostKeyPrompt { prompt, reply } => {
                 pending.host_key_reply = Some(reply);
@@ -393,6 +410,10 @@ impl App {
                 // (see its own doc comment) — `Self::navigate_active`'s
                 // `self.remote.pooled(..)` check is guaranteed to find it.
                 self.pending_connect = None;
+                if overtaken {
+                    self.report_address(&location, tr!("address-overtaken").into());
+                    return Task::none();
+                }
                 match arrival {
                     Arrival::Dialog => self.navigate_active(location),
                     Arrival::Open | Arrival::Reveal => self.arrive(location, arrival),
