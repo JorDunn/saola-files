@@ -120,6 +120,26 @@ fn wrapped(content: &str, size: f32, font: Font, width: f32) -> core_text::Text<
     }
 }
 
+/// How `content` is drawn so that none of it is wider than `width`. A line
+/// that holds both directions of writing can come out too wide when words are
+/// kept together, also with its names at their shortest. It is then broken
+/// anywhere, and in a narrower box if even that is not enough.
+fn held(content: &str, size: f32, font: Font, width: f32) -> core_text::Text<&str> {
+    let fits = |text| Paragraph::with_text(text).min_bounds().width <= width + 0.5;
+    let usual = wrapped(content, size, font, width);
+    if fits(usual) {
+        return usual;
+    }
+    let step = size / 2.0;
+    std::iter::successors(Some(width), |w| Some(w - step).filter(|w| *w > step))
+        .map(|w| core_text::Text {
+            wrapping: Wrapping::Glyph,
+            ..wrapped(content, size, font, w)
+        })
+        .find(|text| fits(*text))
+        .unwrap_or(usual)
+}
+
 /// The paragraph the sentence was last drawn from, and what it was fitted
 /// from: a view is laid out again on every event, and the search for a length
 /// that fits need not be.
@@ -161,9 +181,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedSentence<'_
         }
         self.shown.clone_from(&drawn.shown);
 
-        let _ = drawn
-            .paragraph
-            .update(wrapped(&self.shown, size, font, width));
+        let _ = drawn.paragraph.update(held(&self.shown, size, font, width));
         let height = drawn.paragraph.min_bounds().height;
         layout::Node::new(limits.resolve(Length::Fill, Length::Shrink, Size::new(width, height)))
     }
@@ -235,6 +253,21 @@ mod tests {
                     assert!(taken <= width + 0.5, "{taken} of {width}: {shown:?}");
                 }
             }
+        }
+    }
+
+    /// Two names read the other way, too wide even at their shortest.
+    #[test]
+    fn a_sentence_no_shortening_brings_inside_is_broken_until_it_is() {
+        let (size, font) = (13.0, Font::DEFAULT);
+        let question = "Permanently delete 12 items in the trash? This includes the disks \
+                        “مرحبا بكم في القرص الكبير” and “אבגאבגאבגאבגאבגאבגאבגאבג”.";
+        for width in (150..=900).step_by(3) {
+            let width = width as f32;
+            let taken = Paragraph::with_text(held(question, size, font, width))
+                .min_bounds()
+                .width;
+            assert!(taken <= width + 0.5, "{taken} of {width}");
         }
     }
 }

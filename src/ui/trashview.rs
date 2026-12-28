@@ -47,7 +47,7 @@
 //! pressed ([`TrashView::asked`]), whatever has turned up since.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -62,6 +62,8 @@ use crate::core::fs::format::format_record_date;
 use crate::core::fs::trash::{self, DiskTrash, TrashId, TrashedItem, Undeleted};
 use crate::core::udisks::Mount;
 use crate::core::vfs::VfsError;
+use crate::ui::display_name::readable;
+use crate::ui::fitted_sentence::{Cut, FittedSentence};
 use crate::{tr, tr_static};
 
 /// The two fixed cells at the tail of a trash row. Layout-specific to this
@@ -139,6 +141,12 @@ const PATIENCE: Duration = Duration::from_secs(3);
 /// The longest disk name shown, in width units, so that a question with two
 /// of them still fits beside its buttons.
 const DISK_NAME_UNITS: usize = 24;
+
+/// A disk's name as the question before emptying and the notes show it.
+/// Whoever formats a disk chooses its label.
+fn disk_name(name: &OsStr) -> String {
+    saola_theme::overflow::truncate(&readable(name), DISK_NAME_UNITS)
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -302,7 +310,7 @@ impl TrashView {
                 unread.push(disk.topdir.clone());
             }
             disk.mounted = true;
-            disk.name = saola_theme::overflow::truncate(&mount.label, DISK_NAME_UNITS);
+            disk.name = disk_name(OsStr::new(&mount.label));
             self.disks.push(disk);
         }
         // Never reported by UDisks: only reading it tells whether it is
@@ -326,7 +334,7 @@ impl TrashView {
         };
         if self.disks.iter().all(|disk| disk.topdir != topdir) {
             let name = topdir.file_name().unwrap_or(topdir.as_os_str());
-            let name = saola_theme::overflow::truncate(&name.to_string_lossy(), DISK_NAME_UNITS);
+            let name = disk_name(name);
             self.disks
                 .push(Disk::new(topdir.to_path_buf(), name, false));
         }
@@ -446,7 +454,8 @@ impl TrashView {
     }
 
     /// The question before emptying: what [`Self::asked`] holds, in words.
-    fn empty_question(&self) -> String {
+    /// `cut` shortens a disk's name where the question has no room for it.
+    fn empty_question(&self, cut: &Cut<'_>) -> String {
         let on = |topdir: &Path| {
             self.asked
                 .iter()
@@ -463,9 +472,9 @@ impl TrashView {
             // Something else is there or may be, or a disk was unplugged while
             // the question is open. Only what was listed is deleted.
             [] => return tr!("trash-confirm-empty-listed", count = self.asked.len()),
-            [name] => tr!("trash-disks-one", name = *name),
-            [name, other] => tr!("trash-disks-two", name = *name, other = *other),
-            [name, others @ ..] => tr!("trash-disks-many", name = *name, count = others.len()),
+            [name] => tr!("trash-disks-one", name = cut(name)),
+            [name, other] => tr!("trash-disks-two", name = cut(name), other = cut(other)),
+            [name, others @ ..] => tr!("trash-disks-many", name = cut(name), count = others.len()),
         };
         tr!(
             "trash-confirm-empty-disks",
@@ -614,7 +623,7 @@ impl TrashView {
     /// separately rather than inheriting it through the portal seam.
     pub fn view<'a>(&'a self, t: &'a Theme, s: Surface) -> Element<'a, Message> {
         let toolbar_row = if self.confirming_empty {
-            confirm_strip(t, s, self.empty_question())
+            confirm_strip(t, s, |cut| self.empty_question(cut))
         } else {
             toolbar(t, s, !self.items.is_empty() && !self.emptying)
         };
@@ -810,15 +819,16 @@ fn toolbar<'a>(t: &'a Theme, s: Surface, can_empty: bool) -> Element<'a, Message
 /// per-conflict data). `App` never sees this state at all — it's entirely
 /// local to `TrashView`, the same "self-contained per-surface state"
 /// posture `DirectoryView`'s own inline-rename state takes.
-fn confirm_strip<'a>(t: &'a Theme, s: Surface, question: String) -> Element<'a, Message> {
-    // Takes the width the buttons leave and wraps there, so a question that
-    // names disks never pushes them out of a narrow window.
-    let label = text(question)
-        .width(Fill)
-        .wrapping(text::Wrapping::WordOrGlyph)
-        .size(t.typography.size.body)
-        .font(convert::ui_font(t))
-        .color(t.on(s).primary.into_iced());
+fn confirm_strip<'a>(
+    t: &'a Theme,
+    s: Surface,
+    question: impl Fn(&Cut<'_>) -> String + 'a,
+) -> Element<'a, Message> {
+    // Takes the width the buttons leave and stays in it, so a question that
+    // names disks never pushes them out of a narrow window. It takes the
+    // strip's own text colour, and as many lines as it needs.
+    let label =
+        FittedSentence::new(question, t.typography.size.body, convert::ui_font(t)).lines(u8::MAX);
 
     let cancel = button(
         text(tr!("action-cancel"))
@@ -1276,7 +1286,7 @@ mod tests {
         run(&mut view, task).await;
         let _ = view.update(Message::EmptyRequested);
         assert_eq!(
-            view.empty_question(),
+            view.empty_question(&str::to_owned),
             "Permanently delete 3 items in the trash? \
              This includes the disks “USB” and “NAS”."
         );
@@ -1380,26 +1390,46 @@ mod tests {
         let _ = view.load();
         let _ = view.update(home());
         let _ = view.update(Message::EmptyRequested);
-        assert_eq!(view.empty_question(), ALL);
+        assert_eq!(view.empty_question(&str::to_owned), ALL);
 
         let _ = view.set_disks(&[mount(&usb, "USB")], true);
-        assert_eq!(view.empty_question(), LISTED, "being read");
+        assert_eq!(view.empty_question(&str::to_owned), LISTED, "being read");
         let _ = view.update(Message::PatienceOver(view.reads));
-        assert_eq!(view.empty_question(), LISTED, "did not answer");
+        assert_eq!(
+            view.empty_question(&str::to_owned),
+            LISTED,
+            "did not answer"
+        );
         answer(&mut view, &usb, Err(denied()));
-        assert_eq!(view.empty_question(), LISTED, "can't be read");
+        assert_eq!(view.empty_question(&str::to_owned), LISTED, "can't be read");
         let _ = view.load();
         answer(&mut view, &usb, Ok(DiskTrash::default()));
-        assert_eq!(view.empty_question(), LISTED, "home is being read");
+        assert_eq!(
+            view.empty_question(&str::to_owned),
+            LISTED,
+            "home is being read"
+        );
         let _ = view.update(home());
-        assert_eq!(view.empty_question(), ALL, "all answered");
+        assert_eq!(view.empty_question(&str::to_owned), ALL, "all answered");
         throw_away("late");
         let _ = view.update(home());
-        assert_eq!(view.empty_question(), LISTED, "one came later");
+        assert_eq!(
+            view.empty_question(&str::to_owned),
+            LISTED,
+            "one came later"
+        );
         let _ = view.update(Message::Loaded(Err(denied())));
-        assert_eq!(view.empty_question(), LISTED, "home can't be read");
+        assert_eq!(
+            view.empty_question(&str::to_owned),
+            LISTED,
+            "home can't be read"
+        );
         let _ = view.update(Message::EmptyRequested);
-        assert_ne!(view.empty_question(), ALL, "nor when that is asked about");
+        assert_ne!(
+            view.empty_question(&str::to_owned),
+            ALL,
+            "nor when that is asked about"
+        );
     }
 
     #[test]
@@ -1417,7 +1447,7 @@ mod tests {
         assert_eq!(view.set_disks(&both[1..], true).units(), 0);
         assert_eq!(names(&view.items), ["b"]);
         // The question is still about both; nothing happens to the one away.
-        assert!(view.empty_question().contains("2 items"));
+        assert!(view.empty_question(&str::to_owned).contains("2 items"));
 
         // Plugged in, out and in again while a read is running: only the
         // answer to the last read counts.
@@ -1461,7 +1491,7 @@ mod tests {
         assert_eq!(names(&view.items), ["a"]);
         let _ = view.update(Message::EmptyRequested);
         assert_eq!(
-            view.empty_question(),
+            view.empty_question(&str::to_owned),
             "Permanently delete 1 item in the trash? This includes the disk “nas”."
         );
     }
@@ -1482,9 +1512,27 @@ mod tests {
         }
         let _ = view.update(Message::EmptyRequested);
         assert_eq!(
-            view.empty_question(),
+            view.empty_question(&str::to_owned),
             "Permanently delete 3 items in the trash? This includes the disk “D0” and 2 others."
         );
+    }
+
+    #[test]
+    fn a_disk_name_cannot_disguise_the_question() {
+        let (mut view, root, usb, _) = with_disks("disguised");
+        let found = items_on(&usb, &["x"]);
+        let _ = view.set_disks(&[mount(&usb, "a\u{202e}b\nc")], true);
+        answer(&mut view, &usb, Ok(found));
+        let _ = view.update(Message::EmptyRequested);
+        let question = view.empty_question(&str::to_owned);
+        assert!(question.contains("“a\u{fffd}b\u{fffd}c”"), "{question}");
+
+        // A disk only a delete told about is named after its folder.
+        let topdir = root.join("d\u{202e}e");
+        let found = items_on(&topdir, &["y"]);
+        view.note_trashed(&found.items[0].id);
+        let noted = view.disks.iter().find(|disk| disk.topdir == topdir);
+        assert_eq!(noted.map(|disk| disk.name.as_str()), Some("d\u{fffd}e"));
     }
 
     /// The "really empty the trash?" strip replaces the toolbar above the
