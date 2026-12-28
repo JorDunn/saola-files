@@ -98,6 +98,9 @@ pub struct ViewSummary {
     /// Entries the hidden-files filter is currently holding back.
     pub hidden: usize,
     pub selection: SelectionTotals,
+    /// Nothing is selected, and has not been for a while, because a rename
+    /// is still running.
+    pub waiting: bool,
 }
 
 /// The cached totals plus the stamps that say when they are stale.
@@ -198,6 +201,7 @@ impl super::DirectoryView {
             visible: self.visible.len(),
             hidden: self.entries.len().saturating_sub(self.visible.len()),
             selection: self.summary.totals,
+            waiting: self.waits_for_rename(),
         }
     }
 

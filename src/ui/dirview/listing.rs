@@ -87,6 +87,14 @@ impl DirectoryView {
             let name = self.shown.get(old)?;
             rows.get(name.as_os_str()).copied()
         };
+        // The cursor's item is gone, so the row it goes to is not one the
+        // person chose. After a change of folder `shown` is empty, and no
+        // item counts as gone.
+        let gone = self.selection.cursor().is_some_and(|old| {
+            self.shown
+                .get(old)
+                .is_some_and(|name| !rows.contains_key(name.as_os_str()))
+        });
         // Nor does a mark on a name of a running batch move to a neighbour.
         let sure = |old: &usize| {
             !self
@@ -113,6 +121,11 @@ impl DirectoryView {
             .and_then(|old| now_at(old).or(cursor));
         self.selection.set_cursor(cursor);
         self.selection.set_anchor(anchor);
+        if self.shown.is_empty() {
+            self.selection.forget_stray();
+        } else if gone && let Some(name) = cursor.and_then(|row| names.get(row)) {
+            self.selection.stray_to(name.clone());
+        }
         self.shown = names;
     }
 }
@@ -286,6 +299,65 @@ mod tests {
         // A file that comes back is not selected again.
         relist(&mut view, vec![file("a"), file("b"), file("d")]);
         assert_eq!(selected(&view), ["a", "d"]);
+    }
+
+    /// The cursor moves to a neighbour of a file that goes, and Enter must
+    /// not open what the person never pointed at.
+    #[test]
+    fn enter_opens_no_neighbour_of_a_deleted_file() {
+        let mut view = listed_view(vec![file("a"), file("b")]);
+        act(&mut view, Action::MoveCursorDown);
+        relist(&mut view, vec![file("b")]);
+        let (_, event) = view.apply_action_for_test(Action::Descend);
+        assert!(event.is_none(), "{event:?}");
+
+        // Once the person moves, the row is theirs.
+        act(&mut view, Action::MoveCursorDown);
+        let (_, event) = view.apply_action_for_test(Action::Descend);
+        assert!(matches!(event, Some(Event::Activated(_))), "{event:?}");
+    }
+
+    /// A rename moves the neighbour, and the cursor with it: it is still a
+    /// row the person never pointed at.
+    #[test]
+    fn a_renamed_neighbour_of_a_deleted_file_is_still_not_opened() {
+        let mut view = listed_view(vec![file("a"), file("b"), file("c")]);
+        act(&mut view, Action::MoveCursorDown);
+        relist(&mut view, vec![file("b"), file("c")]);
+        let _ = view.update(Message::Watch(vec![crate::core::vfs::DirEvent::Renamed {
+            from: "b".into(),
+            to: "z".into(),
+        }]));
+        assert_eq!(cursor_name(&view).as_deref(), Some("z"));
+        let (_, event) = view.apply_action_for_test(Action::Descend);
+        assert!(event.is_none(), "{event:?}");
+    }
+
+    /// The same when this program's own file work did the renaming.
+    #[test]
+    fn file_work_that_renames_the_neighbour_does_not_make_it_the_persons() {
+        let mut view = listed_view(vec![file("a"), file("b"), file("c")]);
+        act(&mut view, Action::MoveCursorDown);
+        relist(&mut view, vec![file("b"), file("c")]);
+        view.note_work_start();
+        let renamed = [("b".into(), "z".into())];
+        let _ = view.follow_work(&renamed, &super::super::Replaced::Names(Vec::new()));
+        assert_eq!(cursor_name(&view).as_deref(), Some("z"));
+        let (_, event) = view.apply_action_for_test(Action::Descend);
+        assert!(event.is_none(), "{event:?}");
+    }
+
+    /// Nothing was lost by going elsewhere: the first row can be opened.
+    #[test]
+    fn enter_still_opens_the_first_row_of_the_next_folder() {
+        let mut view = listed_view(vec![file("a"), file("b")]);
+        act(&mut view, Action::MoveCursorDown);
+        relist(&mut view, vec![file("b")]);
+        let next = Location::local("/next");
+        let _ = view.navigate(next.clone());
+        let _ = view.update(Message::Listed(next, Ok(vec![file("b")])));
+        let (_, event) = view.apply_action_for_test(Action::Descend);
+        assert!(matches!(event, Some(Event::Activated(_))), "{event:?}");
     }
 
     #[test]
