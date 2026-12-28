@@ -5,11 +5,12 @@
 
 use std::path::PathBuf;
 
-use iced::{Event, Point, Vector, mouse, touch};
+use iced::{Event, Point, Rectangle, Vector, mouse, touch};
 
 use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
 use skidbladnir::core::fs::{ops, trash};
 use skidbladnir::core::vfs::Location;
+use skidbladnir::keymap::Action;
 use skidbladnir::ui::dialogs::bulk_rename::Mode;
 use skidbladnir::ui::dirview::{self, BulkRenameRequest};
 use skidbladnir::ui::trashview::Message as Trash;
@@ -266,10 +267,14 @@ fn a_dialog_keeps_the_pointer_from_what_is_behind_it() {
                 events.push(Event::Mouse(mouse::Event::ButtonPressed(button)));
                 events.push(Event::Mouse(mouse::Event::ButtonReleased(button)));
             }
-            events.extend([wheel(-600.0), wheel(-600.0)]);
-            events.push(Event::Mouse(mouse::Event::WheelScrolled {
-                delta: mouse::ScrollDelta::Lines { x: 0.0, y: -9.0 },
-            }));
+            // The wheel is left to the list that "Empty the trash?" is
+            // about: see the test of that below.
+            if modal != Modal::EmptyTrash {
+                events.extend([wheel(-600.0), wheel(-600.0)]);
+                events.push(Event::Mouse(mouse::Event::WheelScrolled {
+                    delta: mouse::ScrollDelta::Lines { x: 0.0, y: -9.0 },
+                }));
+            }
             for event in events {
                 let messages = sent(&mut screen, event.clone());
                 if !messages.is_empty() {
@@ -298,6 +303,177 @@ fn a_dialog_keeps_the_pointer_from_what_is_behind_it() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// Where the card of the open dialog is. The question about the Trash has no
+/// card: its strip takes that place.
+fn card(screen: &mut Screen, modal: Modal) -> Rectangle {
+    if modal == Modal::EmptyTrash {
+        let question = screen.find_starting("Permanently delete").expect("asked");
+        return screen.strip_around(question, 1.0).expect("the strip");
+    }
+    // The largest box in the middle of the window that does not fill it.
+    screen
+        .containers()
+        .into_iter()
+        .filter(|b| (b.center_x() - 700.0).abs() < 2.0 && b.width < 1000.0 && b.height < 800.0)
+        .max_by(|a, b| a.area().total_cmp(&b.area()))
+        .expect("a card")
+}
+
+/// The places on `card` that no control of it uses.
+fn blank_places(screen: &mut Screen, card: Rectangle) -> Vec<Point> {
+    let mut places = Vec::new();
+    let mut y = card.y + 2.0;
+    while y < card.y + card.height - 1.0 {
+        let mut x = card.x + 2.0;
+        while x < card.x + card.width - 1.0 {
+            let point = Point::new(x, y);
+            screen.move_to(point);
+            if matches!(
+                screen.shape_under_pointer(),
+                mouse::Interaction::None | mouse::Interaction::Idle
+            ) {
+                places.push(point);
+            }
+            x += 29.0;
+        }
+        y += 11.0;
+    }
+    places
+}
+
+fn left_click_and_tap(point: Point) -> impl Iterator<Item = Event> {
+    let id = touch::Finger(1);
+    [
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        Event::Mouse(mouse::Event::ButtonReleased(mouse::Button::Left)),
+        Event::Touch(touch::Event::FingerPressed {
+            id,
+            position: point,
+        }),
+        Event::Touch(touch::Event::FingerLifted {
+            id,
+            position: point,
+        }),
+    ]
+    .into_iter()
+}
+
+#[test]
+fn a_press_on_a_blank_part_of_a_dialog_does_nothing() {
+    let mut failures = Vec::new();
+    for modal in Modal::all() {
+        let scratch = Scratch::new();
+        let (mut screen, _) = ready(modal, &scratch);
+        open(&mut screen, modal);
+        let card = card(&mut screen, modal);
+        let places = blank_places(&mut screen, card);
+        assert!(places.len() > 20, "{modal:?}: {} places", places.len());
+        let mut failed = Vec::new();
+        for point in places {
+            screen.move_to(point);
+            for event in left_click_and_tap(point) {
+                let messages = sent(&mut screen, event);
+                if !messages.is_empty() {
+                    failed.push((point, messages));
+                }
+            }
+        }
+        if let Some((point, messages)) = failed.first() {
+            failures.push(format!(
+                "{modal:?}: {} presses, first at {point:?} sent {messages:?}",
+                failed.len()
+            ));
+        }
+
+        // A press outside the card still closes a dialog that closes so.
+        let outside = Point::new(card.x - 8.0, card.center_y());
+        eprintln!("{modal:?} {card:?}");
+        if let Some(message) = dismissal(modal) {
+            screen.move_to(outside);
+            for event in left_click_and_tap(outside) {
+                let messages = sent(&mut screen, event.clone());
+                if matches!(
+                    event,
+                    Event::Mouse(mouse::Event::ButtonPressed(_))
+                        | Event::Touch(touch::Event::FingerPressed { .. })
+                ) {
+                    assert_eq!(messages, [message], "{modal:?}: {event:?}");
+                }
+            }
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// One press beside the field being typed in, then on with the typing: the
+/// text so far is still there, and so is the dialog.
+#[test]
+fn a_press_beside_a_field_keeps_what_was_typed() {
+    for modal in [Modal::Connect, Modal::BulkRename] {
+        let mut screen = screen();
+        open(&mut screen, modal);
+        // Only Bulk rename focuses its field itself; else do what Tab does.
+        if modal == Modal::Connect {
+            screen.run(iced::widget::operation::focus_next());
+        }
+        screen.type_text("typed");
+        screen.resize(1400.0, 800.0);
+        // What was typed, as the dialog has it: the address, or the new
+        // names made from the pattern.
+        let typed = |screen: &mut Screen| match &screen.app.pending_connect {
+            Some(pending) => vec![pending.connect.uri.clone()],
+            None => screen
+                .texts_starting("")
+                .into_iter()
+                .map(|(_, text)| text)
+                .filter(|text| text.contains("typed"))
+                .collect(),
+        };
+        let before = typed(&mut screen);
+        assert!(before.concat().contains("typed"), "{modal:?}: {before:?}");
+
+        let field = screen.focused_field_bounds().expect("a focused field");
+        let card = card(&mut screen, modal);
+        let beside = Point::new(card.x + 4.0, field.center_y());
+        screen.move_to(beside);
+        screen.click_here(mouse::Button::Left);
+        screen.resize(1400.0, 800.0);
+        assert_eq!(typed(&mut screen), before, "{modal:?}");
+    }
+}
+
+/// A press the shield let through would end the typing in a field behind,
+/// even with the pointer hidden from it.
+#[test]
+fn a_press_over_a_dialog_leaves_a_field_behind_focused() {
+    // The other dialogs take the focus for themselves.
+    for modal in [
+        Modal::Properties,
+        Modal::Connect,
+        Modal::Conflict,
+        Modal::LinkConflict,
+    ] {
+        let mut screen = screen();
+        let id = screen.app.focused;
+        for action in [Action::SelectAll, Action::EditPath] {
+            screen.update(directory_message((id, dirview::Message::Action(action))));
+        }
+        screen.resize(1400.0, 800.0);
+        let field = screen.focused_field().expect("the path editor");
+        open(&mut screen, modal);
+        // Over the listing, outside every card.
+        let point = Point::new(1350.0, 700.0);
+        screen.move_to(point);
+        for event in left_click_and_tap(point).chain([Event::Mouse(mouse::Event::ButtonPressed(
+            mouse::Button::Right,
+        ))]) {
+            let _ = screen.send(event);
+        }
+        close(&mut screen, modal);
+        assert_eq!(screen.focused_field(), Some(field), "{modal:?}");
+    }
 }
 
 /// The test above means nothing unless those places react without a dialog.
@@ -353,10 +529,26 @@ fn the_wheel_over_a_dialog_scrolls_its_own_list_and_stops_there() {
     }
 }
 
+#[test]
+fn the_trash_list_can_be_looked_through_while_emptying_is_asked() {
+    let scratch = Scratch::new();
+    let (mut screen, points) = ready(Modal::EmptyTrash, &scratch);
+    open(&mut screen, Modal::EmptyTrash);
+    screen.move_to(points[0]);
+    let before = screen.scroll_offsets();
+    screen.event(wheel(-100.0));
+    assert_ne!(screen.scroll_offsets(), before);
+    // Still nothing to press there.
+    let press = Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left));
+    assert_eq!(sent(&mut screen, press), Vec::<String>::new());
+}
+
 /// A scrollbar or a finger already holding the list when a dialog appears
 /// moves it no further, and the release still gets through.
 #[test]
 fn a_drag_behind_ends_cleanly_when_a_dialog_opens() {
+    // All of them are tried, so that a failure names every dialog it holds for.
+    let mut failures = Vec::new();
     for modal in Modal::all() {
         // A row of a folder takes a finger for itself, so only the Trash
         // list can be dragged by one.
@@ -404,11 +596,11 @@ fn a_drag_behind_ends_cleanly_when_a_dialog_opens() {
             open(&mut screen, modal);
             let held = screen.scroll_offsets();
             drag_to(&mut screen, 120.0);
-            assert_eq!(
-                screen.scroll_offsets(),
-                held,
-                "{modal:?}, finger {by_finger}: still dragging behind"
-            );
+            if screen.scroll_offsets() != held {
+                failures.push(format!(
+                    "{modal:?}, finger {by_finger}: still dragging behind"
+                ));
+            }
             if by_finger {
                 screen.touch(touch::Event::FingerLifted {
                     id: touch::Finger(1),
@@ -422,13 +614,14 @@ fn a_drag_behind_ends_cleanly_when_a_dialog_opens() {
             close(&mut screen, modal);
             let released = screen.scroll_offsets();
             drag_to(&mut screen, 180.0);
-            assert_eq!(
-                screen.scroll_offsets(),
-                released,
-                "{modal:?}, finger {by_finger}: the release was lost"
-            );
+            if screen.scroll_offsets() != released {
+                failures.push(format!(
+                    "{modal:?}, finger {by_finger}: the release was lost"
+                ));
+            }
         }
     }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
 /// The header belongs to the window, not to what a dialog covers.
@@ -459,25 +652,46 @@ fn the_header_still_moves_and_closes_the_window() {
     }
 }
 
-/// A dialog with its own scrim would be outside all of the above.
-#[test]
-fn every_modal_scrim_is_the_shared_one() {
-    fn walk(dir: &std::path::Path, found: &mut Vec<PathBuf>) {
+/// The source files under `src` in which `wanted` occurs.
+fn sources_with(wanted: &str) -> Vec<PathBuf> {
+    fn walk(dir: &std::path::Path, wanted: &str, found: &mut Vec<PathBuf>) {
         for entry in std::fs::read_dir(dir).expect("the sources").flatten() {
             let path = entry.path();
             if path.is_dir() {
-                walk(&path, found);
-            } else if std::fs::read_to_string(&path)
-                .is_ok_and(|source| source.contains(concat!("ScrimKind", "::Modal")))
-            {
+                walk(&path, wanted, found);
+            } else if std::fs::read_to_string(&path).is_ok_and(|source| source.contains(wanted)) {
                 found.push(path);
             }
         }
     }
     let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut found = Vec::new();
-    walk(&src, &mut found);
-    assert_eq!(found, [src.join("ui/shield.rs")]);
+    walk(&src, wanted, &mut found);
+    found.sort();
+    found
+}
+
+/// A dialog with its own scrim would be outside all of the above.
+#[test]
+fn every_modal_scrim_is_the_shared_one() {
+    let src = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+    assert_eq!(
+        sources_with(concat!("Scrim", "Kind")),
+        [src.join("ui/shield.rs")]
+    );
+}
+
+/// The same for a dialog with a home-made backdrop, or none: it would still
+/// be drawn as a dialog's card, and a card nobody listed makes one too many.
+/// It assumes one card to a file.
+#[test]
+fn every_dialog_card_belongs_to_a_listed_dialog() {
+    let cards = sources_with(concat!("style::dialog::", "surface(t)"));
+    // "Empty the trash?" has a strip, not a card.
+    let listed = Modal::all()
+        .filter(|modal| *modal != Modal::EmptyTrash)
+        .count();
+    assert_eq!(cards.len(), listed, "{cards:#?}");
 }
 
 /// Three windows stacked on a 1080-pixel screen are about this tall each.

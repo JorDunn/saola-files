@@ -226,19 +226,12 @@ impl App {
             return Vec::new();
         };
         let t = &self.theme;
-        let scrim = skidbladnir::ui::shield::scrim(t, None);
         let refusal = pending
             .refused
             .then(|| self.apply_refusal(pending.opened_at))
             .flatten();
-        let card = iced::widget::container(
-            dialog::view(t, &pending.dialog, refusal).map(Message::BulkRename),
-        )
-        .width(iced::Fill)
-        .height(iced::Fill)
-        .align_x(iced::alignment::Horizontal::Center)
-        .align_y(iced::alignment::Vertical::Center);
-        vec![scrim, card.into()]
+        let card = dialog::view(t, &pending.dialog, refusal).map(Message::BulkRename);
+        skidbladnir::ui::shield::dialog(t, None, card)
     }
 }
 
