@@ -1185,6 +1185,44 @@ mod tests {
         sweep_every_size(&["WHATSAPP_BACKUP_MARCH_2026.PDF"], ".PDF”");
     }
 
+    /// A line that holds both directions of writing can be laid out wider
+    /// than its box. Which lengths do that depends on the font, so this
+    /// takes names of one to seven words, at the widths the card can have.
+    fn sweep_mixed_directions(words: &str) {
+        let words: Vec<&str> = words.split(' ').collect();
+        for count in 1..=words.len() {
+            for ending in [".docx", ".pdf", ".pdf.exe", ".jpg"] {
+                let name = format!("{} 2026{ending}", words[..count].join(" "));
+                let sizes = [(1100, 720), (500, 320), (360, 400), (240, 400)];
+                sweep(&[&name], &format!("{ending}”"), sizes.into_iter());
+            }
+        }
+    }
+
+    #[test]
+    fn a_hebrew_name_is_whole_or_cannot_be_deleted() {
+        sweep_mixed_directions("משפחה שלום עולם דוח שנתי סיכום הנהלה");
+    }
+
+    #[test]
+    fn an_arabic_name_is_whole_or_cannot_be_deleted() {
+        sweep_mixed_directions("تقرير المبيعات السنوي فاتورة العملاء الشهرية النهائية");
+    }
+
+    #[test]
+    fn a_persian_name_is_whole_or_cannot_be_deleted() {
+        sweep_mixed_directions("گزارش فروش سالانه شرکت خانواده پرونده نهایی");
+    }
+
+    /// One letter wider than a narrow card.
+    #[test]
+    fn one_very_wide_letter_is_whole_or_cannot_be_deleted() {
+        let sizes = (220..=280)
+            .step_by(5)
+            .flat_map(|width| [(width, 400), (width, 500)]);
+        sweep(&["\u{FDFD}"], "\u{FDFD}”", sizes);
+    }
+
     #[test]
     fn a_count_is_whole_or_cannot_be_deleted_at_any_size() {
         sweep_every_size(&["a", "b", "c"], "3 items");

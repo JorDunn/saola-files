@@ -40,7 +40,7 @@ use crate::tr;
 use crate::ui::display_name;
 use crate::ui::fresh_pointer::FreshPointer;
 use crate::ui::pinned_footer::PinnedFooter;
-use crate::ui::short_window::{Ends, Fit, FittedLine, ShortWindow, WholeLines};
+use crate::ui::short_window::{Ends, Fit, FittedLine, ShortWindow, WholeLines, WrappedName};
 
 /// Roughly how many lines of the title the name may take, so that the whole
 /// question can normally be read in a small window. The buttons don't rely
@@ -214,8 +214,14 @@ pub fn view<'a>(t: &'a Theme, dialog: &'a ConfirmDelete) -> Element<'a, Message>
         let fit = Fit::default();
         let size = t.typography.size.dialog_title;
         let name_units = overflow::unit_budget(t.sizes.dialog_width * name_lines, size);
-        let title = wrapped(t, dialog.title(name_units), size);
-        let words = words(t, title, size, tr!("confirm-delete-body"), gap);
+        let title = WrappedName::new(
+            dialog.title(name_units),
+            size,
+            convert::display_font(t),
+            t.on_paper.primary.into_iced(),
+            fit.clone(),
+        );
+        let words = words(t, title.into(), size, tr!("confirm-delete-body"), gap);
         let pair = buttons(
             t,
             dialog.focus,
@@ -293,17 +299,6 @@ fn card<'a>(
     container(container(content).width(Length::Fixed(t.sizes.dialog_width)))
         .style(style::dialog::surface(t))
         .padding(padding)
-        .into()
-}
-
-/// A title that wraps.
-fn wrapped<'a>(t: &'a Theme, title: String, size: f32) -> Element<'a, Message> {
-    text(title)
-        .size(size)
-        .font(convert::display_font(t))
-        .color(t.on_paper.primary.into_iced())
-        .wrapping(Wrapping::WordOrGlyph)
-        .width(Fill)
         .into()
 }
 

@@ -1,7 +1,7 @@
 //! Widgets for a question in a window that may be too small for it:
 //! [`ShortWindow`] takes the first version of it that can be drawn whole,
-//! [`Ends`] and [`FittedLine`] tell it when their part can't be, and
-//! [`WholeLines`] cuts between lines, never through one.
+//! [`Ends`], [`WrappedName`] and [`FittedLine`] tell it when their part can't
+//! be, and [`WholeLines`] cuts between lines, never through one.
 
 use std::cell::Cell;
 use std::rc::Rc;
@@ -550,6 +550,114 @@ where
     }
 }
 
+/// Text that names something, wrapped to the width there is. Reports to `fit`
+/// when it is drawn wider than that all the same: a letter wider than the box,
+/// or a line that holds both directions of writing.
+pub struct WrappedName {
+    content: String,
+    size: f32,
+    font: Font,
+    color: Color,
+    fit: Fit,
+}
+
+impl WrappedName {
+    pub fn new(content: String, size: f32, font: Font, color: Color, fit: Fit) -> Self {
+        Self {
+            content,
+            size,
+            font,
+            color,
+            fit,
+        }
+    }
+}
+
+/// The paragraph [`WrappedName`] was last drawn from.
+#[derive(Default)]
+struct Wrapped(core_text::paragraph::Plain<Paragraph>);
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for WrappedName {
+    fn tag(&self) -> widget::tree::Tag {
+        widget::tree::Tag::of::<Wrapped>()
+    }
+
+    fn state(&self) -> widget::tree::State {
+        widget::tree::State::new(Wrapped::default())
+    }
+
+    fn size(&self) -> Size<Length> {
+        Size::new(Length::Fill, Length::Shrink)
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        _renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let width = limits.max().width;
+        let paragraph = &mut tree.state.downcast_mut::<Wrapped>().0;
+        let _ = paragraph.update(core_text::Text {
+            content: &self.content,
+            bounds: Size::new(width, limits.max().height),
+            size: Pixels(self.size),
+            line_height: LineHeight::default(),
+            font: self.font,
+            align_x: core_text::Alignment::Default,
+            align_y: iced::alignment::Vertical::Top,
+            shaping: Shaping::default(),
+            wrapping: Wrapping::WordOrGlyph,
+        });
+        let taken = paragraph.min_bounds();
+        // Half a pixel of rounding is not a cut.
+        if taken.width > width + 0.5 {
+            self.fit.miss();
+        }
+        layout::Node::new(limits.resolve(
+            Length::Fill,
+            Length::Shrink,
+            Size::new(width, taken.height),
+        ))
+    }
+
+    fn operate(
+        &mut self,
+        _tree: &mut Tree,
+        layout: Layout<'_>,
+        _renderer: &iced::Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        operation.text(None, layout.bounds(), &self.content);
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        _theme: &iced::Theme,
+        _style: &renderer::Style,
+        layout: Layout<'_>,
+        _cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        let bounds = layout.bounds();
+        core_text::Renderer::fill_paragraph(
+            renderer,
+            tree.state.downcast_ref::<Wrapped>().0.raw(),
+            Point::new(bounds.x, bounds.y),
+            self.color,
+            *viewport,
+        );
+    }
+}
+
+impl<'a, Message: 'a> From<WrappedName> for Element<'a, Message> {
+    fn from(name: WrappedName) -> Self {
+        Element::new(name)
+    }
+}
+
 /// One line naming something, with the name cut in the middle just as far as
 /// the measured width asks (see [`display_name::shorten_until`]). Reports to
 /// `fit` when no cut is short enough.
@@ -587,6 +695,20 @@ impl<'a> FittedLine<'a> {
 }
 
 type Paragraph = <iced::Renderer as core_text::Renderer>::Paragraph;
+
+/// The line `sentence` makes around `name`, with the name cut as far as `fits`
+/// asks, and whether that was far enough. It is not for a sentence too wide
+/// without any of the name, such as one that only counts items.
+fn cut_line(
+    name: &str,
+    sentence: impl Fn(&str) -> String,
+    fits: impl Fn(&str) -> bool,
+) -> (String, bool) {
+    match display_name::shorten_until(name, |name| fits(&sentence(name))) {
+        Some(name) => (sentence(&name), true),
+        None => (sentence("…"), false),
+    }
+}
 
 /// `content` as text that stays on one line, however long.
 fn one_line(content: &str, size: f32, font: Font) -> core_text::Text<&str> {
@@ -629,17 +751,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedLine<'_> {
         let width = limits.max().width;
         let (size, font) = (self.size, self.font);
         let height = LineHeight::default().to_absolute(Pixels(size)).0;
-        let fits = |name: &str| {
-            let line = (self.sentence)(name);
-            Paragraph::with_text(one_line(line.as_str(), size, font)).min_width() <= width
-        };
-        let name = display_name::shorten_until(&self.name, fits).unwrap_or_else(|| {
-            self.fit.miss();
-            "…".to_owned()
-        });
-        self.shown = (self.sentence)(&name);
-        // A sentence with no name in it can be too wide just as well.
-        if !fits(&name) {
+        let fits =
+            |line: &str| Paragraph::with_text(one_line(line, size, font)).min_width() <= width;
+        let (shown, whole) = cut_line(&self.name, &self.sentence, fits);
+        self.shown = shown;
+        if !whole {
             self.fit.miss();
         }
         let _ = tree
@@ -811,6 +927,24 @@ mod tests {
         assert_eq!(lay_out(125.0), (10.0, 0.0, false));
         assert_eq!(lay_out(124.0), (25.0, 15.0, false));
         assert_eq!(lay_out(59.0), (25.0, 15.0, true));
+    }
+
+    #[test]
+    fn a_line_that_stays_too_wide_is_not_whole() {
+        let fits = |line: &str| line.chars().count() <= 12;
+        let around = |name: &str| format!("Go {name}?");
+        assert_eq!(cut_line("abc", around, fits), ("Go abc?".to_owned(), true));
+        // Not even the extension has room.
+        assert_eq!(
+            cut_line("abc.long-ending", around, fits),
+            ("Go …?".to_owned(), false)
+        );
+        // A sentence with no name in it can be too wide just as well.
+        let counted = |_: &str| "Delete 3 items?".to_owned();
+        assert_eq!(
+            cut_line("abc", counted, fits),
+            ("Delete 3 items?".to_owned(), false)
+        );
     }
 
     #[test]
