@@ -262,6 +262,16 @@ impl DirectoryView {
         )
     }
 
+    /// The entry on the cursor row, for Enter while nothing is selected.
+    /// `None` while an item is held, and on a row the view moved
+    /// the cursor to by itself: that would be a neighbour of the file the
+    /// person meant.
+    fn cursor_entry(&self) -> Option<&FileEntry> {
+        let entry = self.entry_at(self.selection.cursor()?)?;
+        let chosen = !self.selection.is_holding() && !self.selection.is_stray(&entry.name);
+        chosen.then_some(entry)
+    }
+
     /// The rows Enter/double-click should act on: the current selection,
     /// falling back to the cursor row alone if nothing's selected. A lone
     /// selected directory descends into it; anything else (files, or a
@@ -271,11 +281,7 @@ impl DirectoryView {
         // means a lookup per selected name (typically a handful of rows,
         // never the full directory) rather than a `visible`-order scan.
         let entries: Vec<&FileEntry> = if self.selection.is_empty() {
-            self.selection
-                .cursor()
-                .and_then(|cursor| self.entry_at(cursor))
-                .into_iter()
-                .collect()
+            self.cursor_entry().into_iter().collect()
         } else {
             self.selection
                 .selected_names()

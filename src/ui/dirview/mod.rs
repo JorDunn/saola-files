@@ -88,7 +88,7 @@ pub use reread::Replaced;
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::sync::{Arc, Weak};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use iced::widget::{Id, scrollable};
 use iced::{Element, Size, Subscription, Task, keyboard};
@@ -219,6 +219,9 @@ pub enum Message {
     /// number: applied as a [`Message::WatchRefreshed`] unless it is out of
     /// date (`details.rs`).
     DetailsRead(u64, Location, Vec<(OsString, Option<FileEntry>)>),
+    /// A hold with this number has lasted long enough to be said
+    /// (`sent_rename.rs`).
+    HoldLasted(u64),
     /// The answer to the reading with this number: a [`Message::Listed`]
     /// that is ignored when it is out of date (`reread.rs`).
     Read(Arc<u64>, Location, Result<Vec<FileEntry>, VfsError>),
@@ -466,6 +469,13 @@ pub struct DirectoryView {
     /// Whether something is in front of this view; see
     /// [`Self::set_covered`].
     covered: bool,
+    /// How long a hold lasts before the status bar says why nothing is
+    /// selected (`sent_rename.rs`).
+    hold_notice_after: Duration,
+    /// The hold the timer was last started for, and the last one that has
+    /// outlasted its timer.
+    hold_timed: u64,
+    hold_noticed: u64,
     /// The resolved shortcut table (`files.toml`'s `[keys]` over the
     /// defaults), shared with every other view through one `Arc`.
     keymap: Arc<Keymap>,
@@ -571,6 +581,9 @@ impl DirectoryView {
             // --- features (alphabetical) ---
             batches: HashMap::new(),
             covered: false,
+            hold_notice_after: sent_rename::HOLD_NOTICE_AFTER,
+            hold_timed: 0,
+            hold_noticed: 0,
             keymap: Arc::clone(&config.keys),
             listed: false,
             menu_anchor: None,
@@ -750,7 +763,7 @@ impl DirectoryView {
         self.drop_stale_menu_anchor();
         // The one place the status bar's totals are brought up to date.
         self.sync_summary(entries_may_change, refresh_signal);
-        (Task::batch([task, refocus]), event)
+        (Task::batch([task, refocus, self.time_hold()]), event)
     }
 
     /// The message match `update` wraps.
@@ -801,6 +814,10 @@ impl DirectoryView {
             Message::Context(inner) => self.on_context(inner),
             Message::DetailsRead(number, location, results) => {
                 self.on_details_read(number, location, results)
+            }
+            Message::HoldLasted(hold) => {
+                self.hold_noticed = hold;
+                (Task::none(), None)
             }
             Message::ListingResized(size) => self.on_listing_resized(size),
             Message::ListingShown(size) => self.on_listing_shown(size),
