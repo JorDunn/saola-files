@@ -21,6 +21,23 @@
 //! [`SystemClipboard::retire`] clears one without touching an entry another
 //! program has put there meanwhile.
 //!
+//! **A Cut is pasted once.** Another window of this app that pastes a Cut
+//! takes the entry off the clipboard ([`SystemClipboard::retire_pasted`])
+//! when its move *starts*, and the window that cut looks at the clipboard
+//! before it pastes ([`SystemClipboard::holds`]). Windows are separate
+//! processes that can't see each other's work, so once its entry is gone
+//! the Cut is dropped, whatever replaced it: the files may still be in place
+//! only because the other move has not finished. What the clipboard can't
+//! say:
+//!
+//! - A program that pastes a Cut and leaves the entry there can't be seen at
+//!   all, and neither can a clipboard manager that puts a cleared entry back.
+//!   The window that cut would move whatever then has the old names.
+//! - Looking and taking are separate requests, so two pastes in two windows
+//!   within the same few milliseconds could both move.
+//! - An entry that is gone may never have been pasted. The person has to cut
+//!   again, and is told so.
+//!
 //! **Two MIME types, one write.** [`SystemClipboard::write`] offers both
 //! [`URI_LIST_MIME`] (`text/uri-list`, RFC 2483 — every clipboard consumer
 //! on Linux understands this one, including browsers/GTK/Qt apps with no
@@ -94,6 +111,33 @@ pub const GNOME_COPIED_FILES_MIME: &str = "x-special/gnome-copied-files";
 pub struct ForeignClipboard {
     pub op: ClipboardOp,
     pub locations: Vec<Location>,
+    /// How many addresses in the entry are not local files, and so are not
+    /// in `locations`.
+    pub others: usize,
+    /// Which entry this was read from.
+    pub seen: Seen,
+}
+
+/// The entry a [`ForeignClipboard`] came from, so that a Cut can be taken off
+/// the clipboard once it is pasted.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Seen {
+    types: Vec<String>,
+    mime: &'static str,
+    contents: Vec<u8>,
+    /// How many Cuts had been pasted when the read was asked for.
+    pasted_before: u64,
+}
+
+/// What became of an entry this app put on the clipboard.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Held {
+    /// It is still there.
+    Yes,
+    /// Something cleared or replaced it: it may have been pasted.
+    Gone,
+    /// The clipboard can't be read, so neither can be said.
+    Unknown,
 }
 
 // ── The desktop's clipboard ─────────────────────────────────────────────
@@ -199,6 +243,11 @@ struct Shared {
     /// not by the blocking work they start, so work that runs late can tell
     /// that it is out of date.
     newest: AtomicU64,
+    /// The number of the last entry that reached the clipboard with file
+    /// addresses, so that others could paste it; 0 before there is one.
+    offered: AtomicU64,
+    /// How many Cuts read from the clipboard have been pasted here.
+    pasted: AtomicU64,
     /// Held while the clipboard is changed. `retire` looks before it
     /// clears, and an entry of ours must not arrive in between.
     changing: Mutex<()>,
@@ -213,6 +262,8 @@ impl SystemClipboard {
             desktop: Box::new(desktop),
             marker: format!("application/x-skidbladnir-entry-{id:016x}-"),
             newest: AtomicU64::new(0),
+            offered: AtomicU64::new(0),
+            pasted: AtomicU64::new(0),
             changing: Mutex::new(()),
         }))
     }
@@ -241,8 +292,13 @@ impl SystemClipboard {
                 return Ok(());
             }
             let mut sources = file_sources(op, &locations);
+            let has_addresses = !sources.is_empty();
             sources.push((format!("{}{number}", shared.marker), Vec::new()));
-            shared.desktop.offer(sources)
+            shared.desktop.offer(sources)?;
+            if has_addresses {
+                shared.offered.store(number, Ordering::SeqCst);
+            }
+            Ok(())
         }))
     }
 
@@ -263,14 +319,66 @@ impl SystemClipboard {
         }))
     }
 
+    /// This app's newest entry, if other programs and windows could have
+    /// pasted it. `None` while it is not on the clipboard yet, when writing
+    /// it failed, and when it held no file addresses.
+    pub fn shared_entry(&self) -> Option<u64> {
+        let newest = self.0.newest.load(Ordering::SeqCst);
+        (newest != 0 && self.0.offered.load(Ordering::SeqCst) == newest).then_some(newest)
+    }
+
+    /// Whether `entry`, from [`Self::shared_entry`], is still on the
+    /// clipboard.
+    pub fn holds(&self, entry: u64) -> BoxFuture<'static, Held> {
+        let shared = self.0.clone();
+        Box::pin(async move {
+            run_blocking(move || {
+                let _changing = shared.lock();
+                let types = shared.desktop.types()?;
+                Ok(if shared.own_entry(&types) == Some(entry) {
+                    Held::Yes
+                } else {
+                    Held::Gone
+                })
+            })
+            .await
+            .unwrap_or(Held::Unknown)
+        })
+    }
+
+    /// Whether another Cut read from the clipboard was pasted since `seen`
+    /// was asked for: two quick pastes read the same entry.
+    pub fn pasted_since(&self, seen: &Seen) -> bool {
+        self.0.pasted.load(Ordering::SeqCst) != seen.pasted_before
+    }
+
+    /// Takes a Cut that was just pasted here off the clipboard, whoever put
+    /// it there, so that no one pastes it again. An entry that has arrived
+    /// since it was read is left alone (with the same gap as
+    /// [`Self::retire`]).
+    pub fn retire_pasted(&self, seen: Seen) -> BoxFuture<'static, Result<(), String>> {
+        let shared = self.0.clone();
+        shared.pasted.fetch_add(1, Ordering::SeqCst);
+        Box::pin(run_blocking(move || {
+            let _changing = shared.lock();
+            if shared.desktop.types()? == seen.types
+                && shared.desktop.contents(seen.mime) == Some(seen.contents)
+            {
+                shared.desktop.clear()?;
+            }
+            Ok(())
+        }))
+    }
+
     /// Best-effort read of what another program put on the clipboard, for
     /// `App::start_paste` when the *internal* clipboard is empty. See the
     /// module doc comment's "Best-effort, always" section for what degrades
     /// to `None`.
     pub fn read(&self) -> BoxFuture<'static, Option<ForeignClipboard>> {
         let shared = self.0.clone();
+        let pasted_before = shared.pasted.load(Ordering::SeqCst);
         Box::pin(async move {
-            run_blocking(move || Ok(shared.read_blocking()))
+            run_blocking(move || Ok(shared.read_blocking(pasted_before)))
                 .await
                 .ok()
                 .flatten()
@@ -290,17 +398,41 @@ impl Shared {
             .find_map(|mime| mime.strip_prefix(&self.marker)?.parse().ok())
     }
 
-    fn read_blocking(&self) -> Option<ForeignClipboard> {
-        if self.own_entry(&self.desktop.types().ok()?).is_some() {
+    fn read_blocking(&self, pasted_before: u64) -> Option<ForeignClipboard> {
+        let types = self.desktop.types().ok()?;
+        if self.own_entry(&types).is_some() {
             return None;
         }
-        if let Some(buf) = self.desktop.contents(GNOME_COPIED_FILES_MIME) {
-            return Some(parse_gnome_copied_files(&buf));
+        let (mime, contents) = [GNOME_COPIED_FILES_MIME, URI_LIST_MIME]
+            .into_iter()
+            .find_map(|mime| Some((mime, self.desktop.contents(mime)?)))?;
+        // Each look is a request of its own: the entry may have been
+        // replaced between them, by one of ours too.
+        if self.desktop.types().ok()? != types {
+            return None;
         }
-        let buf = self.desktop.contents(URI_LIST_MIME)?;
+        let (op, locations) = if mime == GNOME_COPIED_FILES_MIME {
+            parse_gnome_copied_files(&contents)
+        } else {
+            (ClipboardOp::Copy, parse_uri_list(&contents))
+        };
+        // Blank lines and comments are no address; neither is the verb.
+        let verb = usize::from(mime == GNOME_COPIED_FILES_MIME);
+        let others = lines(&contents)
+            .skip(verb)
+            .filter(|line| !line.is_empty() && !line.starts_with(b"#"))
+            .filter(|line| parse_file_uri(line).is_none())
+            .count();
         Some(ForeignClipboard {
-            op: ClipboardOp::Copy,
-            locations: parse_uri_list(&buf),
+            op,
+            locations,
+            others,
+            seen: Seen {
+                types,
+                mime,
+                contents,
+                pasted_before,
+            },
         })
     }
 }
@@ -376,7 +508,7 @@ fn parse_uri_list(buf: &[u8]) -> Vec<Location> {
     local_files(lines(buf))
 }
 
-fn parse_gnome_copied_files(buf: &[u8]) -> ForeignClipboard {
+fn parse_gnome_copied_files(buf: &[u8]) -> (ClipboardOp, Vec<Location>) {
     let mut lines = lines(buf);
     let op = match lines.next() {
         Some(b"cut") => ClipboardOp::Cut,
@@ -385,10 +517,7 @@ fn parse_gnome_copied_files(buf: &[u8]) -> ForeignClipboard {
         // for a bare `text/uri-list` source.
         _ => ClipboardOp::Copy,
     };
-    ForeignClipboard {
-        op,
-        locations: local_files(lines),
-    }
+    (op, local_files(lines))
 }
 
 // ── spawn_blocking bridge ────────────────────────────────────────────────
@@ -453,11 +582,8 @@ mod tests {
     fn parse_gnome_copied_files_reads_the_cut_verb_and_every_uri() {
         let buf = b"cut\nfile:///a\nfile:///b";
         let parsed = parse_gnome_copied_files(buf);
-        assert_eq!(parsed.op, ClipboardOp::Cut);
-        assert_eq!(
-            parsed.locations,
-            vec![Location::local("/a"), Location::local("/b")]
-        );
+        assert_eq!(parsed.0, ClipboardOp::Cut);
+        assert_eq!(parsed.1, vec![Location::local("/a"), Location::local("/b")]);
     }
 
     #[test]
@@ -467,9 +593,9 @@ mod tests {
         // list, just conservatively as `Copy` (see the module doc comment).
         let buf = b"file:///a";
         let parsed = parse_gnome_copied_files(buf);
-        assert_eq!(parsed.op, ClipboardOp::Copy);
+        assert_eq!(parsed.0, ClipboardOp::Copy);
         assert!(
-            parsed.locations.is_empty(),
+            parsed.1.is_empty(),
             "the \"verb\" line was consumed, not a path"
         );
     }
@@ -596,6 +722,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn only_an_entry_with_addresses_is_asked_after() {
+        let (clipboard, desktop) = clipboard();
+        let write = |item| clipboard.write(ClipboardOp::Cut, vec![item]);
+        write(server("/srv/x")).await.unwrap();
+        assert_eq!(clipboard.shared_entry(), None);
+
+        let cut = write(Location::local("/a"));
+        assert_eq!(clipboard.shared_entry(), None, "not written yet");
+        cut.await.unwrap();
+        let entry = clipboard.shared_entry().unwrap();
+        assert_eq!(clipboard.holds(entry).await, Held::Yes);
+        copy_elsewhere(&desktop);
+        assert_eq!(clipboard.holds(entry).await, Held::Gone);
+        desktop.clear().unwrap();
+        assert_eq!(clipboard.holds(entry).await, Held::Gone);
+    }
+
+    #[tokio::test]
+    async fn a_pasted_cut_is_not_cleared_once_another_entry_has_arrived() {
+        let (clipboard, desktop) = clipboard();
+        let cut = |path: &str| {
+            let body = format!("cut\nfile://{path}").into_bytes();
+            vec![(GNOME_COPIED_FILES_MIME.to_owned(), body)]
+        };
+        desktop.offer(cut("/read")).unwrap();
+        let read = clipboard.read().await.unwrap();
+        // Of the same types, so only the contents tell them apart.
+        desktop.offer(cut("/newer")).unwrap();
+
+        clipboard.retire_pasted(read.seen).await.unwrap();
+
+        assert_eq!(
+            desktop.contents(GNOME_COPIED_FILES_MIME).unwrap(),
+            b"cut\nfile:///newer"
+        );
+    }
+
+    #[tokio::test]
     async fn writing_nothing_leaves_the_clipboard_alone() {
         let (clipboard, desktop) = clipboard();
         copy_elsewhere(&desktop);
@@ -619,6 +783,49 @@ mod tests {
             let read = clipboard.read().await.unwrap();
             assert_eq!(read.locations, [Location::local("/ok")], "{mime}");
         }
+    }
+
+    /// A clipboard whose entry is replaced between two looks at it.
+    struct Swapped {
+        entry: MemoryDesktop,
+        next: Mutex<Option<Entry>>,
+    }
+
+    impl Desktop for Swapped {
+        fn types(&self) -> Result<Vec<String>, String> {
+            self.entry.types()
+        }
+
+        fn contents(&self, mime: &str) -> Option<Vec<u8>> {
+            if let Some(next) = self.next.lock().unwrap().take() {
+                self.entry.offer(next).unwrap();
+            }
+            self.entry.contents(mime)
+        }
+
+        fn offer(&self, sources: Entry) -> Result<(), String> {
+            self.entry.offer(sources)
+        }
+
+        fn clear(&self) -> Result<(), String> {
+            self.entry.clear()
+        }
+    }
+
+    /// Among others, our own new entry must not be read as another program's.
+    #[tokio::test]
+    async fn an_entry_replaced_while_it_is_read_is_not_pasted() {
+        let entry = MemoryDesktop::default();
+        copy_elsewhere(&entry);
+        let newer = vec![
+            (URI_LIST_MIME.to_owned(), b"file:///newer".to_vec()),
+            ("application/x-newer".to_owned(), Vec::new()),
+        ];
+        let desktop = Swapped {
+            entry,
+            next: Mutex::new(Some(newer)),
+        };
+        assert_eq!(SystemClipboard::new(desktop).read().await, None);
     }
 
     // ── names that are not UTF-8, on real files ─────────────────────────
@@ -659,8 +866,8 @@ mod tests {
 
         let parsed = parse_gnome_copied_files(&buf);
 
-        assert_eq!(parsed.op, ClipboardOp::Cut);
-        assert_eq!(parsed.locations, [Location::local(&path)]);
+        assert_eq!(parsed.0, ClipboardOp::Cut);
+        assert_eq!(parsed.1, [Location::local(&path)]);
         let _ = std::fs::remove_dir_all(root);
     }
 

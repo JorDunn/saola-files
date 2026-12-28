@@ -389,7 +389,6 @@ fn a_press_on_a_blank_part_of_a_dialog_does_nothing() {
 
         // A press outside the card still closes a dialog that closes so.
         let outside = Point::new(card.x - 8.0, card.center_y());
-        eprintln!("{modal:?} {card:?}");
         if let Some(message) = dismissal(modal) {
             screen.move_to(outside);
             for event in left_click_and_tap(outside) {
@@ -407,8 +406,8 @@ fn a_press_on_a_blank_part_of_a_dialog_does_nothing() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// One press beside the field being typed in, then on with the typing: the
-/// text so far is still there, and so is the dialog.
+/// One press beside the field being typed in: the text so far is still there,
+/// and so is the dialog.
 #[test]
 fn a_press_beside_a_field_keeps_what_was_typed() {
     for modal in [Modal::Connect, Modal::BulkRename] {
@@ -499,8 +498,24 @@ fn the_same_places_react_while_no_dialog_is_open() {
                 lit || hand || !right.is_empty() || moved,
                 "{modal:?}: nothing to guard at {point:?}"
             );
+            // Every place with the hand is a row or button that lights up, so
+            // the pictures compared above must be able to show that.
+            assert!(lit || !hand, "{modal:?}: {point:?} does not light up");
         }
     }
+}
+
+/// The caret of a field blinks every half second. Pictures are drawn at one
+/// time, so that a slow machine sees the same as a fast one.
+#[test]
+fn two_pictures_of_a_field_are_alike_however_long_between_them() {
+    let mut screen = screen();
+    open(&mut screen, Modal::BulkRename);
+    assert!(screen.focused_field().is_some(), "a caret to draw");
+    let first = screen.drawn();
+    std::thread::sleep(std::time::Duration::from_millis(500));
+    screen.draw_again();
+    assert!(screen.drawn() == first, "the picture changed by itself");
 }
 
 #[test]
@@ -686,7 +701,7 @@ fn every_modal_scrim_is_the_shared_one() {
 /// It assumes one card to a file.
 #[test]
 fn every_dialog_card_belongs_to_a_listed_dialog() {
-    let cards = sources_with(concat!("style::dialog::", "surface(t)"));
+    let cards = sources_with(concat!("dialog::", "surface("));
     // "Empty the trash?" has a strip, not a card.
     let listed = Modal::all()
         .filter(|modal| *modal != Modal::EmptyTrash)
