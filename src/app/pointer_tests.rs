@@ -10,6 +10,7 @@ use midgard::Theme;
 use midgard::theme::Mode as ThemeMode;
 
 use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
+use skidbladnir::core::fs::undo_told::Told;
 use skidbladnir::core::fs::{ops, trash};
 use skidbladnir::core::vfs::Location;
 use skidbladnir::keymap::Action;
@@ -782,7 +783,12 @@ fn the_main_views_draw_in_every_built_in_theme_and_mode() {
             dirview::Message::Menu(dirview::menu::Message::Close),
         )));
 
-        list.app.undo_toast = Some(Toast::new("Moved".to_owned(), std::time::Instant::now()));
+        list.app.undo_toast = Some(Toast::new(
+            Told::offered(&skidbladnir::core::fs::undo::UndoEntry::New {
+                created: skidbladnir::core::vfs::Location::local("/nonexistent/x"),
+            }),
+            std::time::Instant::now(),
+        ));
         list.draw_again();
         list.drawn();
         assert!(list.find("Undo").is_some(), "{at}: toast");

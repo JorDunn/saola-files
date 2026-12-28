@@ -14,6 +14,8 @@ use iced_test::runtime::{Action, task};
 use midgard::{Theme, convert};
 
 use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
+use skidbladnir::core::fs::undo::UndoEntry;
+use skidbladnir::core::fs::undo_told::Told;
 use skidbladnir::core::vfs::{Location, VfsError};
 use skidbladnir::keymap::Action as Key;
 use skidbladnir::ui::dialogs::undo_toast::Toast;
@@ -792,12 +794,20 @@ fn a_dialog_is_drawn_over_the_card() {
     assert_ne!(screen.pixels(words), alone);
 }
 
+/// What the notice tells after a rename of `name` in `folder`.
+fn renamed(folder: &std::path::Path, name: &str) -> Told {
+    Told::offered(&UndoEntry::Rename {
+        from: Location::local(folder.join(name)),
+        to: Location::local(folder.join("other")),
+    })
+}
+
 #[test]
 fn a_name_with_line_breaks_takes_no_extra_line_in_the_undo_notice() {
     let folder = Folder::new(0);
     let mut screen = screen("list", &folder.shown, 3, (640.0, 480.0));
-    let label = tr!("undo-label-renamed", name = "a\nb\nc\nd");
-    screen.app.undo_toast = Some(Toast::new(label, std::time::Instant::now()));
+    let told = renamed(&folder.shown, "a\nb\nc\nd");
+    screen.app.undo_toast = Some(Toast::new(told, std::time::Instant::now()));
     screen.draw_again();
     let words = screen.find_starting("Renamed").expect("the notice");
     assert!(words.height < 20.0, "{words:?}");
@@ -806,14 +816,12 @@ fn a_name_with_line_breaks_takes_no_extra_line_in_the_undo_notice() {
 #[test]
 fn a_long_name_leaves_the_undo_button_in_the_notice() {
     let folder = Folder::new(0);
-    let label = tr!(
-        "undo-label-renamed",
-        name = "quarterly report of the northern region, final version ".repeat(4) + ".odt"
-    );
+    let name = "quarterly report of the northern region, final version ".repeat(4) + ".odt";
+    let told = renamed(&folder.shown, &name);
     for size in SIZES {
         let mut screen = screen("list", &folder.shown, 3, size);
         let now = std::time::Instant::now();
-        screen.app.undo_toast = Some(Toast::new(label.clone(), now));
+        screen.app.undo_toast = Some(Toast::new(told.clone(), now));
         screen.draw_again();
         let alone = {
             screen.resize(2000.0, size.1);
@@ -908,10 +916,10 @@ fn a_name_of_wide_letters_is_painted_inside_the_undo_notice() {
     let folder = Folder::new(0);
     for letter in ["m", "W"] {
         let mut screen = screen("list", &folder.shown, 3, (420.0, 360.0));
-        let label = tr!("undo-label-renamed", name = letter.repeat(200));
+        let told = renamed(&folder.shown, &letter.repeat(200));
         // Shown a second ago: faded in.
         let shown = std::time::Instant::now() - std::time::Duration::from_secs(1);
-        screen.app.undo_toast = Some(Toast::new(label, shown));
+        screen.app.undo_toast = Some(Toast::new(told, shown));
         screen.draw_again();
         let words = screen.find_starting("Renamed").expect("the notice");
         // Right of the words' own room, level with their last line: the

@@ -42,6 +42,8 @@ mod subscription;
 mod test_support;
 mod thumbs;
 mod trash_watch;
+#[cfg(test)]
+mod undo_told_tests;
 mod view;
 
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -334,6 +336,8 @@ pub(crate) struct App {
     /// stack (see `undo::UndoStack::peek_label`'s own doc comment on why
     /// that invariant needs no extra bookkeeping to hold: undoing always
     /// pops *and* clears this together, in `Self::start_undo`).
+    /// Once an undo is done it says what was undone instead, unless a newer
+    /// offer is up.
     undo_toast: Option<ui::dialogs::undo_toast::Toast>,
     /// The ~512-handle LRU of decoded thumbnails (Stage 11) — a shared
     /// cache like `clipboard`/`undo_stack`, never per-view. See
@@ -425,6 +429,9 @@ pub(crate) struct App {
     /// The bulk-rename dialog currently showing, if any. A modal: listed
     /// in [`App::keyboard_target`].
     pending_bulk_rename: Option<PendingBulkRename>,
+    /// What the running undo takes back, for the notice once it has
+    /// (`file_ops.rs`). One is enough: a second undo waits for the first.
+    undoing: Option<core::fs::undo_told::Told>,
     /// The folder of a bulk rename, or of the undo of one, that the views
     /// have not been told is over (`bulk_rename.rs`).
     unfinished_batch: Option<Location>,
@@ -628,6 +635,7 @@ impl App {
             // --- features (alphabetical) ---
             address_seq: 0,
             pending_bulk_rename: None,
+            undoing: None,
             unfinished_batch: None,
             confirm_permanent_delete: config.confirm_permanent_delete,
             pending_delete: None,

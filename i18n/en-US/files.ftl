@@ -628,6 +628,32 @@ undo-label-moved-many =
 undo-label-renamed = Renamed "{ $name }"
 undo-label-deleted = Deleted "{ $name }"
 undo-label-created = Created "{ $name }"
+
+## What the notice says after an undo, and where
+
+undo-done-moved = Undone: moved "{ $name }" back
+undo-done-moved-many =
+    { $count ->
+        [one] Undone: moved { $count } item back
+       *[other] Undone: moved { $count } items back
+    }
+undo-done-renamed = Undone: renamed "{ $name }"
+undo-done-bulk-rename =
+    { $count ->
+        [one] Undone: renamed { $count } item
+       *[other] Undone: renamed { $count } items
+    }
+undo-done-deleted = Undone: deleted "{ $name }"
+undo-done-created = Undone: created "{ $name }"
+# Added when the folder is not the one on screen. `{ $what }` is one of the
+# sentences above, or one from before the undo; `{ $place }` is one of the
+# `undo-place-` texts.
+undo-told-in = { $what } in { $place }
+undo-told-from = { $what } from { $place }
+undo-told-to = { $what } to { $place }
+undo-place-folder = “{ $folder }”
+undo-place-server = “{ $folder }” on { $server }
+undo-place-several = several folders
 undo-delete-internal = internal error undoing a delete: { $detail }
 
 ## File sizes
