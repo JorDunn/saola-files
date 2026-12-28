@@ -268,11 +268,15 @@ mod tests {
         let _ = view.update(Message::RenameResult(sent, Ok(())));
     }
 
+    /// Sorted: the selection is a set, with no order of its own.
     fn selected(view: &DirectoryView) -> Vec<OsString> {
-        view.selected_entries()
+        let mut names: Vec<_> = view
+            .selected_entries()
             .iter()
             .map(|entry| entry.name.clone())
-            .collect()
+            .collect();
+        names.sort();
+        names
     }
 
     fn cursor(view: &DirectoryView) -> Option<OsString> {
