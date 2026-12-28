@@ -136,9 +136,8 @@ impl Sidebar {
         // tiles, one size class down from a window-scale panel like this
         // one). The places column sits one alpha step below the file
         // listing's plain ground, the same way the quick-settings popover's
-        // media row sits below its popover — keeping the three-colour rule
-        // intact (a step of the ground's own foreground, not a fourth hue)
-        // while making "sidebar"
+        // media row sits below its popover — using a step of the
+        // ground's own foreground, not another hue, while making "sidebar"
         // and "files" read as two zones rather than one continuous sheet.
         //
         // `ui::explorer` (and `main.rs`'s trash composition) is what insets

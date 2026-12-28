@@ -615,6 +615,17 @@ impl Screen {
         }
     }
 
+    /// True if any pixel of the window as drawn is exactly `color`.
+    pub(super) fn draws_color(&mut self, color: iced::Color) -> bool {
+        let wanted = color.into_rgba8();
+        self.picture()
+            .pixels
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|pixel| pixel[..3] == wanted[..3])
+    }
+
     /// The window as drawn: rows of red, green, blue, alpha.
     fn picture(&mut self) -> Picture {
         let theme = self.app.theme();

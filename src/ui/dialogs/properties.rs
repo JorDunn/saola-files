@@ -38,7 +38,7 @@ use crate::core::vfs::{Caps, Location};
 use crate::{tr, tr_static};
 
 /// The label column's fixed width — layout-specific to this dialog's own
-/// two-column row shape, not a saola-theme design-system size (same
+/// two-column row shape, not a midgard design-system size (same
 /// distinction `ui::dirview::list`'s `SIZE_COLUMN`/`DATE_COLUMN` draw for
 /// their own local layout constants).
 const LABEL_COLUMN: f32 = 92.0;

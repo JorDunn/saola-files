@@ -396,26 +396,22 @@ fn mode_tab<'a>(
     .into()
 }
 
-/// A single-line field in the dialog's one text style. `rejected` swaps in
-/// the theme's rejected-field ring (a tint of the accent, not a new colour).
+/// A single-line field in the dialog's one text style. A field that can't be
+/// used looks like any other: [`status`] says in words what is wrong, and no
+/// view here uses a status color.
 fn field<'a>(
     t: &'a Theme,
     placeholder: &'a str,
     value: &'a str,
     on_input: fn(String) -> Message,
-    rejected: bool,
 ) -> text_input::TextInput<'a, Message> {
-    let input = text_input(placeholder, value)
+    text_input(placeholder, value)
         .on_input(on_input)
         .on_submit(Message::ApplyRequested)
+        .style(style::text_input::rest(t, Chrome::Window))
         .font(convert::mono_font(t))
         .size(t.typography.roles.secondary.size)
-        .width(Fill);
-    if rejected {
-        input.style(style::text_input::rejected(t, Chrome::Window))
-    } else {
-        input.style(style::text_input::rest(t, Chrome::Window))
-    }
+        .width(Fill)
 }
 
 fn hint<'a>(t: &'a Theme, words: String) -> Element<'a, Message> {
@@ -430,7 +426,6 @@ fn controls<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
     let gap = t.sizes.pill_gap;
     match dialog.mode {
         Mode::FindReplace => {
-            let bad_regex = matches!(dialog.plan.error, Some(SettingsError::BadRegex(_)));
             let toggles = row![
                 checkbox(dialog.regex)
                     .label(tr_static!("bulk-rename-regex"))
@@ -451,16 +446,14 @@ fn controls<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
                     t,
                     tr_static!("bulk-rename-find-placeholder"),
                     &dialog.find,
-                    Message::FindChanged,
-                    bad_regex
+                    Message::FindChanged
                 )
                 .id(FIND_INPUT_ID),
                 field(
                     t,
                     tr_static!("bulk-rename-replace-placeholder"),
                     &dialog.replace,
-                    Message::ReplaceChanged,
-                    false
+                    Message::ReplaceChanged
                 ),
             ];
             // Regex replacements expand groups; literal ones never do.
@@ -475,51 +468,39 @@ fn controls<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
                 t,
                 tr_static!("bulk-rename-prefix-placeholder"),
                 &dialog.prefix,
-                Message::PrefixChanged,
-                false
+                Message::PrefixChanged
             )
             .id(PREFIX_INPUT_ID),
             field(
                 t,
                 tr_static!("bulk-rename-suffix-placeholder"),
                 &dialog.suffix,
-                Message::SuffixChanged,
-                false
+                Message::SuffixChanged
             ),
         ]
         .spacing(gap)
         .into(),
-        Mode::Numbering => {
-            let bad_pattern = dialog.plan.error.is_some();
-            column![
-                field(
-                    t,
-                    tr_static!("bulk-rename-pattern-placeholder"),
-                    &dialog.pattern,
-                    Message::PatternChanged,
-                    bad_pattern
-                )
-                .id(PATTERN_INPUT_ID),
-                row![
-                    text(tr!("bulk-rename-start-label"))
-                        .size(t.typography.roles.secondary.size)
-                        .font(convert::ui_font_regular(t))
-                        .color(t.ground(Chrome::Window).text.secondary.into_iced()),
-                    field(
-                        t,
-                        "",
-                        &dialog.start_text,
-                        Message::StartChanged,
-                        dialog.start_is_bad()
-                    ),
-                ]
-                .spacing(gap)
-                .align_y(Center),
-                hint(t, tr!("bulk-rename-number-hint")),
+        Mode::Numbering => column![
+            field(
+                t,
+                tr_static!("bulk-rename-pattern-placeholder"),
+                &dialog.pattern,
+                Message::PatternChanged
+            )
+            .id(PATTERN_INPUT_ID),
+            row![
+                text(tr!("bulk-rename-start-label"))
+                    .size(t.typography.roles.secondary.size)
+                    .font(convert::ui_font_regular(t))
+                    .color(t.ground(Chrome::Window).text.secondary.into_iced()),
+                field(t, "", &dialog.start_text, Message::StartChanged),
             ]
             .spacing(gap)
-            .into()
-        }
+            .align_y(Center),
+            hint(t, tr!("bulk-rename-number-hint")),
+        ]
+        .spacing(gap)
+        .into(),
         Mode::Case => row![
             case_button(
                 t,

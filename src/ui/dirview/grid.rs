@@ -604,7 +604,7 @@ mod tests {
         // names in the on-screen verification tree, so the assertions below
         // and the screenshots are claiming the same thing.
         //
-        // The width table itself is saola-theme's business (and tested
+        // The width table itself is midgard's business (and tested
         // there); what this pins is the pairing of *our* tokens with it,
         // which is the part a token bump — or an upstream calibration
         // change to `unit_budget` — could break without anyone noticing.

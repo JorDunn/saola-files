@@ -76,7 +76,7 @@ use crate::ui::dirview::watch::debounced;
 use crate::{tr, tr_static};
 
 /// The two fixed cells at the tail of a trash row. Layout-specific to this
-/// surface's row shape, not saola-theme design-system sizes — the same
+/// surface's row shape, not midgard design-system sizes — the same
 /// distinction `ui::dirview::list`'s `SIZE_COLUMN`/`DATE_COLUMN` draw (and
 /// `window.rs`'s `RESIZE_EDGE` before them).
 ///

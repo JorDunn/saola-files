@@ -806,3 +806,26 @@ fn the_main_views_draw_in_every_built_in_theme_and_mode() {
         assert!(trash.find("trashed-05").is_some(), "{at}: trash");
     }
 }
+
+/// Severity is carried by wording, never by a status color: a field that
+/// can't be used looks like any other, and the status line says why.
+#[test]
+fn a_field_that_cannot_be_used_is_not_ringed_in_the_danger_color() {
+    for knobs in ["", "surface = \"ink\""] {
+        let mut screen = screen_with(knobs);
+        open(&mut screen, Modal::BulkRename);
+        screen.update(Message::BulkRename(
+            ui::dialogs::bulk_rename::Message::StartChanged("x".to_owned()),
+        ));
+        screen.draw_again();
+        let ground = screen.app.theme.ground(midgard::Chrome::Window);
+        let danger = midgard::ColorExt::into_iced(ground.status.danger);
+        assert!(!screen.draws_color(danger), "{knobs:?}");
+        assert!(
+            screen
+                .find(skidbladnir::tr!("bulk-rename-error-start").as_str())
+                .is_some(),
+            "{knobs:?}: what is wrong is said"
+        );
+    }
+}

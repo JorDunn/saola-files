@@ -6,8 +6,8 @@
 //! directory must still only ever construct a screenful.
 //!
 //! Column headers (name/size/date) set sort on click; size/date use the
-//! mono face, which is tabular by construction (see saola-theme's
-//! `ui_font` docs) — the style guide's "tabular numerals on size and date
+//! mono face (`midgard::convert::mono_font`), which is tabular by
+//! construction — the style guide's "tabular numerals on size and date
 //! columns" rule.
 
 use iced::widget::{
@@ -41,7 +41,7 @@ const OVERSCAN_ROWS: usize = 4;
 const INITIAL_ROWS: usize = 64;
 
 /// Column widths. Layout-specific to this file manager's row shape, not a
-/// saola-theme design-system size — same distinction `window.rs` draws
+/// midgard design-system size — same distinction `window.rs` draws
 /// for `RESIZE_EDGE`/`RESIZE_CORNER`. The name column has no fixed width;
 /// it's the `Fill` column.
 const SIZE_COLUMN: f32 = 84.0;
@@ -595,7 +595,7 @@ mod tests {
         //
         // available = 866 − 2×8 − 84 − 168 − 16 − 8 = 574
         // 574 / (13.5 × 0.55) = 77.3, floored to 77 — the value pinned
-        // upstream in saola-theme 0.11.0's own tests, so the two agree.
+        // upstream in midgard's own tests, so the two agree.
         assert_eq!(budget(866.0), 77);
     }
 

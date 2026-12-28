@@ -37,7 +37,7 @@ use crate::ui::display_name::readable;
 use crate::{tr, tr_static};
 
 /// The saved-servers list's fixed height — layout-specific to this
-/// dialog's own body, not a saola-theme design-system size (same
+/// dialog's own body, not a midgard design-system size (same
 /// distinction `ui::dialogs::properties::LABEL_COLUMN` draws for its own
 /// local layout constant).
 const SERVER_LIST_HEIGHT: f32 = 160.0;
