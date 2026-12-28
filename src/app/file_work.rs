@@ -1120,8 +1120,13 @@ mod tests {
     /// Deletes a file from a "disk", a folder of the bench's own, whose trash
     /// the Trash view then reads instead of any real one.
     fn delete_on_a_disk(bench: &mut Bench) -> (PathBuf, trash::TrashId) {
+        delete_on_the_disk(bench, "disk")
+    }
+
+    /// The same on the disk in the folder `folder`, when there are several.
+    fn delete_on_the_disk(bench: &mut Bench, folder: &str) -> (PathBuf, trash::TrashId) {
         use std::os::unix::fs::MetadataExt;
-        let disk = bench.scratch.join("disk");
+        let disk = bench.scratch.join(folder);
         std::fs::create_dir_all(&disk).expect("a disk");
         let uid = std::fs::metadata(&disk).expect("the disk").uid();
         let trash = disk.join(format!(".Trash-{uid}"));
@@ -1138,13 +1143,38 @@ mod tests {
 
     /// The sidebar's report of the mounted disks.
     fn mounted(app: &mut App, disk: PathBuf, label: &str) -> Task<Message> {
-        app.update(Message::Explorer(explorer::Message::Sidebar(
-            sidebar::Message::MountsUpdated(vec![core::udisks::Mount {
-                label: label.to_owned(),
-                mount_point: disk,
+        mounted_all(app, vec![(disk, label.to_owned())])
+    }
+
+    fn mounted_all(app: &mut App, disks: Vec<(PathBuf, String)>) -> Task<Message> {
+        let mounts = disks
+            .into_iter()
+            .map(|(mount_point, label)| core::udisks::Mount {
+                label,
+                mount_point,
                 removable: true,
-            }]),
+            });
+        app.update(Message::Explorer(explorer::Message::Sidebar(
+            sidebar::Message::MountsUpdated(mounts.collect()),
         )))
+    }
+
+    /// How high `text` is when wrapped to `width` as the question is.
+    fn height_of_question(theme: &saola_theme::Theme, text: &str, width: f32) -> f32 {
+        use iced::advanced::text::{Paragraph, Renderer, Text, Wrapping};
+        <iced::Renderer as Renderer>::Paragraph::with_text(Text {
+            content: text,
+            bounds: iced::Size::new(width, f32::INFINITY),
+            size: iced::Pixels(theme.typography.size.body),
+            line_height: Default::default(),
+            font: saola_theme::convert::ui_font(theme),
+            align_x: Default::default(),
+            align_y: iced::alignment::Vertical::Top,
+            shaping: Default::default(),
+            wrapping: Wrapping::WordOrGlyph,
+        })
+        .min_bounds()
+        .height
     }
 
     /// Runs `task` and what comes of it until the Trash view has its list.
@@ -1159,33 +1189,61 @@ mod tests {
 
     #[tokio::test]
     async fn the_question_names_the_disk_and_its_buttons_stay_in_the_window() {
-        for label in ["USB", &"A very long disk name ".repeat(9)] {
-            for size in [(1100.0, 720.0), (700.0, 420.0), (560.0, 420.0)] {
+        let long = "A very long disk name ".repeat(9);
+        let other = "Another-very-long-disk-name-".repeat(9);
+        // With the names as the question shows them: the view shortens one
+        // to 24 width units.
+        let short = |name: &str| saola_theme::overflow::truncate(name, 24);
+        let cases = [
+            vec!["USB".to_owned()],
+            vec![long.clone()],
+            vec![long, other],
+        ];
+        for labels in &cases {
+            for size in [
+                (1100.0, 720.0),
+                (700.0, 420.0),
+                (640.0, 720.0),
+                (560.0, 420.0),
+            ] {
                 let mut bench = Bench::new(Ending::Success);
-                let (disk, _) = delete_on_a_disk(&mut bench);
-                let _ = mounted(&mut bench.app, disk, label);
+                let disks = labels.iter().enumerate().map(|(n, label)| {
+                    let (disk, _) = delete_on_the_disk(&mut bench, &format!("disk{n}"));
+                    (disk, label.clone())
+                });
+                let disks = disks.collect();
+                let _ = mounted_all(&mut bench.app, disks);
                 let list = bench.app.navigate_active(core::places::trash_location());
                 until_listed(&mut bench.app, list).await;
-                assert_eq!(bench.app.trash_view.item_count(), 2);
+                let count = labels.len() + 1;
+                assert_eq!(bench.app.trash_view.item_count(), count);
 
-                let when = format!("{label:.10}, {size:?}");
+                let disks = match labels.as_slice() {
+                    [one] => format!("the disk “{}”", short(one)),
+                    many => format!("the disks “{}” and “{}”", short(&many[0]), short(&many[1])),
+                };
+                let words = format!(
+                    "Permanently delete {count} items in the trash? This includes {disks}."
+                );
+                let when = format!("{words}, {size:?}");
                 let mut screen = screen(&mut bench, size);
                 screen.click("Empty Trash");
                 let question = screen
-                    .find_starting(
-                        "Permanently delete 2 items in the trash? This includes the disk",
-                    )
+                    .find_starting(&words)
                     .unwrap_or_else(|| panic!("{when}: the question"));
                 let window = Rectangle::with_size(iced::Size::new(size.0, size.1));
+                assert!(question.is_within(&window), "{when}: {question:?}");
                 for button in ["Cancel", "Empty Trash"] {
                     let bounds = screen.text_bounds(button).expect("a button");
                     assert!(bounds.is_within(&window), "{when}: {button} {bounds:?}");
                     assert!(question.intersection(&bounds).is_none(), "{when}");
                 }
-                // The strip is `sizes.window_header` high; nothing is cut off.
+                // Text in a strip too low for it is laid out in less height
+                // than it needs, and the rest of it is not drawn.
+                let needed = height_of_question(&screen.app.theme, &words, question.width);
                 assert!(
-                    question.height <= screen.app.theme.sizes.window_header,
-                    "{when}: {question:?}"
+                    question.height >= needed - 0.5,
+                    "{when}: {question:?} shows less than the {needed} its text needs"
                 );
             }
         }

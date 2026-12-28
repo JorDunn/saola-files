@@ -815,6 +815,7 @@ fn confirm_strip<'a>(t: &'a Theme, s: Surface, question: String) -> Element<'a, 
     // names disks never pushes them out of a narrow window.
     let label = text(question)
         .width(Fill)
+        .wrapping(text::Wrapping::WordOrGlyph)
         .size(t.typography.size.body)
         .font(convert::ui_font(t))
         .color(t.on(s).primary.into_iced());
@@ -839,18 +840,25 @@ fn confirm_strip<'a>(t: &'a Theme, s: Surface, question: String) -> Element<'a, 
 
     // Takes the toolbar's own `style::container::inset` ground (Stage 12):
     // it *replaces* the toolbar in place, so it has to occupy the same
-    // region, at the same height, on the same surface — otherwise
-    // confirming would look like the chrome band vanished.
+    // region, on the same surface — otherwise confirming would look like the
+    // chrome band vanished. It is as high as the toolbar, and higher only
+    // when the question needs it: the empty `Space` holds up the first, and
+    // gives the row its left padding through the row's spacing.
     container(
-        row![label, cancel, confirm]
-            .spacing(t.sizes.pill_gap)
-            .align_y(Center),
+        row![
+            Space::new().height(t.sizes.window_header),
+            container(label)
+                .width(Fill)
+                .padding([t.sizes.pill_gap, 0.0]),
+            cancel,
+            confirm
+        ]
+        .spacing(t.sizes.pill_gap)
+        .align_y(Center),
     )
     .style(style::container::inset(t, s))
     .width(Fill)
-    .height(t.sizes.window_header)
-    .padding([0.0, t.sizes.pill_gap])
-    .align_y(Center)
+    .padding(iced::Padding::ZERO.right(t.sizes.pill_gap))
     .into()
 }
 
