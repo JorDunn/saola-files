@@ -459,6 +459,12 @@ pub fn naming_only_the_file(err: VfsError) -> String {
     .to_string()
 }
 
+/// [`reason_text`] for a part of the core that words a reason of its own
+/// around it. Names in it are cut short.
+pub(crate) fn reason_words(err: &VfsError) -> String {
+    reason_text(&reason(&Cause::from(err.clone())), &name_in_a_reason)
+}
+
 /// One failure as one sentence ending in a full stop.
 pub fn describe(operation: Operation, failure: &Failure) -> String {
     describe_with(operation, failure, &str::to_owned)

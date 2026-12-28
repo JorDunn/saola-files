@@ -93,6 +93,7 @@ impl App {
             ops::OpEvent::Trashed { original, id } => {
                 // The same entry (and toast) the pre-engine trash path
                 // pushed per item; see `core::fs::undo`.
+                self.trash_view.note_trashed(&id);
                 return self.push_undo(undo::UndoEntry::Trash { id, original });
             }
             ops::OpEvent::Moved(record) => {
@@ -358,7 +359,7 @@ impl App {
             None => Task::none(),
         };
         let undo = Task::perform(undo::apply_step(step), move |applied| {
-            Message::UndoFinished(incident, applied)
+            Message::UndoFinished(incident, Box::new(applied))
         });
         Task::batch([told, undo])
     }
