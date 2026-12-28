@@ -213,7 +213,8 @@ impl DirectoryView {
     pub fn navigate(&mut self, location: Location) -> Task<Message> {
         // The scrollable outlives the folder when the listing comes while
         // the old rows are still up, and would keep their offset.
-        self.start_at_top = location != self.location;
+        // Kept if this folder was already asked for and has not listed yet.
+        self.start_at_top |= location != self.location;
         let expire = self.set_rows_aside();
         self.history.push(self.location.clone());
         // Visiting anywhere new invalidates the redo stack — same as a

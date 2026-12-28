@@ -823,6 +823,74 @@ mod tests {
         }
     }
 
+    #[test]
+    fn an_item_shown_in_another_folder_is_shown_from_the_top() {
+        for grid in [false, true] {
+            for (location, stays) in [
+                (
+                    Location::parse("sftp://nobody@nowhere.invalid/other"),
+                    false,
+                ),
+                (folder(), true),
+            ] {
+                let name = format!("grid: {grid}, {location}");
+                let mut screen = scrolled(grid);
+                let before = offset(&mut screen);
+                let listing = Ok(entries(EntryKind::File));
+                let shown = dirview::Message::TargetResolved(location, None, listing);
+                in_view(&mut screen, shown);
+                draw(&mut screen);
+                let expected = if stays { before } else { 0.0 };
+                assert_eq!(offset(&mut screen), expected, "{name}");
+            }
+        }
+    }
+
+    fn go_to(screen: &mut Screen, location: Location) {
+        let task = screen.app.navigate_active(location);
+        screen.run(task);
+        draw(screen);
+    }
+
+    #[tokio::test]
+    async fn opening_a_folder_twice_before_it_lists_shows_it_from_the_top() {
+        for grid in [false, true] {
+            let mut screen = scrolled_folders(grid);
+            let other = Location::local("/nonexistent/other");
+            go_to(&mut screen, other.clone());
+            go_to(&mut screen, other.clone());
+            list(&mut screen, other);
+            draw(&mut screen);
+            assert_eq!(offset(&mut screen), 0.0, "grid: {grid}");
+        }
+    }
+
+    #[tokio::test]
+    async fn going_back_and_forward_does_not_ask_for_the_top() {
+        for grid in [false, true] {
+            let mut screen = scrolled_folders(grid);
+            let other = Location::local("/nonexistent/other");
+            go_to(&mut screen, other.clone());
+            list(&mut screen, other.clone());
+            draw(&mut screen);
+            for (action, location) in [
+                (Action::HistoryBack, local_folder()),
+                (Action::HistoryForward, other),
+            ] {
+                let name = format!("grid: {grid}, {action:?}");
+                wheel(&mut screen, -300.0);
+                let before = offset(&mut screen);
+                assert!(before > 0.0, "{name}: scrolled");
+                in_view(&mut screen, dirview::Message::Action(action));
+                draw(&mut screen);
+                list(&mut screen, location.clone());
+                draw(&mut screen);
+                assert_eq!(view_of(&screen).location(), &location, "{name}");
+                assert_eq!(offset(&mut screen), before, "{name}");
+            }
+        }
+    }
+
     #[tokio::test]
     async fn opening_a_folder_shows_it_from_the_top() {
         for grid in [false, true] {
