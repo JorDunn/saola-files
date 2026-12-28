@@ -267,9 +267,8 @@ impl Screen {
         texts.1
     }
 
-    /// The smallest box as wide as a strip, and at least `height` tall, that
-    /// holds all of `inner`.
-    pub(super) fn strip_around(&mut self, inner: Rectangle, height: f32) -> Option<Rectangle> {
+    /// The bounds of every container, as laid out.
+    pub(super) fn containers(&mut self) -> Vec<Rectangle> {
         struct Boxes(Vec<Rectangle>);
         impl Operation for Boxes {
             fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
@@ -281,9 +280,14 @@ impl Screen {
         }
         let mut boxes = Boxes(Vec::new());
         self.with_ui(|ui, renderer| ui.operate(renderer, &mut boxes));
+        boxes.0
+    }
+
+    /// The smallest box as wide as a strip, and at least `height` tall, that
+    /// holds all of `inner`.
+    pub(super) fn strip_around(&mut self, inner: Rectangle, height: f32) -> Option<Rectangle> {
         let half = self.size.width / 2.0;
-        boxes
-            .0
+        self.containers()
             .into_iter()
             .filter(|b| b.width > half && b.height >= height && inner.is_within(b))
             .min_by(|a, b| a.height.total_cmp(&b.height))
@@ -457,6 +461,24 @@ impl Screen {
             Outcome::Some(id) => Some(id),
             _ => None,
         }
+    }
+
+    /// Where the focused text field is, in layout coordinates.
+    pub(super) fn focused_field_bounds(&mut self) -> Option<Rectangle> {
+        struct Focused(Option<Rectangle>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, _: Option<&Id>, bounds: Rectangle, state: &mut dyn Focusable) {
+                if state.is_focused() {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
+        let mut focused = Focused(None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut focused));
+        focused.0
     }
 
     /// Where the text field with `id` is, in layout coordinates, focused or

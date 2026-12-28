@@ -81,13 +81,8 @@ impl App {
             return Vec::new();
         };
         let t = &self.theme;
-        let scrim = skidbladnir::ui::shield::scrim(t, None);
-        let card = iced::widget::container(dialog::view(t, pending).map(Message::ConfirmDelete))
-            .width(iced::Fill)
-            .height(iced::Fill)
-            .align_x(iced::alignment::Horizontal::Center)
-            .align_y(iced::alignment::Vertical::Center);
-        vec![scrim, card.into()]
+        let card = dialog::view(t, pending).map(Message::ConfirmDelete);
+        skidbladnir::ui::shield::dialog(t, None, card)
     }
 }
 
