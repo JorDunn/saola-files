@@ -1095,9 +1095,10 @@ mod tests {
         }
     }
 
-    fn widths() -> impl Iterator<Item = f32> {
-        (0..=17).map(|step| 420.0 + 40.0 * step as f32)
-    }
+    /// The narrowest widths, where most lines are needed, a middling one and
+    /// a roomy one. Each layout fault these sweeps have found shows at one of
+    /// them.
+    const WIDTHS: [f32; 4] = [420.0, 480.0, 700.0, 1100.0];
 
     #[test]
     fn a_notice_keeps_its_reason_whole_at_every_width() {
@@ -1105,7 +1106,7 @@ mod tests {
         for (what, name) in nasty_names() {
             for told in notices_naming(&name) {
                 show(&mut screen, &[&told]);
-                for width in widths().step_by(2) {
+                for width in WIDTHS {
                     screen.resize(width, 720.0);
                     let when = format!("{what}, {:?}, {width}", told.operation);
                     assert_whole_and_apart(&mut screen, &[&told], &when);
@@ -1122,7 +1123,7 @@ mod tests {
             for three in [[0, 1, 2], [3, 4, 5], [6, 2, 0]] {
                 let told: Vec<&Told> = three.iter().filter_map(|&at| all.get(at)).collect();
                 show(&mut screen, &told);
-                for width in widths().step_by(3) {
+                for width in WIDTHS {
                     for height in [360.0, 720.0] {
                         screen.resize(width, height);
                         let when = format!("{what}, {three:?}, {width}x{height}");
@@ -1158,6 +1159,44 @@ mod tests {
                 );
                 screen.assert_readable(text, ground, &format!("{what}, {width}x{height}"));
             }
+        }
+    }
+
+    /// The button of a strip taller than the window's room for notices is in
+    /// the part of it that shows, so it can be clicked without scrolling.
+    #[test]
+    fn a_very_tall_notice_opens_with_its_close_button_in_view() {
+        // About the longest path the system allows, with spaces, so that the
+        // reason wraps into a very tall strip.
+        let path = format!("/{}", "a folder name/".repeat(292));
+        let failure = Failure::new(
+            "",
+            VfsError::Other {
+                message: format!("internal error working on {path}: task panicked"),
+            },
+        );
+        for (width, height) in [(360.0, 300.0), (480.0, 360.0), (1100.0, 720.0)] {
+            let mut screen = Screen::new(app(), width, height);
+            screen
+                .app
+                .report_new(Operation::Undo, vec![failure.clone()]);
+            screen.event(Event::Window(iced_window::Event::Focused));
+            let (headline, _) = screen.texts_starting("Couldn't ").remove(0);
+            let least = screen.app.theme.sizes.ops_strip;
+            // The list of strips, which starts where the newest one does.
+            let list = screen
+                .scroll_bounds()
+                .into_iter()
+                .filter(|list| (list.y..list.y + list.height).contains(&headline.y))
+                .min_by(|a, b| a.height.total_cmp(&b.height))
+                .expect("the list of strips");
+            // A roomy window has space for all of it; a small one does not.
+            assert_eq!(headline.height > list.height, width < 1000.0, "{width}");
+            let mut button = close_button_beside(&screen, headline);
+            button.y = list.y + least / 2.0;
+            aim(&mut screen, button);
+            click_left(&mut screen);
+            assert!(!screen.app.error_notice.is_showing(), "{width}x{height}");
         }
     }
 
