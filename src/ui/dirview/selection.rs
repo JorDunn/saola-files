@@ -28,6 +28,12 @@ pub struct Selection {
     /// What [`Self::hold`] took out, until the person selects something
     /// else.
     held: Option<Held>,
+    /// How many items have been held, to tell one hold from the next.
+    holds: u64,
+    /// The name on the row the view moved the cursor to, because the
+    /// cursor's own item went. The person never pointed at it, so no key
+    /// acts on it until they move.
+    stray: Option<OsString>,
 }
 
 /// An item that has lost its name for a moment: a rename of it is running,
@@ -88,12 +94,51 @@ impl Selection {
         if anchor {
             self.anchor = None;
         }
-        self.held = (selected || cursor || anchor).then(|| Held {
-            name: name.to_owned(),
-            selected,
-            cursor,
-            anchor,
-        });
+        // The row the cursor stays on may be another file's now.
+        if cursor {
+            self.stray = Some(name.to_owned());
+        }
+        if selected || cursor || anchor {
+            self.holds = self.holds.wrapping_add(1);
+            self.held = Some(Held {
+                name: name.to_owned(),
+                selected,
+                cursor,
+                anchor,
+            });
+        }
+    }
+
+    /// Whether an item is held.
+    pub fn is_holding(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// Which hold has left nothing selected, `None` when none has.
+    pub fn waiting_for(&self) -> Option<u64> {
+        let held = self.held.as_ref()?;
+        (held.selected && self.selected.is_empty()).then_some(self.holds)
+    }
+
+    /// The view has moved the cursor to the row of `name` on its own.
+    pub fn stray_to(&mut self, name: OsString) {
+        self.stray = Some(name);
+    }
+
+    /// Whether the cursor was put on `name` by the view, not the person.
+    pub fn is_stray(&self, name: &OsStr) -> bool {
+        self.stray.as_deref() == Some(name)
+    }
+
+    /// The person has put the cursor on row `index`.
+    pub fn place_cursor(&mut self, index: usize) {
+        self.stray = None;
+        self.cursor = Some(index);
+    }
+
+    /// The view is in another folder: nothing here was lost.
+    pub fn forget_stray(&mut self) {
+        self.stray = None;
     }
 
     /// What was held for `name`; `None` once the person has selected
@@ -105,6 +150,10 @@ impl Selection {
     /// Selects a held item again, now called `name`. The owner moves the
     /// cursor and the anchor, because it knows the rows.
     pub fn put_back(&mut self, held: &Held, name: OsString) {
+        // The cursor is going back to its own item.
+        if held.cursor && self.is_stray(&name) {
+            self.stray = None;
+        }
         if held.selected {
             self.touch();
             self.selected.insert(name);
@@ -134,7 +183,7 @@ impl Selection {
         self.held = None;
         self.selected.clear();
         self.selected.insert(name);
-        self.cursor = Some(index);
+        self.place_cursor(index);
         self.anchor = Some(index);
     }
 
@@ -142,13 +191,22 @@ impl Selection {
     /// selection; the cursor and anchor both follow to the clicked row
     /// (matching most file managers: the next Shift+click ranges from the
     /// most recent Ctrl+click, not some earlier plain click).
+    ///
+    /// A held item stays held, to join this selection when it has a name
+    /// again, unless the click is on the name it was held under: then the
+    /// person has said what they want of that name.
     pub fn toggle_click(&mut self, index: usize, name: OsString) {
         self.touch();
-        self.held = None;
+        self.held.take_if(|held| held.name == name);
+        if let Some(held) = self.held.as_mut() {
+            // The cursor and the anchor have left it.
+            held.cursor = false;
+            held.anchor = false;
+        }
         if !self.selected.remove(&name) {
             self.selected.insert(name);
         }
-        self.cursor = Some(index);
+        self.place_cursor(index);
         self.anchor = Some(index);
     }
 
@@ -162,7 +220,7 @@ impl Selection {
         self.held = None;
         self.selected.clear();
         self.selected.extend(names);
-        self.cursor = Some(index);
+        self.place_cursor(index);
         if self.anchor.is_none() {
             self.anchor = Some(index);
         }
@@ -209,6 +267,9 @@ impl Selection {
     /// know or care where either name currently sits in `visible` for the
     /// selection to survive it.
     pub fn rename(&mut self, from: &OsStr, to: OsString) {
+        if self.is_stray(from) {
+            self.stray = Some(to.clone());
+        }
         if self.selected.remove(from) {
             self.touch();
             self.selected.insert(to);
@@ -293,6 +354,57 @@ mod tests {
         assert!(selection.is_empty());
         assert_eq!(selection.anchor(), None);
         assert_eq!(selection.cursor(), Some(2));
+    }
+
+    /// `a`, selected and under the cursor, then held.
+    fn holding() -> Selection {
+        let mut selection = Selection::new();
+        selection.click(0, name("a"));
+        selection.hold(&name("a"), true, true);
+        assert!(selection.waiting_for().is_some());
+        selection
+    }
+
+    #[test]
+    fn a_new_selection_lets_a_held_item_go() {
+        let selects: [fn(&mut Selection); 4] = [
+            Selection::clear,
+            |selection| selection.click(1, name("b")),
+            |selection| selection.range_select(1, [name("b")]),
+            |selection| selection.select_all([name("b")]),
+        ];
+        for (at, select) in selects.into_iter().enumerate() {
+            let mut selection = holding();
+            select(&mut selection);
+            assert!(selection.release(&name("a")).is_none(), "{at}");
+        }
+    }
+
+    #[test]
+    fn a_ctrl_click_elsewhere_keeps_a_held_item_and_takes_its_marks() {
+        let mut selection = holding();
+        selection.toggle_click(1, name("b"));
+        let held = selection.release(&name("a")).expect("still held");
+        assert!(!held.cursor && !held.anchor);
+        selection.put_back(&held, name("x"));
+        assert_eq!(selection.len(), 2);
+    }
+
+    #[test]
+    fn a_ctrl_click_on_the_held_name_lets_it_go() {
+        let mut selection = holding();
+        selection.toggle_click(0, name("a"));
+        assert!(selection.release(&name("a")).is_none());
+    }
+
+    #[test]
+    fn a_cursor_the_view_moved_is_trusted_again_once_the_person_moves() {
+        let mut selection = Selection::new();
+        selection.stray_to(name("b"));
+        selection.rename(&name("b"), name("c"));
+        assert!(selection.is_stray(&name("c")), "the mark follows a rename");
+        selection.place_cursor(1);
+        assert!(!selection.is_stray(&name("c")));
     }
 
     #[test]

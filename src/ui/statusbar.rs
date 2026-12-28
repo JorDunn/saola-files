@@ -13,6 +13,7 @@
 //! | listing failed          | `Couldn't list this folder`                 |
 //! | nothing selected        | `42 items` / `42 items, 3 hidden`           |
 //! | empty folder            | `No items`                                  |
+//! | rename still running    | `Nothing selected while a rename is running`|
 //! | files selected          | `3 of 42 selected, 12.4 MB`                 |
 //! | files and folders       | `3 of 42 selected, 12.4 MB in files`        |
 //! | only folders selected   | `2 of 42 selected` (no size: not known)     |
@@ -44,7 +45,9 @@ pub fn start_text(summary: &ViewSummary) -> String {
         Phase::Failed => tr!("statusbar-unavailable"),
         Phase::Listed => {
             let selection = &summary.selection;
-            if selection.count() == 0 {
+            if summary.waiting {
+                tr!("statusbar-waiting-rename")
+            } else if selection.count() == 0 {
                 if summary.hidden > 0 {
                     tr!(
                         "statusbar-items-hidden",
@@ -163,6 +166,7 @@ mod tests {
             visible,
             hidden,
             selection,
+            waiting: false,
         }
     }
 
@@ -237,6 +241,16 @@ mod tests {
         assert_eq!(
             start_text(&listed(42, 9, selection)),
             "1 of 42 selected, 1 B"
+        );
+    }
+
+    #[test]
+    fn a_rename_that_keeps_nothing_selected_is_named() {
+        let mut summary = listed(42, 3, none());
+        summary.waiting = true;
+        assert_eq!(
+            start_text(&summary),
+            "Nothing selected while a rename is running"
         );
     }
 

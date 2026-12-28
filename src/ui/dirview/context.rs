@@ -93,7 +93,7 @@ impl DirectoryView {
         if self.selection.is_selected(&name) {
             // Keep the whole selection; just let the cursor follow so the
             // Menu key afterwards starts from here.
-            self.selection.set_cursor(Some(index));
+            self.selection.place_cursor(index);
         } else {
             self.selection.click(index, name);
         }
@@ -120,6 +120,8 @@ impl DirectoryView {
         }
         if let Some(index) = self.selection.cursor()
             && let Some(name) = self.entry_at(index).map(|entry| entry.name.clone())
+            // While an item is held, the cursor's row is a neighbour's.
+            && !self.selection.is_holding()
             && !self.selection.is_selected(&name)
         {
             self.selection.click(index, name);

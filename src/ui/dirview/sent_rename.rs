@@ -16,8 +16,21 @@
 //! A new listing can also come before both. It shows the folder after the
 //! rename, but not that a rename was the reason. See
 //! [`DirectoryView::doubt_sent_renames`].
+//!
+//! | State of a sent rename     | Rows                     | Ends with      |
+//! |----------------------------|--------------------------|----------------|
+//! | nothing heard              | old name                 | result, report |
+//! | nothing heard, in doubt    | may show the new name;   | result, report |
+//! |                            | the item is held         |                |
+//! | report heard               | changed                  | result         |
+//! | result heard (it worked)   | changed                  | report, or a   |
+//! |                            |                          | lost report    |
+//!
+//! A held item is out of the selection until it has a name again. A Ctrl+click
+//! elsewhere keeps it; any other new selection lets it go.
 
 use std::ffi::{OsStr, OsString};
+use std::time::Duration;
 
 use iced::Task;
 
@@ -27,6 +40,10 @@ use crate::core::vfs::{Caps, Location, VfsError};
 use super::listing::is_hidden_name;
 use super::selection::Held;
 use super::{DirectoryView, Event, Message};
+
+/// How long nothing stays selected before the status bar says why. A local
+/// rename ends well within it, so the words don't flash.
+pub(super) const HOLD_NOTICE_AFTER: Duration = Duration::from_millis(500);
 
 /// One inline rename as it was sent to the backend.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -172,12 +189,15 @@ impl SentRenames {
         }
     }
 
-    /// Whether the rename that gave an item `name` is still to be reported.
-    /// Reports come in order, so one about `name` that comes before is about
-    /// an older file, which had the name first.
+    /// Whether a rename that gives an item `name` may be in the rows already
+    /// while its report is still to come. Reports come in order, so one about
+    /// `name` that comes before can be about an older file, which had the
+    /// name first: it says nothing about the row.
     pub(super) fn is_newer_than_reports(&self, dir: &Location, name: &OsStr) -> bool {
         self.0.iter().any(|known| {
-            known.heard == Heard::Result && known.sent.new_name == name && known.sent.dir == *dir
+            let shown =
+                known.heard == Heard::Result || (known.heard == Heard::Nothing && known.doubted);
+            shown && known.sent.new_name == name && known.sent.dir == *dir
         })
     }
 
@@ -372,6 +392,30 @@ impl DirectoryView {
         Task::batch([self.reveal_row(row), self.refocus_field()])
     }
 
+    /// Starts one wake-up for a hold that has just left nothing selected, so
+    /// that the status bar can say why if it lasts.
+    pub(super) fn time_hold(&mut self) -> Task<Message> {
+        let Some(hold) = self.selection.waiting_for() else {
+            return Task::none();
+        };
+        if hold == self.hold_timed {
+            return Task::none();
+        }
+        self.hold_timed = hold;
+        let after = self.hold_notice_after;
+        // The `sleep` is made inside the `async` block because it needs the
+        // running runtime, which `update` does not have.
+        Task::perform(async move { tokio::time::sleep(after).await }, move |()| {
+            Message::HoldLasted(hold)
+        })
+    }
+
+    /// Whether nothing has been selected for a while because a rename is
+    /// still running.
+    pub(super) fn waits_for_rename(&self) -> bool {
+        self.selection.waiting_for() == Some(self.hold_noticed)
+    }
+
     /// Whether what is typed goes to the open rename field.
     fn field_has_keyboard(&self) -> bool {
         self.rename.is_some() && !self.covered && !self.menu_open && !self.open_with_open
@@ -533,6 +577,8 @@ mod tests {
         /// A view that lists the folder as it is on disk.
         async fn view(&self) -> DirectoryView {
             let mut view = DirectoryView::new(Location::local(self.path()), &config());
+            // Tests run every task to its end.
+            view.hold_notice_after = std::time::Duration::ZERO;
             let listing = view.load();
             deliver(&mut view, listing).await;
             view
@@ -1210,6 +1256,163 @@ mod tests {
         }
     }
 
+    // ── while the renamed item is held ──────────────────────────────────
+
+    /// Sends `a` to `x`, then lists the folder before the result has come.
+    async fn held(folder: &Folder) -> (DirectoryView, Message) {
+        let mut view = folder.view().await;
+        let task = send(&mut view, OsStr::new("a"), "x");
+        let _ = view.update(Message::RenameCancelled);
+        let result = run(task).await;
+        refresh(&mut view).await;
+        (view, result)
+    }
+
+    fn enter(view: &mut DirectoryView) -> Option<Event> {
+        view.apply_action_for_test(Action::Descend).1
+    }
+
+    /// The row the cursor was on is gone, or is another file's by now.
+    #[tokio::test]
+    async fn enter_opens_no_neighbour_while_the_renamed_item_is_held() {
+        for new_old_name in [false, true] {
+            let folder = Folder::new(&names(&["a", "b"]));
+            let (mut view, result) = held(&folder).await;
+            if new_old_name {
+                created(&mut view, &folder, "a").await;
+            }
+            let event = enter(&mut view);
+            assert!(event.is_none(), "{new_old_name}: {event:?}");
+            let _ = view.update(Message::Action(Action::OpenContextMenu));
+            assert!(chosen(&view).is_empty(), "{new_old_name}");
+            let _ = view.update(Message::Menu(super::super::menu::Message::Close));
+
+            let _ = view.update(result);
+            let event = enter(&mut view);
+            assert!(
+                matches!(&event, Some(Event::Activated(to)) if *to == [folder.at("x")]),
+                "{event:?}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_ctrl_click_keeps_the_held_item_in_the_selection() {
+        let folder = Folder::new(&names(&["a", "b", "c"]));
+        let (mut view, result) = held(&folder).await;
+        view.modifiers = iced::keyboard::Modifiers::CTRL;
+        let row = view.row_of(OsStr::new("b")).expect("a row");
+        let _ = view.update(Message::RowClicked(row));
+        let _ = view.update(result);
+        let mut chosen = chosen(&view);
+        chosen.sort();
+        assert_eq!(chosen, ["b", "x"]);
+        // The Ctrl+click was the person's last move, so the cursor stays.
+        assert_eq!(at_cursor(&view), Some("b".into()));
+    }
+
+    /// The rows are from before the rename when the person picks one.
+    #[tokio::test]
+    async fn an_old_row_picked_before_the_result_leaves_no_name_behind() {
+        for listed_first in [false, true] {
+            let folder = Folder::new(&names(&["a", "b"]));
+            let mut view = folder.view().await;
+            let task = send(&mut view, OsStr::new("a"), "x");
+            let _ = view.update(Message::RenameCancelled);
+            let result = run(task).await;
+            if listed_first {
+                let both = ["a", "b", "x"].map(file).to_vec();
+                let _ = view.update(Message::Listed(folder.at(""), Ok(both)));
+            }
+            select(&mut view, OsStr::new("a"));
+            let (look, _) = view.update(result);
+            deliver(&mut view, look).await;
+            refresh(&mut view).await;
+            created(&mut view, &folder, "a").await;
+            assert!(!chosen(&view).contains(&"a".into()), "{listed_first}");
+        }
+    }
+
+    /// A listing shows the renamed item under its new name, and only then
+    /// comes what happened to the file that had that name before.
+    #[tokio::test]
+    async fn a_late_report_about_an_older_file_leaves_a_listed_new_name() {
+        for moved in [true, false] {
+            let folder = Folder::new(&names(&["a", "c", "x"]));
+            let mut view = folder.view().await;
+            let path = |name: &str| folder.path().join(name);
+            let older = if moved {
+                std::fs::rename(path("x"), path("q")).unwrap();
+                DirEvent::Renamed {
+                    from: "x".into(),
+                    to: "q".into(),
+                }
+            } else {
+                std::fs::remove_file(path("x")).unwrap();
+                DirEvent::Removed("x".into())
+            };
+            let task = send(&mut view, OsStr::new("a"), "x");
+            let _ = view.update(Message::RenameCancelled);
+            let result = run(task).await;
+            refresh(&mut view).await;
+            let (look, _) = view.update(Message::Watch(vec![older]));
+            deliver(&mut view, look).await;
+            assert!(rows(&view).contains(&"x".into()), "moved: {moved}");
+
+            let (look, _) = view.update(result);
+            deliver(&mut view, look).await;
+            report_str(&mut view, "a", "x").await;
+            assert_eq!(chosen(&view), ["x"], "moved: {moved}");
+            assert_eq!(at_cursor(&view), Some("x".into()), "moved: {moved}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_view_says_why_nothing_is_selected_only_after_a_while() {
+        let folder = Folder::new(&names(&["a", "b"]));
+        let mut view = folder.view().await;
+        let task = send(&mut view, OsStr::new("a"), "x");
+        let result = run(task).await;
+        // The listing holds the item and starts the one wake-up.
+        let (look, _) = view.update(Message::Action(Action::Refresh));
+        let mut timer = Task::none();
+        for listing in work(look).await {
+            timer = view.update(listing).0;
+        }
+        assert!(!view.summary().waiting, "not at once");
+        deliver(&mut view, timer).await;
+        assert!(view.summary().waiting);
+        let _ = view.update(result);
+        assert!(!view.summary().waiting);
+        assert_eq!(chosen(&view), ["x"]);
+    }
+
+    /// After lost reports, the report still comes if the rows are newer than
+    /// the loss and still older than the rename.
+    #[tokio::test]
+    async fn a_report_is_awaited_when_rows_read_after_a_loss_lack_the_rename() {
+        let folder = Folder::new(&names(&["a", "b"]));
+        let mut view = folder.view().await;
+        let task = send(&mut view, OsStr::new("a"), "x");
+        let (list, _) = view.update(Message::Watch(vec![DirEvent::Overflow]));
+        deliver(&mut view, list).await;
+        assert_eq!(rows(&view), ["a", "b"]);
+        deliver(&mut view, task).await;
+        assert!(
+            view.sent_renames
+                .expects(&view.location, OsStr::new("a"), OsStr::new("x"))
+        );
+    }
+
+    #[tokio::test]
+    async fn typing_in_the_field_cancels_the_focus_owed_after_a_scroll() {
+        let mut view = listed_view(vec![file("a")]);
+        let _ = view.start_rename_named("a".into());
+        view.refocus_on_scroll = true;
+        let _ = view.update(Message::RenameChanged("b".to_owned()));
+        assert!(!view.refocus_on_scroll);
+    }
+
     // ── generated orders ────────────────────────────────────────────────
 
     /// A small random number generator, so that a failure can be repeated
@@ -1256,6 +1459,8 @@ mod tests {
         renamed_is_picked: bool,
         /// The file that was renamed last.
         renamed_file: Option<u64>,
+        /// Whether the rename that is on its way found no file to rename.
+        renamed_gone: bool,
         /// The new name of the picked file, once it was really given.
         given: Option<OsString>,
         /// The old name after a failed rename, which gives the selection
@@ -1275,7 +1480,8 @@ mod tests {
     impl Play {
         async fn new(others: bool) -> Play {
             let folder = Folder::new(&[]);
-            let view = DirectoryView::new(Location::local(folder.path()), &config());
+            let mut view = DirectoryView::new(Location::local(folder.path()), &config());
+            view.hold_notice_after = std::time::Duration::ZERO;
             let mut play = Play {
                 folder,
                 view,
@@ -1288,6 +1494,7 @@ mod tests {
                 picked_old_row: false,
                 renamed_is_picked: false,
                 renamed_file: None,
+                renamed_gone: false,
                 given: None,
                 kept: None,
                 followed: None,
@@ -1403,7 +1610,10 @@ mod tests {
             match self.rename.take() {
                 Some((sent, Pending::Asked(task))) => {
                     let file = self.file_called(&sent.old_name);
-                    let on_it = chosen(&self.view).contains(&sent.old_name);
+                    // A held item is selected too: it comes back.
+                    let on_it = chosen(&self.view).contains(&sent.old_name)
+                        || self.view.selection.waiting_for().is_some();
+                    self.renamed_gone = file.is_none();
                     let done = work(task).await;
                     let worked = matches!(done[..], [Message::RenameResult(_, Ok(()))]);
                     self.log.push(format!("rename done, worked: {worked}"));
@@ -1426,7 +1636,9 @@ mod tests {
                     }
                     // Without other programs nothing excuses a lost
                     // selection. After a failure the old row has to be there
-                    // still: an old listing can have taken it away.
+                    // still: an old listing can have taken it away. Its row
+                    // can also be left from before an earlier rename, and then
+                    // there was no file to keep selected.
                     if worked && self.picked == self.renamed_file {
                         // Picked under its old name, after the rename.
                         self.given = Some(sent.new_name.clone());
@@ -1435,7 +1647,7 @@ mod tests {
                         self.kept = Some(sent.old_name.clone());
                     }
                     let name = if worked { sent.new_name } else { sent.old_name };
-                    let there = worked || self.view.has_entry(&name);
+                    let there = worked || (!self.renamed_gone && self.view.has_entry(&name));
                     if self.renamed_is_picked && !self.others && there {
                         assert_eq!(chosen(&self.view), [name], "{:#?}", self.log);
                     }
@@ -1544,9 +1756,15 @@ mod tests {
             // view saw no moment without it. That is excused unless the
             // rows gave a hint, by listing the new name too. The view also
             // follows a rename by another program that it hears of late.
-            let running = self.rename.as_ref().map(|(sent, _)| sent);
-            let running = running.filter(|sent| sent.old_name == *name);
-            let explained = running.is_some_and(|sent| self.view.has_entry(&sent.new_name));
+            let running = self.rename.as_ref();
+            let running = running.filter(|(sent, _)| sent.old_name == *name);
+            // A rename that has failed on disk gave nothing the new name, so
+            // that row is another file's and hints at nothing.
+            let explained = running.is_some_and(|(sent, work)| {
+                let failed = matches!(work, Pending::Done(done)
+                    if matches!(done[..], [Message::RenameResult(_, Err(_))]));
+                !failed && self.view.has_entry(&sent.new_name)
+            });
             let same_name = before.listed.contains(name);
             let replaced = (same_name || self.kept.as_ref() == Some(name)) && !explained;
             // Deleted, and made again by another program: not about renames.
@@ -1583,19 +1801,36 @@ mod tests {
         }
     }
 
+    async fn play(seed: u64, others: bool) {
+        // Spread out, because small seeds start with small numbers.
+        let mut dice = Dice(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
+        let mut play = Play::new(others).await;
+        play.log.push(format!("seed {seed}, others: {others}"));
+        for _ in 0..30 {
+            play.step(&mut dice).await;
+        }
+        play.settle(&mut dice).await;
+    }
+
     #[tokio::test]
     async fn no_order_of_events_selects_another_file_or_lists_a_name_twice() {
         for others in [false, true] {
             for seed in 1..=2000 {
-                // Spread out, because small seeds start with small numbers.
-                let mut dice = Dice(0x9E37_79B9_7F4A_7C15_u64.wrapping_mul(seed));
-                let mut play = Play::new(others).await;
-                play.log.push(format!("seed {seed}, others: {others}"));
-                for _ in 0..30 {
-                    play.step(&mut dice).await;
-                }
-                play.settle(&mut dice).await;
+                play(seed, others).await;
             }
+        }
+    }
+
+    /// Orders that longer runs found, kept because the short run has none
+    /// like them: a rename of a file that was gone already, and a new name
+    /// that another file had while the rename failed.
+    #[tokio::test]
+    async fn orders_from_longer_runs_pass() {
+        for seed in [3514, 25233, 28303] {
+            play(seed, false).await;
+        }
+        for seed in [16677, 60381] {
+            play(seed, true).await;
         }
     }
 }

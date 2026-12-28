@@ -558,6 +558,7 @@ statusbar-items-hidden =
 statusbar-selected = { $count } of { $total } selected
 statusbar-selected-size = { $count } of { $total } selected, { $size }
 statusbar-selected-size-files = { $count } of { $total } selected, { $size } in files
+statusbar-waiting-rename = Nothing selected while a rename is running
 statusbar-unavailable = Couldn't list this folder
 statusbar-free = { $size } free
 statusbar-trash-items =
