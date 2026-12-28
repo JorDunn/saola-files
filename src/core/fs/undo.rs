@@ -556,17 +556,11 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
             }
             .await
         }
-        UndoEntry::Trash { id, original } => {
-            async {
-                // Another item can have the same name in the trash by now.
-                let in_trash = Location::local(id.files_path());
-                let backend = resolve(&in_trash)?;
-                check_same(backend.as_ref(), &in_trash, &original, known, Check::Always).await?;
-                restore(id).await?;
-                Ok(Undone::Reverted)
-            }
-            .await
-        }
+        // No identity check here: `restore_or_explain` has its own, which
+        // also knows the item after its disk was mounted again.
+        // No identity check here: `restore_or_explain` has its own, which
+        // also knows the item after its disk was mounted again.
+        UndoEntry::Trash { id, .. } => restore(id).await.map(|()| Undone::Reverted),
     };
     let unsettled = if result.is_err() { names } else { Vec::new() };
     Applied {
@@ -838,12 +832,12 @@ async fn remove_made_folder(
     remove_new_folder(backend, folder).await
 }
 
-/// `core::fs::trash::restore` is blocking `std::fs` I/O (see that module's
+/// `core::fs::trash::restore_or_explain` is blocking `std::fs` I/O (see that module's
 /// doc comment on why it's allowed to be), so it runs on a blocking-pool
 /// thread rather than the async task calling this, the same `spawn_blocking`
 /// + `JoinError`-mapping shape `ui::trashview`'s `run_blocking` helper uses.
 async fn restore(id: TrashId) -> Result<(), String> {
-    match tokio::task::spawn_blocking(move || trash::restore(&id)).await {
+    match tokio::task::spawn_blocking(move || trash::restore_or_explain(&id)).await {
         Ok(Ok(_path)) => Ok(()),
         Ok(Err(err)) => Err(naming_only_the_file(err)),
         Err(join_err) => Err(tr!("undo-delete-internal", detail = join_err.to_string())),
@@ -1406,6 +1400,61 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn an_old_undo_of_a_delete_never_restores_a_newer_item() {
+        let dir = tempdir();
+        let path = dir.join("name");
+        let throw_away = |contents: &str| {
+            std::fs::write(&path, contents).unwrap();
+            UndoEntry::Trash {
+                id: trash::trash_into(&path, &dir.join("Trash")).unwrap(),
+                original: Location::local(&path),
+            }
+        };
+        let old = throw_away("old");
+        let listed = trash::list_from(&dir.join("Trash")).unwrap();
+        // Keeps the old inode from being used again at once.
+        std::fs::hard_link(listed[0].id.files_path(), dir.join("other link")).unwrap();
+        trash::empty(None, listed);
+        let new = throw_away("newer");
+
+        // Which of the two is said depends on whether the clock moved on to
+        // the next second in between.
+        let refused = apply(old).await.expect_err("the old item is gone");
+        assert!(
+            refused.contains("another item") || refused.contains("could not be confirmed"),
+            "{refused}"
+        );
+        assert!(!path.exists());
+        assert_eq!(apply(new).await, Ok(Undone::Reverted));
+        assert_eq!(std::fs::read(&path).unwrap(), b"newer");
+    }
+
+    #[tokio::test]
+    async fn a_delete_is_undone_after_its_disk_was_unplugged_and_plugged_in_again() {
+        let dir = tempdir();
+        let path = dir.join("name");
+        std::fs::write(&path, b"contents").unwrap();
+        let id = trash::trash_into(&path, &dir.join("Trash")).unwrap();
+        let held = id.files_path().to_path_buf();
+        let original = Location::local(&path);
+        let mut stack = UndoStack::new();
+        stack.push(identified(UndoEntry::Trash { id, original }).await);
+
+        // FAT and exFAT hand out new inode numbers when a disk is mounted
+        // again. A copy with the same time, put in the item's place, is that.
+        let modified = std::fs::metadata(&held).unwrap().modified().unwrap();
+        let copy = dir.join("copy");
+        std::fs::write(&copy, b"contents").unwrap();
+        let file = std::fs::File::open(&copy).unwrap();
+        file.set_modified(modified).unwrap();
+        std::fs::rename(&copy, &held).unwrap();
+
+        let undone = undo_top(&mut stack, &dir.join("Trash")).await;
+        assert_eq!(undone, Ok(Undone::Reverted));
+        assert_eq!(std::fs::read(&path).unwrap(), b"contents");
+    }
+
+    #[tokio::test]
     async fn apply_rename_reports_an_error_without_panicking_when_the_source_is_gone() {
         let dir = tempdir();
         // `to` doesn't exist — the rename-back has nothing to move.
@@ -1500,7 +1549,9 @@ mod tests {
             .await;
             assert_eq!(entry_at(&path), new, "{what}");
             assert_eq!(entry_at(&in_trash), old, "{what}");
-            let taken = "“name” already exists".to_owned();
+            let taken = "the item is still in the trash, because another “name” \
+                         is in its old folder now"
+                .to_owned();
             assert_eq!(result, Err(taken), "{what}");
             // Its record is intact too: it restores once the name is free.
             std::fs::rename(&path, dir.join("moved away")).unwrap();
@@ -1809,7 +1860,14 @@ mod tests {
                 if replaced && checked {
                     assert_eq!(inode(&held), before, "{kind}: it was touched");
                     let error = undone.expect_err(kind);
-                    assert!(error.contains("“new” has"), "{kind}: {error}");
+                    // A delete's undo leaves the check to the trash, which
+                    // has its own words.
+                    let words = if kind == "trash" {
+                        "in the trash"
+                    } else {
+                        "“new” has"
+                    };
+                    assert!(error.contains(words), "{kind}: {error}");
                 } else {
                     assert_eq!(undone, Ok(Undone::Reverted), "{kind}");
                     assert_eq!(inode(&held), None, "{kind}: nothing was undone");

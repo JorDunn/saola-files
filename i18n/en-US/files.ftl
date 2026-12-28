@@ -375,6 +375,31 @@ trash-title = Trash
 trash-empty-state = Trash is empty
 trash-empty-button = Empty Trash
 trash-confirm-empty = Permanently delete everything in the trash?
+# Asked instead of trash-confirm-empty when other disks are included.
+# { $disks } is one of the three trash-disks-* messages.
+trash-confirm-empty-disks =
+    { $count ->
+        [one] Permanently delete { $count } item in the trash? This includes { $disks }.
+       *[other] Permanently delete { $count } items in the trash? This includes { $disks }.
+    }
+# Asked when something may be in the trash that is not listed: a disk is still
+# being read or can't be, or one that was included has been unplugged since.
+trash-confirm-empty-listed =
+    { $count ->
+        [one] Permanently delete the { $count } item that was listed?
+       *[other] Permanently delete the { $count } items that were listed?
+    }
+trash-disks-one = the disk “{ $name }”
+trash-disks-two = the disks “{ $name }” and “{ $other }”
+trash-disks-many =
+    { $count ->
+        [one] the disk “{ $name }” and { $count } other
+       *[other] the disk “{ $name }” and { $count } others
+    }
+trash-disk-silent = The trash of “{ $name }” is not shown, because the disk doesn't answer.
+trash-disk-unreadable = The trash of “{ $name }” is not shown: { $reason }.
+trash-disk-partly-unreadable = Part of the trash of “{ $name }” is not shown: { $reason }.
+trash-home-unreadable = The trash in your home folder is not shown: { $reason }.
 trash-files-changed = files changed in the meantime; check the list and try again
 trash-restore = Restore
 # Finishes "Couldn't delete “x”: ..." after Empty Trash.
@@ -641,6 +666,20 @@ trash-bad-record = { $path } isn't a valid .trashinfo file
 trash-no-file-name = { $path } has no file name to trash
 trash-no-directory = couldn't create a trash directory on { $path } ({ $reason }) — delete permanently instead
 trash-not-a-directory = { $path } exists and isn't a directory
+trash-not-yours = { $path } belongs to another user
+# Why an item was not restored. Follows "Couldn't undo that: " and
+# "Couldn't restore “a.txt” from the trash: ".
+trash-kept = the item is still in the trash, because { $reason }
+trash-kept-folder-gone = its old folder “{ $folder }” no longer exists
+trash-kept-name-taken = another “{ $name }” is in its old folder now
+trash-kept-no-record = nothing says which folder it came from
+trash-item-gone = the item is no longer in the trash
+trash-item-replaced = another item has its place in the trash now, so nothing was restored
+trash-item-unsure = it could not be confirmed that the item in the trash is still the same one; you can restore it from the Trash view
+# Why an item was not deleted. Follows "Couldn't delete “a.txt”: ".
+trash-changed-since-listed = it may have changed since it was listed, so it was left in the trash
+trash-disk-away = the disk with its trash is not connected
+trash-not-there = the trash it was in is not there now
 trash-no-free-slot = couldn't find a free trash slot for { $name }
 trash-status-unreadable = couldn't read /proc/self/status: { $detail }
 trash-no-user-id = couldn't parse the current user id from /proc/self/status

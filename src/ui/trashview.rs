@@ -1,6 +1,6 @@
 //! The Trash browser (Stage 9): a synthetic, read-mostly directory-view-
 //! shaped surface reachable from the sidebar's Trash place — list what's
-//! in `$XDG_DATA_HOME/Trash`, restore an item, or empty everything. Not a
+//! in the trash, restore an item, or empty everything. Not a
 //! literal `DirectoryView` (it doesn't navigate, has no `Backend`, no
 //! selection/keyboard-cursor model) — the stage's "synthetic
 //! `DirectoryView`" wording means "the same *idea*: self-contained state
@@ -29,9 +29,27 @@
 //!   own `run_blocking` takes for its `std::fs` calls) — this view never
 //!   touches `std::fs` itself, keeping the "trash is local-only,
 //!   core/fs/trash.rs is the one exception" boundary in one place.
+//!
+//! # Other disks
+//!
+//! An item deleted from another disk stays on that disk, so the list is the
+//! home trash followed by the trash of each disk. The disks are the ones the
+//! sidebar shows ([`TrashView::set_disks`]) and any that this window has
+//! deleted something from ([`TrashView::note_trashed`]), which covers what
+//! UDisks doesn't report, such as a network folder.
+//!
+//! Each disk is read by itself and shown as soon as it answers, so one that
+//! is slow or gone holds up nothing. One that hasn't answered after
+//! [`PATIENCE`] is named in a line above the list; its items still come in
+//! if it answers later. A disk never has more than one read running.
+//!
+//! Empty Trash deletes the items that were listed when the button was
+//! pressed ([`TrashView::asked`]), whatever has turned up since.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use iced::widget::{Space, button, column, container, row, scrollable, text};
 use iced::{Center, Element, Fill, Length, Task};
@@ -41,7 +59,8 @@ use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style};
 use crate::core::failure::{Incident, Operation};
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::format::format_record_date;
-use crate::core::fs::trash::{self, TrashedItem, Undeleted};
+use crate::core::fs::trash::{self, DiskTrash, TrashId, TrashedItem, Undeleted};
+use crate::core::udisks::Mount;
 use crate::core::vfs::VfsError;
 use crate::{tr, tr_static};
 
@@ -113,14 +132,29 @@ fn label_unit_budget(view_width: f32, font: f32, pill_gap: f32, icon_row: f32) -
     saola_theme::overflow::unit_budget(available, font)
 }
 
+/// How long a disk may take to answer before the view says that its trash is
+/// not shown.
+const PATIENCE: Duration = Duration::from_secs(3);
+
+/// The longest disk name shown, in width units, so that a question with two
+/// of them still fits beside its buttons.
+const DISK_NAME_UNITS: usize = 24;
+
 #[derive(Debug, Clone)]
 pub enum Message {
-    /// A `core::fs::trash::list` response — from the initial `load()` the
+    /// The home trash's contents (`core::fs::trash::list_from`) — from the initial `load()` the
     /// owner kicks off when switching into Trash, and from every reload
     /// this view triggers itself after a restore/empty.
     Loaded(Result<Vec<TrashedItem>, VfsError>),
-    /// A row's "Restore" button, by its index into `items`.
-    RestoreRequested(usize),
+    /// The same for the disk with this top folder, and the number of the read
+    /// that found it.
+    DiskLoaded(PathBuf, u64, Result<DiskTrash, VfsError>),
+    /// [`PATIENCE`] is over for the disks read since; the number is that of
+    /// the read that started the wait.
+    PatienceOver(u64),
+    /// A row's "Restore" button. By the item, not by its row: the list may be
+    /// read again between the drawing of the button and the click.
+    RestoreRequested(TrashId),
     /// The `core::fs::trash::restore` call `RestoreRequested` kicks off.
     /// Either outcome reloads the list (see `update`'s doc comment on that
     /// arm) — there's no per-item error slot this stage, a failed restore
@@ -142,8 +176,76 @@ pub enum Message {
     EmptyResult(Incident, Result<Vec<Undeleted>, VfsError>),
 }
 
-pub struct TrashView {
+/// Another disk, and what is known about its trash.
+struct Disk {
+    topdir: PathBuf,
+    name: String,
+    /// It is in the sidebar's list, and not only noted by a delete.
+    mounted: bool,
     items: Vec<TrashedItem>,
+    /// Why its trash, or a part of it, is not shown.
+    problems: Vec<String>,
+    /// Another part of it is.
+    partly: bool,
+    /// The number of the read that is running, if one is.
+    reading: Option<u64>,
+    /// Asked for again while a read was running.
+    again: bool,
+    /// The running read has taken longer than [`PATIENCE`].
+    silent: bool,
+}
+
+impl Disk {
+    fn new(topdir: PathBuf, name: String, mounted: bool) -> Self {
+        Disk {
+            topdir,
+            name,
+            mounted,
+            items: Vec::new(),
+            problems: Vec::new(),
+            partly: false,
+            reading: None,
+            again: false,
+            silent: false,
+        }
+    }
+
+    /// The lines that say what of its trash is not shown, and why.
+    fn notes(&self) -> Vec<String> {
+        let name = self.name.as_str();
+        if self.silent {
+            return vec![tr!("trash-disk-silent", name = name)];
+        }
+        let note = |reason: &String| {
+            let reason = reason.as_str();
+            if self.partly {
+                tr!("trash-disk-partly-unreadable", name = name, reason = reason)
+            } else {
+                tr!("trash-disk-unreadable", name = name, reason = reason)
+            }
+        };
+        self.problems.iter().map(note).collect()
+    }
+
+    /// Whether its whole trash is in the list as far as anybody knows.
+    fn is_all_shown(&self) -> bool {
+        self.reading.is_none() && !self.silent && self.problems.is_empty()
+    }
+}
+
+pub struct TrashView {
+    /// The home trash's folder; `None` when there is no home.
+    home: Option<PathBuf>,
+    /// What the home trash held when it was last read.
+    home_items: Vec<TrashedItem>,
+    disks: Vec<Disk>,
+    /// Counts the reads of disks.
+    reads: u64,
+    /// Everything shown: `home_items`, then each disk's.
+    items: Vec<TrashedItem>,
+    /// What Empty Trash was asked for: the items listed at that moment. The
+    /// question is about these, and only these are deleted.
+    asked: Vec<TrashedItem>,
     loading: bool,
     error: Option<String>,
     /// `files.toml`'s `confirm-empty-trash` knob, baked in at construction
@@ -163,12 +265,70 @@ pub struct TrashView {
 impl TrashView {
     pub fn new(confirm_empty_trash: bool) -> Self {
         TrashView {
+            home: trash::home_trash_dir(),
+            home_items: Vec::new(),
+            disks: Vec::new(),
+            reads: 0,
             items: Vec::new(),
+            asked: Vec::new(),
             loading: false,
             error: None,
             confirm_empty_trash,
             confirming_empty: false,
             emptying: false,
+        }
+    }
+
+    /// The same view on another home trash, for tests.
+    pub fn with_home_trash(mut self, dir: PathBuf) -> Self {
+        self.home = Some(dir);
+        self
+    }
+
+    /// The disks that are mounted now. One that is gone takes its items out
+    /// of the list. `showing` says whether the view is on screen: only then
+    /// are new disks read, because [`Self::load`] reads all of them anyway.
+    pub fn set_disks(&mut self, mounts: &[Mount], showing: bool) -> Task<Message> {
+        let mut old = std::mem::take(&mut self.disks);
+        let mut unread = Vec::new();
+        for mount in mounts {
+            let known = old
+                .iter()
+                .position(|disk| disk.topdir == mount.mount_point)
+                .map(|at| old.remove(at));
+            let mut disk =
+                known.unwrap_or_else(|| Disk::new(mount.mount_point.clone(), String::new(), false));
+            if !disk.mounted {
+                unread.push(disk.topdir.clone());
+            }
+            disk.mounted = true;
+            disk.name = saola_theme::overflow::truncate(&mount.label, DISK_NAME_UNITS);
+            self.disks.push(disk);
+        }
+        // Never reported by UDisks: only reading it tells whether it is
+        // still there.
+        for disk in old.into_iter().filter(|disk| !disk.mounted) {
+            unread.push(disk.topdir.clone());
+            self.disks.push(disk);
+        }
+        self.merge();
+        if !showing {
+            return Task::none();
+        }
+        self.read_disks(|disk| unread.contains(&disk.topdir))
+    }
+
+    /// Something was moved to the trash: remembers its disk, so that the
+    /// trash there is listed even when nothing reports the disk.
+    pub fn note_trashed(&mut self, id: &TrashId) {
+        let Some(topdir) = id.topdir() else {
+            return;
+        };
+        if self.disks.iter().all(|disk| disk.topdir != topdir) {
+            let name = topdir.file_name().unwrap_or(topdir.as_os_str());
+            let name = saola_theme::overflow::truncate(&name.to_string_lossy(), DISK_NAME_UNITS);
+            self.disks
+                .push(Disk::new(topdir.to_path_buf(), name, false));
         }
     }
 
@@ -180,24 +340,22 @@ impl TrashView {
     /// Whether a listing of the trash is in flight.
     pub fn is_loading(&self) -> bool {
         self.loading
+            || self
+                .disks
+                .iter()
+                .any(|disk| disk.reading.is_some() && !disk.silent)
     }
 
-    /// Whether the last listing of the trash failed.
+    /// Whether the last listing of the home trash failed and there is nothing
+    /// from another disk to show instead.
     pub fn has_error(&self) -> bool {
-        self.error.is_some()
+        self.error.is_some() && self.items.is_empty()
     }
 
-    /// The name `index`'s item had before it was trashed, for wording a
-    /// failed restore ("Couldn't restore “a.txt” ..."). `None` when `index`
-    /// is out of range (or the entry has no name at all).
-    fn original_name(&self, index: usize) -> Option<OsString> {
-        let item = self.items.get(index)?;
-        // Falls back to the entry's own name inside the trash when the
-        // recorded original path has none; `None` only if neither does.
-        item.original_path
-            .file_name()
-            .or_else(|| item.id.files_path().file_name())
-            .map(|n| n.to_owned())
+    /// The listed item `id` stands for; `None` when the list doesn't have it
+    /// any more.
+    fn listed(&self, id: &TrashId) -> Option<&TrashedItem> {
+        self.items.iter().find(|item| item.id == *id)
     }
 
     /// What `message` would do to files, and to which item (no name for the
@@ -205,9 +363,8 @@ impl TrashView {
     /// passing the message on, so it can refuse while other file work runs.
     pub fn file_work(&self, message: &Message) -> Option<(Operation, OsString)> {
         match message {
-            Message::RestoreRequested(index) => {
-                self.items.get(*index)?;
-                let name = self.original_name(*index).unwrap_or_default();
+            Message::RestoreRequested(id) => {
+                let name = original_name(self.listed(id)?);
                 Some((Operation::Restore, name))
             }
             // A second press while the trash is being emptied is ignored by
@@ -223,10 +380,98 @@ impl TrashView {
     /// when switching into Trash view; `update` calls it again itself
     /// after every restore/empty so the list is always what's actually on
     /// disk, never optimistically edited in place.
+    ///
+    /// Every disk is read by itself (see the module docs).
     pub fn load(&mut self) -> Task<Message> {
         self.loading = true;
         self.error = None;
-        Task::perform(run_blocking(trash::list), Message::Loaded)
+        let home = self.home.clone();
+        let list_home = move || home.map_or(Ok(Vec::new()), |home| trash::list_from(&home));
+        let disks = self.read_disks(|_| true);
+        Task::batch([
+            Task::perform(run_blocking(list_home), Message::Loaded),
+            disks,
+        ])
+    }
+
+    /// Reads the trash of each disk that `wanted` picks. One that is being
+    /// read already is read again afterwards.
+    fn read_disks(&mut self, wanted: impl Fn(&Disk) -> bool) -> Task<Message> {
+        self.reads += 1;
+        let read = self.reads;
+        let mut tasks = Vec::new();
+        for disk in self.disks.iter_mut().filter(|disk| wanted(disk)) {
+            if disk.reading.is_some() {
+                disk.again = true;
+                continue;
+            }
+            disk.reading = Some(read);
+            let topdir = disk.topdir.clone();
+            tasks.push(Task::perform(
+                list_disk_on_a_thread(topdir.clone()),
+                move |result| Message::DiskLoaded(topdir.clone(), read, result),
+            ));
+        }
+        if !tasks.is_empty() {
+            // One timer for this read, not a tick.
+            tasks.push(Task::perform(
+                async { tokio::time::sleep(PATIENCE).await },
+                move |()| Message::PatienceOver(read),
+            ));
+        }
+        Task::batch(tasks)
+    }
+
+    /// Puts [`Self::items`] together again. An item that two disks list is
+    /// shown once: a disk can be mounted at two points, or part of it can be.
+    fn merge(&mut self) {
+        // The home trash is one listing, so nothing is in it twice.
+        let mut seen: HashSet<_> = self.home_items.iter().filter_map(|i| i.id.slot()).collect();
+        let on_disks = self.disks.iter().flat_map(|disk| &disk.items);
+        let new = on_disks.filter(|item| item.id.slot().is_none_or(|slot| seen.insert(slot)));
+        self.items = self.home_items.iter().chain(new).cloned().collect();
+    }
+
+    /// Whether what was asked for is everything there is: all of the trash is
+    /// in the list, and the list hasn't changed since.
+    fn asked_for_everything(&self) -> bool {
+        !self.loading
+            && self.error.is_none()
+            && self.disks.iter().all(Disk::is_all_shown)
+            && self
+                .asked
+                .iter()
+                .map(|item| &item.id)
+                .eq(self.items.iter().map(|item| &item.id))
+    }
+
+    /// The question before emptying: what [`Self::asked`] holds, in words.
+    fn empty_question(&self) -> String {
+        let on = |topdir: &Path| {
+            self.asked
+                .iter()
+                .any(|item| item.id.topdir() == Some(topdir))
+        };
+        let names: Vec<&str> = self
+            .disks
+            .iter()
+            .filter(|disk| on(&disk.topdir))
+            .map(|disk| disk.name.as_str())
+            .collect();
+        let disks = match names.as_slice() {
+            [] if self.asked_for_everything() => return tr!("trash-confirm-empty"),
+            // Something else is there or may be, or a disk was unplugged while
+            // the question is open. Only what was listed is deleted.
+            [] => return tr!("trash-confirm-empty-listed", count = self.asked.len()),
+            [name] => tr!("trash-disks-one", name = *name),
+            [name, other] => tr!("trash-disks-two", name = *name, other = *other),
+            [name, others @ ..] => tr!("trash-disks-many", name = *name, count = others.len()),
+        };
+        tr!(
+            "trash-confirm-empty-disks",
+            count = self.asked.len(),
+            disks = disks
+        )
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
@@ -235,25 +480,63 @@ impl TrashView {
                 self.loading = false;
                 match result {
                     Ok(items) => {
-                        self.items = items;
+                        self.home_items = items;
                         self.error = None;
                     }
                     Err(err) => {
-                        self.items.clear();
+                        self.home_items.clear();
                         self.error = Some(err.to_string());
                     }
                 }
+                self.merge();
                 Task::none()
             }
-            Message::RestoreRequested(index) => {
-                let Some(item) = self.items.get(index).cloned() else {
+            Message::DiskLoaded(topdir, read, result) => {
+                // An answer for a disk that was unplugged since, even if it
+                // is back by now, is not wanted.
+                let Some(disk) = self
+                    .disks
+                    .iter_mut()
+                    .find(|disk| disk.topdir == topdir && disk.reading == Some(read))
+                else {
+                    return Task::none();
+                };
+                disk.reading = None;
+                disk.silent = false;
+                if std::mem::take(&mut disk.again) {
+                    // Too old: something changed while it was being read.
+                    return self.read_disks(|disk| disk.topdir == topdir);
+                }
+                let found = result.unwrap_or_else(|err| DiskTrash {
+                    problems: vec![err],
+                    ..DiskTrash::default()
+                });
+                disk.items = found.items;
+                disk.partly = found.partly;
+                disk.problems = found.problems.iter().map(VfsError::to_string).collect();
+                self.merge();
+                Task::none()
+            }
+            Message::PatienceOver(read) => {
+                for disk in &mut self.disks {
+                    if disk.reading.is_some_and(|started| started <= read) {
+                        // What it held before may be gone; it can't be asked.
+                        disk.silent = true;
+                        disk.items.clear();
+                    }
+                }
+                self.merge();
+                Task::none()
+            }
+            Message::RestoreRequested(id) => {
+                let Some(item) = self.listed(&id) else {
                     return Task::none();
                 };
                 // Minted now, per request: two restores are two incidents.
                 let incident = Incident::mint();
-                let name = self.original_name(index).unwrap_or_default();
+                let name = original_name(item);
                 Task::perform(
-                    run_blocking(move || trash::restore(&item.id)),
+                    run_blocking(move || trash::restore_or_explain(&id)),
                     move |result| Message::RestoreResult(incident, name.clone(), result),
                 )
             }
@@ -268,6 +551,10 @@ impl TrashView {
                 self.load()
             }
             Message::EmptyRequested => {
+                if self.emptying {
+                    return Task::none();
+                }
+                self.asked = self.items.clone();
                 if self.confirm_empty_trash {
                     self.confirming_empty = true;
                     Task::none()
@@ -281,6 +568,7 @@ impl TrashView {
             }
             Message::EmptyCancelClicked => {
                 self.confirming_empty = false;
+                self.asked.clear();
                 Task::none()
             }
             Message::EmptyResult(_incident, result) => {
@@ -299,9 +587,25 @@ impl TrashView {
         }
         self.emptying = true;
         let incident = Incident::mint();
-        Task::perform(run_blocking(trash::empty), move |result| {
-            Message::EmptyResult(incident, result)
-        })
+        let home = self.home.clone();
+        let asked = std::mem::take(&mut self.asked);
+        Task::perform(
+            run_blocking(move || Ok(trash::empty(home.as_deref(), asked))),
+            move |result| Message::EmptyResult(incident, result),
+        )
+    }
+
+    /// One line for each trash that can't be shown. The home trash's is the
+    /// whole body when there is nothing else to list.
+    fn notes(&self) -> Vec<String> {
+        let home = self
+            .error
+            .as_deref()
+            .filter(|_| !self.items.is_empty())
+            .map(|reason| tr!("trash-home-unreadable", reason = reason));
+        home.into_iter()
+            .chain(self.disks.iter().flat_map(Disk::notes))
+            .collect()
     }
 
     /// `s` is the window's ground (`files.toml`'s `surface` knob). The trash
@@ -309,12 +613,24 @@ impl TrashView {
     /// see that composition's comment — so it is handed the same surface
     /// separately rather than inheriting it through the portal seam.
     pub fn view<'a>(&'a self, t: &'a Theme, s: Surface) -> Element<'a, Message> {
-        let toolbar_row = toolbar(t, s, self.items.is_empty(), self.confirming_empty);
+        let toolbar_row = if self.confirming_empty {
+            confirm_strip(t, s, self.empty_question())
+        } else {
+            toolbar(t, s, !self.items.is_empty() && !self.emptying)
+        };
+        // Whose trash is missing from the list, and why. In one column with
+        // the toolbar, so the list below stays the same child either way.
+        let mut top = column![toolbar_row].spacing(t.sizes.pill_gap).width(Fill);
+        for note in self.notes() {
+            top = top.push(note_line(t, s, note));
+        }
 
-        let body: Element<'a, Message> = if let Some(err) = &self.error {
+        let body: Element<'a, Message> = if self.items.is_empty()
+            && let Some(err) = &self.error
+        {
             saola_theme::widget::empty_state(t, s, err)
         } else if self.items.is_empty() {
-            let message = if self.loading {
+            let message = if self.is_loading() {
                 tr_static!("status-loading")
             } else {
                 tr_static!("trash-empty-state")
@@ -354,8 +670,7 @@ impl TrashView {
                 let rows: Vec<Element<'a, Message>> = self
                     .items
                     .iter()
-                    .enumerate()
-                    .map(|(index, item)| item_row(t, s, index, item, name_units, path_units))
+                    .map(|item| item_row(t, s, item, name_units, path_units))
                     .collect();
                 scrollable(column(rows).width(Fill))
                     .style(style::scrollable::rest(t, s))
@@ -376,12 +691,21 @@ impl TrashView {
         // below it — the identical seam `ui::explorer::view` puts between
         // `ui::header`'s toolbar and the directory view, so switching to
         // the trash browser doesn't change the window's rhythm.
-        column![toolbar_row, body]
+        column![top, body]
             .spacing(t.sizes.island_gap)
             .width(Fill)
             .height(Fill)
             .into()
     }
+}
+
+/// The name `item` had before it was trashed, for wording a failed restore
+/// ("Couldn't restore “a.txt” ..."), or else its name inside the trash.
+fn original_name(item: &TrashedItem) -> OsString {
+    let name = item.original_path.file_name();
+    name.or_else(|| item.id.files_path().file_name())
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Runs `f` on the blocking pool, turning a `JoinError` (the task
@@ -405,16 +729,44 @@ where
     }
 }
 
-fn toolbar<'a>(
-    t: &'a Theme,
-    s: Surface,
-    items_empty: bool,
-    confirming: bool,
-) -> Element<'a, Message> {
-    if confirming {
-        return confirm_strip(t, s);
-    }
+/// Lists the trash of the disk at `topdir` on a thread of its own.
+///
+/// Not `spawn_blocking`: a disk that never answers would hold that thread for
+/// ever, and the runtime waits for all of those before the app can quit.
+/// Nothing waits for this one. The `oneshot` channel carries its single
+/// answer back; awaiting it blocks nobody.
+async fn list_disk_on_a_thread(topdir: PathBuf) -> Result<DiskTrash, VfsError> {
+    let (answer, answered) = futures::channel::oneshot::channel();
+    let failed = |detail: String| VfsError::Other {
+        message: tr!("error-trash-internal", detail = detail),
+    };
+    std::thread::Builder::new()
+        .spawn(move || {
+            // An error means nobody is waiting any more.
+            let _ = answer.send(trash::list_disk(&topdir));
+        })
+        .map_err(|err| failed(err.to_string()))?;
+    answered
+        .await
+        .unwrap_or_else(|gone| Err(failed(gone.to_string())))
+}
 
+/// One line of small text under the toolbar.
+fn note_line<'a>(t: &'a Theme, s: Surface, note: String) -> Element<'a, Message> {
+    container(
+        text(note)
+            .size(t.typography.size.secondary)
+            .font(convert::ui_font(t))
+            .color(t.on(s).secondary.into_iced()),
+    )
+    .width(Fill)
+    .padding([0.0, t.sizes.pill_gap])
+    .into()
+}
+
+/// `can_empty`: there is something to delete, and it isn't being deleted
+/// already. Without it the button is drawn disabled.
+fn toolbar<'a>(t: &'a Theme, s: Surface, can_empty: bool) -> Element<'a, Message> {
     let title = text(tr!("trash-title"))
         .size(t.typography.size.dialog_title)
         .font(convert::display_font(t))
@@ -431,7 +783,7 @@ fn toolbar<'a>(
     let mut empty_button = button(empty_content)
         .style(style::button::rest(t, s, Chrome::Window))
         .padding(t.paddings.pill_button);
-    if !items_empty {
+    if can_empty {
         empty_button = empty_button.on_press(Message::EmptyRequested);
     }
 
@@ -458,8 +810,12 @@ fn toolbar<'a>(
 /// per-conflict data). `App` never sees this state at all — it's entirely
 /// local to `TrashView`, the same "self-contained per-surface state"
 /// posture `DirectoryView`'s own inline-rename state takes.
-fn confirm_strip<'a>(t: &'a Theme, s: Surface) -> Element<'a, Message> {
-    let label = text(tr!("trash-confirm-empty"))
+fn confirm_strip<'a>(t: &'a Theme, s: Surface, question: String) -> Element<'a, Message> {
+    // Takes the width the buttons leave and wraps there, so a question that
+    // names disks never pushes them out of a narrow window.
+    let label = text(question)
+        .width(Fill)
+        .wrapping(text::Wrapping::WordOrGlyph)
         .size(t.typography.size.body)
         .font(convert::ui_font(t))
         .color(t.on(s).primary.into_iced());
@@ -484,18 +840,25 @@ fn confirm_strip<'a>(t: &'a Theme, s: Surface) -> Element<'a, Message> {
 
     // Takes the toolbar's own `style::container::inset` ground (Stage 12):
     // it *replaces* the toolbar in place, so it has to occupy the same
-    // region, at the same height, on the same surface — otherwise
-    // confirming would look like the chrome band vanished.
+    // region, on the same surface — otherwise confirming would look like the
+    // chrome band vanished. It is as high as the toolbar, and higher only
+    // when the question needs it: the empty `Space` holds up the first, and
+    // gives the row its left padding through the row's spacing.
     container(
-        row![label, Space::new().width(Fill), cancel, confirm]
-            .spacing(t.sizes.pill_gap)
-            .align_y(Center),
+        row![
+            Space::new().height(t.sizes.window_header),
+            container(label)
+                .width(Fill)
+                .padding([t.sizes.pill_gap, 0.0]),
+            cancel,
+            confirm
+        ]
+        .spacing(t.sizes.pill_gap)
+        .align_y(Center),
     )
     .style(style::container::inset(t, s))
     .width(Fill)
-    .height(t.sizes.window_header)
-    .padding([0.0, t.sizes.pill_gap])
-    .align_y(Center)
+    .padding(iced::Padding::ZERO.right(t.sizes.pill_gap))
     .into()
 }
 
@@ -508,7 +871,6 @@ fn confirm_strip<'a>(t: &'a Theme, s: Surface) -> Element<'a, Message> {
 fn item_row<'a>(
     t: &'a Theme,
     s: Surface,
-    index: usize,
     item: &'a TrashedItem,
     name_units: usize,
     path_units: usize,
@@ -586,7 +948,7 @@ fn item_row<'a>(
         .style(style::button::bare(t, s))
         .padding(t.paddings.strip)
         .width(Length::Fixed(RESTORE_COLUMN))
-        .on_press(Message::RestoreRequested(index));
+        .on_press_with(|| Message::RestoreRequested(item.id.clone()));
 
     // The date and Restore cells are pinned to their declared widths (see
     // `DATE_COLUMN`/`RESTORE_COLUMN`): `label_unit_budget` subtracts exactly
@@ -769,10 +1131,28 @@ mod tests {
     }
 
     #[test]
-    fn restore_requested_out_of_range_is_a_safe_no_op() {
-        let mut view = TrashView::new(false);
-        let _ = view.update(Message::RestoreRequested(0));
-        assert!(view.items.is_empty());
+    fn a_restore_is_about_the_item_whatever_row_it_is_in_by_now() {
+        let (mut view, _root, usb, _) = with_disks("rows");
+        let _ = view.set_disks(&[mount(&usb, "USB")], true);
+        let found = items_on(&usb, &["a", "b"]);
+        answer(&mut view, &usb, Ok(found.clone()));
+        let press = Message::RestoreRequested(view.items[0].id.clone());
+        let pressed = original_name(&view.items[0]);
+
+        // Read again before the click arrives: now the other way round.
+        let mut turned = found.clone();
+        turned.items.reverse();
+        let _ = view.load();
+        answer(&mut view, &usb, Ok(turned));
+        assert_ne!(original_name(&view.items[0]), pressed);
+        assert_eq!(view.file_work(&press), Some((Operation::Restore, pressed)));
+        assert_eq!(view.update(press.clone()).units(), 1);
+
+        // Not in the list any more: nothing happens.
+        let _ = view.load();
+        answer(&mut view, &usb, Ok(DiskTrash::default()));
+        assert_eq!(view.file_work(&press), None);
+        assert_eq!(view.update(press).units(), 0);
     }
 
     #[test]
@@ -794,6 +1174,317 @@ mod tests {
         assert!(view.error.is_some());
         let _ = view.update(Message::Loaded(Ok(Vec::new())));
         assert!(view.error.is_none());
+    }
+
+    // ── other disks ─────────────────────────────────────────────────────
+
+    fn mount(topdir: &Path, label: &str) -> Mount {
+        Mount {
+            label: label.to_owned(),
+            mount_point: topdir.to_path_buf(),
+            removable: true,
+        }
+    }
+
+    /// An item listed from the disk at `topdir`. Nothing is on a real disk:
+    /// the record and the file are never looked at.
+    fn items_on(topdir: &Path, names: &[&str]) -> DiskTrash {
+        let uid = std::os::unix::fs::MetadataExt::uid(&std::fs::metadata("/proc/self").unwrap());
+        let trash = topdir.join(format!(".Trash-{uid}"));
+        for (folder, end) in [("files", ""), ("info", ".trashinfo")] {
+            std::fs::create_dir_all(trash.join(folder)).unwrap();
+            for name in names {
+                let contents =
+                    format!("[Trash Info]\nPath={name}\nDeletionDate=2026-01-01T00:00:00\n");
+                std::fs::write(trash.join(folder).join(format!("{name}{end}")), contents).unwrap();
+            }
+        }
+        trash::list_disk(topdir).unwrap()
+    }
+
+    /// A view whose home trash is in a folder of the test's own, that folder,
+    /// and two "disks" in it.
+    fn with_disks(name: &str) -> (TrashView, crate::test_dir::TestDir, PathBuf, PathBuf) {
+        let root = crate::test_dir::TestDir::new(&format!("trashview-{name}"));
+        let (usb, nas) = (root.join("usb"), root.join("nas"));
+        for disk in [&usb, &nas] {
+            std::fs::create_dir_all(disk).unwrap();
+        }
+        let view = TrashView::new(true).with_home_trash(root.join("Trash"));
+        (view, root, usb, nas)
+    }
+
+    /// Answers the read of `topdir` that is running.
+    fn answer(view: &mut TrashView, topdir: &Path, result: Result<DiskTrash, VfsError>) {
+        let disk = view.disks.iter().find(|disk| disk.topdir == topdir);
+        let read = disk
+            .and_then(|disk| disk.reading)
+            .expect("a read is running");
+        let _ = view.update(Message::DiskLoaded(topdir.to_path_buf(), read, result));
+    }
+
+    fn names(items: &[TrashedItem]) -> Vec<String> {
+        let name = |item: &TrashedItem| item.original_path.file_name().unwrap().to_owned();
+        items
+            .iter()
+            .map(|item| name(item).to_string_lossy().into_owned())
+            .collect()
+    }
+
+    /// Runs a task to its end, feeding every result back into the view. The
+    /// clock is not waited for.
+    async fn run(view: &mut TrashView, task: Task<Message>) {
+        use iced::futures::StreamExt;
+        use iced_test::runtime::{Action, task};
+        let Some(mut stream) = task::into_stream(task) else {
+            return;
+        };
+        while view.is_loading() || view.emptying {
+            if let Some(Action::Output(message)) = stream.next().await
+                && let Some(next) = task::into_stream(view.update(message))
+            {
+                stream = stream.chain(next).boxed();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn items_on_every_disk_are_listed_restored_and_emptied() {
+        let (mut view, root, usb, nas) = with_disks("all");
+        items_on(&usb, &["a", "b"]);
+        items_on(&nas, &["c"]);
+        let home = root.join("h");
+        std::fs::write(&home, b"x").unwrap();
+        trash::trash_into(&home, &root.join("Trash")).unwrap();
+
+        let task = view.load();
+        run(&mut view, task).await;
+        assert_eq!(names(&view.items), ["h"], "no disks are known yet");
+        let task = view.set_disks(&[mount(&usb, "USB"), mount(&nas, "NAS")], true);
+        run(&mut view, task).await;
+        let mut shown = names(&view.items);
+        shown.sort();
+        assert_eq!(shown, ["a", "b", "c", "h"]);
+        assert_eq!(names(&view.items)[0], "h", "the home trash is first");
+
+        let index = names(&view.items).iter().position(|name| name == "a");
+        trash::restore_or_explain(&view.items[index.unwrap()].id).unwrap();
+        assert!(usb.join("a").exists());
+
+        // Something else is thrown away while the question is open.
+        let task = view.load();
+        run(&mut view, task).await;
+        let _ = view.update(Message::EmptyRequested);
+        assert_eq!(
+            view.empty_question(),
+            "Permanently delete 3 items in the trash? \
+             This includes the disks “USB” and “NAS”."
+        );
+        items_on(&usb, &["late"]);
+        let task = view.load();
+        run(&mut view, task).await;
+        assert!(names(&view.items).contains(&"late".to_owned()));
+        let task = view.update(Message::EmptyConfirmClicked);
+        run(&mut view, task).await;
+        assert_eq!(names(&view.items), ["late"]);
+    }
+
+    #[test]
+    fn a_disk_that_does_not_answer_is_named_and_holds_up_nothing() {
+        let (mut view, _root, usb, nas) = with_disks("silent");
+        let found = items_on(&usb, &["a"]);
+        let _ = view.set_disks(&[mount(&usb, "USB"), mount(&nas, "NAS")], false);
+        assert!(!view.is_loading(), "not read while it isn't showing");
+        let _ = view.load();
+        let _ = view.update(Message::Loaded(Ok(Vec::new())));
+        answer(&mut view, &usb, Ok(found));
+        assert_eq!(names(&view.items), ["a"], "shown before the other answers");
+        assert!(view.is_loading() && view.notes().is_empty());
+
+        let _ = view.update(Message::PatienceOver(view.reads));
+        assert!(!view.is_loading());
+        let silent = "The trash of “NAS” is not shown, because the disk doesn't answer.";
+        assert_eq!(view.notes(), [silent]);
+
+        // Looking again doesn't start a second read of the silent one: one
+        // for the home trash, one for the disk that answers, and the timer.
+        assert_eq!(view.load().units(), 3);
+        // Its old answer is no good any more; it is read again.
+        let _ = view.update(Message::PatienceOver(view.reads));
+        let disk = view
+            .disks
+            .iter()
+            .position(|disk| disk.topdir == nas)
+            .unwrap();
+        let first = view.disks[disk].reading;
+        answer(&mut view, &nas, Ok(DiskTrash::default()));
+        assert!(view.disks[disk].reading > first);
+        let late = items_on(&nas, &["late"]);
+        answer(&mut view, &nas, Ok(late));
+        assert_eq!(names(&view.items), ["late"]);
+        assert!(view.notes().iter().all(|note| note != silent));
+    }
+
+    #[test]
+    fn a_disk_that_cannot_be_read_says_why_and_the_others_are_shown() {
+        let (mut view, _root, usb, nas) = with_disks("unreadable");
+        let found = items_on(&usb, &["a"]);
+        let _ = view.set_disks(&[mount(&usb, "USB"), mount(&nas, "NAS")], true);
+        answer(&mut view, &usb, Ok(found));
+        let denied = VfsError::PermissionDenied {
+            location: "/nas".to_owned(),
+        };
+        answer(&mut view, &nas, Err(denied.clone()));
+        let _ = view.update(Message::Loaded(Err(denied)));
+        assert_eq!(names(&view.items), ["a"]);
+        let notes = view.notes();
+        assert_eq!(notes.len(), 2);
+        assert!(notes[0].starts_with("The trash in your home folder is not shown: "));
+        assert!(notes[1].starts_with("The trash of “NAS” is not shown: "));
+    }
+
+    #[test]
+    fn a_part_of_a_disk_that_cannot_be_read_is_named_beside_the_rest() {
+        let (mut view, _root, usb, _) = with_disks("partly");
+        let _ = view.set_disks(&[mount(&usb, "USB")], true);
+        let mut found = items_on(&usb, &["a"]);
+        found.problems = vec![VfsError::Other {
+            message: "reason".to_owned(),
+        }];
+        answer(&mut view, &usb, Ok(found));
+        assert_eq!(names(&view.items), ["a"]);
+        assert_eq!(
+            view.notes(),
+            ["Part of the trash of “USB” is not shown: reason."]
+        );
+        let _ = view.load();
+        answer(&mut view, &usb, Ok(DiskTrash::default()));
+        assert!(view.notes().is_empty());
+    }
+
+    #[test]
+    fn the_question_says_everything_only_when_everything_is_listed() {
+        const ALL: &str = "Permanently delete everything in the trash?";
+        const LISTED: &str = "Permanently delete the 1 item that was listed?";
+        let (mut view, root, usb, _) = with_disks("everything");
+        let trash = root.join("Trash");
+        let throw_away = |name: &str| {
+            std::fs::write(root.join(name), b"x").unwrap();
+            trash::trash_into(&root.join(name), &trash).unwrap();
+        };
+        throw_away("h");
+        let home = || Message::Loaded(trash::list_from(&trash));
+        let denied = || VfsError::PermissionDenied {
+            location: "/usb".to_owned(),
+        };
+        let _ = view.load();
+        let _ = view.update(home());
+        let _ = view.update(Message::EmptyRequested);
+        assert_eq!(view.empty_question(), ALL);
+
+        let _ = view.set_disks(&[mount(&usb, "USB")], true);
+        assert_eq!(view.empty_question(), LISTED, "being read");
+        let _ = view.update(Message::PatienceOver(view.reads));
+        assert_eq!(view.empty_question(), LISTED, "did not answer");
+        answer(&mut view, &usb, Err(denied()));
+        assert_eq!(view.empty_question(), LISTED, "can't be read");
+        let _ = view.load();
+        answer(&mut view, &usb, Ok(DiskTrash::default()));
+        assert_eq!(view.empty_question(), LISTED, "home is being read");
+        let _ = view.update(home());
+        assert_eq!(view.empty_question(), ALL, "all answered");
+        throw_away("late");
+        let _ = view.update(home());
+        assert_eq!(view.empty_question(), LISTED, "one came later");
+        let _ = view.update(Message::Loaded(Err(denied())));
+        assert_eq!(view.empty_question(), LISTED, "home can't be read");
+        let _ = view.update(Message::EmptyRequested);
+        assert_ne!(view.empty_question(), ALL, "nor when that is asked about");
+    }
+
+    #[test]
+    fn an_unplugged_disk_takes_its_items_out_and_a_late_answer_changes_nothing() {
+        let (mut view, _root, usb, nas) = with_disks("unplugged");
+        let (on_usb, on_nas) = (items_on(&usb, &["a"]), items_on(&nas, &["b"]));
+        let both = [mount(&usb, "USB"), mount(&nas, "NAS")];
+        let _ = view.set_disks(&both, true);
+        answer(&mut view, &usb, Ok(on_usb.clone()));
+        answer(&mut view, &nas, Ok(on_nas));
+        assert_eq!(names(&view.items), ["a", "b"]);
+        let _ = view.update(Message::EmptyRequested);
+
+        // The other disk stays as it is, without another read.
+        assert_eq!(view.set_disks(&both[1..], true).units(), 0);
+        assert_eq!(names(&view.items), ["b"]);
+        // The question is still about both; nothing happens to the one away.
+        assert!(view.empty_question().contains("2 items"));
+
+        // Plugged in, out and in again while a read is running: only the
+        // answer to the last read counts.
+        let _ = view.set_disks(&both, true);
+        let old = view.disks[0].reading.unwrap();
+        let _ = view.set_disks(&both[1..], true);
+        let _ = view.set_disks(&both, true);
+        let _ = view.update(Message::DiskLoaded(usb.clone(), old, Ok(on_usb.clone())));
+        assert_eq!(names(&view.items), ["b"]);
+        answer(&mut view, &usb, Ok(on_usb));
+        assert_eq!(names(&view.items), ["a", "b"]);
+    }
+
+    #[test]
+    fn a_disk_mounted_twice_shows_its_items_once() {
+        let (mut view, root, usb, _) = with_disks("twice");
+        // A link to the top folder plays the second mount point.
+        let again = root.join("again");
+        std::os::unix::fs::symlink(&usb, &again).unwrap();
+        items_on(&usb, &["a"]);
+        let _ = view.set_disks(&[mount(&usb, "USB"), mount(&again, "USB")], true);
+        for topdir in [&usb, &again] {
+            answer(&mut view, topdir, trash::list_disk(topdir));
+        }
+        assert_eq!(names(&view.items), ["a"]);
+        // One of the two mounts goes; the item is still reachable.
+        let _ = view.set_disks(&[mount(&again, "USB")], true);
+        assert_eq!(names(&view.items), ["a"]);
+        assert!(view.items[0].original_path.starts_with(&again));
+    }
+
+    #[test]
+    fn a_disk_nothing_reports_is_read_once_something_was_deleted_from_it() {
+        let (mut view, _root, _, nas) = with_disks("noted");
+        let found = items_on(&nas, &["a"]);
+        view.note_trashed(&found.items[0].id);
+        view.note_trashed(&found.items[0].id);
+        assert_eq!(view.disks.len(), 1);
+        let _ = view.load();
+        answer(&mut view, &nas, Ok(found));
+        assert_eq!(names(&view.items), ["a"]);
+        let _ = view.update(Message::EmptyRequested);
+        assert_eq!(
+            view.empty_question(),
+            "Permanently delete 1 item in the trash? This includes the disk “nas”."
+        );
+    }
+
+    #[test]
+    fn the_question_names_one_disk_and_counts_the_rest() {
+        let (mut view, root, ..) = with_disks("many");
+        let mut mounts = Vec::new();
+        for n in 0..3 {
+            let topdir = root.join(format!("disk{n}"));
+            items_on(&topdir, &["x"]);
+            mounts.push(mount(&topdir, &format!("D{n}")));
+        }
+        let _ = view.set_disks(&mounts, true);
+        for mount in &mounts {
+            let found = trash::list_disk(&mount.mount_point);
+            answer(&mut view, &mount.mount_point, found);
+        }
+        let _ = view.update(Message::EmptyRequested);
+        assert_eq!(
+            view.empty_question(),
+            "Permanently delete 3 items in the trash? This includes the disk “D0” and 2 others."
+        );
     }
 
     /// The "really empty the trash?" strip replaces the toolbar above the
