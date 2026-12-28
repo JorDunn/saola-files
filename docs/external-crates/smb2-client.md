@@ -41,7 +41,7 @@ share enumeration, mounting.
 
 ## API
 
-What the saola-files module `src/modules/smb.rs` needs. Signatures are
+What the saola-files module `explorer/src/modules/smb.rs` needs. Signatures are
 sketches; the crate may shape them differently as long as each capability
 exists. `Backend` method in brackets.
 
@@ -65,7 +65,7 @@ impl Share {
     pub async fn open_read(&self, path: &SmbPath)
         -> Result<ReadStream, Error>;
     // [write]: close() resolves only after flush completes (durability
-    // contract on `WriteSink`, see `src/core/vfs.rs`).
+    // contract on `WriteSink`, see `explorer/src/core/vfs.rs`).
     pub async fn open_write(&self, path: &SmbPath, create_new: bool)
         -> Result<WriteHandle, Error>;
     pub async fn mkdir(&self, path: &SmbPath) -> Result<(), Error>;

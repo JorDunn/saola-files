@@ -43,7 +43,7 @@ cargo build --no-default-features
 | `area:archives`      | Archive browsing, extraction and creation. Informational.           |
 | `area:ci`            | CI and release workflows. Informational.                            |
 | `area:config`        | `files.toml` and settings. Informational.                           |
-| `area:core`          | `src/core/`. Informational.                                         |
+| `area:core`          | `explorer/src/core/` and `src/core/`. Informational.                |
 | `area:dnd`           | Drag and drop. Informational.                                       |
 | `area:docs`          | Documentation. Informational.                                       |
 | `area:i18n`          | Message catalogue and translation. Informational.                   |
@@ -52,7 +52,7 @@ cargo build --no-default-features
 | `area:search`        | Filtering and search. Informational.                                |
 | `area:terminal`      | The embedded terminal. Informational.                               |
 | `area:theme`         | Use of the theme crate and the style guide. Informational.          |
-| `area:ui`            | `src/ui/` and `src/app/`. Informational.                            |
+| `area:ui`            | `explorer/src/ui/`, `src/ui/` and `src/app/`. Informational.        |
 | `area:vfs`           | The `Backend` layer and protocol modules. Informational.            |
 
 ## Needs human

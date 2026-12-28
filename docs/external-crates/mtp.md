@@ -107,7 +107,7 @@ Requirements that come from our code:
 - **No panics** on malformed containers; fuzz the container and dataset
   parsers.
 
-How the module sits on it: `src/modules/mtp.rs` registers `mtp` through
+How the module sits on it: `explorer/src/modules/mtp.rs` registers `mtp` through
 `core::remote::RemoteManager` (one session per device; the authority is the
 device serial). The device root lists storages as folders; the rest is
 `Storage` paths. A path-to-handle cache is filled by `list` and invalidated
