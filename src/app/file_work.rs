@@ -1336,6 +1336,107 @@ mod tests {
         );
     }
 
+    /// An app with the Trash view open on a trash of the bench's own, which
+    /// holds one item.
+    async fn showing_the_trash() -> Bench {
+        let mut bench = Bench::new(Ending::Success);
+        bench.app.trash_view = TrashView::new(true).with_home_trash(bench.scratch.join("Trash"));
+        let list = bench.app.navigate_active(core::places::trash_location());
+        until_listed(&mut bench.app, list).await;
+        assert_eq!(bench.app.trash_view.item_count(), 1);
+        bench
+    }
+
+    /// Runs all of `task` and says how many reads of the home trash answered,
+    /// so that the end of some work reads it once and not twice.
+    async fn home_reads(app: &mut App, task: Task<Message>) -> usize {
+        let mut reads = 0;
+        let mut actions = task::into_stream(task).expect("a task");
+        while let Some(action) = actions.next().await {
+            if let Work::Output(message) = action {
+                reads += usize::from(matches!(message, Message::Trash(Trash::HomeRead(..))));
+                let _ = app.update(message);
+            }
+        }
+        reads
+    }
+
+    #[tokio::test]
+    async fn the_open_trash_is_read_again_when_an_operation_ends() {
+        let finished = ops::OpEvent::Finished {
+            errors: Vec::new(),
+            omitted: 0,
+        };
+        for last in [finished, ops::OpEvent::Cancelled] {
+            let mut bench = showing_the_trash().await;
+            let thrown = bench.scratch.join("more");
+            std::fs::write(&thrown, b"more").expect("a file");
+            throw_away(&thrown, &bench.scratch.join("Trash"));
+            let task = bench.app.update(Message::OpEvent(last));
+            assert_eq!(home_reads(&mut bench.app, task).await, 1);
+            assert_eq!(bench.app.trash_view.item_count(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn the_open_trash_is_read_again_when_an_undo_ends() {
+        let mut bench = showing_the_trash().await;
+        let entry = undo::UndoEntry::Trash {
+            id: bench.thrown_away.clone(),
+            original: Location::local(bench.scratch.join("thrown away")),
+        };
+        let _ = bench.app.push_undo(entry);
+        let undone = result(UNDO(&mut bench)).await.expect("a result");
+        let task = bench.app.update(undone);
+        assert_eq!(home_reads(&mut bench.app, task).await, 1);
+        assert_eq!(bench.app.trash_view.item_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_open_trash_is_read_again_when_a_restore_ends() {
+        let mut bench = showing_the_trash().await;
+        let restored = result(RESTORE(&mut bench)).await.expect("a result");
+        let task = bench.app.update(restored);
+        assert_eq!(home_reads(&mut bench.app, task).await, 1);
+        assert_eq!(bench.app.trash_view.item_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn the_trash_is_watched_only_while_it_is_on_screen() {
+        use iced::advanced::subscription::into_recipes;
+        let mut bench = showing_the_trash().await;
+        let watches = |bench: &Bench| into_recipes(bench.app.trash_subscription()).len();
+        assert_eq!(watches(&bench), 2, "`files` and `info`");
+        let _ = bench.event(Event::OpenDirectory(bench.dir.clone()));
+        assert_eq!(watches(&bench), 0);
+        let ended = bench.app.update(Message::OpEvent(ops::OpEvent::Cancelled));
+        assert_eq!(ended.units(), 0, "nor read at the end of work");
+    }
+
+    /// Nothing but the undo itself tells the Trash view about this disk.
+    #[tokio::test]
+    async fn what_an_undo_moves_to_the_trash_of_an_unreported_disk_is_listed() {
+        let mut bench = showing_the_trash().await;
+        let (_disk, id) = delete_on_a_disk(&mut bench);
+        bench.app.trash_view = TrashView::new(true).with_home_trash(bench.scratch.join("Trash"));
+        let applied = undo::Applied {
+            result: Ok(undo::Undone::Reverted),
+            retry: None,
+            unsettled: Vec::new(),
+            partly: false,
+            made_again: Vec::new(),
+            bulk_rename: None,
+            trashed: Some(id),
+            renamed: Vec::new(),
+        };
+        let task = bench.app.update(Message::UndoFinished(
+            core::failure::Incident::mint(),
+            Box::new(applied),
+        ));
+        until_listed(&mut bench.app, task).await;
+        assert_eq!(bench.app.trash_view.item_count(), 2);
+    }
+
     #[test]
     fn a_mounted_disk_is_read_at_once_only_while_the_trash_is_showing() {
         for showing in [false, true] {

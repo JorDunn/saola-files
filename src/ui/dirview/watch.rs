@@ -99,7 +99,9 @@ struct DebounceState {
 /// the next keystroke" posture, just with an explicit flush deadline
 /// instead of an inert buffer, since here nothing else is going to prompt
 /// the flush once the burst goes quiet.
-fn debounced(events: BoxStream<'static, DirEvent>) -> impl Stream<Item = Vec<DirEvent>> + 'static {
+pub(crate) fn debounced(
+    events: BoxStream<'static, DirEvent>,
+) -> impl Stream<Item = Vec<DirEvent>> + 'static {
     stream::unfold(
         DebounceState {
             events,

@@ -81,7 +81,7 @@ pub mod summary;
 mod test_support;
 mod thumbs;
 mod typeahead;
-mod watch;
+pub(crate) mod watch;
 
 pub use reread::Replaced;
 

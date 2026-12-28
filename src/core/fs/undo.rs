@@ -518,6 +518,9 @@ pub struct Applied {
     /// The folder of a bulk rename that was undone, whose views have to hear
     /// that it is over.
     pub bulk_rename: Option<Location>,
+    /// What the undo moved to the trash, so that the Trash view lists the disk
+    /// it is on.
+    pub trashed: Option<TrashId>,
     /// `(where it was, where it is now)` of the items known to have been
     /// renamed, also by an undo that failed part way. Moves between folders
     /// are not listed.
@@ -532,6 +535,7 @@ pub async fn apply_step(step: UndoStep) -> Applied {
 async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
     let names = step.entry.names();
     let known = &step.known;
+    let mut trashed = None;
     // The `async` blocks give `?` something to return from: one arm, not
     // the whole function.
     let mut renamed = Vec::new();
@@ -566,12 +570,10 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
                 let backend = resolve(&created)?;
                 let backend = backend.as_ref();
                 check_same(backend, &created, &created, known, Check::IfDoubted).await?;
-                take_back_new_file(backend, &created, trash_root).await
+                take_back_new_file(backend, &created, trash_root, &mut trashed).await
             }
             .await
         }
-        // No identity check here: `restore_or_explain` has its own, which
-        // also knows the item after its disk was mounted again.
         // No identity check here: `restore_or_explain` has its own, which
         // also knows the item after its disk was mounted again.
         UndoEntry::Trash { id, .. } => restore(id).await.map(|()| Undone::Reverted),
@@ -584,6 +586,7 @@ async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied {
         partly: false,
         made_again: Vec::new(),
         bulk_rename: None,
+        trashed,
         renamed,
     }
 }
@@ -699,6 +702,7 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
         retry: None,
         unsettled,
         bulk_rename: None,
+        trashed: None,
         renamed: Vec::new(),
     }
 }
@@ -898,6 +902,7 @@ async fn undo_bulk_rename(
             partly: false,
             made_again: Vec::new(),
             bulk_rename: None,
+            trashed: None,
             renamed: Vec::new(),
         };
     };
@@ -911,6 +916,7 @@ async fn undo_bulk_rename(
             partly: false,
             made_again: Vec::new(),
             bulk_rename: None,
+            trashed: None,
             renamed: Vec::new(),
         };
     }
@@ -962,6 +968,7 @@ async fn undo_bulk_rename(
                     partly: false,
                     made_again: Vec::new(),
                     bulk_rename: None,
+                    trashed: None,
                     renamed: Vec::new(),
                 };
             }
@@ -982,6 +989,7 @@ async fn undo_bulk_rename(
         partly: false,
         made_again: Vec::new(),
         bulk_rename: None,
+        trashed: None,
         renamed,
     }
 }
@@ -1118,6 +1126,7 @@ async fn take_back_new_file(
     backend: &dyn Backend,
     created: &Location,
     trash_root: Option<&Path>,
+    trashed: &mut Option<TrashId>,
 ) -> Result<Undone, String> {
     let words = naming_only_the_file;
     let entry = backend.metadata(created).await.map_err(words)?;
@@ -1135,6 +1144,7 @@ async fn take_back_new_file(
         })?;
         // Only the wording depends on this look, so it can't lose anything.
         let in_trash = Location::local(id.files_path());
+        *trashed = Some(id);
         return Ok(match backend.metadata(&in_trash).await {
             Ok(entry) if entry.size == 0 => Undone::Reverted,
             _ => Undone::KeptInTrash(created.path.file_name().unwrap_or_default().to_owned()),
@@ -1700,7 +1710,7 @@ mod tests {
     /// Takes back the new file at `path`, with the trash in `dir/Trash`.
     async fn take_back(backend: &dyn Backend, path: &Path, dir: &Path) -> Result<Undone, String> {
         let trash = dir.join("Trash");
-        take_back_new_file(backend, &Location::local(path), Some(&trash)).await
+        take_back_new_file(backend, &Location::local(path), Some(&trash), &mut None).await
     }
 
     fn trashed(dir: &Path) -> PathBuf {
@@ -1730,6 +1740,20 @@ mod tests {
         assert_eq!(undone, Ok(Undone::Reverted));
         assert!(!path.exists());
         cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn an_undo_that_moves_a_new_file_to_the_trash_says_where_it_went() {
+        for contents in [&b""[..], b"precious"] {
+            let dir = tempdir();
+            let path = dir.join("New File");
+            std::fs::write(&path, contents).unwrap();
+            let entry = UndoEntry::created(NewKind::File, Location::local(&path));
+            let applied = apply_step_in(entry.into(), Some(&dir.join("Trash"))).await;
+            let id = applied.trashed.expect("what was moved to the trash");
+            assert_eq!(id.files_path(), trashed(&dir).join("New File"));
+            cleanup(dir);
+        }
     }
 
     #[tokio::test]
