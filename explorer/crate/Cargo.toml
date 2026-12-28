@@ -16,6 +16,12 @@ publish = false
 [lib]
 path = "../src/lib.rs"
 
+[[example]]
+name = "pick"
+path = "../examples/pick.rs"
+# Cargo only builds examples otherwise; this runs the tests inside it too.
+test = true
+
 [features]
 # Each protocol's optional dependencies land in the same PR as its module in
 # `src/modules/`. The app has a feature of the same name that turns it on.
