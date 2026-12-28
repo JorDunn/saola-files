@@ -2001,6 +2001,10 @@ mod tests {
             let applied = apply_step(step).await;
             assert_eq!(applied.result, Ok(Undone::Reverted), "{kind}");
             assert_eq!(applied.retry, None, "{kind}");
+            // The views of a bulk rename hear that it is over by this.
+            let bulk = !["rename", "move"].contains(&kind);
+            let told = bulk.then(|| Location::local(&dir));
+            assert_eq!(applied.bulk_rename, told, "{kind}");
             assert_eq!(std::fs::read(dir.join("a")).unwrap(), b"saved", "{kind}");
             assert!(!dir.join("a2").exists(), "{kind}");
             let other = if kind == "rename" { "b2" } else { "b" };

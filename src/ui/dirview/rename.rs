@@ -73,6 +73,9 @@ pub struct RenameState {
     /// show which file has the old name. A field without it, opened on that
     /// name later, is about another file.
     pub(super) follows: Option<Incident>,
+    /// A bulk rename or its undo took or gave the name, and nothing certain
+    /// has followed the item since (`batch.rs`).
+    pub(super) unsure: bool,
 }
 
 impl RenameState {
@@ -84,6 +87,7 @@ impl RenameState {
             error: None,
             sent: None,
             follows: None,
+            unsure: false,
         }
     }
 
@@ -225,7 +229,11 @@ impl DirectoryView {
         if self.rename.is_some() {
             return Task::none();
         }
-        self.rename = Some(rename::RenameState::new(name));
+        let unsure = self.is_unsure(&name);
+        self.rename = Some(rename::RenameState {
+            unsure,
+            ..rename::RenameState::new(name)
+        });
         self.menu_open = false;
         self.open_with_open = false;
         // One field at a time, so that one Esc closes what is being typed in.
@@ -251,6 +259,11 @@ impl DirectoryView {
         let Some(mut state) = self.rename.take() else {
             return (Task::none(), None);
         };
+        // The batch is over, so the app would start the rename, and another
+        // file can have the name. While it runs the app refuses as busy.
+        if state.unsure && !self.batch_is_running() {
+            return (Task::none(), None);
+        }
         // While a rename of this item runs, its old name is a change too.
         let renaming = state.sent.is_some();
         if !renaming && state.is_untouched() {
