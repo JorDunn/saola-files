@@ -7,6 +7,7 @@ use iced::futures::StreamExt;
 use iced::futures::channel::mpsc;
 use iced::keyboard::{Modifiers, key::Named};
 use iced::{Rectangle, Size};
+use midgard::overflow;
 use skidbladnir::core::fs::ops::{self, LinkChoice, LinkConflict, LinkDecision, MergeOffer};
 use skidbladnir::core::fs::undo;
 use skidbladnir::core::vfs::Location;
@@ -189,6 +190,23 @@ fn assert_title_says_it(screen: &mut Screen, size: (f32, f32), when: &str) {
         title.height > needed - 0.1,
         "{when}: {title:?}, needs {needed}"
     );
+    assert_name_is_cut(screen, when);
+}
+
+/// Fails unless the name in the title was cut to about a line of the dialog.
+/// A name left long runs over more lines than a small window has.
+fn assert_name_is_cut(screen: &mut Screen, when: &str) {
+    let sizes = &screen.app.theme.sizes;
+    let size = screen.app.theme.typography.roles.dialog_title.size;
+    let units = overflow::unit_budget(sizes.dialog_width, size);
+    let whole = skidbladnir::tr!("link-conflict-title", name = "\0");
+    let (before, after) = whole.split_once('\0').expect("the name is in it");
+    let title = screen.content_starting(TITLE).expect("there");
+    let name = title
+        .strip_prefix(before)
+        .and_then(|rest| rest.strip_suffix(after))
+        .expect("the title around the name");
+    assert_eq!(overflow::truncate(name, units), name, "{when}");
 }
 
 /// The name may be cut off when its letters are wide, but not what it is.

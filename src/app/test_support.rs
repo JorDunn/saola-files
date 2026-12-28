@@ -370,6 +370,22 @@ impl Screen {
         }
     }
 
+    /// What the text starting with `prefix` says, as far as it is laid out.
+    pub(super) fn content_starting(&mut self, prefix: &str) -> Option<String> {
+        let prefix = prefix.to_owned();
+        let mut find = Selector::find(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Text { content, .. } if content.starts_with(&prefix) => {
+                Some(content.to_owned())
+            }
+            _ => None,
+        });
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut black_box(&mut find)));
+        match find.finish() {
+            Outcome::Some(found) => found,
+            _ => None,
+        }
+    }
+
     /// Every text starting with `prefix` that is inside the window by more
     /// than a sliver.
     pub(super) fn texts_on_screen(&mut self, prefix: &str) -> Vec<String> {
