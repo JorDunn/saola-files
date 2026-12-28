@@ -45,6 +45,7 @@ use std::path::Path;
 
 use unicode_segmentation::UnicodeSegmentation;
 
+use crate::core::fs::ops::OpKind;
 use crate::core::vfs::{Location, VfsError};
 use crate::tr;
 
@@ -100,6 +101,8 @@ pub enum Operation {
     /// A `[[action]]` from `files.toml`; the target is its command.
     RunAction,
     Undo,
+    /// An undo that put some items back, but not all.
+    UndoPartly,
     /// Restore from the trash.
     Restore,
     EmptyTrash,
@@ -113,12 +116,21 @@ pub enum Operation {
     /// cause is unused.
     OpenedCopy,
     /// Not a failure either: undoing New File found contents in the file,
-    /// so it went to the trash instead of just disappearing. The target is
+    /// so it went to the trash instead of just disappearing. Its notices
+    /// stack like failures, so no file goes unmentioned. The target is
     /// the file's name; the cause is unused.
     UndoKeptInTrash,
+    /// Opening a server address. The target is the server (`host[:port]`)
+    /// and the destination the user; both are listed on lines of their own,
+    /// drawn whole, so a long name can't hide which server it is.
+    OpenAddress,
     /// Another program asked for an item to be shown and it can't be. The
     /// target is the item's name, or the address as it came.
     Show,
+    /// Not a failure either: the person cancelled an operation that also had
+    /// errors, and this says so under them. The target is the destination
+    /// folder's name, which the removals don't use; the cause is unused.
+    Cancelled(OpKind),
 }
 
 /// What went wrong.
@@ -447,6 +459,12 @@ pub fn naming_only_the_file(err: VfsError) -> String {
     .to_string()
 }
 
+/// [`reason_text`] for a part of the core that words a reason of its own
+/// around it. Names in it are cut short.
+pub(crate) fn reason_words(err: &VfsError) -> String {
+    reason_text(&reason(&Cause::from(err.clone())), &name_in_a_reason)
+}
+
 /// One failure as one sentence ending in a full stop.
 pub fn describe(operation: Operation, failure: &Failure) -> String {
     describe_with(operation, failure, &str::to_owned)
@@ -532,6 +550,7 @@ pub fn describe_with(
         (Operation::OpenTerminal, _) => tr!("failure-open-terminal", name = name, reason = reason),
         (Operation::RunAction, _) => tr!("failure-run-action", name = name, reason = reason),
         (Operation::Undo, _) => tr!("failure-undo", reason = reason),
+        (Operation::UndoPartly, _) => tr!("failure-undo-partly", reason = reason),
         (Operation::Restore, _) if name.is_empty() => {
             tr!("failure-restore-unnamed", reason = reason)
         }
@@ -540,9 +559,29 @@ pub fn describe_with(
         (Operation::Clipboard, _) => tr!("failure-clipboard", reason = reason),
         (Operation::OpenedCopy, _) => tr!("notice-opened-copy", name = name),
         (Operation::UndoKeptInTrash, _) => tr!("notice-undo-kept-in-trash", name = name),
+        (Operation::OpenAddress, _) => tr!("failure-address-reason", reason = reason),
         (Operation::Show, _) if name.is_empty() => tr!("failure-show-unnamed", reason = reason),
         (Operation::Show, _) => tr!("failure-show", name = name, reason = reason),
+        (Operation::Cancelled(OpKind::Copy), _) => tr!("notice-cancelled-copy", name = name),
+        (Operation::Cancelled(OpKind::Move), _) => tr!("notice-cancelled-move", name = name),
+        (Operation::Cancelled(OpKind::Delete), _) => tr!("notice-cancelled-delete"),
+        (Operation::Cancelled(OpKind::Trash), _) => tr!("notice-cancelled-trash"),
     }
+}
+
+/// An address failure's lines: the server first, then the user, then why.
+fn address_lines(failure: &Failure) -> Vec<String> {
+    let mut lines = Vec::new();
+    if !failure.target.is_empty() {
+        lines.push(tr!("connect-server-label"));
+        lines.push(failure.target.to_string_lossy().into_owned());
+    }
+    if let Some(user) = &failure.destination {
+        lines.push(tr!("connect-user-label"));
+        lines.push(user.to_string_lossy().into_owned());
+    }
+    lines.push(describe(Operation::OpenAddress, failure));
+    lines
 }
 
 /// How an operation's failures read as a group: the line in the notice's
@@ -552,7 +591,8 @@ pub struct Summary {
     pub headline: String,
     /// One [`describe`] line per failure, in order. Empty for a single
     /// failure, whose headline already is that sentence — so "has details"
-    /// is exactly "more than one thing failed".
+    /// is exactly "more than one thing failed". The exception is
+    /// [`Operation::OpenAddress`], which always lists its server here.
     pub details: Vec<String>,
 }
 
@@ -565,6 +605,16 @@ pub struct Summary {
 /// failure as detail lines. Only what is shown is formatted.
 pub fn summarize(operation: Operation, shown: &[Failure], total: usize) -> Option<Summary> {
     let (first, _) = shown.split_first()?;
+    if operation == Operation::OpenAddress {
+        // The headline never names a server: it is one cut-off line.
+        let headline = if total <= 1 {
+            tr!("failure-address")
+        } else {
+            group_headline(operation, total)
+        };
+        let details = shown.iter().flat_map(address_lines).collect();
+        return Some(Summary { headline, details });
+    }
     if total <= 1 {
         return Some(Summary {
             headline: describe(operation, first),
@@ -594,10 +644,14 @@ fn group_headline(operation: Operation, count: usize) -> String {
         Operation::OpenTerminal
         | Operation::RunAction
         | Operation::Undo
+        | Operation::UndoPartly
         | Operation::EmptyTrash
-        | Operation::Clipboard => tr!("failure-summary-other", count = count),
+        | Operation::Clipboard
+        // Seen only if many such lines are joined into one notice.
+        | Operation::Cancelled(_) => tr!("failure-summary-other", count = count),
         Operation::OpenedCopy => tr!("notice-opened-copy-many", count = count),
         Operation::UndoKeptInTrash => tr!("notice-undo-kept-in-trash-many", count = count),
+        Operation::OpenAddress => tr!("failure-summary-address", count = count),
     }
 }
 

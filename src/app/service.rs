@@ -225,7 +225,9 @@ mod tests {
 
     use futures::{FutureExt, StreamExt};
     use iced_test::runtime::{Action, task, window::Action as WindowAction};
+    use skidbladnir::core::vfs::DirEvent;
     use skidbladnir::integration::dbus::{Acquired, acquire};
+    use skidbladnir::keymap::Action as Action_;
     use skidbladnir::ui;
 
     use super::private_bus::PrivateBus;
@@ -285,6 +287,52 @@ mod tests {
         // A second call that arrived during the start: same window.
         assert_eq!(effects(service.update(browse("/two"))), (0, false));
         assert_eq!(here(&service), Some(Location::local("/two")));
+    }
+
+    /// Runs `task` and what follows from it. Window work is dropped.
+    async fn carry_out(service: &mut Service, task: Task<Message>) {
+        let mut tasks = vec![task];
+        while let Some(task) = tasks.pop() {
+            let Some(mut stream) = task::into_stream(task) else {
+                continue;
+            };
+            while let Some(action) = stream.next().await {
+                if let Action::Output(message) = action {
+                    tasks.push(service.update(message));
+                }
+            }
+        }
+    }
+
+    /// The window's first listing is aborted and asked for again; changes to
+    /// a file must still show.
+    #[tokio::test]
+    async fn a_window_opened_to_browse_shows_a_file_that_grows() {
+        let folder =
+            std::env::temp_dir().join(format!("skidbladnir-service-grows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir(&folder).expect("a temporary directory");
+        std::fs::write(folder.join("a"), b"x").expect("written");
+        let mut service = service();
+        let opened = service.update(Message::Dbus(Event::Browse(Location::local(&folder))));
+        carry_out(&mut service, opened).await;
+
+        std::fs::write(folder.join("a"), b"xxxxx").expect("written");
+        let id = app(&service).focused;
+        let changed = ui::dirview::Message::Watch(vec![DirEvent::Changed("a".into())]);
+        let read = service.update(crate::app::directory_message((id, changed)));
+        carry_out(&mut service, read).await;
+
+        let all = ui::dirview::Message::Action(Action_::SelectAll);
+        let _ = service.update(crate::app::directory_message((id, all)));
+        let view = app(&service).focused_view().expect("a view");
+        let sizes: Vec<u64> = view
+            .selected_entries()
+            .iter()
+            .map(|entry| entry.size)
+            .collect();
+        let _ = std::fs::remove_dir_all(&folder);
+        assert_eq!(sizes, [5]);
     }
 
     #[tokio::test]

@@ -8,9 +8,10 @@
 //! iced's widget-state cache between steps, so it can.
 
 use iced::advanced::clipboard;
+use iced::advanced::input_method::InputMethod;
 use iced::advanced::renderer::Headless;
 use iced::advanced::widget::Id;
-use iced::advanced::widget::operation::{Operation, Outcome, Scrollable, black_box};
+use iced::advanced::widget::operation::{Focusable, Operation, Outcome, Scrollable, black_box};
 use iced::futures::{FutureExt, StreamExt};
 use iced::{Event, Pixels, Point, Rectangle, Size, Task, Vector, keyboard, mouse, window};
 use iced_test::Selector;
@@ -180,6 +181,26 @@ impl Screen {
         })
     }
 
+    /// What a frame drawn now asks of the input method, the composing text
+    /// it would draw over the window included.
+    pub(super) fn input_method(&mut self) -> InputMethod {
+        let cursor = self.cursor;
+        let event = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+        self.with_ui(|ui, renderer| {
+            let (state, _) = ui.update(
+                std::slice::from_ref(&event),
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            match state {
+                State::Updated { input_method, .. } => input_method,
+                State::Outdated => InputMethod::Disabled,
+            }
+        })
+    }
+
     /// The window as drawn, for comparing one moment with another.
     pub(super) fn drawn(&mut self) -> Vec<u8> {
         self.picture().pixels
@@ -189,6 +210,19 @@ impl Screen {
     pub(super) fn click_here(&mut self, button: mouse::Button) {
         self.event(Event::Mouse(mouse::Event::ButtonPressed(button)));
         self.event(Event::Mouse(mouse::Event::ButtonReleased(button)));
+    }
+
+    /// The messages a click where the pointer is sends. They are not passed
+    /// on.
+    pub(super) fn messages_of_a_click(&mut self) -> Vec<Message> {
+        let button = mouse::Button::Left;
+        [
+            mouse::Event::ButtonPressed(button),
+            mouse::Event::ButtonReleased(button),
+        ]
+        .into_iter()
+        .flat_map(|event| self.send(Event::Mouse(event)))
+        .collect()
     }
 
     /// Moves to the middle of the widget showing exactly `text` and clicks.
@@ -266,6 +300,48 @@ impl Screen {
         }
     }
 
+    // Only the server-name tests (feature "sftp") measure text.
+    #[cfg(feature = "sftp")]
+    /// The laid-out bounds of the text exactly `text`, and the part of them
+    /// inside the window and its scrollables.
+    pub(super) fn find_bounds(&mut self, text: &str) -> Option<(Rectangle, Option<Rectangle>)> {
+        let wanted = text.to_owned();
+        let mut find = Selector::find(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Text {
+                content,
+                bounds,
+                visible_bounds,
+                ..
+            } if content == wanted => Some((bounds, visible_bounds)),
+            _ => None,
+        });
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut black_box(&mut find)));
+        match find.finish() {
+            Outcome::Some(found) => found,
+            _ => None,
+        }
+    }
+
+    // Only the server-name tests (feature "sftp") measure text.
+    #[cfg(feature = "sftp")]
+    /// The room `text` takes in the small monospace style when wrapped by
+    /// character to `width`.
+    pub(super) fn mono_size(&self, text: &str, width: f32) -> Size {
+        use iced::advanced::text::{Paragraph, Renderer, Text, Wrapping};
+        <iced::Renderer as Renderer>::Paragraph::with_text(Text {
+            content: text,
+            bounds: Size::new(width, f32::INFINITY),
+            size: Pixels(self.app.theme.typography.size.secondary),
+            line_height: Default::default(),
+            font: saola_theme::convert::mono_font(&self.app.theme),
+            align_x: Default::default(),
+            align_y: iced::alignment::Vertical::Top,
+            shaping: Default::default(),
+            wrapping: Wrapping::Glyph,
+        })
+        .min_bounds()
+    }
+
     /// Where the first text starting with `prefix` is drawn, inside the
     /// window. For text whose exact wording depends on the layout.
     pub(super) fn find_starting(&mut self, prefix: &str) -> Option<Rectangle> {
@@ -320,6 +396,59 @@ impl Screen {
         self.redraw();
     }
 
+    /// Draws again, so that what the last change of layout asks for happens.
+    pub(super) fn draw_again(&mut self) {
+        self.redraw();
+    }
+
+    /// Types `typed`, one key at a time.
+    pub(super) fn type_text(&mut self, typed: &str) {
+        for c in typed.chars() {
+            let key = keyboard::Key::Character(c.to_string().into());
+            self.event(Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::default(),
+                text: Some(c.to_string().into()),
+                repeat: false,
+            }));
+        }
+    }
+
+    /// The words reported under `id` in the frame as drawn now, and where
+    /// they are, in layout coordinates.
+    pub(super) fn drawn_text(&mut self, id: &'static str) -> Option<(Rectangle, String)> {
+        struct Of(Id, Option<(Rectangle, String)>);
+        impl Operation for Of {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+                if id == Some(&self.0) {
+                    self.1 = Some((bounds, text.to_owned()));
+                }
+            }
+        }
+        self.picture();
+        let mut of = Of(Id::new(id), None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut of));
+        of.1
+    }
+
+    /// The pixels drawn in `area`.
+    pub(super) fn pixels(&mut self, area: Rectangle) -> Vec<u8> {
+        let picture = self.picture();
+        let row = picture.size.width as usize * 4;
+        let (left, right) = (area.x.ceil() as usize, (area.x + area.width) as usize);
+        (area.y.ceil() as usize..(area.y + area.height) as usize)
+            .flat_map(|y| picture.pixels[y * row + left * 4..y * row + right * 4].to_vec())
+            .collect()
+    }
+
     /// The id of the text field that would take the next key.
     pub(super) fn focused_field(&mut self) -> Option<Id> {
         let mut find = iced::advanced::widget::operation::focusable::find_focused();
@@ -328,6 +457,48 @@ impl Screen {
             Outcome::Some(id) => Some(id),
             _ => None,
         }
+    }
+
+    /// Where the text field with `id` is, in layout coordinates, focused or
+    /// not.
+    pub(super) fn field_bounds(&mut self, id: &'static str) -> Option<Rectangle> {
+        struct Of(Id, Option<Rectangle>);
+        impl Operation for Of {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+                if id == Some(&self.0) {
+                    self.1 = Some(bounds);
+                }
+            }
+        }
+        let mut of = Of(Id::new(id), None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut of));
+        of.1
+    }
+
+    /// Where the text field with the focus is, in layout coordinates.
+    pub(super) fn focused_bounds(&mut self) -> Option<Rectangle> {
+        struct Focused(Option<Rectangle>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                _id: Option<&Id>,
+                bounds: Rectangle,
+                state: &mut dyn Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
+        let mut focused = Focused(None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut focused));
+        focused.0
     }
 
     /// How far down each scrollable is, in drawing order.

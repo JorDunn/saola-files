@@ -30,11 +30,12 @@ use crate::core::failure::{Failure, Incident, Operation};
 use crate::core::fs::create::{self, NewKind};
 use crate::core::fs::entry::FileEntry;
 use crate::core::vfs::{Location, VfsError};
-use crate::tr;
+use crate::{tr, tr_static};
 
 // A module importing itself by name: the methods below moved here from
 // `mod.rs`, where they spelled these items `rename::RenameState` etc.;
 // this keeps those paths resolving unchanged.
+use super::note::Note;
 use super::rename;
 use super::sent_rename::SentRename;
 use super::{DirectoryView, Event, Message};
@@ -142,6 +143,28 @@ async fn rename_item(from: &Location, to: &Location) -> Result<(), VfsError> {
 }
 
 impl DirectoryView {
+    /// What the open rename field must say before Enter: the name of its
+    /// item is not text, so the field shows “�” where it has other bytes, and
+    /// a changed name is saved as it is shown.
+    ///
+    /// Not for a server item, whose rename is refused with its own reason.
+    pub(super) fn rename_warning(&self) -> Option<&'static str> {
+        let state = self.rename.as_ref()?;
+        (self.location.is_local() && state.original.to_str().is_none())
+            .then(|| tr_static!("dirview-rename-inexact"))
+    }
+
+    /// What is said beside the open name field, wherever it is (`note.rs`).
+    /// This is the one source of those words. Why a name was refused goes
+    /// before the warning about the name, which returns with the next change.
+    pub(super) fn rename_note(&self) -> Option<Note> {
+        let state = self.rename.as_ref()?;
+        let text = state.error.as_deref().or_else(|| self.rename_warning())?;
+        let folder = self.location.to_string();
+        let name = state.original.to_string_lossy().into_owned();
+        Some(Note::new(text, [folder, name]))
+    }
+
     /// `update`'s `Message::RenameChanged` arm, moved here verbatim.
     pub(super) fn on_rename_changed(&mut self, value: String) -> (Task<Message>, Option<Event>) {
         if let Some(state) = self.rename.as_mut() {
@@ -272,21 +295,6 @@ impl DirectoryView {
             // record is copied out of it rather than moved.
             move |result| Message::RenameResult(sent.clone(), result),
         )
-    }
-
-    /// Renames `old_name` to `new_name` in `entries` in place, if present
-    /// — the optimistic local half of a successful `Message::RenameResult`
-    /// (no re-list round trip needed; a later watch event reconciling the
-    /// same change, if the backend emits one, is a harmless no-op layered
-    /// on top).
-    pub(super) fn rename_entry_by_name(&mut self, old_name: &OsStr, new_name: OsString) {
-        if let Some(entry) = self
-            .entries
-            .iter_mut()
-            .find(|e| e.name.as_os_str() == old_name)
-        {
-            entry.name = new_name;
-        }
     }
 
     /// `Action::NewFolder`/the context menu's New Folder/New File, once the
@@ -830,5 +838,178 @@ mod tests {
         assert_eq!(state.buffer, "b", "the typed name is kept");
         assert_eq!(state.error.as_deref(), Some("That name is taken"));
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    // ── the cursor and Shift anchor stay on a renamed file ──────────────
+
+    /// F2 on `from`, type `to`, and the backend says it worked.
+    fn rename_inline(view: &mut DirectoryView, from: &str, to: &str) {
+        let _ = view.start_rename_named(OsString::from(from));
+        let sent = send_rename(view, to);
+        let _ = view.update(Message::RenameResult(sent, Ok(())));
+    }
+
+    /// Rows `a`, `b`, `c`, with `a` under the cursor and selected.
+    fn on_a() -> DirectoryView {
+        let mut view = listed_view(vec![file("a"), file("b"), file("c")]);
+        act(&mut view, Action::MoveCursorDown);
+        view
+    }
+
+    #[test]
+    fn an_inline_rename_keeps_the_cursor_and_anchor_on_the_file() {
+        let mut view = on_a();
+        rename_inline(&mut view, "a", "a2");
+        assert_eq!(cursor_name(&view).as_deref(), Some("a2"));
+        assert_eq!(anchor_name(&view).as_deref(), Some("a2"));
+        assert_eq!(selected(&view), ["a2"]);
+        assert_eq!(menu_trash(&mut view), ["a2"]);
+    }
+
+    #[test]
+    fn shift_down_after_an_inline_rename_starts_at_the_renamed_file() {
+        let mut view = on_a();
+        rename_inline(&mut view, "a", "a2");
+        act(&mut view, Action::ExtendSelectionDown);
+        assert_eq!(selected(&view), ["a2", "b"]);
+    }
+
+    #[test]
+    fn the_cursor_follows_a_renamed_file_to_its_new_sort_position() {
+        let mut view = on_a();
+        rename_inline(&mut view, "a", "z");
+        assert_eq!(cursor_name(&view).as_deref(), Some("z"));
+        assert_eq!(anchor_name(&view).as_deref(), Some("z"));
+        assert_eq!(menu_trash(&mut view), ["z"]);
+    }
+
+    #[test]
+    fn an_inline_rename_to_a_hidden_name_moves_the_cursor_to_the_next_row() {
+        let mut view = on_a();
+        rename_inline(&mut view, "a", ".a");
+        assert!(selected(&view).is_empty());
+        assert_eq!(cursor_name(&view).as_deref(), Some("b"));
+        assert_eq!(anchor_name(&view).as_deref(), Some("b"));
+        assert_eq!(menu_trash(&mut view), ["b"]);
+    }
+
+    #[test]
+    fn a_rename_the_watcher_reports_before_the_result_keeps_the_cursor() {
+        let mut view = on_a();
+        let _ = view.start_rename_named(OsString::from("a"));
+        let sent = send_rename(&mut view, "z");
+        let _ = view.update(Message::Watch(vec![crate::core::vfs::DirEvent::Renamed {
+            from: OsString::from("a"),
+            to: OsString::from("z"),
+        }]));
+        let _ = view.update(Message::RenameResult(sent, Ok(())));
+        assert_eq!(cursor_name(&view).as_deref(), Some("z"));
+        assert_eq!(selected(&view), ["z"]);
+    }
+
+    /// A listing shows the new name before the result comes.
+    #[test]
+    fn a_new_hidden_name_listed_before_the_result_is_not_selected() {
+        let mut view = on_a();
+        let _ = view.start_rename_named(OsString::from("a"));
+        let sent = send_rename(&mut view, ".a");
+        let listing = vec![file(".a"), file("b"), file("c")];
+        let _ = view.update(Message::Listed(Location::local("/home"), Ok(listing)));
+        let _ = view.update(Message::RenameResult(sent, Ok(())));
+        assert!(selected(&view).is_empty());
+    }
+
+    #[test]
+    fn a_failed_rename_does_not_select_an_item_hidden_meanwhile() {
+        let mut view = listed_view(vec![file(".a"), file("b")]);
+        act(&mut view, Action::ToggleHidden);
+        act(&mut view, Action::MoveCursorDown); // ".a"
+        let _ = view.start_rename_named(OsString::from(".a"));
+        let sent = send_rename(&mut view, "z");
+        // Doubted, so held: a listing shows both names.
+        let listing = vec![file(".a"), file("b"), file("z")];
+        let _ = view.update(Message::Listed(Location::local("/home"), Ok(listing)));
+        act(&mut view, Action::ToggleHidden);
+        let refused = VfsError::Other {
+            message: "no".to_string(),
+        };
+        let _ = view.update(Message::RenameResult(sent, Err(refused)));
+        assert!(selected(&view).is_empty());
+    }
+
+    // ── names that are not UTF-8, on real files ─────────────────────────
+
+    /// A view of a new folder that holds one file called `name`, with the
+    /// rename field open on it.
+    fn renaming_on_disk(test: &str, name: &OsStr) -> (std::path::PathBuf, DirectoryView) {
+        let root = std::env::temp_dir().join(format!(
+            "skidbladnir-rename-bytes-{test}-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(root.join(name), b"body").unwrap();
+        let mut entry = entry("");
+        entry.name = name.to_owned();
+        let mut view = listed_view(vec![entry]);
+        view.location = Location::local(&root);
+        let _ = view.start_rename_named(name.to_owned());
+        (root, view)
+    }
+
+    fn names_on_disk(root: &std::path::Path) -> Vec<OsString> {
+        std::fs::read_dir(root)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect()
+    }
+
+    fn odd_name() -> &'static OsStr {
+        std::os::unix::ffi::OsStrExt::from_bytes(b"caf\xe9.txt")
+    }
+
+    #[test]
+    fn enter_on_an_unedited_odd_name_renames_nothing() {
+        let (root, mut view) = renaming_on_disk("unedited", odd_name());
+
+        let (_, event) = view.on_rename_submitted();
+
+        assert!(event.is_none());
+        assert!(view.rename.is_none());
+        assert_eq!(names_on_disk(&root), [odd_name()]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn the_field_warns_before_it_replaces_the_bytes_of_a_name() {
+        let (root, mut view) = renaming_on_disk("edited", odd_name());
+        let warning = crate::tr!("dirview-rename-inexact");
+        assert_eq!(view.rename_warning(), Some(warning.as_str()));
+
+        let _ = view.on_rename_changed("caf\u{FFFD}.md".to_owned());
+        assert_eq!(view.rename_warning(), Some(warning.as_str()));
+        let (_, event) = view.on_rename_submitted();
+        assert!(matches!(event, Some(Event::RenameRequested)));
+        let state = view.rename.as_ref().unwrap();
+        let from = view.location.join(&state.original);
+        let to = view.location.join(state.typed());
+        rename_item(&from, &to).await.unwrap();
+
+        assert_eq!(names_on_disk(&root), ["caf\u{FFFD}.md"]);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_name_that_really_holds_the_replacement_character_has_no_warning() {
+        let name = OsStr::new("caf\u{FFFD}.txt");
+        let (root, view) = renaming_on_disk("real", name);
+
+        assert_eq!(view.rename_warning(), None);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn the_warning_says_that_the_odd_characters_are_replaced() {
+        let warning = crate::tr!("dirview-rename-inexact");
+        assert!(warning.contains("will be replaced"), "{warning}");
     }
 }

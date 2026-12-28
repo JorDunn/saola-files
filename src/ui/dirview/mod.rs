@@ -52,15 +52,20 @@
 // its parent's private fields, so the struct's fields stay private here;
 // methods one file calls from another are `pub(super)` (visible inside
 // `dirview` only, never to `ui::explorer` or the app).
+mod batch;
 mod bulk_rename;
 pub mod context;
 mod cursor;
+mod details;
 mod grid;
 mod keys;
 mod list;
 mod listing;
 pub mod menu;
+mod menu_items;
+mod name_index;
 mod navigation;
+mod note;
 mod old_rows;
 mod pointer;
 mod prefs;
@@ -80,8 +85,9 @@ mod watch;
 
 pub use reread::Replaced;
 
+use std::collections::HashMap;
 use std::ffi::OsString;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::SystemTime;
 
 use iced::widget::{Id, scrollable};
@@ -104,6 +110,7 @@ use crate::ui::right_click::RightClick;
 pub(super) use thumbs::{row_icon, thumbnail_for};
 // The bulk-rename dialog is opened with this payload (`Event::BulkRenameRequested`).
 pub use bulk_rename::BulkRenameRequest;
+pub use note::NOTE_ID;
 pub use rename::{RENAME_INPUT_ID, event_without_view};
 pub use sent_rename::SentRename;
 
@@ -199,12 +206,25 @@ pub enum Message {
     /// second F2.
     CreateResult(Incident, Location, NewKind, OsString, Result<(), VfsError>),
     // --- features (alphabetical) ---
+    /// A bulk rename, or its undo, ended in this folder. Sent to every view,
+    /// ahead of the listing that follows; see `batch.rs`.
+    BulkRenameEnded(Location),
+    /// A bulk rename, or its undo, of these `(from, to)` items in this
+    /// folder is starting. Sent to every view.
+    BulkRenameStarted(Location, Vec<(OsString, OsString)>),
     /// Right-click placement and selection for the context menu — see
     /// `context.rs`.
     Context(context::Message),
+    /// The answer of the view's own read of file details, with that read's
+    /// number: applied as a [`Message::WatchRefreshed`] unless it is out of
+    /// date (`details.rs`).
+    DetailsRead(u64, Location, Vec<(OsString, Option<FileEntry>)>),
     /// The answer to the reading with this number: a [`Message::Listed`]
     /// that is ignored when it is out of date (`reread.rs`).
-    Read(u64, Location, Result<Vec<FileEntry>, VfsError>),
+    Read(Arc<u64>, Location, Result<Vec<FileEntry>, VfsError>),
+    /// Read these files of the folder again, and ask for thumbnails from
+    /// what is read.
+    ReadDetails(Vec<OsString>),
     /// The listing's scrolling area changed size. Needed besides
     /// `Scrolled`, which says nothing when everything fits.
     ListingResized(Size),
@@ -367,6 +387,9 @@ pub struct DirectoryView {
     /// of row order. Rebuilt by `recompute_visible` whenever `entries`,
     /// `sort`/`sort_descending`, or `show_hidden` changes.
     visible: Vec<usize>,
+    /// The names on those rows when `visible` was last built, so the
+    /// cursor and anchor can follow their files into the next build.
+    shown: Vec<OsString>,
     selection: selection::Selection,
     sort: SortKey,
     sort_descending: bool,
@@ -438,6 +461,8 @@ pub struct DirectoryView {
     /// then type its name".
     pending_rename: bool,
     // --- features (alphabetical) ---
+    /// What the view has heard of bulk renames, by folder (`batch.rs`).
+    batches: HashMap<Location, batch::Batch>,
     /// Whether something is in front of this view; see
     /// [`Self::set_covered`].
     covered: bool,
@@ -451,6 +476,8 @@ pub struct DirectoryView {
     /// What the open popover hangs from; `None` = the header's overflow
     /// button. See `context.rs`.
     menu_anchor: Option<context::MenuAnchor>,
+    /// What the last popover was opened for; see `menu_items.rs`.
+    menu_items: Option<menu_items::MenuItems>,
     /// Where the latest right button press landed, held between the
     /// position message and the row/empty message that follows it.
     last_press: Option<iced::Point>,
@@ -465,13 +492,22 @@ pub struct DirectoryView {
     /// Whether `entries` is a listing of `location`: false from leaving a
     /// folder until the next one has listed, and after a failed listing.
     rows_ready: bool,
-    /// The number of the last reading started; see [`Self::readings`].
+    /// The number of the last reading started, and of the newest one that
+    /// has landed (`reread.rs`).
     readings: u64,
-    /// Answers of readings numbered below these are out of date: asked for
-    /// before file work ended, or before one that has landed. See
-    /// `reread.rs`.
-    oldest_wanted: u64,
     newest_landed: u64,
+    /// The numbered readings that have not answered, each with its folder.
+    /// One is on the way for as long as its number is alive: an aborted or
+    /// dropped one stops counting by itself.
+    listings: Vec<(Location, Weak<u64>)>,
+    /// The reads of the details of files that changed (`details.rs`).
+    details: details::DetailsReads,
+    /// Answers of readings numbered below this are out of date: asked for
+    /// before file work or a rename ended (`reread.rs`).
+    oldest_wanted: u64,
+    /// The rows are from a reading that a newer one had already passed,
+    /// applied while a rename ran.
+    older_rows: bool,
     /// How many listings have landed, and how many had when the last file
     /// work started.
     landed: u64,
@@ -493,6 +529,9 @@ pub struct DirectoryView {
     /// The listing's scrollable, so `reveal.rs` can scroll this view's and
     /// no other.
     scroll_id: Id,
+    /// Set on going to a new folder: scroll to the top once it has listed.
+    /// Not before, so that the old rows don't jump while they are still up.
+    start_at_top: bool,
     /// The inline renames that will still be heard of; see
     /// `sent_rename.rs`.
     sent_renames: sent_rename::SentRenames,
@@ -507,6 +546,7 @@ impl DirectoryView {
             location,
             entries: Vec::new(),
             visible: Vec::new(),
+            shown: Vec::new(),
             selection: selection::Selection::new(),
             sort: config.sort,
             sort_descending: config.sort_descending,
@@ -529,17 +569,22 @@ impl DirectoryView {
             rename: None,
             pending_rename: false,
             // --- features (alphabetical) ---
+            batches: HashMap::new(),
             covered: false,
             keymap: Arc::clone(&config.keys),
             listed: false,
             menu_anchor: None,
+            menu_items: None,
             last_press: None,
             awaited_target: old_rows::AwaitedTarget::default(),
             old_rows: None,
             rows_ready: false,
             readings: 0,
-            oldest_wanted: 0,
             newest_landed: 0,
+            listings: Vec::new(),
+            details: details::DetailsReads::default(),
+            oldest_wanted: 0,
+            older_rows: false,
             landed: 0,
             landed_before_work: 0,
             prune_next: false,
@@ -551,6 +596,7 @@ impl DirectoryView {
             refocus_on_scroll: false,
             summary: summary::Cache::default(),
             scroll_id: Id::unique(),
+            start_at_top: false,
             sent_renames: sent_rename::SentRenames::default(),
         }
     }
@@ -692,20 +738,28 @@ impl DirectoryView {
     pub fn update(&mut self, message: Message) -> (Task<Message>, Option<Event>) {
         let entries_may_change = summary::may_change_entries(&message);
         let refresh_signal = summary::is_refresh_signal(&message);
-        let result = self.dispatch(message);
+        self.note_replaced_menu_items(&message);
+        let (task, event) = self.dispatch(message);
+        // A batch can leave names unsure; no message may leave one picked.
+        self.drop_unsure_picks();
+        // The one place that closes a popover whose items have changed. After
+        // everything that can change the selection.
+        let refocus = self.close_outdated_menu();
         // The one place that notices a popover has closed, however it was
         // closed (about twenty sites clear the flags) — see `context.rs`.
         self.drop_stale_menu_anchor();
         // The one place the status bar's totals are brought up to date.
         self.sync_summary(entries_may_change, refresh_signal);
-        result
+        (Task::batch([task, refocus]), event)
     }
 
     /// The message match `update` wraps.
     fn dispatch(&mut self, message: Message) -> (Task<Message>, Option<Event>) {
         match message {
-            Message::Listed(location, result) => self.on_listed(location, result),
-            Message::Read(number, location, result) => self.on_read(number, location, result),
+            Message::Listed(location, result) => {
+                let (task, event) = self.on_listed(location, result);
+                (Task::batch([task, self.read_details()]), event)
+            }
             Message::TargetResolved(location, select, result) => {
                 self.on_target_resolved(location, select, result)
             }
@@ -736,9 +790,25 @@ impl DirectoryView {
                 self.on_create_result(incident, dir, kind, name, result)
             }
             // --- features (alphabetical) ---
+            Message::BulkRenameEnded(dir) => {
+                self.on_bulk_rename_ended(dir);
+                (Task::none(), None)
+            }
+            Message::BulkRenameStarted(dir, moves) => {
+                self.on_bulk_rename_started(dir, moves);
+                (Task::none(), None)
+            }
             Message::Context(inner) => self.on_context(inner),
+            Message::DetailsRead(number, location, results) => {
+                self.on_details_read(number, location, results)
+            }
             Message::ListingResized(size) => self.on_listing_resized(size),
             Message::ListingShown(size) => self.on_listing_shown(size),
+            Message::Read(number, location, result) => self.on_read(number, location, result),
+            Message::ReadDetails(names) => {
+                self.details.want(names);
+                (self.read_details(), None)
+            }
             Message::OldRowsExpired(since) => {
                 self.on_old_rows_expired(since);
                 (Task::none(), None)

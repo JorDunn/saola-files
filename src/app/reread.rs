@@ -23,6 +23,7 @@ use std::ffi::OsString;
 
 use iced::Task;
 
+use skidbladnir::core::fs::move_record::UndoMoveStep;
 use skidbladnir::core::fs::{ops, undo};
 use skidbladnir::core::vfs::{Caps, Location};
 use skidbladnir::ui::dirview::Replaced;
@@ -84,11 +85,21 @@ impl Changed {
     /// The undo of `entry`.
     pub(super) fn by_undo(entry: &undo::UndoEntry) -> Changed {
         match entry {
-            undo::UndoEntry::Move { pairs } => Changed::items(
-                pairs
-                    .iter()
-                    .flat_map(|(from, to)| [from.clone(), to.clone()]),
-            ),
+            undo::UndoEntry::Move(record) => {
+                // With the folders the undo makes again or takes away.
+                let folders = record
+                    .plan()
+                    .steps
+                    .into_iter()
+                    .filter_map(|step| match step {
+                        UndoMoveStep::MakeFolder(folder) => Some(folder.at),
+                        UndoMoveStep::RemoveFolder(folder) => Some(folder),
+                        UndoMoveStep::PutBack { .. } => None,
+                    });
+                let moved = record.moved();
+                let moved = moved.flat_map(|(from, to)| [from.clone(), to.clone()]);
+                Changed::items(moved.chain(folders))
+            }
             undo::UndoEntry::Rename { from, to } => Changed::items([from.clone(), to.clone()]),
             undo::UndoEntry::BulkRename { dir, moves } => {
                 let names = moves
@@ -181,16 +192,17 @@ impl App {
     ) -> Task<Message> {
         let mut tasks = Vec::new();
         for (id, view) in &mut self.views {
-            if view.caps().contains(Caps::WATCH) {
-                continue;
-            }
             // A "show in folder" listing under way for a folder that the
-            // view is not in yet.
+            // view is not in yet. Asked first: the folder shown now can be
+            // watched, or untouched.
             if view
                 .awaited_folder()
                 .is_some_and(|dir| changed.affects(dir))
             {
                 view.outdate_target();
+            }
+            if view.caps().contains(Caps::WATCH) {
+                continue;
             }
             let shown = view.location().clone();
             let applied = changed
@@ -206,7 +218,9 @@ impl App {
                 continue;
             }
             view.outdate(handled.unwrap_or_else(|| view.readings()));
-            view.follow_work(&changed.renamed_in(&shown), &changed.replaced_in(&shown));
+            let followed =
+                view.follow_work(&changed.renamed_in(&shown), &changed.replaced_in(&shown));
+            tasks.push(directory_task(*id, followed));
             if !started {
                 tasks.push(directory_task(*id, view.read_again()));
             }
@@ -229,6 +243,7 @@ mod tests {
 
     use super::super::{App, Message, directory_message};
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
+    use skidbladnir::core::fs::move_record::MoveRecord;
     use skidbladnir::core::fs::{ops, undo};
     use skidbladnir::core::vfs::{
         Backend, Caps, DirEvent, Location, ReadStream, VfsError, WriteSink,
@@ -441,7 +456,8 @@ mod tests {
         }
 
         async fn undo(&mut self, entry: undo::UndoEntry) {
-            self.app.push_undo(entry);
+            let identify = self.app.push_undo(entry);
+            run(&mut self.app, identify).await;
             let task = self.event(Event::UndoRequested);
             run(&mut self.app, task).await;
         }
@@ -456,7 +472,7 @@ mod tests {
                 selected: moves.iter().map(|(old, _)| old.clone()).collect(),
                 others: Vec::new(),
             };
-            self.app.apply_bulk_rename(request.dir, moves)
+            self.app.start_bulk_rename(request.dir, moves)
         }
 
         fn listings(&self) -> usize {
@@ -517,7 +533,8 @@ mod tests {
 
     /// [`Bench::undo`] without the reading that follows it.
     async fn undo_unread(bench: &mut Bench, entry: undo::UndoEntry) -> Task<Message> {
-        bench.app.push_undo(entry);
+        let identify = bench.app.push_undo(entry);
+        run(&mut bench.app, identify).await;
         let task = bench.event(Event::UndoRequested);
         end_work(bench, task).await
     }
@@ -597,12 +614,18 @@ mod tests {
                 _ => {
                     let moves = vec![("b".into(), "m".into())];
                     let task = bench.bulk_rename(moves);
-                    (end_work(&mut bench, task).await, "m")
+                    // `batch.rs`: nothing with a name of the batch stays
+                    // selected.
+                    (end_work(&mut bench, task).await, "")
                 }
             };
             run(&mut bench.app, two).await;
             run(&mut bench.app, one).await;
-            assert_eq!(bench.selected(), [expected], "{next}");
+            let expected: Vec<_> = Some(expected)
+                .filter(|e| !e.is_empty())
+                .into_iter()
+                .collect();
+            assert_eq!(bench.selected(), expected, "{next}");
         }
     }
 
@@ -643,24 +666,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_partly_done_undo_takes_the_selection_with_the_files_it_renamed() {
+    async fn a_partly_done_undo_selects_no_file_it_may_have_renamed() {
         // Rows: sub, b, c, d.
-        for (row, expected) in [(1, vec!["a"]), (2, vec!["b"]), (3, vec![])] {
+        for row in [1, 2, 3] {
             let (mut bench, entry) = partly_undoable().await;
             bench.select(row).await;
             bench.undo(entry).await;
             assert!(bench.app.error_notice.is_showing());
-            assert_eq!(bench.selected(), expected, "row {row}");
-            // The cursor and the anchor went the same way: a range from
-            // them reaches no other file.
-            bench.act(Action::ExtendSelectionDown).await;
             assert!(
-                expected
-                    .iter()
-                    .all(|name| bench.selected().contains(&(*name).to_owned())),
+                bench.selected().is_empty(),
                 "row {row}: {:?}",
                 bench.selected()
             );
+            assert_eq!(bench.shown(), ["a", "b", "sub"], "row {row}");
         }
     }
 
@@ -669,7 +687,7 @@ mod tests {
         for (row, expected) in [(1, Some("a")), (3, None)] {
             let (mut bench, entry) = partly_undoable().await;
             bench.select(row).await;
-            bench.app.push_undo(entry);
+            let _ = bench.app.push_undo(entry);
             let _ = bench.view(dirview::Message::Action(Action::Rename));
             let task = bench.event(Event::UndoRequested);
             run(&mut bench.app, task).await;
@@ -682,7 +700,7 @@ mod tests {
     #[tokio::test]
     async fn a_reading_that_lands_during_the_work_drops_the_names_it_touched() {
         let (mut bench, [newest, _]) = chained().await;
-        bench.app.push_undo(newest);
+        let _ = bench.app.push_undo(newest);
         let task = bench.event(Event::UndoRequested);
         let result = first(task).await;
         // The server has renamed; F5 shows it before the undo is done.
@@ -710,18 +728,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_done_bulk_rename_reads_the_folder_and_the_selection_follows() {
+    async fn a_done_bulk_rename_reads_the_folder_and_selects_none_of_its_names() {
         let mut bench = Bench::new().await;
         bench.select(1).await;
         let moves = vec![("a".into(), "b".into()), ("b".into(), "a".into())];
         let before = bench.listings();
         let task = bench.bulk_rename(moves);
         let task = end_work(&mut bench, task).await;
-        assert_eq!(bench.selected(), ["b"]);
         run(&mut bench.app, task).await;
         // The second listing is the one after the work.
         assert!(bench.listings() > before + 1);
-        assert_eq!(bench.selected(), ["b"]);
+        assert!(bench.selected().is_empty(), "{:?}", bench.selected());
     }
 
     #[tokio::test]
@@ -851,7 +868,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_undone_swap_keeps_the_same_item_selected() {
+    async fn an_undone_swap_selects_neither_of_the_swapped_names() {
         let mut bench = Bench::new().await;
         // `a` and `b` have swapped names, say, and `a` is the one selected.
         bench.select(1).await;
@@ -861,7 +878,7 @@ mod tests {
         let moves = vec![("a".into(), "b".into()), ("b".into(), "a".into())];
         bench.undo(undo::UndoEntry::BulkRename { dir, moves }).await;
 
-        assert_eq!(bench.selected(), ["b"]);
+        assert!(bench.selected().is_empty(), "{:?}", bench.selected());
     }
 
     #[tokio::test]
@@ -886,8 +903,10 @@ mod tests {
             bench.go(bench.at(shown)).await;
             let before = bench.listings();
 
-            let pairs = vec![(bench.at("/srv/a"), bench.at("/srv/sub/a"))];
-            bench.undo(undo::UndoEntry::Move { pairs }).await;
+            let pairs = [(bench.at("/srv/a"), bench.at("/srv/sub/a"))];
+            bench
+                .undo(undo::UndoEntry::Move(MoveRecord::of_renames(pairs)))
+                .await;
 
             assert_eq!(bench.listings(), before + 1, "{shown}");
             assert_eq!(bench.shown(), expected, "{shown}");
@@ -923,11 +942,13 @@ mod tests {
         bench.act(Action::Refresh).await;
         *bench.server.stuck.lock().expect("stuck") = Some("/srv/sub/b".into());
 
-        let pairs = vec![
+        let pairs = [
             (bench.at("/srv/a"), bench.at("/srv/sub/a")),
             (bench.at("/srv/b"), bench.at("/srv/sub/b")),
         ];
-        bench.undo(undo::UndoEntry::Move { pairs }).await;
+        bench
+            .undo(undo::UndoEntry::Move(MoveRecord::of_renames(pairs)))
+            .await;
 
         assert!(bench.app.error_notice.is_showing());
         assert_eq!(bench.shown(), ["a", "c", "sub"]);
@@ -971,7 +992,7 @@ mod tests {
         renamed(&bench, "/srv/a", "/srv/x");
         bench.act(Action::Refresh).await;
         bench.select(3).await;
-        bench.app.push_undo(undo::UndoEntry::Rename {
+        let _ = bench.app.push_undo(undo::UndoEntry::Rename {
             from: bench.at("/srv/a"),
             to: bench.at("/srv/x"),
         });

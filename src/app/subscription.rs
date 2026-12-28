@@ -8,6 +8,7 @@
 
 use iced::Subscription;
 
+use skidbladnir::core::remote::{ConnectEvent, ConnectId};
 use skidbladnir::{cli, integration, ui};
 
 use integration::dbus::{Activation, Gate};
@@ -114,7 +115,13 @@ impl App {
             .pending_connect
             .as_ref()
             .and_then(|pending| pending.request.as_ref())
-            .map(|request| ui::dialogs::connect::subscription(request).map(Message::ConnectEvent))
+            .map(|request| {
+                // Tagged with the attempt's id, so an event still queued from
+                // an abandoned attempt can't be read as the next one's.
+                ui::dialogs::connect::subscription(request)
+                    .with(request.id)
+                    .map(connect_message)
+            })
             .unwrap_or_else(Subscription::none);
 
         // Stage 15: the D-Bus activation surface (`org.freedesktop.
@@ -139,6 +146,12 @@ impl App {
             self.session_subscription(),
         ])
     }
+}
+
+/// `(id, event)` as a [`Message`] (a plain function, as `Subscription::map`
+/// requires; see the watch streams above).
+fn connect_message((id, event): (ConnectId, ConnectEvent)) -> Message {
+    Message::ConnectEvent(id, event)
 }
 
 /// The D-Bus stream. A function of its own because `app::service` runs it

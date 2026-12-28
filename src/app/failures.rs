@@ -48,12 +48,12 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 
 use iced::keyboard;
-use iced::widget::column;
-use iced::{Element, Fill, Task};
+use iced::{Element, Task};
 
 use skidbladnir::core::failure::{Failure, Incident, Operation};
 use skidbladnir::core::fs::ops::{self, OpKind};
 use skidbladnir::core::vfs::{Location, VfsError};
+use skidbladnir::tr;
 use skidbladnir::ui;
 use skidbladnir::ui::dialogs::error_notice;
 
@@ -212,7 +212,16 @@ impl App {
             Trash::EmptyResult(incident, Ok(undeleted)) if !undeleted.is_empty() => {
                 let failures = undeleted
                     .iter()
-                    .map(|item| Failure::new(item.name.clone(), item.error.clone()))
+                    .map(|item| {
+                        // Restoring is one rename, however deep the item is.
+                        let error = match &item.error {
+                            VfsError::TooDeep => VfsError::Other {
+                                message: tr!("trash-item-too-deep"),
+                            },
+                            other => other.clone(),
+                        };
+                        Failure::new(item.name.clone(), error)
+                    })
                     .collect();
                 self.report_failures(*incident, Operation::Delete, failures);
             }
@@ -234,14 +243,11 @@ impl App {
         &'a self,
         body: Element<'a, Message>,
     ) -> Element<'a, Message> {
-        // A column with or without a notice: iced keeps what it knows about
-        // a widget (a text field's focus) only while the tree above it keeps
-        // its shape, and a notice can arrive while a name is being typed.
         let notice = self
             .error_notice
             .is_showing()
             .then(|| error_notice::view(&self.theme, &self.error_notice).map(Message::ErrorNotice));
-        column![body].extend(notice).width(Fill).height(Fill).into()
+        ui::layers::under(body, notice)
     }
 }
 
@@ -341,7 +347,7 @@ mod tests {
     fn a_refused_undo_never_hides_a_failure() {
         assert_refusal_never_hides_a_failure(
             |app| {
-                app.push_undo(undo::UndoEntry::New {
+                let _ = app.push_undo(undo::UndoEntry::New {
                     created: Location::local("/nonexistent/x"),
                 });
             },

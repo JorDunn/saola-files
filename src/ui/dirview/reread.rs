@@ -1,14 +1,18 @@
-//! Reading the shown folder again after file work, for a folder that is not
-//! watched. Who is read again is the app's rule (`src/app/reread.rs`); this
-//! is what the view does about it.
+//! Readings of the shown folder: their numbers, and reading the folder again
+//! after file work, for a folder that is not watched. Who is read again is
+//! the app's rule (`src/app/reread.rs`); this is what the view does about it.
 //!
-//! Every reading has a number. An answer from before the last file work that
-//! changed the folder is ignored, and so is one older than an answer already
-//! applied, so older rows don't replace newer ones. The second rule is off
-//! while an inline rename runs: `sent_rename.rs` has rules of its own for
-//! rows that are out of date then, and reads again when the rename ends.
+//! Every reading has a number. An answer from before the last file work or
+//! rename that changed the folder is ignored, and so is one older than an
+//! answer already applied, so older rows don't replace newer ones. The view
+//! also knows by the numbers which readings are still on the way.
+//!
+//! The second rule does not hold while an inline rename runs:
+//! `sent_rename.rs` has rules of its own for rows that are out of date then,
+//! and reads again when the rename ends.
 
 use std::ffi::{OsStr, OsString};
+use std::sync::Arc;
 
 use iced::Task;
 
@@ -16,6 +20,7 @@ use crate::core::fs::entry::FileEntry;
 use crate::core::vfs::{Location, VfsError};
 use crate::tr;
 
+use super::listing::is_hidden_name;
 use super::old_rows::AwaitedTarget;
 use super::sent_rename::Marks;
 use super::{DirectoryView, Event, Message};
@@ -33,16 +38,50 @@ impl DirectoryView {
         self.readings
     }
 
+    /// The number of a reading that is about to start. It is on the way
+    /// until the number is dropped.
+    pub(super) fn number_listing(&mut self) -> Arc<u64> {
+        // Readings stopped before this one can no longer bring anything back.
+        if !self.listing_awaited() {
+            self.details.forget_removed();
+        }
+        self.details.overtake();
+        self.listings
+            .retain(|(_, number)| number.strong_count() > 0);
+        self.readings = self.readings.wrapping_add(1);
+        let number = Arc::new(self.readings);
+        self.listings
+            .push((self.location.clone(), Arc::downgrade(&number)));
+        number
+    }
+
+    /// Whether a reading of the shown folder is on the way whose answer can
+    /// still be applied.
+    pub(super) fn reading_unanswered(&self) -> bool {
+        let renaming = self.sent_renames.any_running();
+        self.listings.iter().any(|(folder, number)| {
+            *folder == self.location
+                && number.upgrade().is_some_and(|number| {
+                    *number >= self.oldest_wanted && (renaming || *number > self.newest_landed)
+                })
+        })
+    }
+
     /// Lists the folder again, keeping the rows on screen until the new ones
     /// are there.
     pub fn read_again(&mut self) -> Task<Message> {
         self.load()
     }
 
+    /// Answers of readings up to number `last` are from before a change.
+    pub(super) fn ignore_readings(&mut self, last: u64) {
+        self.oldest_wanted = self.oldest_wanted.max(last.wrapping_add(1));
+    }
+
     /// Files changed: the answers of readings up to number `last` are from
     /// before that.
     pub fn outdate(&mut self, last: u64) {
-        self.oldest_wanted = self.oldest_wanted.max(last.wrapping_add(1));
+        self.ignore_readings(last);
         self.prune_next = true;
         if self.target_reading <= last {
             self.outdate_target();
@@ -62,17 +101,19 @@ impl DirectoryView {
     /// Called when file work has ended, before the new listing is there.
     /// The selection, the cursor, the Shift anchor, an open rename field and
     /// the rows go with each item in `renamed` (`(name before, name after)`).
-    /// What may be another item now is let go.
-    pub fn follow_work(&mut self, renamed: &[(OsString, OsString)], replaced: &Replaced) {
-        let listed: std::collections::HashSet<&OsStr> = self
-            .entries
-            .iter()
-            .map(|entry| entry.name.as_os_str())
-            .collect();
-        // A name that is not listed is left over from an item that went.
-        self.selection.retain(|name| listed.contains(name));
+    /// What may be another item now is let go. The task keeps the keyboard
+    /// in an open rename field whose row moved.
+    pub fn follow_work(
+        &mut self,
+        renamed: &[(OsString, OsString)],
+        replaced: &Replaced,
+    ) -> Task<Message> {
         let mut unknown: Vec<OsString> = match replaced {
-            Replaced::All => listed.iter().map(|&name| name.to_owned()).collect(),
+            Replaced::All => self
+                .entries
+                .iter()
+                .map(|entry| entry.name.clone())
+                .collect(),
             Replaced::Names(names) => names.clone(),
         };
         let mut renamed = renamed.to_vec();
@@ -82,8 +123,9 @@ impl DirectoryView {
             unknown.extend(renamed.drain(..).flat_map(|(from, to)| [from, to]));
         }
         if renamed.is_empty() && unknown.is_empty() {
-            return;
+            return Task::none();
         }
+        let field_row = self.field_row();
         let mut marks = self.marks();
         let marked = marks.present();
         self.selection.rename_all(&renamed);
@@ -97,6 +139,7 @@ impl DirectoryView {
         self.recompute_visible();
         self.follow(&marks);
         self.drop_lost_marks(marked, &marks);
+        self.keep_field_focus(field_row)
     }
 
     fn follow_field(&mut self, renamed: &[(OsString, OsString)], unknown: &[OsString]) {
@@ -105,6 +148,11 @@ impl DirectoryView {
         };
         let name = &state.original;
         if let Some((_, to)) = renamed.iter().find(|(from, _)| from == name) {
+            // Without a row, the field would take the keys unseen.
+            if !self.show_hidden && is_hidden_name(to) {
+                self.rename = None;
+                return;
+            }
             // Text the person has typed stays.
             if state.is_untouched() {
                 state.buffer = to.to_string_lossy().into_owned();
@@ -113,6 +161,26 @@ impl DirectoryView {
         } else if unknown.contains(name) || renamed.iter().any(|(_, to)| to == name) {
             self.rename = None;
         }
+    }
+
+    /// The row the open rename field is on.
+    pub(super) fn field_row(&self) -> Option<usize> {
+        self.row_of(&self.rename.as_ref()?.original)
+    }
+
+    /// iced keeps the focus by place in the list, so a field whose row has
+    /// moved from `before` has lost it.
+    pub(super) fn keep_field_focus(&mut self, before: Option<usize>) -> Task<Message> {
+        let Some(row) = self.field_row() else {
+            return Task::none();
+        };
+        if before.is_none_or(|before| before == row) || !self.field_has_keyboard() {
+            return Task::none();
+        }
+        // If this scrolls, the field is drawn only after the scroll is
+        // reported, too late for the focus asked for here.
+        self.refocus_on_scroll = true;
+        Task::batch([self.reveal_row(row), self.refocus_field()])
     }
 
     fn rename_rows(&mut self, renamed: &[(OsString, OsString)]) {
@@ -128,16 +196,15 @@ impl DirectoryView {
         }
     }
 
-    /// The first listing after file work drops what it no longer holds, so
-    /// that a later item under the same name is not taken for the old one.
-    pub(super) fn prune_after_work(&mut self, marks: &mut Marks) {
+    /// The first listing after file work closes a rename field whose item it
+    /// no longer holds, so that a later item under the same name is not taken
+    /// for the old one. The selection goes by the rows (`listing.rs`).
+    pub(super) fn prune_after_work(&mut self) {
         if !std::mem::take(&mut self.prune_next) {
             return;
         }
         let entries = &self.entries;
         let listed = |name: &OsStr| entries.iter().any(|entry| entry.name == name);
-        self.selection.retain(listed);
-        marks.retain(listed);
         if self.rename.as_ref().is_some_and(|state| {
             state.sent.is_none() && state.follows.is_none() && !listed(&state.original)
         }) {
@@ -145,8 +212,8 @@ impl DirectoryView {
         }
     }
 
-    /// A cursor or anchor whose item is gone would be on another one.
-    pub(super) fn drop_lost_marks(&mut self, marked: (bool, bool), marks: &Marks) {
+    /// A cursor or anchor whose item can't be known would be on another one.
+    fn drop_lost_marks(&mut self, marked: (bool, bool), marks: &Marks) {
         let kept = marks.present();
         if marked.0 && !kept.0 {
             self.selection.set_cursor(None);
@@ -159,16 +226,27 @@ impl DirectoryView {
     /// `update`'s `Message::Read` arm.
     pub(super) fn on_read(
         &mut self,
-        number: u64,
+        number: Arc<u64>,
         location: Location,
         result: Result<Vec<FileEntry>, VfsError>,
     ) -> (Task<Message>, Option<Event>) {
-        let overtaken = number < self.newest_landed && !self.sent_renames.any_running();
-        if number < self.oldest_wanted || overtaken || location != self.location {
-            return (Task::none(), None);
+        // Dropping the number says this reading has answered.
+        let answered = *number;
+        drop(number);
+        let older = answered < self.newest_landed;
+        let overtaken = older && !self.sent_renames.any_running();
+        if answered < self.oldest_wanted || overtaken || location != self.location {
+            // It may have been the last one on the way.
+            return (self.read_details(), None);
         }
-        self.newest_landed = self.newest_landed.max(number);
-        self.on_listed(location, result)
+        self.newest_landed = self.newest_landed.max(answered);
+        self.older_rows = older;
+        let listed = result.is_ok();
+        let (task, event) = self.on_listed(location, result);
+        if listed {
+            self.finish_bulk_rename(answered);
+        }
+        (Task::batch([task, self.read_details()]), event)
     }
 
     /// A `Message::TargetResolved` whose rows are out of date: the request
@@ -183,6 +261,8 @@ impl DirectoryView {
             let reveal = self.reveal.take();
             let task = self.enter(location);
             self.reveal = reveal;
+            // A new folder starts at the top, as for any request.
+            self.start_at_top = true;
             task
         } else {
             Task::none()
@@ -191,11 +271,12 @@ impl DirectoryView {
         self.awaited_target = AwaitedTarget::Awaited;
         self.target_deferred = true;
         if self.loading {
-            return (task, None);
+            return (Task::batch([task, self.read_details()]), None);
         }
         let selected = self.apply_pending_select();
         let event = self.finish_deferred_target();
-        (Task::batch([task, selected]), event)
+        // The request no longer holds up the reads of details.
+        (Task::batch([task, selected, self.read_details()]), event)
     }
 
     /// Meets a deferred request from the rows that have just landed.

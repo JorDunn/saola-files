@@ -1,6 +1,9 @@
 //! Row order and filtering: `recompute_visible` (hidden filter + sort into
 //! `visible`), the dotfile check, and the sort-column header click.
 
+use std::collections::HashMap;
+use std::ffi::{OsStr, OsString};
+
 use iced::Task;
 
 use crate::config::SortKey;
@@ -22,13 +25,17 @@ impl DirectoryView {
         (Task::none(), self.thumbnail_event())
     }
 
-    /// Rebuild `visible` from `entries` (hidden-filtered, sorted) and try
-    /// to keep the keyboard cursor on the same *entry* it was on before —
-    /// falling back to clamping its raw index. A view that never had a
-    /// cursor stays without one (`None`) rather than inventing row 0 —
-    /// the very first arrow-key press does that (see
-    /// `current_cursor_or_before_start`), the same way a fresh view with
-    /// no clicks yet has nothing selected.
+    /// Rebuild `visible` from `entries` (hidden-filtered, sorted).
+    ///
+    /// This is also where the rule "only a row on screen can be selected"
+    /// lives, so it holds for every way a row can go: hidden, removed,
+    /// renamed, or missing from a new listing. The selection drops such
+    /// names, and the cursor and Shift anchor follow their *entry* to its
+    /// new row. If the cursor's entry is gone, the cursor goes to the
+    /// nearest row that survived; if the anchor's is, the anchor joins the
+    /// cursor. A view that never had a cursor stays without one (`None`)
+    /// rather than inventing row 0: the very first arrow-key press does
+    /// that (see `current_cursor_or_before_start`).
     pub(super) fn recompute_visible(&mut self) {
         // Row indices are about to shift — a recorded half-of-a-double
         // -click must not pair with a fresh click on whatever entry now
@@ -37,13 +44,6 @@ impl DirectoryView {
         // The rows on screen are about to change: the status bar's
         // selection totals count only visible rows (see `summary.rs`).
         self.summary.mark_visible_changed();
-        let had_cursor = self.selection.cursor().is_some();
-        let previous_cursor_name = self
-            .selection
-            .cursor()
-            .and_then(|c| self.entry_at(c))
-            .map(|entry| entry.name.clone());
-
         let mut visible: Vec<usize> = self
             .entries
             .iter()
@@ -62,21 +62,58 @@ impl DirectoryView {
         });
         self.visible = visible;
 
-        let new_cursor = previous_cursor_name
-            .and_then(|name| {
-                self.visible
-                    .iter()
-                    .position(|&i| self.entries.get(i).is_some_and(|entry| entry.name == name))
-            })
-            .or(if had_cursor && !self.visible.is_empty() {
-                // Had a cursor, but its entry is gone (deleted/renamed
-                // out from under it) — land on row 0 rather than losing
-                // the cursor entirely.
-                Some(0)
-            } else {
-                None
-            });
-        self.selection.set_cursor(new_cursor);
+        self.follow_rows();
+    }
+
+    /// Moves the selection, cursor and anchor from the old rows (`shown`)
+    /// to the new ones. `shown` holds names because `entries` may already
+    /// have changed, which leaves the old `visible` indices pointing at
+    /// the wrong files.
+    fn follow_rows(&mut self) {
+        let names: Vec<OsString> = self
+            .visible
+            .iter()
+            .filter_map(|&i| self.entries.get(i).map(|entry| entry.name.clone()))
+            .collect();
+        let rows: HashMap<&OsStr, usize> = names
+            .iter()
+            .enumerate()
+            .map(|(row, name)| (name.as_os_str(), row))
+            .collect();
+        self.selection.retain(|name| rows.contains_key(name));
+
+        // Where the entry that was on `old` is now, if it is still shown.
+        let now_at = |old: usize| {
+            let name = self.shown.get(old)?;
+            rows.get(name.as_os_str()).copied()
+        };
+        // Nor does a mark on a name of a running batch move to a neighbour.
+        let sure = |old: &usize| {
+            !self
+                .shown
+                .get(*old)
+                .is_some_and(|name| self.is_unsure(name))
+        };
+        let cursor = self.selection.cursor().filter(sure).and_then(|old| {
+            now_at(old)
+                // Outwards from the old row, the one below first.
+                .or_else(|| {
+                    (1..self.shown.len()).find_map(|distance| {
+                        now_at(old + distance)
+                            .or_else(|| old.checked_sub(distance).and_then(now_at))
+                    })
+                })
+                // Nothing survived (or the folder changed): the first row.
+                .or((!names.is_empty()).then_some(0))
+        });
+        let anchor = self
+            .selection
+            .anchor()
+            .filter(sure)
+            .and_then(|old| now_at(old).or(cursor));
+        self.selection.set_cursor(cursor);
+        self.selection.set_anchor(anchor);
+        self.shown = names;
     }
 }
 
@@ -85,8 +122,12 @@ impl DirectoryView {
 /// `display_name`, since a leading-dot check doesn't need a valid string
 /// (a non-UTF-8 name can still start with an ASCII `.`).
 pub(super) fn is_hidden(entry: &FileEntry) -> bool {
+    is_hidden_name(&entry.name)
+}
+
+pub(super) fn is_hidden_name(name: &OsStr) -> bool {
     use std::os::unix::ffi::OsStrExt;
-    entry.name.as_bytes().first() == Some(&b'.')
+    name.as_bytes().first() == Some(&b'.')
 }
 
 #[cfg(test)]
@@ -148,5 +189,114 @@ mod tests {
             .map(|e| e.display_name().into_owned())
             .collect();
         assert_eq!(second_pass, vec!["b", "a"]);
+    }
+
+    // ── a row that leaves the view is no longer selected ────────────────
+
+    fn relist(view: &mut DirectoryView, entries: Vec<FileEntry>) {
+        let _ = view.update(Message::Listed(Location::local("/home"), Ok(entries)));
+    }
+
+    /// Rows with hidden files shown: `.a`, `.b`, `c`, `d`.
+    fn with_hidden_shown() -> DirectoryView {
+        let mut view = listed_view(vec![file(".a"), file(".b"), file("c"), file("d")]);
+        act(&mut view, Action::ToggleHidden);
+        view
+    }
+
+    #[test]
+    fn hiding_files_deselects_them_and_delete_leaves_them_alone() {
+        let mut view = with_hidden_shown();
+        act(&mut view, Action::SelectAll);
+        act(&mut view, Action::ToggleHidden);
+        assert_eq!(selected(&view), ["c", "d"]);
+        assert_eq!(view.summary().selection.count(), 2);
+
+        let (_, event) = view.apply_action_for_test(Action::Delete);
+        let Some(Event::DeleteRequested(mut targets, _)) = event else {
+            panic!("expected DeleteRequested, got {event:?}");
+        };
+        targets.sort_by_key(ToString::to_string);
+        assert_eq!(
+            targets,
+            [Location::local("/home/c"), Location::local("/home/d")]
+        );
+
+        // Showing them again does not bring the selection back.
+        act(&mut view, Action::ToggleHidden);
+        assert_eq!(selected(&view), ["c", "d"]);
+    }
+
+    #[test]
+    fn hiding_the_cursor_row_moves_the_cursor_to_the_nearest_row() {
+        let mut view = with_hidden_shown();
+        act(&mut view, Action::MoveCursorDown); // ".a"
+        act(&mut view, Action::ToggleHidden);
+        assert_eq!(cursor_name(&view).as_deref(), Some("c"));
+        assert!(selected(&view).is_empty());
+    }
+
+    #[test]
+    fn the_nearest_row_can_be_above_the_cursor() {
+        let mut view = listed_view(vec![file("a"), file("b"), file("c"), file("d")]);
+        for _ in 0..3 {
+            act(&mut view, Action::MoveCursorDown); // ends on "c"
+        }
+        relist(&mut view, vec![file("a"), file("b")]);
+        assert_eq!(cursor_name(&view).as_deref(), Some("b"));
+    }
+
+    #[test]
+    fn a_list_emptied_by_hiding_has_no_cursor() {
+        let mut view = listed_view(vec![file(".a")]);
+        act(&mut view, Action::ToggleHidden);
+        act(&mut view, Action::MoveCursorDown);
+        act(&mut view, Action::ToggleHidden);
+        assert_eq!(view.selection.cursor(), None);
+        assert_eq!(view.selection.anchor(), None);
+        assert!(selected(&view).is_empty());
+    }
+
+    #[test]
+    fn a_shift_range_starts_from_the_moved_cursor_when_the_anchor_is_hidden() {
+        let mut view = with_hidden_shown();
+        act(&mut view, Action::MoveCursorDown); // anchor on ".a"
+        act(&mut view, Action::ToggleHidden); // cursor to "c"
+        act(&mut view, Action::ExtendSelectionDown);
+        assert_eq!(selected(&view), ["c", "d"]);
+    }
+
+    #[test]
+    fn the_shift_anchor_follows_its_file_when_rows_above_it_are_hidden() {
+        let mut view = with_hidden_shown();
+        for _ in 0..3 {
+            act(&mut view, Action::MoveCursorDown); // anchor on "c"
+        }
+        act(&mut view, Action::ToggleHidden);
+        act(&mut view, Action::ExtendSelectionDown);
+        assert_eq!(selected(&view), ["c", "d"]);
+    }
+
+    #[test]
+    fn a_refresh_deselects_files_that_are_gone() {
+        let mut view = listed_view(vec![file("a"), file("b"), file("c"), file("d")]);
+        act(&mut view, Action::SelectAll);
+        relist(&mut view, vec![file("a"), file("d")]);
+        assert_eq!(selected(&view), ["a", "d"]);
+        // A file that comes back is not selected again.
+        relist(&mut view, vec![file("a"), file("b"), file("d")]);
+        assert_eq!(selected(&view), ["a", "d"]);
+    }
+
+    #[test]
+    fn a_failed_listing_leaves_nothing_selected() {
+        let mut view = listed_view(vec![file("a")]);
+        act(&mut view, Action::SelectAll);
+        let error = crate::core::vfs::VfsError::Other {
+            message: "gone".to_string(),
+        };
+        let _ = view.update(Message::Listed(Location::local("/home"), Err(error)));
+        assert!(selected(&view).is_empty());
+        assert_eq!(view.selection.cursor(), None);
     }
 }

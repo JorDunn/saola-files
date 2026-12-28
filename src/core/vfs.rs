@@ -8,8 +8,9 @@
 //! implementations (`local.rs` this stage, `sftp.rs` later).
 
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt;
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::time::SystemTime;
@@ -18,7 +19,7 @@ use async_trait::async_trait;
 use futures::sink::Sink;
 use futures::stream::BoxStream;
 
-use crate::core::fs::entry::FileEntry;
+use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::tr;
 
 /// Where a directory view is pointed: a URI-shaped triple, kept structured
@@ -42,6 +43,43 @@ impl Location {
             authority: None,
             path: path.into(),
         }
+    }
+
+    /// `arg` (a command-line argument) as a server address, or `None` when
+    /// it is an ordinary path.
+    pub fn from_address(arg: &OsStr) -> Option<Location> {
+        let bytes = arg.as_bytes();
+        let separator = bytes.windows(3).position(|window| window == b"://")?;
+        let (scheme, rest) = bytes.split_at(separator);
+        let scheme = std::str::from_utf8(scheme).ok()?;
+        // RFC 3986's scheme characters, so `./x://y` stays a path.
+        let valid = scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+            && scheme
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c));
+        if !valid || scheme.eq_ignore_ascii_case("file") {
+            return None;
+        }
+        let rest = rest.get(3..)?;
+        let path_start = rest.iter().position(|&b| b == b'/').unwrap_or(rest.len());
+        let (head, path) = bytes.split_at(separator + 3 + path_start);
+        // The text rules (password dropping included) live in `parse`; only
+        // the path is taken from the raw bytes.
+        let mut location = Location::parse(&String::from_utf8_lossy(head));
+        if !path.is_empty() {
+            // A mangled password (see `parse`) leaves no server name; its
+            // tail must not survive in the path either.
+            let text = Location::parse(&String::from_utf8_lossy(bytes));
+            location = Location {
+                path: match text.authority {
+                    Some(_) => PathBuf::from(OsStr::from_bytes(path)),
+                    None => text.path,
+                },
+                authority: text.authority,
+                ..location
+            };
+        }
+        Some(location)
     }
 
     pub fn is_local(&self) -> bool {
@@ -72,7 +110,8 @@ impl Location {
     /// still parses fine here — it surfaces as an ordinary "no backend"
     /// [`VfsError`] at load time via `modules::resolve`, not a parse error.
     /// Mirrors this type's own `Display` impl, so round-tripping "format,
-    /// then parse" reproduces the same `Location`.
+    /// then parse" reproduces the same `Location`. A password in the
+    /// authority is dropped.
     ///
     /// Shared by the breadcrumb path/URI editor (`ui::dirview`) and the
     /// places sidebar's saved-`[[server]]` entries (`core::places`) — one
@@ -84,24 +123,67 @@ impl Location {
         if scheme.is_empty() {
             return Location::local(PathBuf::from(input));
         }
-        match rest.find('/') {
-            Some(path_start) => {
-                let authority = &rest[..path_start];
-                let path = &rest[path_start..];
-                Location {
-                    scheme: scheme.to_owned(),
-                    authority: (!authority.is_empty()).then(|| authority.to_owned()),
-                    path: PathBuf::from(path),
-                }
-            }
-            // No `/` at all after the scheme — the whole remainder is the
-            // authority, with an implied root path.
-            None => Location {
-                scheme: scheme.to_owned(),
-                authority: (!rest.is_empty()).then(|| rest.to_owned()),
+        let scheme = scheme.to_ascii_lowercase();
+        // No `/` at all after the scheme: the whole remainder is the
+        // authority, with an implied root path.
+        let (authority, path) = match rest.find('/') {
+            Some(path_start) => rest.split_at(path_start),
+            None => (rest, "/"),
+        };
+        // A password holding an unencoded `/` splits in the wrong place:
+        // `user:pa/ss@host`. Keep none of it. (The colons of a bracketed
+        // IPv6 host are not a password's.)
+        let mangled = !authority.starts_with('[')
+            && !authority.contains('@')
+            && path.contains('@')
+            && authority
+                .split_once(':')
+                .is_some_and(|(_, port)| port.chars().any(|c| !c.is_ascii_digit()));
+        if mangled {
+            return Location {
+                scheme,
+                authority: None,
                 path: PathBuf::from("/"),
-            },
+            };
         }
+        Location {
+            scheme,
+            authority: (!authority.is_empty()).then(|| without_password(authority)),
+            path: PathBuf::from(path),
+        }
+    }
+}
+
+/// `user:password@host` as `user@host`. A password in an address is never
+/// kept, so it can't be shown, logged, saved or sent; signing in asks for
+/// it as usual.
+fn without_password(authority: &str) -> String {
+    match authority.rsplit_once('@') {
+        Some((userinfo, host)) => {
+            let user = userinfo.split_once(':').map_or(userinfo, |(user, _)| user);
+            format!("{user}@{host}")
+        }
+        None => authority.to_owned(),
+    }
+}
+
+/// The port an `sftp://` address means when it names none.
+pub const SSH_PORT: u16 = 22;
+
+/// `[user@]host[:port]` as `(user, host, port)`. The user ends at the
+/// *last* `@`, so what is shown as the server is what gets connected to.
+/// A port that is not a number is left as part of the host.
+pub fn split_authority(authority: &str) -> (Option<&str>, &str, Option<u16>) {
+    let (user, rest) = match authority.rsplit_once('@') {
+        Some((user, rest)) => ((!user.is_empty()).then_some(user), rest),
+        None => (None, authority),
+    };
+    match rest.rsplit_once(':') {
+        Some((host, port)) if !host.is_empty() => match port.parse() {
+            Ok(port) => (user, host, Some(port)),
+            Err(_) => (user, rest, None),
+        },
+        _ => (user, rest, None),
     }
 }
 
@@ -281,6 +363,20 @@ pub struct FsStats {
     pub available: u64,
 }
 
+/// Tells one file, folder or symlink from another, from
+/// [`Backend::identity`]: a rename on the same filesystem keeps it, and
+/// whatever takes the name later has a different one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct FileId {
+    pub device: u64,
+    pub inode: u64,
+    /// When it was created, where the filesystem says. Inode numbers are
+    /// used again after a delete, often at once; this tells those apart.
+    pub created: Option<SystemTime>,
+    pub is_folder: bool,
+    pub is_link: bool,
+}
+
 /// A chunk stream from [`Backend::read`]. Chunks are plain `Vec<u8>` (no
 /// `bytes::Bytes` dependency yet — nothing downstream needs zero-copy
 /// slicing this stage; revisit if the ops engine wants it).
@@ -310,6 +406,17 @@ pub type ReadStream = BoxStream<'static, Result<Vec<u8>, VfsError>>;
 /// engine asks for it only where a crash would otherwise lose data (a Move
 /// removing its source, an Overwrite replacing the old file).
 pub type WriteSink = Pin<Box<dyn Sink<Vec<u8>, Error = VfsError> + Send>>;
+
+/// What [`Backend::read_link`] found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinkTarget {
+    /// The stored target, exactly as written: often relative, and not
+    /// necessarily there.
+    pub path: PathBuf,
+    /// What the link leads to in the end, through further links. `None` when
+    /// there is nothing there: a broken link, or one that leads to itself.
+    pub leads_to: Option<EntryKind>,
+}
 
 /// How [`Backend::write_with`] opens its file. `Default` is what plain
 /// [`Backend::write`] does: create or truncate, no flush to stable storage.
@@ -352,6 +459,16 @@ pub trait Backend: Send + Sync {
     fn caps(&self) -> Caps;
 
     async fn list(&self, location: &Location) -> Result<Vec<FileEntry>, VfsError>;
+
+    /// [`Self::list`], and whether it had to leave out an item that it could
+    /// not read or use. For callers that add up what a folder holds. A
+    /// backend whose `list` never leaves anything out keeps this one.
+    async fn list_reporting_gaps(
+        &self,
+        location: &Location,
+    ) -> Result<(Vec<FileEntry>, bool), VfsError> {
+        Ok((self.list(location).await?, false))
+    }
 
     async fn metadata(&self, location: &Location) -> Result<FileEntry, VfsError>;
 
@@ -439,6 +556,22 @@ pub trait Backend: Send + Sync {
             && location.path.starts_with(&folder.path))
     }
 
+    /// The path of the existing item at `location` with every symlink on the
+    /// way followed, one at the end too. SFTP gives the server's canonical
+    /// path. The default says [`VfsError::Unsupported`].
+    async fn real_path(&self, _location: &Location) -> Result<Location, VfsError> {
+        Err(VfsError::Unsupported {
+            operation: tr!("vfs-operation-real-path"),
+        })
+    }
+
+    /// What tells the item at `location` from any other that may take its
+    /// name later. A symlink is not followed. `Ok(None)`, the default, when
+    /// this backend can't say: SFTP reports no inode numbers.
+    async fn identity(&self, _location: &Location) -> Result<Option<FileId>, VfsError> {
+        Ok(None)
+    }
+
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError>;
 
     /// Rename `from` to `to`, whatever is at `to`: the local backend
@@ -500,6 +633,19 @@ pub trait Backend: Send + Sync {
         })
     }
 
+    /// The target of the symbolic link `link`, and what it leads to. The
+    /// target can be handed to [`Self::symlink`] to make the same link again.
+    /// The default says [`VfsError::Unsupported`].
+    ///
+    /// Never a guess: a target that isn't known byte for byte, or whose kind
+    /// can't be told (permission denied, a lost connection), is an error. The
+    /// caller may be about to remove the only link that has it right.
+    async fn read_link(&self, _link: &Location) -> Result<LinkTarget, VfsError> {
+        Err(VfsError::Unsupported {
+            operation: tr!("vfs-operation-read-links"),
+        })
+    }
+
     /// Set the permission bits of `location` (chmod). Only the low 12 bits
     /// (`0o7777`) of `mode` are used; file-type bits are ignored. Follows
     /// a symlink to its target, like `chmod(1)`. Needs
@@ -550,6 +696,13 @@ impl Backend for std::sync::Arc<dyn Backend> {
         self.as_ref().list(location).await
     }
 
+    async fn list_reporting_gaps(
+        &self,
+        location: &Location,
+    ) -> Result<(Vec<FileEntry>, bool), VfsError> {
+        self.as_ref().list_reporting_gaps(location).await
+    }
+
     async fn metadata(&self, location: &Location) -> Result<FileEntry, VfsError> {
         self.as_ref().metadata(location).await
     }
@@ -576,6 +729,14 @@ impl Backend for std::sync::Arc<dyn Backend> {
 
     async fn is_inside(&self, location: &Location, folder: &Location) -> Result<bool, VfsError> {
         self.as_ref().is_inside(location, folder).await
+    }
+
+    async fn real_path(&self, location: &Location) -> Result<Location, VfsError> {
+        self.as_ref().real_path(location).await
+    }
+
+    async fn identity(&self, location: &Location) -> Result<Option<FileId>, VfsError> {
+        self.as_ref().identity(location).await
     }
 
     async fn mkdir(&self, location: &Location) -> Result<(), VfsError> {
@@ -605,6 +766,10 @@ impl Backend for std::sync::Arc<dyn Backend> {
 
     async fn symlink(&self, target: &Path, link: &Location) -> Result<(), VfsError> {
         self.as_ref().symlink(target, link).await
+    }
+
+    async fn read_link(&self, link: &Location) -> Result<LinkTarget, VfsError> {
+        self.as_ref().read_link(link).await
     }
 
     async fn set_permissions(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
@@ -860,6 +1025,14 @@ impl Backend for FakeBackend {
         self.require(Caps::SYMLINK, &tr!("vfs-operation-links"))
     }
 
+    /// Holds no links, so there is never one to read.
+    async fn read_link(&self, link: &Location) -> Result<LinkTarget, VfsError> {
+        self.require(Caps::SYMLINK, &tr!("vfs-operation-read-links"))?;
+        Err(VfsError::NotFound {
+            location: link.to_string(),
+        })
+    }
+
     async fn set_permissions(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
         self.record(FakeCall::SetPermissions {
             location: location.clone(),
@@ -888,6 +1061,73 @@ mod tests {
     use super::*;
     use crate::core::fs::entry::EntryKind;
     use futures::SinkExt;
+
+    #[test]
+    fn a_password_in_an_address_is_dropped() {
+        for address in [
+            "sftp://bob:hunter2@host:22/srv",
+            "sftp://bob:hun@ter2@host:22/srv",
+        ] {
+            for location in [
+                Location::parse(address),
+                Location::from_address(OsStr::new(address)).expect("an address"),
+            ] {
+                assert_eq!(location.to_string(), "sftp://bob@host:22/srv");
+            }
+        }
+    }
+
+    #[test]
+    fn a_password_holding_a_slash_leaves_nothing_of_itself() {
+        let location = Location::parse("sftp://bob:hun/ter2@host/srv");
+        assert!(!format!("{location:?}").contains("hun"), "{location:?}");
+        assert!(!format!("{location:?}").contains("ter2"), "{location:?}");
+        // An `@` in the path of an ordinary address is just a name.
+        assert_eq!(
+            Location::parse("sftp://host:22/a@b").to_string(),
+            "sftp://host:22/a@b"
+        );
+    }
+
+    #[test]
+    fn a_bracketed_host_is_not_taken_for_a_mangled_password() {
+        let location = Location::parse("sftp://[::1]/a@b");
+        assert_eq!(location.authority.as_deref(), Some("[::1]"));
+        assert_eq!(location.path, PathBuf::from("/a@b"));
+    }
+
+    #[test]
+    fn the_server_is_what_follows_the_last_at_sign() {
+        for (authority, expected) in [
+            ("host", (None, "host", None)),
+            ("u@host:2222", (Some("u"), "host", Some(2222))),
+            (
+                "me@mail.example@evil.example",
+                (Some("me@mail.example"), "evil.example", None),
+            ),
+            ("@host", (None, "host", None)),
+            ("u@host:x", (Some("u"), "host:x", None)),
+        ] {
+            assert_eq!(split_authority(authority), expected, "{authority}");
+        }
+    }
+
+    #[test]
+    fn only_a_server_address_is_read_as_one() {
+        for path in ["/srv", "a.txt", "./x://y", "file:///tmp", "://x", "1x://y"] {
+            assert_eq!(Location::from_address(OsStr::new(path)), None, "{path}");
+        }
+        let upper = Location::from_address(OsStr::new("SFTP://host")).expect("an address");
+        assert_eq!(upper.to_string(), "sftp://host/");
+    }
+
+    #[test]
+    fn an_address_path_keeps_its_bytes() {
+        use std::os::unix::ffi::OsStrExt;
+        let location =
+            Location::from_address(OsStr::from_bytes(b"sftp://h/a\xff")).expect("an address");
+        assert_eq!(location.path.as_os_str().as_bytes(), b"/a\xff");
+    }
 
     fn entry(name: &str, kind: EntryKind) -> FileEntry {
         FileEntry {
@@ -1148,6 +1388,8 @@ mod tests {
         let backend = BareBackend;
         let here = Location::local("/x");
         assert!(is_unsupported(backend.symlink(Path::new("t"), &here).await));
+        assert!(is_unsupported(backend.read_link(&here).await));
+        assert!(is_unsupported(backend.real_path(&here).await));
         assert!(is_unsupported(backend.set_permissions(&here, 0o644).await));
         assert!(is_unsupported(backend.statfs(&here).await));
     }
@@ -1211,6 +1453,13 @@ mod tests {
         assert_eq!(
             Backend::symlink(&inner, Path::new("t"), &here).await,
             Ok(())
+        );
+        assert_eq!(
+            Backend::read_link(&inner, &here).await,
+            Err(VfsError::NotFound {
+                location: "/x".to_owned()
+            }),
+            "the default body would say `Unsupported`"
         );
         assert_eq!(Backend::statfs(&inner, &here).await, Ok(stats));
         // A missed `set_permissions` forwarder would answer `Unsupported`

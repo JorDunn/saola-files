@@ -4,7 +4,7 @@ version = "0.2.0"
 edition = "2024"
 description = "Skidbladnir, the file manager for the Midgard desktop environment"
 license = "MIT OR Apache-2.0"
-repository = "https://github.com/JorDunn/skidbladnir"
+repository = "https://github.com/MidgardDesktop/skidbladnir"
 
 [features]
 # Protocol backends are feature-gated modules in `src/modules/` — users
@@ -265,7 +265,11 @@ russh = { version = "0.52", optional = true, default-features = false, features 
 #   in `extensions.rs`; they would have to hold bytes;
 # - the calls: `client/rawsession.rs` and `client/session.rs` take
 #   `Into<String>`, `canonicalize` and `read_link` return `String`, and so
-#   does `DirEntry::file_name` (`client/fs/dir.rs:16`).
+#   does `DirEntry::file_name` (`client/fs/dir.rs:16`);
+# - file and folder handles, which the server chooses and may fill with any
+#   bytes, are `String` too: `protocol/handle.rs:7` (received), and `read.rs`,
+#   `write.rs`, `readdir.rs`, `close.rs`, `fstat.rs`, `fsetstat.rs` and
+#   `extensions.rs` (sent back).
 # Sending needs nothing more: `ser.rs` can already write a byte string.
 russh-sftp = { version = "2.4", optional = true, default-features = true }
 
@@ -346,7 +350,7 @@ rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 # Lucide glyphs, 0.19.0 added `widget::status_bar`, `capacity_meter` and
 # `text::meta` (status bar, issue #23), 0.20.0 added `widget::search_field`.
 # All additive; nothing here needed migrating.
-saola-theme = { git = "https://github.com/JorDunn/saola-theme", tag = "saola-theme-v0.20.0", version = "0.20.0" }
+saola-theme = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "saola-theme-v0.20.0", version = "0.20.0" }
 
 # `modules::local`'s `spawn_blocking` calls (Stage 3 — CLAUDE.md: "One
 # async runtime: iced's tokio executor and zbus's tokio integration share

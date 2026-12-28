@@ -68,17 +68,19 @@ documented exception).
   `ViewId` (the tabs seam — UI shows one for now). `ViewId`
   (`ui/explorer.rs`) is monotonic and never reused, never a `Vec` index:
   every directory message is `explorer::Message::Directory(ViewId, _)`, and
-  one addressed to a closed view is dropped. Keyboard input is the app's
-  `Message::Keyboard`, routed to the focused view. Shared caches (thumbs,
-  mime, apps, undo, clipboard, ops engine) live on the App, never per-view.
+  one addressed to a closed view is dropped, except the results of New File,
+  New Folder and a rename: those are still recorded for undo
+  (`event_without_view`). Keyboard input is the app's `Message::Keyboard`,
+  routed to the focused view. Shared caches (thumbs, mime, apps, undo,
+  clipboard, ops engine) live on the App, never per-view.
 - Capability-honest UI: a backend without `TRASH` gets permanent delete
   worded as such; without `WATCH`, refresh-on-navigate + F5; without
   `LOCAL_PATH`, open = download-to-temp with a read-only caveat.
 
 ## Task workflow
 
-- **The board is the plan.** Work is GitHub issues on the "Saola" user
-  Project (https://github.com/users/JorDunn/projects/2): epics are parent
+- **The board is the plan.** Work is GitHub issues on the "Saola" organization
+  Project (https://github.com/orgs/MidgardDesktop/projects/1): epics are parent
   issues with sub-issues, ordering is "blocked by" links. PLAN.md is
   retired and gitignored — don't recreate it.
 - `dev` is the integration branch and `main` the release branch. One task =
@@ -166,15 +168,19 @@ documented exception).
   in a test** — resolve env at a thin wrapper and test the argument-taking
   half. Anything mapping surfaces or grabbing input is tested in nested niri.
 - **User-visible strings (binding):** every string a person reads in
-  `src/ui/` or `src/app/` is a message in `i18n/en-US/files.ftl`, looked up
-  with `tr!("id")` / `tr!("id", name = value)` (owned `String`) or
-  `tr_static!("id")` (`&'static str`, for `saola-theme` widgets that borrow
-  their label). Plurals are Fluent selectors in the catalogue, never
-  `if n == 1` in code. Filenames and paths are arguments
-  (`name.to_string_lossy()` at the call site), never part of a message.
-  `eprintln!` log text stays literal. A test fails on a stray user-visible
-  literal and on an id missing from the catalogue. Rationale and survey:
-  `docs/decisions/i18n.md`.
+  `src/ui/`, `src/app/`, `src/core/` or `src/modules/` is a message in
+  `i18n/en-US/files.ftl`, looked up with `tr!("id")` /
+  `tr!("id", name = value)` (owned `String`) or `tr_static!("id")`
+  (`&'static str`, for `saola-theme` widgets that borrow their label).
+  Plurals are Fluent selectors in the catalogue, never `if n == 1` in code.
+  Filenames and paths are arguments (`name.to_string_lossy()` at the call
+  site), never part of a message.
+  Code never depends on the wording of a message; `core::failure` reads only
+  a trailing `(os error N)`, so a message with a `{ $detail }` keeps it at
+  the end. `eprintln!` log text stays literal. A test fails on a stray
+  user-visible literal in those four folders and on an id missing from the
+  catalogue; text that is never translated is listed in that test with its
+  reason. Rationale and survey: `docs/decisions/i18n.md`.
 - **Teaching notes:** Jordan is newer to Rust — comment non-obvious async
   ownership, macro behaviour, and stream bridging; prefer explicit code over
   clever abstraction.

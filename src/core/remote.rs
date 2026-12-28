@@ -280,6 +280,11 @@ impl RemoteManager {
     }
 }
 
+/// Whether this build can connect to `scheme` at all.
+pub fn can_connect(scheme: &str) -> bool {
+    cfg!(feature = "sftp") && scheme == "sftp"
+}
+
 /// Starts a connect attempt and returns its event stream — the same
 /// "spawn a detached task immediately, the caller drives how long it
 /// listens" shape `core::fs::ops::run`/`core::fs::size::run` already

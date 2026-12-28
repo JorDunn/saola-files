@@ -38,6 +38,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use crate::core::places::file_uri;
+use crate::core::vfs::Location;
+
 /// `files.toml` `terminal` → `$TERMINAL` → this, in that order (CLAUDE.md's
 /// stated chain). Alacritty is Saola's own terminal (style guide §9).
 const DEFAULT_TERMINAL: &str = "alacritty";
@@ -528,7 +531,13 @@ fn expand_tokens(tokens: &[String], targets: &[PathBuf]) -> Vec<OsString> {
     for token in tokens {
         match token.as_str() {
             "%f" | "%F" => argv.extend(targets.iter().map(|t| t.clone().into_os_string())),
-            "%u" | "%U" => argv.extend(targets.iter().map(|t| file_uri(t))),
+            "%u" | "%U" => argv.extend(
+                targets
+                    .iter()
+                    // Always `Some`: these paths are on this computer.
+                    .filter_map(|t| file_uri(&Location::local(t)))
+                    .map(OsString::from),
+            ),
             "%i" | "%c" | "%k" | "%d" | "%D" | "%n" | "%N" | "%v" | "%m" => {
                 // Dropped — see this function's docs.
             }
@@ -536,27 +545,6 @@ fn expand_tokens(tokens: &[String], targets: &[PathBuf]) -> Vec<OsString> {
         }
     }
     argv
-}
-
-/// A minimal `file://` URI for `%u`/`%U` expansion: percent-encodes only
-/// spaces and literal `%` signs, which covers the overwhelming majority of
-/// real paths — a general RFC 3986 encoder is more than this stage needs
-/// (`%u`/`%U` apps are rare next to `%f`/`%F` ones on a desktop that's
-/// mostly local files). Iterates `char`s, not bytes, so multi-byte UTF-8
-/// sequences pass through intact rather than being corrupted one byte at a
-/// time. Lossily converts a non-UTF-8 path (the one sanctioned
-/// `to_string_lossy` in this function).
-fn file_uri(path: &Path) -> OsString {
-    let display = path.to_string_lossy();
-    let mut out = String::from("file://");
-    for c in display.chars() {
-        match c {
-            ' ' => out.push_str("%20"),
-            '%' => out.push_str("%25"),
-            c => out.push(c),
-        }
-    }
-    OsString::from(out)
 }
 
 // ── terminal resolution + spawning ──────────────────────────────────────
@@ -649,6 +637,7 @@ pub fn open_terminal_here(terminal: &OsStr, is_dir: bool, path: &Path) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::unix::ffi::OsStrExt as _;
 
     // ── `.desktop` parsing ───────────────────────────────────────────────
 
@@ -1062,5 +1051,19 @@ mod tests {
             resolve_terminal(Some(""), Some(OsStr::new(""))),
             OsString::from("alacritty")
         );
+    }
+
+    #[test]
+    fn a_url_field_code_names_the_exact_bytes_of_a_file() {
+        let root = tempdir();
+        let path = root.join(OsStr::from_bytes(b"caf\xe9 100%.txt"));
+        std::fs::write(&path, b"body").unwrap();
+
+        let argv = build_argv("open %u", std::slice::from_ref(&path));
+
+        let uri = argv[0][1].to_str().unwrap();
+        let named = crate::core::places::parse_file_uri(uri).unwrap();
+        assert_eq!(std::fs::read(named).unwrap(), b"body");
+        cleanup(root);
     }
 }

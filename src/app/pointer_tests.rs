@@ -128,6 +128,15 @@ fn open(screen: &mut Screen, modal: Modal) {
             },
             reply: iced::futures::channel::mpsc::channel(1).0,
         })),
+        Modal::LinkConflict => screen.update(Message::OpEvent(ops::OpEvent::LinkConflict {
+            conflict: ops::LinkConflict {
+                source: file("a".into()).0,
+                dest: file("b".into()).0,
+                leads_to: Some("/srv/elsewhere".into()),
+                merge: ops::MergeOffer::Possible,
+            },
+            reply: iced::futures::channel::mpsc::channel(1).0,
+        })),
         Modal::BulkRename => {
             let task = screen.app.open_bulk_rename(BulkRenameRequest {
                 dir: Location::local("/nowhere-at-all"),
@@ -154,6 +163,7 @@ fn close(screen: &mut Screen, modal: Modal) {
         Modal::Properties => screen.app.pending_properties = None,
         Modal::Connect => screen.app.pending_connect = None,
         Modal::Conflict => screen.app.pending_conflict = None,
+        Modal::LinkConflict => screen.app.pending_link_conflict = None,
         Modal::BulkRename => screen.app.pending_bulk_rename = None,
         Modal::ConfirmDelete => screen.app.pending_delete = None,
         Modal::EmptyTrash => screen.update(Message::Trash(Trash::EmptyCancelClicked)),
@@ -185,7 +195,11 @@ fn dismissal(modal: Modal) -> Option<&'static str> {
     match modal {
         Modal::Properties => Some("Properties(CloseRequested)"),
         Modal::Connect => Some("Connect(CancelRequested)"),
-        Modal::Conflict | Modal::BulkRename | Modal::ConfirmDelete | Modal::EmptyTrash => None,
+        Modal::Conflict
+        | Modal::LinkConflict
+        | Modal::BulkRename
+        | Modal::ConfirmDelete
+        | Modal::EmptyTrash => None,
     }
 }
 
@@ -464,4 +478,26 @@ fn every_modal_scrim_is_the_shared_one() {
     let mut found = Vec::new();
     walk(&src, &mut found);
     assert_eq!(found, [src.join("ui/shield.rs")]);
+}
+
+/// Three windows stacked on a 1080-pixel screen are about this tall each.
+#[cfg(feature = "sftp")]
+#[test]
+fn the_conflict_question_can_be_scrolled_to_its_end_in_the_smallest_window() {
+    let scratch = Scratch::new();
+    let (mut screen, _) = ready(Modal::Conflict, &scratch);
+    open(&mut screen, Modal::Conflict);
+    let size = super::MIN_WINDOW_SIZE;
+    screen.resize(size.width, size.height);
+    screen.move_to(Point::new(size.width / 2.0, size.height / 2.0));
+    screen.event(Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Lines { x: 0.0, y: -100.0 },
+    }));
+    let last = "Apply to all conflicts in this operation";
+    let (bounds, visible) = screen.find_bounds(last).expect("drawn");
+    let visible = visible.expect("in view after scrolling");
+    assert!(
+        visible.height + 0.5 >= bounds.height,
+        "{bounds:?}: {visible:?}"
+    );
 }
