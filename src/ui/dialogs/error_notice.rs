@@ -36,8 +36,9 @@
 //!
 //! "Another file operation is still running" and "opened a read-only copy"
 //! are notices too, as are those about what a Copy, Cut or Paste left alone,
-//! but nothing failed. A newer one replaces an older one of its kind, so they don't pile
-//! up; none ever replaces a failure.
+//! but nothing failed. So is "you cancelled the copy", under the errors of an
+//! operation that was also cancelled. A newer one replaces an older one of its
+//! kind, so they don't pile up; none ever replaces a failure.
 //!
 //! "Moved to the trash because it was no longer empty"
 //! ([`Operation::UndoKeptInTrash`]) is no failure either, but it stacks like
@@ -188,6 +189,7 @@ impl Notice {
                     | Operation::CutDropped
                     | Operation::CutUnchecked
                     | Operation::NotPasted
+                    | Operation::Cancelled(_)
             )
     }
 
@@ -1042,6 +1044,19 @@ mod tests {
             .map(Notice::total)
             .sum();
         assert_eq!(failed, 1400, "none is lost from the count");
+    }
+
+    #[test]
+    fn a_newer_cancel_notice_replaces_the_older_one_and_is_never_counted_as_a_failure() {
+        let cancelled = Operation::Cancelled(crate::core::fs::ops::OpKind::Copy);
+        let mut slot = Slot::default();
+        report_new(&mut slot, Operation::Copy, "broken");
+        for folder in ["one", "two", "three", "four"] {
+            report_new(&mut slot, cancelled, folder);
+        }
+        assert_eq!(shown(&slot), [(cancelled, 1), (Operation::Copy, 1)]);
+        let newest = slot.notice().expect("a notice");
+        assert!(newest.summary().headline.contains("“four”"));
     }
 
     #[test]
