@@ -455,8 +455,12 @@ pub(crate) struct App {
     file_work: file_work::FileWork,
     /// Each view's free-space reading for the status bar (`statusbar.rs`).
     free_space: statusbar::FreeSpace,
+    /// The trash that removals and undo move items into, from [`Folders`].
+    home_trash: Option<PathBuf>,
     /// Incident bookkeeping for failure notices (see `failures`).
     incidents: failures::Incidents,
+    /// Where downloaded copies of server files are kept, from [`Folders`].
+    open_copy_root: Option<PathBuf>,
     /// The download whose completion launches an app on a read-only copy,
     /// if one is in flight (`remote_open.rs`).
     pending_open: Option<remote_open::PendingOpen>,
@@ -493,18 +497,7 @@ impl App {
         args: cli::Cli,
         state: core::state::Store,
     ) -> (Self, Task<Message>) {
-        Self::new_in(config, args, state, Self::real_folders())
-    }
-
-    fn real_folders() -> Folders {
-        // `$HOME` unset (e.g. a minimal CI sandbox) falls back to `/`
-        // rather than failing to start — the config loader takes the same
-        // posture for its own directory chain.
-        let home = std::env::var_os("HOME")
-            .filter(|value| !value.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(|| PathBuf::from("/"));
-        Folders::under(home)
+        Self::new_in(config, args, state, Folders::of_the_person())
     }
 
     /// [`Self::new`], with the person's folders given.
@@ -516,6 +509,7 @@ impl App {
     ) -> (Self, Task<Message>) {
         let Folders {
             home,
+            home_trash,
             user_dirs,
             bookmarks,
             apps,
@@ -596,6 +590,11 @@ impl App {
         // Apply this folder's saved view settings to the first view.
         session.view_updated(view_id, &mut view);
 
+        let mut trash_view = ui::trashview::TrashView::new(config.confirm_empty_trash);
+        if let Some(dir) = &home_trash {
+            trash_view = trash_view.with_home_trash(dir.clone());
+        }
+
         let (task, dbus_listing) = task.abortable();
         let mut app = App {
             theme: Theme::classic(mode),
@@ -613,7 +612,7 @@ impl App {
             active_op_progress: None,
             pending_conflict: None,
             pending_link_conflict: None,
-            trash_view: ui::trashview::TrashView::new(config.confirm_empty_trash),
+            trash_view,
             trash_active: false,
             undo_stack: undo::UndoStack::new(),
             undo_toast: None,
@@ -644,7 +643,9 @@ impl App {
             error_notice: ui::dialogs::error_notice::Slot::default(),
             file_work: file_work::FileWork::default(),
             free_space: statusbar::FreeSpace::default(),
+            home_trash,
             incidents: failures::Incidents::default(),
+            open_copy_root: open_copies.clone(),
             pending_open: None,
             session,
             sniff_inflight: HashSet::new(),

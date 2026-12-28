@@ -1366,4 +1366,24 @@ mod tests {
             assert!(screen.focused_field().is_some(), "{moved_by}: after");
         }
     }
+
+    /// A copy of a server's file is kept in a cache folder, which in a test
+    /// is never the person's.
+    #[tokio::test]
+    async fn a_downloaded_copy_is_kept_in_the_folder_the_app_was_given() {
+        let mut bench = Bench::new().await;
+        let base =
+            std::env::temp_dir().join(format!("skidbladnir-copy-root-{}", std::process::id()));
+        // The folder and its parent are the app's own, so both must be private.
+        let root = base.join("open");
+        bench.app.open_copy_root = Some(root.clone());
+        let remote = vec![bench.at("/srv/a")];
+        let launch = crate::app::remote_open::Launch::With("viewer.desktop".to_owned());
+        let (_, task) = bench.app.divert_remote(remote, launch);
+        // The empty place for the copy is made; the download is not started.
+        let _ = first(task).await;
+        let made = std::fs::read_dir(&root).map(|entries| entries.count());
+        let _ = std::fs::remove_dir_all(&base);
+        assert_eq!(made.ok(), Some(1));
+    }
 }

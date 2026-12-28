@@ -29,7 +29,7 @@ use skidbladnir::core::vfs::Location;
 use skidbladnir::integration::dbus::{Event, Gate};
 use skidbladnir::{cli::Cli, config::Config};
 
-use super::{App, Folders, Message, session, subscription};
+use super::{App, Message, session, subscription};
 
 /// How long to wait for the request this process was started for. D-Bus
 /// hands it over as soon as the name is claimed, well under a second after
@@ -59,8 +59,6 @@ struct Start {
     config: Config,
     state: Store,
     window: window::Settings,
-    /// The person's folders, asked for when the `App` is built.
-    folders: fn() -> Folders,
 }
 
 impl Service {
@@ -77,7 +75,6 @@ impl Service {
                 config,
                 state,
                 window,
-                folders: App::real_folders,
             })),
         };
         let give_up = Task::perform(tokio::time::sleep(REQUEST_WAIT), |()| {
@@ -122,8 +119,7 @@ impl Service {
     /// the window.
     fn open(&mut self, start: Start, event: Event) -> Task<Message> {
         let (args, rest) = first_view(event.clone());
-        let folders = (start.folders)();
-        let (mut app, task) = App::new_in(start.config, args, start.state, folders);
+        let (mut app, task) = App::new(start.config, args, start.state);
         // `App` keeps its arguments as the identity of the D-Bus
         // subscription. With other arguments than ours, iced would start a
         // second D-Bus worker, which would find the name taken (by us) and
@@ -235,6 +231,7 @@ mod tests {
 
     use super::private_bus::PrivateBus;
     use super::*;
+    use crate::app::Folders;
 
     fn service() -> Service {
         let args = Cli {
@@ -242,12 +239,7 @@ mod tests {
             ..Cli::default()
         };
         let window = window::Settings::default();
-        let mut service = Service::new(Config::default(), args, Store::default(), window).0;
-        // Nothing of the person's own is read or removed.
-        if let Phase::Waiting(start) = &mut service.phase {
-            start.folders = Folders::nowhere;
-        }
-        service
+        Service::new(Config::default(), args, Store::default(), window).0
     }
 
     fn app(service: &Service) -> &App {
