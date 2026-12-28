@@ -15,6 +15,7 @@ cargo clippy --all-targets --all-features -- -D warnings   # CI gate — keep it
 cargo fmt --check                                          # CI gate
 cargo build --no-default-features                          # CI gate — local-only build must stay green
 cargo run                                                  # needs a Wayland session (niri)
+cargo run -p skidbladnir-explorer --example pick -- <dir>  # the library without the app; same need
 ```
 
 ## Live GUI verification (proven recipe — use it, don't re-derive)
@@ -47,23 +48,44 @@ PRs carry worded results only.
 
 ## Architecture
 
-Single binary crate, three layers with a hard import rule: `core/` never
+Two packages in one workspace; the commands above cover both.
+
+- **The library**, `skidbladnir-explorer`, in `explorer/`: file access
+  (`core/`, `modules/`) and the directory view, sidebar, toolbar and explorer
+  view (`ui/`). It never depends on the app, and knows nothing of `files.toml`,
+  the key table, windows, dialogs or D-Bus services. A host tells a view what
+  it needs through `options::ViewOptions` (start settings, its own menu rows,
+  an `action::Shortcuts`) and acts on the `dirview::Event`s that come back.
+  Something the view needs from the app becomes a plain library type there.
+  `explorer/examples/pick.rs` is a whole host.
+- **The app**, `skidbladnir`, in `src/`: all of the above that the library
+  does not know. `Config::view_options` is the one place that turns the config
+  into `ViewOptions`. `src/core/mod.rs`, `src/ui/mod.rs` and `src/lib.rs`
+  re-export the library, so app code writes `crate::core::vfs`,
+  `crate::ui::dirview` and `tr!` whichever package a module is in.
+- The library's manifest is alone in `explorer/crate/`, not beside its `src/`:
+  that keeps its sources in the app's package, which is how release-plz sees
+  its commits. Don't move it. The library is never released by itself.
+- What both packages depend on, the libmidgard pin included, is in the root
+  `[workspace.dependencies]`.
+
+Three layers with a hard import rule, across both packages: `core/` never
 imports `ui/`; `ui/` never imports `integration/`; `integration/` reaches the
 app only through a bounded event channel. `core/` stays iced-free except
 `core/thumbs.rs` (produces `iced::widget::image::Handle`s — the one
 documented exception).
 
-- `src/core/vfs.rs` — `Location`, `Caps`, the `Backend` trait. All file
+- `explorer/src/core/vfs.rs` — `Location`, `Caps`, the `Backend` trait. All file
   access goes through a `Backend`; the app never calls `std::fs` directly
-  outside `src/modules/`.
-- `src/modules/<name>.rs` — protocol backends, selected at build time via
+  outside `explorer/src/modules/`.
+- `explorer/src/modules/<name>.rs` — protocol backends, selected at build time via
   cargo features (`local` is always compiled; `sftp` behind
   `feature = "sftp"`). Adding a protocol = one module file + one feature
-  entry + its optional deps. Registry in `modules/mod.rs`.
-- `src/ui/explorer.rs` — sidebar + breadcrumbs + directory view composed
+  entry + its optional deps, and an app feature that turns it on. Registry in `modules/mod.rs`.
+- `explorer/src/ui/explorer.rs` — sidebar + breadcrumbs + directory view composed
   behind one state/view. This is the seam a future saola-portal embeds as
   the file picker; keep it free of app-window concerns.
-- `DirectoryView` (`src/ui/dirview/`) is self-contained per-directory state;
+- `DirectoryView` (`explorer/src/ui/dirview/`) is self-contained per-directory state;
   the app (`src/app/`) holds `Vec<(ViewId, DirectoryView)>` + a `focused`
   `ViewId` (the tabs seam — UI shows one for now). `ViewId`
   (`ui/explorer.rs`) is monotonic and never reused, never a `Vec` index:
@@ -133,7 +155,7 @@ pins. It wins over any implementation. Move the link when you move the pin.
 - The window is `chrome::window_frame` with `chrome::window_header`
   (`sizes.window_header`). **No minimise button** — niri has no taskbar.
 - Icons are Lucide outline, tinted at draw time. The assets and the `Icon`
-  enum live in `midgard::icon`; `src/icons.rs` here only maps domain types
+  enum live in `midgard::icon`; `explorer/src/icons.rs` here only maps domain types
   onto it.
 - Tabular numerals on size and date columns. Only the animations the style
   guide allows. No spinners.
@@ -176,7 +198,8 @@ pins. It wins over any implementation. Move the link when you move the pin.
   in a test** — resolve env at a thin wrapper and test the argument-taking
   half. Anything mapping surfaces or grabbing input is tested in nested niri.
 - **User-visible strings (binding):** every string a person reads in
-  `src/ui/`, `src/app/`, `src/core/` or `src/modules/` is a message in
+  `src/ui/`, `src/app/`, `src/core/` or the library's
+  `explorer/src/{ui,core,modules}/` is a message in
   `i18n/en-US/files.ftl`, looked up with `tr!("id")` /
   `tr!("id", name = value)` (owned `String`) or `tr_static!("id")`
   (`&'static str`, for `midgard` widgets that borrow their label).
@@ -186,7 +209,7 @@ pins. It wins over any implementation. Move the link when you move the pin.
   Code never depends on the wording of a message; `core::failure` reads only
   a trailing `(os error N)`, so a message with a `{ $detail }` keeps it at
   the end. `eprintln!` log text stays literal. A test fails on a stray
-  user-visible literal in those four folders and on an id missing from the
+  user-visible literal in those folders and on an id missing from the
   catalogue; text that is never translated is listed in that test with its
   reason. Rationale and survey: `docs/decisions/i18n.md`.
 - **Teaching notes:** Jordan is newer to Rust — comment non-obvious async
@@ -222,10 +245,10 @@ merge cleanly. These are in force: the code is laid out this way.
   regroup neighbours. Markers exist in `app::Message`, `App` + `App::new`
   + `App::update`, `dirview::{Message, Event, DirectoryView}` +
   `DirectoryView::new` + `DirectoryView::update`, `menu::Message` +
-  `on_menu`, `keymap::{Action, AppAction}`, `apply_action`,
+  `on_menu`, `action::{Action, AppAction}`, `apply_action`,
   `handle_directory_event`, `handle_app_action`, and `Config` + its
   `Default` + `Config::parse`.
-- App-level shortcuts are `keymap::AppAction` variants (`Action::App`);
+- App-level shortcuts are `action::AppAction` variants (`Action::App`);
   the view bubbles them as `dirview::Event::App`, and `App::
   handle_app_action` carries them out. Never widen `Action` for those.
 - Each feature exposes its own `<feature>_subscription()` and
@@ -237,12 +260,12 @@ merge cleanly. These are in force: the code is laid out this way.
 - Module lists (`mod` / `pub mod`) and Cargo dependencies alphabetical, one
   per line.
 - Context-menu entries are an ordered table (`CONTEXT_MENU` in
-  `src/ui/menus.rs`), one line per entry with a predicate deciding when it
+  `explorer/src/ui/menus.rs`), one line per entry with a predicate deciding when it
   shows, inserted at the position it displays; the click is a
   `dirview::menu::Message` variant.
 
 Already true today, independent of the split: every new icon glyph is a
-libmidgard release (`src/icons.rs` only maps onto `midgard::icon::Icon`).
+libmidgard release (`explorer/src/icons.rs` only maps onto `midgard::icon::Icon`).
 Request it there; never inline an asset.
 
 ## iced 0.14 gotchas (verified — don't re-derive)

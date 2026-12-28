@@ -315,17 +315,17 @@ Results 1 to 5 settle unproven items 1 to 5. Steps 6 and 7 cover item 6.
     calls, each with a `// SAFETY:` note) and is the only file that knows
     about Wayland objects. It exposes plain enums (`Command`, `Event`) and
     `spawn`. The rest of the app never sees Wayland types.
--   `src/core/uri_list.rs` is pure: `text/uri-list` encoding and decoding,
+-   `explorer/src/core/uri_list.rs` is pure: `text/uri-list` encoding and decoding,
     following RFC 2483 (CRLF lines, `#` comment lines ignored), with
     byte-level percent-encoding to and from `OsString`. It has unit tests,
     including non-UTF-8 paths. `integration/dbus.rs` already has
     `encode_file_uri`/`decode_file_uri`. D3 should move those into this
     core module and have both callers use it, instead of writing a second
     copy.
--   `src/core/` gets the pure drop rules (#54, #56): move or copy by
+-   `explorer/src/core/` gets the pure drop rules (#54, #56): move or copy by
     filesystem or backend, refusing a drop onto itself or a descendant,
     and the modifier-to-action table.
--   `src/ui/dirview/pointer.rs` is the drag-source seam. A press on a
+-   `explorer/src/ui/dirview/pointer.rs` is the drag-source seam. A press on a
     selected row arms a drag. A move past the threshold while held emits
     `dirview::Event::DragStarted { items }`. A pure
     `DirectoryView::drop_target_at(Point) -> Option<DropTarget>` does the

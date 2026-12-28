@@ -25,10 +25,20 @@ cargo build --release                 # default feature set (includes sftp)
 cargo build --no-default-features     # local-filesystem-only binary
 ```
 
-Protocol backends are feature-gated modules in `src/modules/` — pick your
+Protocol backends are feature-gated modules in `explorer/src/modules/` — pick your
 set at build time with `--features`. `local` (plain filesystem browsing) is
 always compiled in; `sftp` is a default feature and can be dropped with
 `--no-default-features` for a smaller, network-free binary.
+
+The repository holds two packages: the app, at the top, and
+`skidbladnir-explorer` in `explorer/`, the library with the directory view, the
+sidebar and file access. The commands above cover both. The library works
+without the app; its example is a small file picker that prints what was
+selected:
+
+```bash
+cargo run -p skidbladnir-explorer --example pick -- ~/Pictures
+```
 
 ## Running
 
@@ -361,11 +371,12 @@ contributing code.
 
 ### Writing a protocol module
 
-A new remote backend is one file in `src/modules/`, one `Cargo.toml`
-feature, and one registry entry — `src/modules/sftp.rs` (`feature =
-"sftp"`) is the reference implementation. The checklist:
+A new remote backend is one file in `explorer/src/modules/`, one feature in
+`explorer/crate/Cargo.toml` (and one of the same name in the app's `Cargo.toml`
+that turns it on), and one registry entry — `explorer/src/modules/sftp.rs`
+(`feature = "sftp"`) is the reference implementation. The checklist:
 
-1. **Implement [`core::vfs::Backend`](src/core/vfs.rs)** for a `Clone`-cheap
+1. **Implement [`core::vfs::Backend`](explorer/src/core/vfs.rs)** for a `Clone`-cheap
    struct (every field an `Arc` around the live session state).
    `#[async_trait]` on the `impl` block — the trait needs it for
    `dyn`-safety.
@@ -388,7 +399,7 @@ feature, and one registry entry — `src/modules/sftp.rs` (`feature =
 4. **Non-UTF-8 filenames.** Check *before* picking a wire library whether it
    forces `String` (not raw bytes) for paths. If it does, that's a
    disclosed gap, not something to silently paper over — say so in the
-   `Cargo.toml` survey comment and the module's own doc comment, and route
+   `explorer/crate/Cargo.toml` survey comment and the module's own doc comment, and route
    every `PathBuf → String` conversion through exactly one named function
    (mirror `modules::sftp::wire_path`) so the gap has one auditable spot.
 5. **Errors.** Map the protocol's own error/status codes onto `VfsError` at
