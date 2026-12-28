@@ -26,7 +26,7 @@ use midgard::Theme;
 
 use skidbladnir::core::state::Store;
 use skidbladnir::core::vfs::Location;
-use skidbladnir::integration::dbus::{Event, Gate};
+use skidbladnir::integration::dbus::{Activation, Event, Gate};
 use skidbladnir::{cli::Cli, config::Config};
 
 use super::{App, Folders, Message, session, subscription};
@@ -158,8 +158,17 @@ impl Service {
 
     pub(crate) fn subscription(&self) -> Subscription<Message> {
         match &self.phase {
-            Phase::Waiting(_) => subscription::dbus_subscription(&self.args, &self.gate),
+            Phase::Waiting(_) => subscription::dbus_subscription(self.activation()),
             Phase::Open(app) => app.subscription(),
+        }
+    }
+
+    /// What the D-Bus subscription is built from before there is an `App`.
+    /// The same arguments and gate as [`App::dbus_activation`] gives later.
+    fn activation(&self) -> Activation {
+        Activation {
+            cli: self.args.clone(),
+            gate: self.gate.clone(),
         }
     }
 
@@ -361,6 +370,14 @@ mod tests {
         let mut service = service();
         let _ = service.update(browse("/one"));
         assert_eq!(app(&service).activation, service.args);
+    }
+
+    #[tokio::test]
+    async fn the_dbus_subscription_is_given_the_services_gate() {
+        let service = service();
+        // As `dbus::tests::the_dbus_subscription_is_given_the_apps_gate`.
+        service.activation().gate.delivered();
+        assert!(service.gate.retire().is_some());
     }
 
     #[test]
