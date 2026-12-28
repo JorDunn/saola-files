@@ -79,8 +79,8 @@ documented exception).
 
 ## Task workflow
 
-- **The board is the plan.** Work is GitHub issues on the "Saola" user
-  Project (https://github.com/users/JorDunn/projects/2): epics are parent
+- **The board is the plan.** Work is GitHub issues on the "Saola" organization
+  Project (https://github.com/orgs/MidgardDesktop/projects/1): epics are parent
   issues with sub-issues, ordering is "blocked by" links. PLAN.md is
   retired and gitignored — don't recreate it.
 - `dev` is the integration branch and `main` the release branch. One task =

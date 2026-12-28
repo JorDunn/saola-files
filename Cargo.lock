@@ -4464,7 +4464,7 @@ dependencies = [
 [[package]]
 name = "saola-theme"
 version = "0.20.0"
-source = "git+https://github.com/JorDunn/saola-theme?tag=saola-theme-v0.20.0#64205bdca0715c81bacd46ac9b4a2e0bb797676d"
+source = "git+https://github.com/MidgardDesktop/libmidgard?tag=saola-theme-v0.20.0#64205bdca0715c81bacd46ac9b4a2e0bb797676d"
 dependencies = [
  "iced",
  "saola-tokens",
@@ -4474,7 +4474,7 @@ dependencies = [
 [[package]]
 name = "saola-tokens"
 version = "0.10.0"
-source = "git+https://github.com/JorDunn/saola-theme?tag=saola-theme-v0.20.0#64205bdca0715c81bacd46ac9b4a2e0bb797676d"
+source = "git+https://github.com/MidgardDesktop/libmidgard?tag=saola-theme-v0.20.0#64205bdca0715c81bacd46ac9b4a2e0bb797676d"
 dependencies = [
  "serde",
  "thiserror 2.0.20",
