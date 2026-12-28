@@ -22,7 +22,7 @@ use iced::{Element, Font, Length, Pixels, Point, Rectangle, Size, mouse};
 use crate::core::failure;
 use crate::ui::display_name;
 
-/// Lines the names are shortened to keep to.
+/// Lines the names are shortened to keep to, unless the caller says.
 const LINES: f32 = 3.0;
 
 /// The fewest graphemes a shortened name keeps.
@@ -38,6 +38,7 @@ pub struct FittedSentence<'a> {
     sentence: Box<dyn Fn(&Cut<'_>) -> String + 'a>,
     size: f32,
     font: Font,
+    lines: f32,
     /// What the last layout chose to show.
     shown: String,
 }
@@ -48,8 +49,15 @@ impl<'a> FittedSentence<'a> {
             sentence: Box::new(sentence),
             size,
             font,
+            lines: LINES,
             shown: String::new(),
         }
+    }
+
+    /// Keeps to `lines` instead, for a place with less room.
+    pub fn lines(mut self, lines: u8) -> Self {
+        self.lines = f32::from(lines);
+        self
     }
 
     /// The sentence with every name cut to `keep` graphemes.
@@ -57,17 +65,17 @@ impl<'a> FittedSentence<'a> {
         let cut =
             |name: &str| failure::shorten_name(&display_name::readable(OsStr::new(name)), keep);
         // The words around the names come from backends too.
-        display_name::readable(OsStr::new(&(self.sentence)(&cut)))
+        display_name::readable_words(&(self.sentence)(&cut))
     }
 }
 
 impl FittedSentence<'_> {
     /// `whole`, or the sentence with the longest names that keep it to
-    /// [`LINES`] in `width`, or with the shortest names if none do.
+    /// its lines in `width`, or with the shortest names if none do.
     fn fit(&self, whole: &str, width: f32) -> String {
         let (size, font) = (self.size, self.font);
         // Half a line over, for rounding.
-        let most = LineHeight::default().to_absolute(Pixels(size)).0 * (LINES + 0.5);
+        let most = LineHeight::default().to_absolute(Pixels(size)).0 * (self.lines + 0.5);
         let fits = |text: &str| {
             Paragraph::with_text(wrapped(text, size, font, width))
                 .min_bounds()

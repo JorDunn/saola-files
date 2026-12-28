@@ -31,7 +31,7 @@ impl DirectoryView {
 
     /// Gives an open rename field or path editor the focus back, with the
     /// cursor after what was typed. Opening a menu over it took the focus.
-    fn refocus_field(&self) -> Task<Message> {
+    pub(super) fn refocus_field(&self) -> Task<Message> {
         let id = if self.rename.is_some() {
             super::rename::RENAME_INPUT_ID
         } else if self.path_edit.is_some() {
@@ -52,7 +52,12 @@ impl DirectoryView {
         event: keyboard::Event,
     ) -> (Task<Message>, Option<Event>) {
         match event {
-            keyboard::Event::KeyPressed { key, modifiers, .. } => {
+            keyboard::Event::KeyPressed {
+                key,
+                modifiers,
+                repeat,
+                ..
+            } => {
                 // While the context menu/Open-with popover is open, the
                 // global keyboard subscription must not also drive row
                 // cursor/selection actions underneath it — same posture as
@@ -106,6 +111,9 @@ impl DirectoryView {
                     return (Task::none(), None);
                 }
                 match self.keymap.resolve(&key, modifiers) {
+                    // A held shortcut asks for one new folder, not one for
+                    // every repeat.
+                    Some(Action::NewFolder) if repeat => (Task::none(), None),
                     Some(action) => self.apply_action(action),
                     None => (self.try_type_ahead(&key, modifiers), None),
                 }

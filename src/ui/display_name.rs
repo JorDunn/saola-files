@@ -47,7 +47,24 @@ const fn tag_flag([a, b, c]: [char; 3]) -> [char; 7] {
 /// [`MAX_MARKS`] on one letter, which would be drawn over the text around.
 pub fn readable(name: &OsStr) -> String {
     let name = name.to_string_lossy();
-    let mut rest: &str = &name;
+    let out = cleaned(&name);
+    if !out.chars().any(is_visible) {
+        return name.chars().map(|_| REPLACEMENT).collect();
+    }
+    mark_blank_ends(&limit_marks(&out))
+}
+
+/// [`readable`] for a whole sentence, such as a reason a server words. The
+/// rules about a name's ends and a name with nothing to see don't apply: a
+/// sentence may end in a space.
+pub fn readable_words(text: &str) -> String {
+    limit_marks(&cleaned(text))
+}
+
+/// `text` with the characters that change or hide what is around them marked
+/// or left out.
+fn cleaned(text: &str) -> String {
+    let mut rest = text;
     let mut out = String::with_capacity(rest.len());
     while let Some(c) = rest.chars().next() {
         let mut taken = c.len_utf8();
@@ -59,10 +76,7 @@ pub fn readable(name: &OsStr) -> String {
         }
         rest = rest.get(taken..).unwrap_or_default();
     }
-    if !out.chars().any(is_visible) {
-        return name.chars().map(|_| REPLACEMENT).collect();
-    }
-    mark_blank_ends(&limit_marks(&out))
+    out
 }
 
 /// How many characters that take no room of their own may follow one another.
@@ -268,6 +282,16 @@ mod tests {
 
     fn read(name: &str) -> String {
         readable(OsStr::new(name))
+    }
+
+    #[test]
+    fn a_sentence_keeps_its_blank_ends_and_loses_what_could_mislead() {
+        assert_eq!(readable_words("gone "), "gone ");
+        assert_eq!(readable_words(""), "");
+        assert_eq!(
+            readable_words("a\nb\u{202E}c\u{200F}"),
+            "a\u{FFFD}b\u{FFFD}c"
+        );
     }
 
     #[test]

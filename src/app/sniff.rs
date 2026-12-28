@@ -62,7 +62,14 @@ impl App {
             .collect();
         apply_outcomes(&self.mime_db, &mut self.sniff_inflight, outcomes);
         // Files whose thumbnail was waiting on this verdict get another go.
-        self.request_awaiting_thumbnails(&sniffed)
+        let thumbnails = self.request_awaiting_thumbnails(&sniffed);
+        // Still waiting: the file changed while its head was being read, and
+        // no sniff started for the new version because one was running.
+        let changed: Vec<ui::dirview::ThumbCandidate> = sniffed
+            .iter()
+            .filter_map(|location| self.thumb_awaiting_sniff.get(location).cloned())
+            .collect();
+        Task::batch([thumbnails, self.request_sniffs(&changed)])
     }
 
     /// The mtime of the entry `location` names in view `id` (selected or

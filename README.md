@@ -1,7 +1,7 @@
 # skidbladnir
 
 Skidbladnir, the file manager for
-[Midgard](https://github.com/JorDunn/libmidgard), a Linux desktop environment
+[Midgard](https://github.com/MidgardDesktop/libmidgard), a Linux desktop environment
 built in Rust (iced 0.14 + zbus) targeting the niri Wayland compositor.
 
 An ordinary toplevel window — the first in the DE — drawn as an ivory (or,
@@ -36,9 +36,10 @@ skidbladnir [OPTIONS] [PATH|URI]
 
   PATH|URI            directory: browse it; file: reveal it in its parent
                        — `skidbladnir /some/file` is a universal "reveal"
-                       command, and a `scheme://` URI opens that backend
-                       directly (e.g. an `sftp://` location already saved
-                       under `[[server]]`, see below)
+                       command. An `sftp://[user@]host[:port]/path`
+                       address connects first, with the same host-key and
+                       sign-in prompts as "Connect to Server…"; a password
+                       written in it is ignored
   --select <PATH>     reveal PATH (same as passing a file positional)
   --config-dir <DIR>  read files.toml from DIR instead of the standard
                        resolution chain
@@ -265,6 +266,21 @@ list view (there is no "next column over").
 | `undo` | `ctrl+z` | Undo |
 | `properties` | `alt+enter` | Properties |
 | `open_context_menu` | `menu`, `shift+menu`, `shift+f10` | Open context menu |
+
+A permanent delete on this computer refuses a folder that holds a path too long
+for the system, or folders nested more than 512 deep: it deletes nothing from
+it and says why. A server's own limit on paths isn't known in advance: there, an item the
+server refuses is reported and the rest is deleted. An item in the trash that
+is nested too deeply can be restored but not emptied from the app.
+
+Cancel stops a copy, or a move that has to copy, at once: the partial copy of
+the file in progress is discarded. A delete, or a move to the trash, stops
+before its next item. A Cancel that arrives while the last file is being
+finished changes nothing: the operation is reported as finished. When a folder
+is moved to another disk and everything has been copied, its originals are
+removed even if you cancel; the progress strip says so, and Cancel then only
+stops the items after that folder. Errors from before a Cancel, and from that
+removal, are still shown, with a line saying that you cancelled.
 
 Not in the table, so not rebindable: text editing inside inputs (the focused
 field consumes those keys), **Escape** closing the popover, rename box or

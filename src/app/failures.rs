@@ -54,6 +54,7 @@ use iced::{Element, Fill, Task};
 use skidbladnir::core::failure::{Failure, Incident, Operation};
 use skidbladnir::core::fs::ops::{self, OpKind};
 use skidbladnir::core::vfs::{Location, VfsError};
+use skidbladnir::tr;
 use skidbladnir::ui;
 use skidbladnir::ui::dialogs::error_notice;
 
@@ -212,7 +213,16 @@ impl App {
             Trash::EmptyResult(incident, Ok(undeleted)) if !undeleted.is_empty() => {
                 let failures = undeleted
                     .iter()
-                    .map(|item| Failure::new(item.name.clone(), item.error.clone()))
+                    .map(|item| {
+                        // Restoring is one rename, however deep the item is.
+                        let error = match &item.error {
+                            VfsError::TooDeep => VfsError::Other {
+                                message: tr!("trash-item-too-deep"),
+                            },
+                            other => other.clone(),
+                        };
+                        Failure::new(item.name.clone(), error)
+                    })
                     .collect();
                 self.report_failures(*incident, Operation::Delete, failures);
             }
@@ -341,7 +351,7 @@ mod tests {
     fn a_refused_undo_never_hides_a_failure() {
         assert_refusal_never_hides_a_failure(
             |app| {
-                app.push_undo(undo::UndoEntry::New {
+                let _ = app.push_undo(undo::UndoEntry::New {
                     created: Location::local("/nonexistent/x"),
                 });
             },

@@ -20,6 +20,7 @@ use iced::Task;
 
 use crate::core::fs::entry::FileEntry;
 use crate::core::vfs::Location;
+use crate::tr;
 
 use super::{DirectoryView, Message, menu};
 
@@ -64,8 +65,13 @@ impl DirectoryView {
         if self.awaited_target == AwaitedTarget::Awaited {
             self.awaited_target = AwaitedTarget::Overtaken;
         }
+        self.end_reveal(tr!("show-reason-left"));
         self.rows_ready = false;
+        self.sent_renames.reports_lost();
+        // A new watch has no late reports about a batch that is done.
+        self.batches.retain(|_, batch| batch.is_active());
         self.summary.forget_listing();
+        self.details.leave();
         let entries = std::mem::take(&mut self.entries);
         let visible = std::mem::take(&mut self.visible);
         if entries.is_empty() {
@@ -129,6 +135,17 @@ impl DirectoryView {
     /// that going elsewhere first cancels it.
     pub fn expect_target(&mut self) {
         self.awaited_target = AwaitedTarget::Awaited;
+    }
+
+    /// Drops a target still on its way, because a newer request decides
+    /// where to go. The listing it may have stopped is asked for again.
+    pub fn overtake_target(&mut self) -> Task<Message> {
+        self.forget_reveal();
+        if self.awaited_target != AwaitedTarget::Awaited {
+            return Task::none();
+        }
+        self.awaited_target = AwaitedTarget::Overtaken;
+        self.list_if_stopped()
     }
 }
 

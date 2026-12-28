@@ -185,10 +185,11 @@ mod tests {
             let taken = VfsError::AlreadyExists {
                 location: "/nonexistent/srv/n".to_owned(),
             };
-            let at = Location::local("/nonexistent/srv");
+            let field = view(&screen).rename_state().expect("the field is open");
+            let sent = field.sent.clone().expect("a rename was sent");
             in_view(
                 &mut screen,
-                dirview::Message::RenameResult(at, "a.txt".into(), Err(taken)),
+                dirview::Message::RenameResult(sent, Err(taken)),
             );
             type_key(&mut screen, "2");
             assert_eq!(name_in_field(&screen).as_deref(), Some("n2"), "{layout}");
@@ -303,6 +304,26 @@ mod tests {
             assert_eq!(field_text(&screen), after, "{edit:?}");
             escape(&mut screen);
             assert!(!view(&screen).owns_escape(), "{edit:?}");
+        }
+    }
+
+    #[test]
+    fn a_menu_that_closes_by_itself_gives_the_field_its_focus_back() {
+        for edit in [Action::Rename, Action::EditPath] {
+            let mut screen = window("list");
+            type_key(&mut screen, "a");
+            in_view(&mut screen, dirview::Message::Action(edit));
+            let field = screen.focused_field();
+            screen.run(iced::widget::operation::focus(iced::widget::Id::new(
+                "menu",
+            )));
+            in_view(&mut screen, dirview::Message::Menu(menu::Message::Open));
+            assert_eq!(screen.focused_field(), None);
+            // Another selection than the menu was opened for.
+            in_view(&mut screen, dirview::Message::Action(Action::SelectAll));
+            assert!(!view(&screen).menu_open(), "{edit:?}");
+            assert!(field.is_some());
+            assert_eq!(screen.focused_field(), field, "{edit:?}");
         }
     }
 

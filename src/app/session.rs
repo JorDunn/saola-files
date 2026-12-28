@@ -284,7 +284,7 @@ impl App {
             Message::CloseRequested(id) => {
                 // Flush first; only then ask iced to close the window.
                 self.session.flush();
-                window::close(id)
+                self.leave(Some(id))
             }
             Message::Closed => {
                 self.session.flush();

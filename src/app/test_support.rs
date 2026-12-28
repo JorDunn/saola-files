@@ -12,7 +12,7 @@ use std::any::Any;
 use iced::advanced::clipboard;
 use iced::advanced::renderer::Headless;
 use iced::advanced::widget::Id;
-use iced::advanced::widget::operation::{Operation, Outcome, Scrollable, black_box};
+use iced::advanced::widget::operation::{Focusable, Operation, Outcome, Scrollable, black_box};
 use iced::futures::{FutureExt, StreamExt};
 use iced::{Event, Pixels, Point, Rectangle, Size, Task, Vector, keyboard, mouse, window};
 use iced_test::Selector;
@@ -70,7 +70,8 @@ impl Screen {
         result
     }
 
-    fn send(&mut self, event: Event) -> Vec<Message> {
+    /// One event, and what it sends, without carrying any of it out.
+    pub(super) fn send(&mut self, event: Event) -> Vec<Message> {
         let cursor = self.cursor;
         let mut messages = Vec::new();
         let status = self.with_ui(|ui, renderer| {
@@ -144,6 +145,48 @@ impl Screen {
     pub(super) fn move_to(&mut self, position: Point) {
         self.cursor = mouse::Cursor::Available(position);
         self.event(Event::Mouse(mouse::Event::CursorMoved { position }));
+    }
+
+    /// A finger's event, with the pointer where the finger is.
+    pub(super) fn touch(&mut self, event: iced::touch::Event) {
+        let (iced::touch::Event::FingerPressed { position, .. }
+        | iced::touch::Event::FingerMoved { position, .. }
+        | iced::touch::Event::FingerLifted { position, .. }
+        | iced::touch::Event::FingerLost { position, .. }) = event;
+        self.cursor = mouse::Cursor::Available(position);
+        self.event(Event::Touch(event));
+    }
+
+    /// Takes the pointer out of the window.
+    pub(super) fn leave(&mut self) {
+        self.cursor = mouse::Cursor::Unavailable;
+        self.event(Event::Mouse(mouse::Event::CursorLeft));
+    }
+
+    /// The shape of the pointer where it is now.
+    pub(super) fn shape_under_pointer(&mut self) -> mouse::Interaction {
+        let cursor = self.cursor;
+        let event = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+        self.with_ui(|ui, renderer| {
+            let (state, _) = ui.update(
+                std::slice::from_ref(&event),
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            match state {
+                State::Updated {
+                    mouse_interaction, ..
+                } => mouse_interaction,
+                State::Outdated => mouse::Interaction::None,
+            }
+        })
+    }
+
+    /// The window as drawn, for comparing one moment with another.
+    pub(super) fn drawn(&mut self) -> Vec<u8> {
+        self.picture().pixels
     }
 
     /// Press and release without moving the pointer first.
@@ -225,6 +268,48 @@ impl Screen {
             Outcome::Some(Some(found)) => found.visible_bounds(),
             _ => None,
         }
+    }
+
+    // Only the server-name tests (feature "sftp") measure text.
+    #[cfg(feature = "sftp")]
+    /// The laid-out bounds of the text exactly `text`, and the part of them
+    /// inside the window and its scrollables.
+    pub(super) fn find_bounds(&mut self, text: &str) -> Option<(Rectangle, Option<Rectangle>)> {
+        let wanted = text.to_owned();
+        let mut find = Selector::find(move |candidate: Candidate<'_>| match candidate {
+            Candidate::Text {
+                content,
+                bounds,
+                visible_bounds,
+                ..
+            } if content == wanted => Some((bounds, visible_bounds)),
+            _ => None,
+        });
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut black_box(&mut find)));
+        match find.finish() {
+            Outcome::Some(found) => found,
+            _ => None,
+        }
+    }
+
+    // Only the server-name tests (feature "sftp") measure text.
+    #[cfg(feature = "sftp")]
+    /// The room `text` takes in the small monospace style when wrapped by
+    /// character to `width`.
+    pub(super) fn mono_size(&self, text: &str, width: f32) -> Size {
+        use iced::advanced::text::{Paragraph, Renderer, Text, Wrapping};
+        <iced::Renderer as Renderer>::Paragraph::with_text(Text {
+            content: text,
+            bounds: Size::new(width, f32::INFINITY),
+            size: Pixels(self.app.theme.typography.size.secondary),
+            line_height: Default::default(),
+            font: saola_theme::convert::mono_font(&self.app.theme),
+            align_x: Default::default(),
+            align_y: iced::alignment::Vertical::Top,
+            shaping: Default::default(),
+            wrapping: Wrapping::Glyph,
+        })
+        .min_bounds()
     }
 
     /// Where the first text starting with `prefix` is drawn, inside the
@@ -334,7 +419,7 @@ impl Screen {
     }
 
     /// The window as the software renderer paints it: rows of RGBA pixels.
-    pub(super) fn pixels(&mut self) -> Vec<u8> {
+    pub(super) fn screenshot(&mut self) -> Vec<u8> {
         let (size, cursor) = (self.size, self.cursor);
         let theme = self.app.theme();
         let style = iced::advanced::renderer::Style {
@@ -353,6 +438,59 @@ impl Screen {
         self.redraw();
     }
 
+    /// Draws again, so that what the last change of layout asks for happens.
+    pub(super) fn draw_again(&mut self) {
+        self.redraw();
+    }
+
+    /// Types `typed`, one key at a time.
+    pub(super) fn type_text(&mut self, typed: &str) {
+        for c in typed.chars() {
+            let key = keyboard::Key::Character(c.to_string().into());
+            self.event(Event::Keyboard(keyboard::Event::KeyPressed {
+                key: key.clone(),
+                modified_key: key,
+                physical_key: keyboard::key::Physical::Unidentified(
+                    keyboard::key::NativeCode::Unidentified,
+                ),
+                location: keyboard::Location::Standard,
+                modifiers: keyboard::Modifiers::default(),
+                text: Some(c.to_string().into()),
+                repeat: false,
+            }));
+        }
+    }
+
+    /// The words reported under `id` in the frame as drawn now, and where
+    /// they are, in layout coordinates.
+    pub(super) fn drawn_text(&mut self, id: &'static str) -> Option<(Rectangle, String)> {
+        struct Of(Id, Option<(Rectangle, String)>);
+        impl Operation for Of {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, id: Option<&Id>, bounds: Rectangle, text: &str) {
+                if id == Some(&self.0) {
+                    self.1 = Some((bounds, text.to_owned()));
+                }
+            }
+        }
+        self.picture();
+        let mut of = Of(Id::new(id), None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut of));
+        of.1
+    }
+
+    /// The pixels drawn in `area`.
+    pub(super) fn pixels(&mut self, area: Rectangle) -> Vec<u8> {
+        let picture = self.picture();
+        let row = picture.size.width as usize * 4;
+        let (left, right) = (area.x.ceil() as usize, (area.x + area.width) as usize);
+        (area.y.ceil() as usize..(area.y + area.height) as usize)
+            .flat_map(|y| picture.pixels[y * row + left * 4..y * row + right * 4].to_vec())
+            .collect()
+    }
+
     /// The id of the text field that would take the next key.
     pub(super) fn focused_field(&mut self) -> Option<Id> {
         let mut find = iced::advanced::widget::operation::focusable::find_focused();
@@ -361,6 +499,48 @@ impl Screen {
             Outcome::Some(id) => Some(id),
             _ => None,
         }
+    }
+
+    /// Where the text field with `id` is, in layout coordinates, focused or
+    /// not.
+    pub(super) fn field_bounds(&mut self, id: &'static str) -> Option<Rectangle> {
+        struct Of(Id, Option<Rectangle>);
+        impl Operation for Of {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(&mut self, id: Option<&Id>, bounds: Rectangle, _: &mut dyn Focusable) {
+                if id == Some(&self.0) {
+                    self.1 = Some(bounds);
+                }
+            }
+        }
+        let mut of = Of(Id::new(id), None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut of));
+        of.1
+    }
+
+    /// Where the text field with the focus is, in layout coordinates.
+    pub(super) fn focused_bounds(&mut self) -> Option<Rectangle> {
+        struct Focused(Option<Rectangle>);
+        impl Operation for Focused {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn focusable(
+                &mut self,
+                _id: Option<&Id>,
+                bounds: Rectangle,
+                state: &mut dyn Focusable,
+            ) {
+                if state.is_focused() {
+                    self.0 = Some(bounds);
+                }
+            }
+        }
+        let mut focused = Focused(None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut focused));
+        focused.0
     }
 
     /// How far down each scrollable is, in drawing order.

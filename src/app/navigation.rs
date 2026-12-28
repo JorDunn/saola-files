@@ -46,9 +46,10 @@ impl App {
     pub(super) fn navigate_view(&mut self, id: ViewId, location: Location) -> Task<Message> {
         if location == core::places::trash_location() {
             self.trash_active = true;
-            return trash_task(self.trash_view.load());
+            let listing = self.cover_view(id);
+            return Task::batch([listing, trash_task(self.trash_view.load())]);
         }
-        self.trash_active = false;
+        self.leave_trash();
 
         // Stage 14: a remote location this session hasn't connected to
         // yet (a sidebar server row, or a manually-typed `sftp://…`
@@ -69,6 +70,24 @@ impl App {
         let task = view.navigate(location);
         let session_task = self.session_view_updated(id);
         Task::batch([directory_task(id, task), session_task])
+    }
+
+    /// The Trash view is about to cover view `id`: a request it still waits
+    /// for ends here, with a notice, instead of being selected unseen.
+    pub(super) fn cover_view(&mut self, id: ViewId) -> Task<Message> {
+        match ui::explorer::find_mut(&mut self.views, id) {
+            Some(view) => directory_task(id, view.give_up_reveal()),
+            None => Task::none(),
+        }
+    }
+
+    /// Puts the folder view back in place of the Trash view. A question to
+    /// empty the trash is closed unanswered, so it isn't waiting there the
+    /// next time.
+    pub(super) fn leave_trash(&mut self) {
+        self.trash_active = false;
+        let cancel = ui::trashview::Message::EmptyCancelClicked;
+        let _ = self.trash_view.update(cancel);
     }
 
     /// The owner's response to an `Event` from the view with id `id` — the view only
@@ -177,12 +196,22 @@ impl App {
             ui::dirview::Event::CopyRequested(locations) => {
                 self.clipboard.set_copy(locations.clone());
                 let incident = self.new_incident();
-                write_foreign_clipboard(incident, ops::ClipboardOp::Copy, locations)
+                write_foreign_clipboard(
+                    &self.system_clipboard,
+                    incident,
+                    ops::ClipboardOp::Copy,
+                    locations,
+                )
             }
             ui::dirview::Event::CutRequested(locations) => {
                 self.clipboard.set_cut(locations.clone());
                 let incident = self.new_incident();
-                write_foreign_clipboard(incident, ops::ClipboardOp::Cut, locations)
+                write_foreign_clipboard(
+                    &self.system_clipboard,
+                    incident,
+                    ops::ClipboardOp::Cut,
+                    locations,
+                )
             }
             ui::dirview::Event::PasteRequested(dest_dir) => self.start_paste(dest_dir),
             ui::dirview::Event::DeleteRequested(locations, mode) => {
@@ -190,13 +219,12 @@ impl App {
             }
             ui::dirview::Event::Renamed(from, to) => {
                 if undo::can_undo_rename(&from, &to) {
-                    self.push_undo(undo::UndoEntry::Rename { from, to });
+                    return self.push_undo(undo::UndoEntry::Rename { from, to });
                 }
                 Task::none()
             }
             ui::dirview::Event::Created(created, kind) => {
-                self.push_undo(undo::UndoEntry::created(kind, created));
-                Task::none()
+                self.push_undo(undo::UndoEntry::created(kind, created))
             }
             ui::dirview::Event::UndoRequested => self.start_undo(),
             ui::dirview::Event::ThumbnailsNeeded(candidates) => {
@@ -219,7 +247,7 @@ impl App {
                 // dialog path as the D-Bus `ShowItemProperties` call.
                 Task::perform(
                     super::properties::resolve_dbus_properties(vec![location]),
-                    Message::DbusPropertiesResolved,
+                    |(items, failures)| Message::DbusPropertiesResolved(items, failures),
                 )
             }
             ui::dirview::Event::RenameRequested => self.start_rename(id),
