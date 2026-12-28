@@ -835,7 +835,7 @@ mod tests {
         // iced's line height is a multiple of the font size, not a property
         // of the font.
         let line = iced::widget::text::LineHeight::default()
-            .to_absolute(app().theme.typography.size.dialog_title.into())
+            .to_absolute(app().theme.typography.roles.dialog_title.size.into())
             .0;
         // The longest names a disk allows, wide and narrow, with and
         // without anywhere to break the line.
@@ -850,7 +850,7 @@ mod tests {
     #[test]
     fn a_title_too_tall_for_the_window_gives_way_to_the_rest() {
         let title = check_small_window(&["some name.txt"], |app| {
-            app.theme.typography.size.dialog_title *= 4.0;
+            app.theme.typography.roles.dialog_title.size *= 4.0;
         });
         assert!(title > 0.0, "some of it still shows");
     }

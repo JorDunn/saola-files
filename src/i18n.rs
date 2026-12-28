@@ -24,7 +24,7 @@
 //! in [`msg!`] — it returns the literal unchanged but marks it for the
 //! tests — and resolve it later with [`lookup`].
 //!
-//! `saola-theme` widgets that take a `&'a str` label (`menu_row`,
+//! `midgard` widgets that take a `&'a str` label (`menu_row`,
 //! `section_label`, `empty_state`) need a string that outlives the view;
 //! use [`tr_static!`] for those. Everywhere else `tr!` (an owned `String`).
 //!
@@ -106,7 +106,7 @@ fn format_with(bundle: &FluentBundle<FluentResource>, id: &str, args: Option<&Ar
 
 /// Looks up an argument-less message and returns it as a `&'static str`.
 ///
-/// Some `saola-theme` widgets (`menu_row`, `section_label`, `empty_state`)
+/// Some `midgard` widgets (`menu_row`, `section_label`, `empty_state`)
 /// borrow their label as `&'a str` for as long as the returned `Element`
 /// lives, so a freshly built `String` cannot be handed to them. Messages
 /// without arguments never change, so each one is formatted once, kept for

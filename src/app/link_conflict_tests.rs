@@ -132,7 +132,14 @@ fn all_of_the_question_can_be_read_in_a_small_window() {
                     let bounds = screen.text_bounds(text).expect("there");
                     assert!(bounds.is_within(&window), "{when}: {text} {bounds:?}");
                 }
-                let ground = saola_theme::ColorExt::into_iced(screen.app.theme.palette.paper);
+                let ground = midgard::ColorExt::into_iced(
+                    screen
+                        .app
+                        .theme
+                        .ground(midgard::Chrome::Window)
+                        .surface
+                        .raised,
+                );
                 let about = match merge {
                     MergeOffer::Possible => Some(
                         "Merge puts the files into the folder the link leads to and keeps the \

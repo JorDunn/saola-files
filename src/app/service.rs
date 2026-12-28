@@ -22,7 +22,7 @@ use std::path::Path;
 use std::time::Duration;
 
 use iced::{Element, Subscription, Task, widget::Space, window};
-use saola_theme::Theme;
+use midgard::Theme;
 
 use skidbladnir::core::state::Store;
 use skidbladnir::core::vfs::Location;
@@ -165,13 +165,16 @@ impl Service {
 
     pub(crate) fn theme(&self, _window: window::Id) -> iced::Theme {
         match &self.phase {
-            Phase::Waiting(_) => saola_theme::to_iced_theme(&Theme::saola()),
+            Phase::Waiting(_) => midgard::to_iced_theme(
+                &Theme::classic(midgard::theme::Mode::Light),
+                midgard::Chrome::Window,
+            ),
             Phase::Open(app) => app.theme(),
         }
     }
 
     pub(crate) fn style(&self, theme: &iced::Theme) -> iced::theme::Style {
-        saola_theme::chrome::transparent_clear(theme)
+        midgard::chrome::transparent_clear(theme)
     }
 }
 

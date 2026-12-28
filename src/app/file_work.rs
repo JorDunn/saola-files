@@ -1057,7 +1057,14 @@ mod tests {
     }
 
     fn paper(screen: &Screen) -> iced::Color {
-        saola_theme::ColorExt::into_iced(screen.app.theme.palette.paper)
+        midgard::ColorExt::into_iced(
+            screen
+                .app
+                .theme
+                .ground(midgard::Chrome::Window)
+                .surface
+                .raised,
+        )
     }
 
     #[test]
@@ -1250,14 +1257,14 @@ mod tests {
     }
 
     /// How high `text` is when wrapped to `width` as the question is.
-    fn height_of_question(theme: &saola_theme::Theme, text: &str, width: f32) -> f32 {
+    fn height_of_question(theme: &midgard::Theme, text: &str, width: f32) -> f32 {
         use iced::advanced::text::{Paragraph, Renderer, Text, Wrapping};
         <iced::Renderer as Renderer>::Paragraph::with_text(Text {
             content: text,
             bounds: iced::Size::new(width, f32::INFINITY),
-            size: iced::Pixels(theme.typography.size.body),
+            size: iced::Pixels(theme.typography.roles.body.size),
             line_height: Default::default(),
-            font: saola_theme::convert::ui_font(theme),
+            font: midgard::convert::ui_font(theme),
             align_x: Default::default(),
             align_y: iced::alignment::Vertical::Top,
             shaping: Default::default(),
@@ -1283,7 +1290,7 @@ mod tests {
         let other = "Another-very-long-disk-name-".repeat(9);
         // With the names as the question shows them: the view shortens one
         // to 24 width units.
-        let short = |name: &str| saola_theme::overflow::truncate(name, 24);
+        let short = |name: &str| midgard::overflow::truncate(name, 24);
         let cases = [
             vec!["USB".to_owned()],
             vec![long.clone()],

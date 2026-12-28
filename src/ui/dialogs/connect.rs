@@ -27,8 +27,9 @@ use std::ffi::OsStr;
 use iced::widget::text::Wrapping;
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Center, Element, Fill, Length, Subscription};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style, widget};
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
 use crate::config::SavedServer;
 use crate::core::remote::{AuthStage, ConnectEvent, ConnectRequest, HostKeyPrompt};
@@ -148,9 +149,9 @@ pub fn subscription(request: &ConnectRequest) -> Subscription<ConnectEvent> {
 pub fn view<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message> {
     let title = || {
         text(tr!("connect-title"))
-            .size(t.typography.size.dialog_title)
+            .size(t.typography.roles.dialog_title.size)
             .font(convert::display_font(t))
-            .color(t.on_paper.primary.into_iced())
+            .color(t.ground(Chrome::Window).text.primary.into_iced())
     };
 
     let body: Element<'a, Message> = match &connect.phase {
@@ -191,13 +192,13 @@ pub fn view<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message> {
     // Scrolls when the window is too short for it, so the buttons stay
     // reachable under a long server name.
     let content = scrollable(container(content).padding(t.sizes.popover_padding))
-        .style(style::scrollable::rest(t, Surface::Paper))
+        .style(style::scrollable::rest(t, Chrome::Window))
         .height(Length::Shrink);
 
-    // Same recipe `ui::dialogs::conflict::view`/`properties::view` use —
-    // see either's own comment on why `style::dialog::surface` takes no
-    // `Surface` parameter.
-    container(content).style(style::dialog::surface(t)).into()
+    // Same card `ui::dialogs::conflict::view`/`properties::view` use.
+    container(content)
+        .style(style::dialog::surface(t, Chrome::Window))
+        .into()
 }
 
 /// Which server is asking: the host on lines of its own, wrapped by
@@ -209,15 +210,15 @@ fn server_block<'a>(
 ) -> Element<'a, Message> {
     let label = |words: String| {
         text(words)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font(t))
-            .color(t.on_paper.secondary.into_iced())
+            .color(t.ground(Chrome::Window).text.secondary.into_iced())
     };
     let name = |words: String| {
         text(words)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::mono_font(t))
-            .color(t.on_paper.primary.into_iced())
+            .color(t.ground(Chrome::Window).text.primary.into_iced())
             .wrapping(Wrapping::Glyph)
             .width(Fill)
     };
@@ -242,24 +243,24 @@ fn entering_body<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message>
     let field = text_input(tr_static!("connect-uri-placeholder"), &connect.uri)
         .on_input(Message::UriChanged)
         .on_submit(Message::ConnectRequested)
-        .style(style::text_input::rest(t, Surface::Paper))
+        .style(style::text_input::rest(t, Chrome::Window))
         .font(convert::mono_font(t))
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .width(Fill);
 
     let mut rows: Vec<Element<'a, Message>> = Vec::new();
     if connect.servers.is_empty() {
         rows.push(
             text(tr!("connect-no-saved-servers"))
-                .size(t.typography.size.secondary)
+                .size(t.typography.roles.secondary.size)
                 .font(convert::ui_font_regular(t))
-                .color(t.on_paper.secondary.into_iced())
+                .color(t.ground(Chrome::Window).text.secondary.into_iced())
                 .into(),
         );
     } else {
         rows.push(widget::section_label(
             t,
-            Surface::Paper,
+            Chrome::Window,
             tr_static!("connect-saved-servers"),
         ));
         rows.extend(connect.servers.iter().map(|server| server_row(t, server)));
@@ -267,35 +268,35 @@ fn entering_body<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message>
 
     let saved = container(
         scrollable(column(rows).width(Fill))
-            .style(style::scrollable::rest(t, Surface::Paper))
+            .style(style::scrollable::rest(t, Chrome::Window))
             .width(Fill)
             .height(Length::Fixed(SERVER_LIST_HEIGHT)),
     )
-    .style(style::container::inset(t, Surface::Paper))
+    .style(style::container::inset(t, Chrome::Window))
     .padding(t.sizes.gap_tight);
 
     let connect_button = button(
         row![
-            icon::icon(Icon::Globe, t.sizes.icon_row, t.palette.paper.into_iced()),
+            icon::icon(
+                t,
+                Icon::Globe,
+                t.sizes.icon_row,
+                t.ground(Chrome::Window).interaction.on_active.into_iced(),
+            ),
             text(tr!("connect-connect"))
-                .size(t.typography.size.body)
+                .size(t.typography.roles.body.size)
                 .font(convert::ui_font(t)),
         ]
         .spacing(t.sizes.pill_gap)
         .align_y(Center),
     )
-    .style(style::button::emphasis(
-        t,
-        Surface::Paper,
-        Chrome::Window,
-        true,
-    ))
-    .padding(t.paddings.dialog_button)
+    .style(style::button::emphasis(t, Chrome::Window, true))
+    .padding(PADDINGS.dialog_button)
     .on_press(Message::ConnectRequested);
 
     let footer = widget::footer_strip(
         t,
-        Surface::Paper,
+        Chrome::Window,
         row![cancel_button(t), Space::new().width(Fill), connect_button]
             .width(Fill)
             .align_y(Center),
@@ -309,18 +310,19 @@ fn entering_body<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message>
 fn server_row<'a>(t: &'a Theme, server: &'a SavedServer) -> Element<'a, Message> {
     let content = row![
         icon::icon(
+            t,
             Icon::Server,
             t.sizes.icon_row,
-            t.on_paper.primary.into_iced()
+            t.ground(Chrome::Window).text.primary.into_iced()
         ),
         column![
             text(&server.name)
-                .size(t.typography.size.body)
+                .size(t.typography.roles.body.size)
                 .font(convert::ui_font(t)),
             text(&server.uri)
-                .size(t.typography.size.secondary)
+                .size(t.typography.roles.secondary.size)
                 .font(convert::mono_font(t))
-                .color(t.on_paper.secondary.into_iced()),
+                .color(t.ground(Chrome::Window).text.secondary.into_iced()),
         ]
         .spacing(0.0),
     ]
@@ -329,7 +331,7 @@ fn server_row<'a>(t: &'a Theme, server: &'a SavedServer) -> Element<'a, Message>
     .height(Fill);
 
     button(content)
-        .style(style::button::list_row(t, Surface::Paper, false, false))
+        .style(style::button::list_row(t, Chrome::Window, false, false))
         .width(Fill)
         .height(t.sizes.list_row)
         .padding([0.0, t.sizes.pill_gap])
@@ -347,11 +349,16 @@ fn status_body<'a>(
     footer: Option<Element<'a, Message>>,
 ) -> Element<'a, Message> {
     let line = row![
-        icon::icon(glyph, t.sizes.icon_row, t.on_paper.primary.into_iced()),
+        icon::icon(
+            t,
+            glyph,
+            t.sizes.icon_row,
+            t.ground(Chrome::Window).text.primary.into_iced()
+        ),
         text(message)
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font_regular(t))
-            .color(t.on_paper.primary.into_iced()),
+            .color(t.ground(Chrome::Window).text.primary.into_iced()),
     ]
     .spacing(t.sizes.pill_gap)
     .align_y(Center);
@@ -364,9 +371,14 @@ fn status_body<'a>(
 
 fn host_key_body<'a>(t: &'a Theme, prompt: &'a HostKeyPrompt) -> Element<'a, Message> {
     let title = row![
-        icon::icon(Icon::Lock, t.sizes.icon_row, t.on_paper.primary.into_iced()),
+        icon::icon(
+            t,
+            Icon::Lock,
+            t.sizes.icon_row,
+            t.ground(Chrome::Window).text.primary.into_iced()
+        ),
         text(tr!("connect-host-key-heading"))
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     ]
     .spacing(t.sizes.pill_gap)
@@ -377,27 +389,22 @@ fn host_key_body<'a>(t: &'a Theme, prompt: &'a HostKeyPrompt) -> Element<'a, Mes
         key_type = prompt.key_type.as_str(),
         fingerprint = prompt.fingerprint.as_str()
     ))
-    .size(t.typography.size.secondary)
+    .size(t.typography.roles.secondary.size)
     .font(convert::mono_font(t))
-    .color(t.on_paper.secondary.into_iced());
+    .color(t.ground(Chrome::Window).text.secondary.into_iced());
 
     let trust = button(
         text(tr!("connect-trust"))
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     )
-    .style(style::button::emphasis(
-        t,
-        Surface::Paper,
-        Chrome::Window,
-        true,
-    ))
-    .padding(t.paddings.dialog_button)
+    .style(style::button::emphasis(t, Chrome::Window, true))
+    .padding(PADDINGS.dialog_button)
     .on_press(Message::HostKeyDecided(true));
 
     let footer = widget::footer_strip(
         t,
-        Surface::Paper,
+        Chrome::Window,
         row![
             cancel_labeled_button(
                 t,
@@ -432,9 +439,14 @@ fn auth_body<'a>(t: &'a Theme, stage: &'a AuthStage, input: &'a str) -> Element<
     };
 
     let title = row![
-        icon::icon(Icon::Lock, t.sizes.icon_row, t.on_paper.primary.into_iced()),
+        icon::icon(
+            t,
+            Icon::Lock,
+            t.sizes.icon_row,
+            t.ground(Chrome::Window).text.primary.into_iced()
+        ),
         text(label)
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t))
             .wrapping(Wrapping::WordOrGlyph),
     ]
@@ -445,23 +457,18 @@ fn auth_body<'a>(t: &'a Theme, stage: &'a AuthStage, input: &'a str) -> Element<
         .on_input(Message::AuthInputChanged)
         .on_submit(Message::AuthSubmitted)
         .secure(true)
-        .style(style::text_input::rest(t, Surface::Paper))
+        .style(style::text_input::rest(t, Chrome::Window))
         .font(convert::ui_font_regular(t))
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .width(Fill);
 
     let submit = button(
         text(tr!("connect-submit"))
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     )
-    .style(style::button::emphasis(
-        t,
-        Surface::Paper,
-        Chrome::Window,
-        true,
-    ))
-    .padding(t.paddings.dialog_button)
+    .style(style::button::emphasis(t, Chrome::Window, true))
+    .padding(PADDINGS.dialog_button)
     .on_press(Message::AuthSubmitted);
 
     // "Skip this key" only makes sense for a key passphrase (there's a
@@ -477,7 +484,7 @@ fn auth_body<'a>(t: &'a Theme, stage: &'a AuthStage, input: &'a str) -> Element<
 
     let footer = widget::footer_strip(
         t,
-        Surface::Paper,
+        Chrome::Window,
         row![secondary, Space::new().width(Fill), submit]
             .width(Fill)
             .align_y(Center),
@@ -508,11 +515,11 @@ fn cancel_labeled_button<'a>(
 ) -> Element<'a, Message> {
     button(
         text(label)
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     )
-    .style(style::button::rest(t, Surface::Paper, Chrome::Window))
-    .padding(t.paddings.dialog_button)
+    .style(style::button::rest(t, Chrome::Window))
+    .padding(PADDINGS.dialog_button)
     .on_press(on_press)
     .into()
 }

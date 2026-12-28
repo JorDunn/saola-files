@@ -11,7 +11,7 @@ use iced::futures::StreamExt;
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
 use iced::{Event, Pixels, Rectangle, Size, Task, mouse};
 use iced_test::runtime::{Action, task};
-use saola_theme::{Theme, convert};
+use midgard::{Theme, convert};
 
 use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
 use skidbladnir::core::vfs::{Location, VfsError};
@@ -449,7 +449,7 @@ fn height_at(theme: &Theme, text: &str, width: f32) -> f32 {
     let words = iced::advanced::text::Text {
         content: text,
         bounds: Size::new(width, f32::INFINITY),
-        size: Pixels(theme.typography.size.secondary),
+        size: Pixels(theme.typography.roles.secondary.size),
         line_height: LineHeight::default(),
         font: convert::ui_font_regular(theme),
         align_x: iced::advanced::text::Alignment::Default,

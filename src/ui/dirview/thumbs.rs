@@ -4,7 +4,7 @@
 
 use iced::widget::scrollable;
 use iced::{Size, Task};
-use saola_theme::tokens::Sizes;
+use midgard::theme::SIZES;
 
 use crate::config::View;
 use crate::core::fs::entry::{EntryKind, FileEntry};
@@ -52,7 +52,7 @@ impl DirectoryView {
     fn thumbnail_range(&self) -> (usize, usize) {
         // `update()` has no `Theme`; these are the tokens `view` draws with
         // (see `grid::columns_for_width`).
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let total = self.visible.len();
         let offset = self
             .scroll
@@ -127,7 +127,7 @@ pub(in crate::ui) fn row_icon(
     dir: &Location,
     entry: &FileEntry,
     mime_db: &MimeDb,
-) -> saola_theme::icon::Icon {
+) -> midgard::icon::Icon {
     let category = if entry.kind == EntryKind::Directory {
         crate::core::mime::Category::Directory
     } else {

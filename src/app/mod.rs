@@ -49,7 +49,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use iced::{Task, keyboard};
-use saola_theme::{Surface, Theme};
+use midgard::theme::Mode;
+use midgard::{Chrome, Theme};
 
 use core::fs::entry::FileEntry;
 use core::fs::{ops, size, undo};
@@ -241,15 +242,6 @@ pub(crate) enum KeyRoute {
 
 pub(crate) struct App {
     theme: Theme,
-    /// Which ground the window draws on — `files.toml`'s `surface` knob,
-    /// resolved to a `saola_theme::Surface` once in `Self::new` and never
-    /// read back out of `Config`: the same "config knob becomes fixed
-    /// per-surface state" posture `trash_view` and `DirectoryView::new`
-    /// already take for their own config-derived fields. Threaded down
-    /// through `ui::window`/`ui::explorer` to everything anchored to the
-    /// window; the popovers, the undo toast and the modal dialogs
-    /// never see it (their surfaces are pinned by the style guide).
-    surface: Surface,
     /// Every open directory view, each paired with its id (the tabs
     /// seam). The UI shows only the focused one for now. Looked up by id
     /// (`ui::explorer::find`/`find_mut`), never by position — see
@@ -583,12 +575,13 @@ impl App {
         };
 
         // The one-arm translation of the config vocabulary ("paper"/"ink")
-        // into the theme's. `config::WindowSurface` exists precisely so
-        // `config.rs` never has to import saola-theme; this is the single
-        // place the two vocabularies meet.
-        let surface = match config.surface {
-            config::WindowSurface::Paper => Surface::Paper,
-            config::WindowSurface::Ink => Surface::Ink,
+        // into the theme's: Classic in one of its two modes.
+        // `config::WindowSurface` exists precisely so `config.rs` never has
+        // to import the theme crate; this is the single place the two
+        // vocabularies meet.
+        let mode = match config.surface {
+            config::WindowSurface::Paper => Mode::Light,
+            config::WindowSurface::Ink => Mode::Dark,
         };
 
         let mut view_ids = ViewIdSource::default();
@@ -598,8 +591,7 @@ impl App {
 
         let (task, dbus_listing) = task.abortable();
         let mut app = App {
-            theme: Theme::saola(),
-            surface,
+            theme: Theme::classic(mode),
             views: vec![(view_id, view)],
             focused: view_id,
             view_ids,
@@ -972,11 +964,11 @@ impl App {
     }
 
     pub(crate) fn theme(&self) -> iced::Theme {
-        saola_theme::to_iced_theme(&self.theme)
+        midgard::to_iced_theme(&self.theme, Chrome::Window)
     }
 
     pub(crate) fn style(&self, theme: &iced::Theme) -> iced::theme::Style {
-        saola_theme::chrome::transparent_clear(theme)
+        midgard::chrome::transparent_clear(theme)
     }
 }
 

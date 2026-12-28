@@ -14,7 +14,7 @@
 mod app;
 
 use iced::{Size, window};
-use saola_theme::{Theme, convert};
+use midgard::{Theme, convert};
 
 use app::{App, Service};
 use skidbladnir::core::state;
@@ -52,9 +52,9 @@ fn main() -> iced::Result {
 
     // `default_font` wants an owned `Font` up front, before any `App`
     // exists, so build a throwaway theme just for the font lookup. (The
-    // `Box::leak` this implies is saola-theme's documented, once-per-load
-    // exception — see saola-theme's convert.rs.)
-    let ui_font = convert::ui_font(&Theme::saola());
+    // `Box::leak` this implies is libmidgard's documented, once-per-load
+    // exception — see libmidgard's convert.rs.)
+    let ui_font = convert::ui_font(&Theme::classic(midgard::theme::Mode::Light));
 
     if service {
         // Started by D-Bus: no window until the request arrives. That needs

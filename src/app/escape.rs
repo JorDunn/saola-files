@@ -354,7 +354,7 @@ mod tests {
         let task = screen.app.open_connect_dialog(None, false);
         screen.run(task);
         screen.event(Event::Window(window::Event::Focused));
-        screen.run(iced::widget::operation::focus_next());
+        screen.focus_first_field();
         type_key(&mut screen, "s");
         let pending = screen.app.pending_connect.as_ref().expect("open");
         assert_eq!(pending.connect.uri, "s", "the field has the focus");

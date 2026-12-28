@@ -9,7 +9,7 @@
 
 use std::ffi::OsStr;
 
-use saola_theme::overflow;
+use midgard::overflow;
 
 /// Stands in for each character replaced by [`readable`]: visible, so a
 /// strange name looks strange instead of looking like another one. It is
@@ -41,7 +41,7 @@ fn is_disruptive(c: char) -> bool {
 }
 
 /// Shortens `text` to at most `max_units` width units (see
-/// `saola_theme::overflow`), cutting from the middle, so both the start of a
+/// `midgard::overflow`), cutting from the middle, so both the start of a
 /// name and its extension can still be read.
 pub fn elide_middle(text: &str, max_units: usize) -> String {
     if overflow::truncate(text, max_units) == text {

@@ -4,9 +4,10 @@ Skidbladnir, the file manager for
 [Midgard](https://github.com/MidgardDesktop/libmidgard), a Linux desktop environment
 built in Rust (iced 0.14 + zbus) targeting the niri Wayland compositor.
 
-An ordinary toplevel window — the first in the DE — drawn as an ivory (or,
-by config, ink) window with a self-drawn 46 px header, following the
-[Saola style guide](docs/SAOLA-STYLE-GUIDE.md).
+An ordinary toplevel window — the first in the DE — with a self-drawn 46 px
+header. It is drawn with the Classic theme of `libmidgard`, light (or, by
+config, dark), following the
+[Midgard style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.6.0/design/MIDGARD-STYLE-GUIDE.md).
 
 ## Status
 
@@ -15,7 +16,7 @@ file operations with progress and undo, freedesktop trash, thumbnails, SFTP
 remote browsing, and `org.freedesktop.FileManager1`/`io.nodetwo.Midgard.Files1` D-Bus
 integration (single-instance activation) are all in place. See
 `docs/UPSTREAM-THEME-DEBT.md` for open design questions carried in the
-shared `saola-theme` crate rather than fixed locally.
+shared `libmidgard` crate rather than fixed locally.
 
 ## Building
 
@@ -162,11 +163,9 @@ The file itself is `<that directory>/files.toml`.
 # entries. Omit to fall through to $TERMINAL, then "alacritty".
 terminal = "alacritty"
 
-# Which ground the *window* draws on: "paper" (ivory, default) or "ink".
-# Moves the window chrome, header, sidebar, toolbar and listing. Does NOT
-# move popovers/context menus (always ink), the undo toast (always ink), or
-# the modal dialog cards (always ivory) — those are pinned by the
-# style guide, not by this knob.
+# Light or dark: "paper" (Classic light, the default) or "ink" (Classic
+# dark). The whole window follows it, menus, dialogs and the undo toast
+# included.
 surface = "paper"
 
 # Default directory presentation: "list" or "grid".

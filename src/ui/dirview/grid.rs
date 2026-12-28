@@ -27,9 +27,10 @@ use iced::widget::{
     Space, button, column, container, mouse_area, row, scrollable, sensor, text, text_input,
 };
 use iced::{Center, Element, Fill, Length};
-use saola_theme::icon;
-use saola_theme::tokens::Sizes;
-use saola_theme::{ColorExt, Surface, Theme, convert, style};
+use midgard::icon;
+use midgard::style::pane_grid::PaneTheme;
+use midgard::theme::{SIZES, Sizes};
+use midgard::{Chrome, ColorExt, Theme, convert, style};
 
 use crate::core::fs::entry::FileEntry;
 use crate::core::mime::MimeDb;
@@ -136,14 +137,11 @@ pub(super) fn tile_row_top(row: usize, sizes: &Sizes) -> f32 {
 /// for at most a frame after a resize. `None` (nothing has been laid out
 /// yet) falls back to [`INITIAL_GRID_WIDTH`].
 ///
-/// The tokens come from `saola_theme::tokens::Sizes::default()` rather than
-/// from a `Theme` because `update()` has no `Theme` to read — but this is
-/// not a guess: `App` builds exactly one theme, `Theme::saola()`, whose
-/// `sizes` field *is* `Sizes::default()`, so these are the same numbers
-/// `view` reads from `&Theme` below. If skidbladnir ever grows runtime
-/// theming, this is the call site that has to start taking a `&Theme`.
+/// The sizes come from `SIZES` rather than from a `Theme` because `update()`
+/// has no `Theme` to read. Layout sizes are the same in every theme, so these
+/// are the numbers `view` reads from `&Theme` below.
 pub(super) fn columns_for_width(width: Option<f32>) -> usize {
-    let sizes = Sizes::default();
+    let sizes = SIZES;
     column_count(
         width.unwrap_or(INITIAL_GRID_WIDTH),
         sizes.grid_tile,
@@ -173,12 +171,11 @@ pub(super) fn drawn_tile_rows(
 pub(super) fn view<'a>(
     state: &'a DirectoryView,
     t: &'a Theme,
-    s: Surface,
     mime_db: &'a MimeDb,
     thumb_cache: &'a ThumbCache,
 ) -> Element<'a, Message> {
     if let Some(err) = &state.error {
-        return empty_state_owned(t, s, err.to_string());
+        return empty_state_owned(t, err.to_string());
     }
     let drawn = state.drawn();
     if drawn.entries.is_empty() {
@@ -189,7 +186,7 @@ pub(super) fn view<'a>(
         } else {
             tr_static!("dirview-empty")
         };
-        return empty_state(t, s, message);
+        return empty_state(t, message);
     }
 
     // `responsive` is how a widget learns its own width in iced 0.14: the
@@ -237,7 +234,7 @@ pub(super) fn view<'a>(
                     drawn
                         .entries
                         .get(entry_index)
-                        .map(|entry| tile(state, t, s, mime_db, thumb_cache, start + offset, entry))
+                        .map(|entry| tile(state, t, mime_db, thumb_cache, start + offset, entry))
                 });
             row(tiles)
                 .spacing(t.sizes.grid_tile_gap)
@@ -262,7 +259,7 @@ pub(super) fn view<'a>(
         let body = scrollable(body_column)
             .id(state.scroll_id.clone())
             .on_scroll(Message::Scrolled)
-            .style(style::scrollable::rest(t, s))
+            .style(style::scrollable::rest(t, Chrome::Window))
             .width(Fill)
             .height(Fill);
 
@@ -277,7 +274,6 @@ pub(super) fn view<'a>(
 fn tile<'a>(
     state: &'a DirectoryView,
     t: &'a Theme,
-    s: Surface,
     mime_db: &'a MimeDb,
     thumb_cache: &'a ThumbCache,
     visible_index: usize,
@@ -288,7 +284,7 @@ fn tile<'a>(
     if let Some(rename) = state.rename_state()
         && rename.original == entry.name
     {
-        return renaming_tile(t, s, state, mime_db, entry, rename);
+        return renaming_tile(t, state, mime_db, entry, rename);
     }
 
     let selected = state.selection.is_selected(&entry.name);
@@ -299,13 +295,13 @@ fn tile<'a>(
     // not-selected, never hover, at this call site. Stage 11: a cached
     // thumbnail (regular files only) replaces the glyph square — see
     // `list.rs::entry_row`'s identical swap and `thumbnail_for`'s own doc
-    // comment for exactly what qualifies. As there, the selected arm is
-    // `palette.paper` on either ground: a selected tile is filled
-    // terracotta, whose foreground is ivory whatever the window is drawn on.
+    // comment for exactly what qualifies. As there, on a selected tile
+    // it takes the color the tile's own style gives its text.
+    let pane = PaneTheme::new(t, Chrome::Window, true);
     let icon_color = if selected {
-        t.palette.paper
+        pane.selected_text()
     } else {
-        t.on(s).primary
+        t.ground(Chrome::Window).text.primary
     };
     let glyph: Element<'a, Message> =
         match thumbnail_for(state.drawn().location, thumb_cache, entry) {
@@ -314,6 +310,7 @@ fn tile<'a>(
                 .height(t.sizes.grid_tile)
                 .into(),
             None => icon::icon(
+                t,
                 row_icon(state.drawn().location, entry, mime_db),
                 t.sizes.icon_bare,
                 icon_color.into_iced(),
@@ -331,7 +328,7 @@ fn tile<'a>(
     // budget still can't see is the spread *within* narrow characters
     // (`mmmm` vs `llll` — see `LABEL_AVG_ADVANCE_EM`), so an unusually
     // wide-for-its-count Latin name can still paint a little over the
-    // tile — see `saola_theme::overflow`'s module docs for the full
+    // tile — see `midgard::overflow`'s module docs for the full
     // calibration essay (the 0.55 em average advance, what it does and
     // doesn't cover); it lives upstream since 0.11.0 because the list view
     // needs the same arithmetic and a shared constant deserves one home.
@@ -345,12 +342,12 @@ fn tile<'a>(
     // shortens the name; nothing here touches `entry.name`, so rename,
     // selection and the sort still see the real one.
     let max_units =
-        saola_theme::overflow::unit_budget(t.sizes.grid_tile, t.typography.size.secondary);
-    let name = text(saola_theme::overflow::truncate(
+        midgard::overflow::unit_budget(t.sizes.grid_tile, t.typography.roles.secondary.size);
+    let name = text(midgard::overflow::truncate(
         &entry.display_name(),
         max_units,
     ))
-    .size(t.typography.size.secondary)
+    .size(t.typography.roles.secondary.size)
     .font(convert::ui_font_regular(t))
     .wrapping(iced::widget::text::Wrapping::None)
     .align_x(iced::alignment::Horizontal::Center);
@@ -382,7 +379,7 @@ fn tile<'a>(
     // The right button is reported by the wrapper — see `context.rs`.
     mouse_area(
         button(container(content).height(Fill).align_y(Center))
-            .style(style::button::selection_tile(t, s, selected, has_cursor))
+            .style(pane.selection_tile(selected, has_cursor))
             .width(Length::Fixed(t.sizes.grid_tile))
             .height(Length::Fixed(t.sizes.grid_tile + t.sizes.grid_tile_label))
             .padding(t.sizes.pill_gap / 2.0)
@@ -401,25 +398,25 @@ fn tile<'a>(
 /// card beside the field (`note.rs`).
 fn renaming_tile<'a>(
     t: &'a Theme,
-    s: Surface,
     state: &'a DirectoryView,
     mime_db: &'a MimeDb,
     entry: &'a FileEntry,
     rename: &'a super::rename::RenameState,
 ) -> Element<'a, Message> {
     let glyph = icon::icon(
+        t,
         row_icon(state.location(), entry, mime_db),
         t.sizes.icon_bare,
-        t.on(s).primary.into_iced(),
+        t.ground(Chrome::Window).text.primary.into_iced(),
     );
 
     let field = text_input(tr_static!("dirview-rename-placeholder"), &rename.buffer)
         .id(RENAME_INPUT_ID)
         .on_input(Message::RenameChanged)
         .on_submit(Message::RenameSubmitted)
-        .style(style::text_input::rest(t, s))
+        .style(style::text_input::rest(t, Chrome::Window))
         .font(convert::ui_font(t))
-        .size(t.typography.size.secondary);
+        .size(t.typography.roles.secondary.size);
 
     let content = column![
         container(glyph)
@@ -442,16 +439,16 @@ fn renaming_tile<'a>(
         .into()
 }
 
-fn empty_state<'a>(t: &'a Theme, s: Surface, message: &'a str) -> Element<'a, Message> {
-    saola_theme::widget::empty_state(t, s, message)
+fn empty_state<'a>(t: &'a Theme, message: &'a str) -> Element<'a, Message> {
+    midgard::widget::empty_state(t, Chrome::Window, message)
 }
 
-fn empty_state_owned<'a>(t: &'a Theme, s: Surface, message: String) -> Element<'a, Message> {
+fn empty_state_owned<'a>(t: &'a Theme, message: String) -> Element<'a, Message> {
     container(
         text(message)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font_regular(t))
-            .color(t.on(s).tertiary.into_iced()),
+            .color(t.ground(Chrome::Window).text.tertiary.into_iced()),
     )
     .width(Fill)
     .height(Fill)
@@ -564,7 +561,7 @@ mod tests {
 
     #[test]
     fn label_budget_at_todays_tokens() {
-        // `sizes.grid_tile` 96, `typography.size.secondary` 12.5 — the
+        // `sizes.grid_tile` 96, `typography.roles.secondary.size` 12.5 — the
         // shipped values. 96 / (12.5 * 0.55) = 13.96, floored to 13.
         //
         // Since saola-theme 0.11.0 the arithmetic lives upstream, so this
@@ -572,7 +569,7 @@ mod tests {
         // halves the budget, and a *calibration* drift upstream (a changed
         // average advance or floor) that would quietly reshape every label
         // in this view. Either shows up here rather than on screen.
-        assert_eq!(saola_theme::overflow::unit_budget(96.0, 12.5), 13);
+        assert_eq!(midgard::overflow::unit_budget(96.0, 12.5), 13);
     }
 
     #[test]
@@ -583,7 +580,7 @@ mod tests {
         // panic. The exhaustive cases (zeroes, negatives, both signs) are
         // upstream's tests now; this only pins that *this* view still sees
         // that behaviour.
-        assert_eq!(saola_theme::overflow::unit_budget(10.0, 100.0), 4);
+        assert_eq!(midgard::overflow::unit_budget(10.0, 100.0), 4);
     }
 
     #[test]
@@ -592,8 +589,8 @@ mod tests {
         // deriving this from tokens instead of hardcoding it. Full
         // monotonicity is upstream's test.
         assert!(
-            saola_theme::overflow::unit_budget(192.0, 12.5)
-                > saola_theme::overflow::unit_budget(96.0, 12.5)
+            midgard::overflow::unit_budget(192.0, 12.5)
+                > midgard::overflow::unit_budget(96.0, 12.5)
         );
     }
 
@@ -611,8 +608,8 @@ mod tests {
         // there); what this pins is the pairing of *our* tokens with it,
         // which is the part a token bump — or an upstream calibration
         // change to `unit_budget` — could break without anyone noticing.
-        let budget = saola_theme::overflow::unit_budget(96.0, 12.5);
-        let cut = |s: &str| saola_theme::overflow::truncate(s, budget);
+        let budget = midgard::overflow::unit_budget(96.0, 12.5);
+        let cut = |s: &str| midgard::overflow::truncate(s, budget);
 
         assert_eq!(cut("a-very-long-ascii-filename.txt"), "a-very-long-…");
         assert_eq!(

@@ -62,8 +62,9 @@ use std::time::Duration;
 use iced::futures::stream::{self, BoxStream, StreamExt};
 use iced::widget::{Space, button, column, container, row, scrollable, text};
 use iced::{Center, Element, Fill, Length, Subscription, Task};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style};
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, style};
 
 use crate::core::failure::{Incident, Operation};
 use crate::core::fs::entry::EntryKind;
@@ -88,12 +89,12 @@ use crate::{tr, tr_static};
 ///
 /// `DATE_COLUMN` carries `TrashedItem::deletion_date`, shown as the list
 /// shows dates: 16 characters in the mono face at
-/// `typography.size.secondary`, in the same 168 px `list.rs` gives its own
+/// `typography.roles.secondary.size`, in the same 168 px `list.rs` gives its own
 /// date column.
 const DATE_COLUMN: f32 = 168.0;
 /// `RESTORE_COLUMN` carries the row's Restore button, whose natural width
-/// is `2 × paddings.strip[1]` (20) + `sizes.icon_row` (16) +
-/// `sizes.gap_tight` (4) + the word "Restore" at `typography.size.label`
+/// is `2 × PADDINGS.strip[1]` (20) + `sizes.icon_row` (16) +
+/// `sizes.gap_tight` (4) + the word "Restore" at `typography.roles.label.size`
 /// (~42 px at the design language's 0.55 em average advance) ≈ 82 px. 104
 /// leaves the label a comfortable margin without letting the button's
 /// chrome grow into the name.
@@ -124,8 +125,8 @@ const RESTORE_COLUMN: f32 = 104.0;
 /// paying for space that was never taken.
 ///
 /// Called twice per row, with a different `font` each time, because the two
-/// lines are set at different sizes: the name at `typography.size.body`,
-/// the original path at `typography.size.secondary`. They share the same
+/// lines are set at different sizes: the name at `typography.roles.body.size`,
+/// the original path at `typography.roles.secondary.size`. They share the same
 /// `available` because they share the same cell.
 ///
 /// A window squeezed narrower than the two fixed cells makes `available`
@@ -139,7 +140,7 @@ const RESTORE_COLUMN: f32 = 104.0;
 fn label_unit_budget(view_width: f32, font: f32, pill_gap: f32, icon_row: f32) -> usize {
     let available =
         view_width - 2.0 * pill_gap - icon_row - 3.0 * pill_gap - DATE_COLUMN - RESTORE_COLUMN;
-    saola_theme::overflow::unit_budget(available, font)
+    midgard::overflow::unit_budget(available, font)
 }
 
 /// How long a disk may take to answer before the view says that its trash is
@@ -333,7 +334,7 @@ impl TrashView {
                 unread.push(disk.topdir.clone());
             }
             disk.mounted = true;
-            disk.name = saola_theme::overflow::truncate(&mount.label, DISK_NAME_UNITS);
+            disk.name = midgard::overflow::truncate(&mount.label, DISK_NAME_UNITS);
             self.disks.push(disk);
         }
         // Never reported by UDisks: only reading it tells whether it is
@@ -357,7 +358,7 @@ impl TrashView {
         };
         if self.disks.iter().all(|disk| disk.topdir != topdir) {
             let name = topdir.file_name().unwrap_or(topdir.as_os_str());
-            let name = saola_theme::overflow::truncate(&name.to_string_lossy(), DISK_NAME_UNITS);
+            let name = midgard::overflow::truncate(&name.to_string_lossy(), DISK_NAME_UNITS);
             self.disks
                 .push(Disk::new(topdir.to_path_buf(), name, false));
         }
@@ -696,34 +697,30 @@ impl TrashView {
             .collect()
     }
 
-    /// `s` is the window's ground (`files.toml`'s `surface` knob). The trash
-    /// browser is composed outside `ui::explorer` — directly in `main.rs`,
-    /// see that composition's comment — so it is handed the same surface
-    /// separately rather than inheriting it through the portal seam.
-    pub fn view<'a>(&'a self, t: &'a Theme, s: Surface) -> Element<'a, Message> {
+    pub fn view<'a>(&'a self, t: &'a Theme) -> Element<'a, Message> {
         let toolbar_row = if self.confirming_empty {
-            confirm_strip(t, s, self.empty_question())
+            confirm_strip(t, self.empty_question())
         } else {
-            toolbar(t, s, !self.items.is_empty() && !self.emptying)
+            toolbar(t, !self.items.is_empty() && !self.emptying)
         };
         // Whose trash is missing from the list, and why. In one column with
         // the toolbar, so the list below stays the same child either way.
         let mut top = column![toolbar_row].spacing(t.sizes.pill_gap).width(Fill);
         for note in self.notes() {
-            top = top.push(note_line(t, s, note));
+            top = top.push(note_line(t, note));
         }
 
         let body: Element<'a, Message> = if self.items.is_empty()
             && let Some(err) = &self.error
         {
-            saola_theme::widget::empty_state(t, s, err)
+            midgard::widget::empty_state(t, Chrome::Window, err)
         } else if self.items.is_empty() {
             let message = if self.is_loading() {
                 tr_static!("status-loading")
             } else {
                 tr_static!("trash-empty-state")
             };
-            saola_theme::widget::empty_state(t, s, message)
+            midgard::widget::empty_state(t, Chrome::Window, message)
         } else {
             // `responsive` is how a widget learns its own width in iced
             // 0.14: the closure runs *inside* `Widget::layout`, after
@@ -734,7 +731,7 @@ impl TrashView {
             // posture as `ui::dirview::list::view`; see its comment for the
             // two rules the closure has to honour (it is `Fn`, re-run on
             // every relayout, and everything it captures — `&TrashView`,
-            // `&Theme`, and a `Copy` `Surface` — is cheap to copy; and it
+            // `&Theme` — is cheap to copy; and it
             // returns the same tree shape every run, so the scrollable's
             // widget state, including its offset, survives a resize).
             //
@@ -745,23 +742,23 @@ impl TrashView {
             iced::widget::responsive(move |size| {
                 let name_units = label_unit_budget(
                     size.width,
-                    t.typography.size.body,
+                    t.typography.roles.body.size,
                     t.sizes.pill_gap,
                     t.sizes.icon_row,
                 );
                 let path_units = label_unit_budget(
                     size.width,
-                    t.typography.size.secondary,
+                    t.typography.roles.secondary.size,
                     t.sizes.pill_gap,
                     t.sizes.icon_row,
                 );
                 let rows: Vec<Element<'a, Message>> = self
                     .items
                     .iter()
-                    .map(|item| item_row(t, s, item, name_units, path_units))
+                    .map(|item| item_row(t, item, name_units, path_units))
                     .collect();
                 scrollable(column(rows).width(Fill))
-                    .style(style::scrollable::rest(t, s))
+                    .style(style::scrollable::rest(t, Chrome::Window))
                     .width(Fill)
                     .height(Fill)
                     .into()
@@ -869,12 +866,12 @@ fn watch(watched: &Watched) -> BoxStream<'static, Message> {
 }
 
 /// One line of small text under the toolbar.
-fn note_line<'a>(t: &'a Theme, s: Surface, note: String) -> Element<'a, Message> {
+fn note_line<'a>(t: &'a Theme, note: String) -> Element<'a, Message> {
     container(
         text(note)
-            .size(t.typography.size.secondary)
+            .size(t.typography.roles.secondary.size)
             .font(convert::ui_font(t))
-            .color(t.on(s).secondary.into_iced()),
+            .color(t.ground(Chrome::Window).text.secondary.into_iced()),
     )
     .width(Fill)
     .padding([0.0, t.sizes.pill_gap])
@@ -883,23 +880,28 @@ fn note_line<'a>(t: &'a Theme, s: Surface, note: String) -> Element<'a, Message>
 
 /// `can_empty`: there is something to delete, and it isn't being deleted
 /// already. Without it the button is drawn disabled.
-fn toolbar<'a>(t: &'a Theme, s: Surface, can_empty: bool) -> Element<'a, Message> {
+fn toolbar<'a>(t: &'a Theme, can_empty: bool) -> Element<'a, Message> {
     let title = text(tr!("trash-title"))
-        .size(t.typography.size.dialog_title)
+        .size(t.typography.roles.dialog_title.size)
         .font(convert::display_font(t))
-        .color(t.on(s).primary.into_iced());
+        .color(t.ground(Chrome::Window).text.primary.into_iced());
 
     let empty_content = row![
-        icon::icon(Icon::Trash2, t.sizes.icon_row, t.on(s).primary.into_iced()),
+        icon::icon(
+            t,
+            Icon::Trash2,
+            t.sizes.icon_row,
+            t.ground(Chrome::Window).control.rest_text.into_iced()
+        ),
         text(tr!("trash-empty-button"))
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     ]
     .spacing(t.sizes.pill_gap)
     .align_y(Center);
     let mut empty_button = button(empty_content)
-        .style(style::button::rest(t, s, Chrome::Window))
-        .padding(t.paddings.pill_button);
+        .style(style::button::rest(t, Chrome::Window))
+        .padding(PADDINGS.pill_button);
     if can_empty {
         empty_button = empty_button.on_press(Message::EmptyRequested);
     }
@@ -912,7 +914,7 @@ fn toolbar<'a>(t: &'a Theme, s: Surface, can_empty: bool) -> Element<'a, Message
             .align_y(Center)
             .width(Fill),
     )
-    .style(style::container::inset(t, s))
+    .style(style::container::inset(t, Chrome::Window))
     .width(Fill)
     .height(t.sizes.window_header)
     .padding([0.0, t.sizes.pill_gap])
@@ -927,32 +929,32 @@ fn toolbar<'a>(t: &'a Theme, s: Surface, can_empty: bool) -> Element<'a, Message
 /// per-conflict data). `App` never sees this state at all — it's entirely
 /// local to `TrashView`, the same "self-contained per-surface state"
 /// posture `DirectoryView`'s own inline-rename state takes.
-fn confirm_strip<'a>(t: &'a Theme, s: Surface, question: String) -> Element<'a, Message> {
+fn confirm_strip<'a>(t: &'a Theme, question: String) -> Element<'a, Message> {
     // Takes the width the buttons leave and wraps there, so a question that
     // names disks never pushes them out of a narrow window.
     let label = text(question)
         .width(Fill)
         .wrapping(text::Wrapping::WordOrGlyph)
-        .size(t.typography.size.body)
+        .size(t.typography.roles.body.size)
         .font(convert::ui_font(t))
-        .color(t.on(s).primary.into_iced());
+        .color(t.ground(Chrome::Window).text.primary.into_iced());
 
     let cancel = button(
         text(tr!("action-cancel"))
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     )
-    .style(style::button::rest(t, s, Chrome::Window))
-    .padding(t.paddings.pill_button)
+    .style(style::button::rest(t, Chrome::Window))
+    .padding(PADDINGS.pill_button)
     .on_press(Message::EmptyCancelClicked);
 
     let confirm = button(
         text(tr!("trash-empty-button"))
-            .size(t.typography.size.body)
+            .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     )
-    .style(style::button::rest(t, s, Chrome::Window))
-    .padding(t.paddings.pill_button)
+    .style(style::button::rest(t, Chrome::Window))
+    .padding(PADDINGS.pill_button)
     .on_press(Message::EmptyConfirmClicked);
 
     // Takes the toolbar's own `style::container::inset` ground (Stage 12):
@@ -973,7 +975,7 @@ fn confirm_strip<'a>(t: &'a Theme, s: Surface, question: String) -> Element<'a, 
         .spacing(t.sizes.pill_gap)
         .align_y(Center),
     )
-    .style(style::container::inset(t, s))
+    .style(style::container::inset(t, Chrome::Window))
     .width(Fill)
     .padding(iced::Padding::ZERO.right(t.sizes.pill_gap))
     .into()
@@ -987,7 +989,6 @@ fn confirm_strip<'a>(t: &'a Theme, s: Surface, question: String) -> Element<'a, 
 /// same measurement.
 fn item_row<'a>(
     t: &'a Theme,
-    s: Surface,
     item: &'a TrashedItem,
     name_units: usize,
     path_units: usize,
@@ -999,7 +1000,12 @@ fn item_row<'a>(
     } else {
         Icon::File
     };
-    let icon = icon::icon(glyph, t.sizes.icon_row, t.on(s).primary.into_iced());
+    let icon = icon::icon(
+        t,
+        glyph,
+        t.sizes.icon_row,
+        t.ground(Chrome::Window).text.primary.into_iced(),
+    );
 
     let name = item
         .original_path
@@ -1030,40 +1036,41 @@ fn item_row<'a>(
     // Only the *rendering* is shortened. `item.original_path` and
     // `item.id` are untouched, so Restore still keys off the real path —
     // nothing downstream ever sees an elided string.
-    let name_text = text(saola_theme::overflow::truncate(&name, name_units))
-        .size(t.typography.size.body)
+    let name_text = text(midgard::overflow::truncate(&name, name_units))
+        .size(t.typography.roles.body.size)
         .font(convert::ui_font(t))
         .wrapping(iced::widget::text::Wrapping::None);
-    let original = text(saola_theme::overflow::truncate(
+    let original = text(midgard::overflow::truncate(
         &item.original_path.display().to_string(),
         path_units,
     ))
-    .size(t.typography.size.secondary)
+    .size(t.typography.roles.secondary.size)
     .font(convert::mono_font(t))
-    .color(t.on(s).secondary.into_iced())
+    .color(t.ground(Chrome::Window).text.secondary.into_iced())
     .wrapping(iced::widget::text::Wrapping::None);
     let labels = column![name_text, original].spacing(2.0).width(Fill);
 
     let date = text(format_record_date(&item.deletion_date))
-        .size(t.typography.size.secondary)
+        .size(t.typography.roles.secondary.size)
         .font(convert::mono_font(t))
-        .color(t.on(s).secondary.into_iced());
+        .color(t.ground(Chrome::Window).text.secondary.into_iced());
 
     let restore_content = row![
         icon::icon(
+            t,
             Icon::RotateCcw,
             t.sizes.icon_row,
-            t.on(s).primary.into_iced()
+            t.ground(Chrome::Window).text.primary.into_iced()
         ),
         text(tr!("trash-restore"))
-            .size(t.typography.size.label)
+            .size(t.typography.roles.label.size)
             .font(convert::ui_font(t)),
     ]
     .spacing(t.sizes.gap_tight)
     .align_y(Center);
     let restore = button(restore_content)
-        .style(style::button::bare(t, s))
-        .padding(t.paddings.strip)
+        .style(style::button::bare(t, Chrome::Window))
+        .padding(PADDINGS.strip)
         .width(Length::Fixed(RESTORE_COLUMN))
         .on_press_with(|| Message::RestoreRequested(item.id.clone()));
 
@@ -1131,8 +1138,8 @@ mod tests {
     }
 
     /// Today's tokens, spelled out once: `sizes.pill_gap` 8,
-    /// `sizes.icon_row` 16, `typography.size.body` 13.5,
-    /// `typography.size.secondary` 12.5.
+    /// `sizes.icon_row` 16, `typography.roles.body.size` 13.5,
+    /// `typography.roles.secondary.size` 12.5.
     fn name_budget(width: f32) -> usize {
         label_unit_budget(width, 13.5, 8.0, 16.0)
     }
@@ -1201,8 +1208,8 @@ mod tests {
         assert_eq!(name_units, 14);
         assert_eq!(path_units, 15);
 
-        let name = |s: &str| saola_theme::overflow::truncate(s, name_units);
-        let path = |s: &str| saola_theme::overflow::truncate(s, path_units);
+        let name = |s: &str| midgard::overflow::truncate(s, name_units);
+        let path = |s: &str| midgard::overflow::truncate(s, path_units);
 
         // The long ASCII name from the on-screen verification tree: 13
         // characters of prefix plus the single `…`.
@@ -1702,8 +1709,8 @@ mod tests {
         let _ = view.update(Message::Loaded(Ok(vec![item; 100])));
         let _ = std::fs::remove_dir_all(&root);
 
-        let theme = Theme::saola();
-        let font = saola_theme::convert::ui_font(&theme);
+        let theme = Theme::classic(midgard::theme::Mode::Light);
+        let font = midgard::convert::ui_font(&theme);
         let mut renderer = <iced::Renderer as Headless>::new(font, Pixels(16.0), Some("tiny-skia"))
             .now_or_never()
             .flatten()
@@ -1713,7 +1720,7 @@ mod tests {
         // and says where its scrollables are.
         let mut frame = |view: &TrashView, wheel: f32| {
             let mut ui = UserInterface::build(
-                view.view(&theme, Surface::Paper),
+                view.view(&theme),
                 Size::new(800.0, 600.0),
                 std::mem::take(&mut cache),
                 &mut renderer,

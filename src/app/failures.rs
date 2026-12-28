@@ -340,6 +340,7 @@ mod tests {
         app, assert_refusal_never_hides_a_failure, assert_shows_op_failure, fail_op, start_op,
     };
     use super::*;
+    use midgard::theme::PADDINGS;
     use skidbladnir::core::fs::{bulk_rename, undo};
     use ui::dirview::DeleteMode;
 
@@ -586,7 +587,7 @@ mod tests {
     fn close_button_beside(screen: &Screen, headline: iced::Rectangle) -> iced::Point {
         let t = &screen.app.theme;
         // The headline ends where the gap before the button starts.
-        let button = t.sizes.icon_row + 2.0 * t.paddings.strip[1];
+        let button = t.sizes.icon_row + 2.0 * PADDINGS.strip[1];
         iced::Point::new(
             headline.x + headline.width + t.sizes.pill_gap + button / 2.0,
             headline.center_y(),
@@ -791,7 +792,7 @@ mod tests {
                 }
                 let case = format!("height {height}, details {details}");
                 let line = iced::widget::text::LineHeight::default()
-                    .to_absolute(screen.app.theme.typography.size.secondary.into())
+                    .to_absolute(screen.app.theme.typography.roles.secondary.size.into())
                     .0;
                 let button = if details { "Hide details" } else { "Details" };
                 let mut last_bottom = 0.0;
@@ -1035,9 +1036,9 @@ mod tests {
         Paragraph::with_text(core_text::Text {
             content: text,
             bounds: iced::Size::new(width, f32::INFINITY),
-            size: iced::Pixels(theme.typography.size.secondary),
+            size: iced::Pixels(theme.typography.roles.secondary.size),
             line_height: Default::default(),
-            font: saola_theme::convert::ui_font(theme),
+            font: midgard::convert::ui_font(theme),
             align_x: core_text::Alignment::Default,
             align_y: iced::alignment::Vertical::Top,
             shaping: iced::widget::text::Shaping::Advanced,
@@ -1053,7 +1054,7 @@ mod tests {
         screen.event(Event::Window(iced_window::Event::Focused));
         let drawn = screen.texts_starting("Couldn't ");
         assert!(!drawn.is_empty(), "{when}: no notice");
-        let line = screen.app.theme.typography.size.secondary * 1.3;
+        let line = screen.app.theme.typography.roles.secondary.size * 1.3;
         let mut strips: Vec<iced::Rectangle> = Vec::new();
         // The last reported is drawn on top.
         for ((bounds, text), told) in drawn.iter().zip(told.iter().rev()) {
@@ -1147,7 +1148,14 @@ mod tests {
                 screen.event(Event::Window(iced_window::Event::Focused));
                 let drawn = screen.texts_starting("Couldn't ");
                 let (_, text) = drawn.first().expect("a notice");
-                let ground = saola_theme::ColorExt::into_iced(screen.app.theme.palette.paper);
+                let ground = midgard::ColorExt::into_iced(
+                    screen
+                        .app
+                        .theme
+                        .ground(midgard::Chrome::Window)
+                        .surface
+                        .raised,
+                );
                 screen.assert_readable(text, ground, &format!("{what}, {width}x{height}"));
             }
         }

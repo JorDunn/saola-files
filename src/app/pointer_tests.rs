@@ -6,12 +6,15 @@
 use std::path::PathBuf;
 
 use iced::{Event, Point, Rectangle, Vector, mouse, touch};
+use midgard::Theme;
+use midgard::theme::Mode as ThemeMode;
 
 use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
 use skidbladnir::core::fs::{ops, trash};
 use skidbladnir::core::vfs::Location;
 use skidbladnir::keymap::Action;
 use skidbladnir::ui::dialogs::bulk_rename::Mode;
+use skidbladnir::ui::dialogs::undo_toast::Toast;
 use skidbladnir::ui::dirview::{self, BulkRenameRequest};
 use skidbladnir::ui::trashview::Message as Trash;
 use skidbladnir::{cli, config, core, ui};
@@ -56,10 +59,15 @@ fn file(name: String) -> (Location, FileEntry) {
 
 /// A window on a long folder, with many saved servers for the connect dialog.
 fn screen() -> Screen {
+    screen_with("")
+}
+
+/// [`screen`] with more lines at the top of `files.toml`.
+fn screen_with(knobs: &str) -> Screen {
     let servers: String = (0..30)
         .map(|n| format!("[[server]]\nname = \"server-{n:02}\"\nuri = \"sftp://h{n}/\"\n"))
         .collect();
-    let contents = format!("confirm-empty-trash = true\n{servers}");
+    let contents = format!("confirm-empty-trash = true\n{knobs}\n{servers}");
     let mut app = App::new(
         config::Config::parse(&contents).expect("valid TOML"),
         cli::Cli::default(),
@@ -413,9 +421,9 @@ fn a_press_beside_a_field_keeps_what_was_typed() {
     for modal in [Modal::Connect, Modal::BulkRename] {
         let mut screen = screen();
         open(&mut screen, modal);
-        // Only Bulk rename focuses its field itself; else do what Tab does.
+        // Only Bulk rename focuses its field itself; else do what Tab would.
         if modal == Modal::Connect {
-            screen.run(iced::widget::operation::focus_next());
+            screen.focus_first_field();
         }
         screen.type_text("typed");
         screen.resize(1400.0, 800.0);
@@ -729,4 +737,72 @@ fn the_conflict_question_can_be_scrolled_to_its_end_in_the_smallest_window() {
         visible.height + 0.5 >= bounds.height,
         "{bounds:?}: {visible:?}"
     );
+}
+
+#[test]
+fn the_surface_setting_picks_classic_light_or_dark() {
+    for (knobs, mode) in [
+        ("", ThemeMode::Light),
+        ("surface = \"paper\"", ThemeMode::Light),
+        ("surface = \"ink\"", ThemeMode::Dark),
+    ] {
+        let screen = screen_with(knobs);
+        assert!(screen.app.theme == Theme::classic(mode), "{knobs:?}");
+    }
+}
+
+/// The library's themes differ in type, geometry and colors. The app draws
+/// only Classic today, and is meant to work in any of them.
+#[test]
+fn the_main_views_draw_in_every_built_in_theme_and_mode() {
+    for theme in [
+        Theme::classic(ThemeMode::Light),
+        Theme::classic(ThemeMode::Dark),
+        Theme::index(ThemeMode::Light),
+        Theme::index(ThemeMode::Dark),
+    ] {
+        let at = format!("{} {:?}", theme.name, theme.mode);
+
+        // The list, then a menu, the toast and a dialog over it.
+        let mut list = screen();
+        list.app.theme = theme.clone();
+        list.draw_again();
+        list.drawn();
+        assert!(list.find("file-05").is_some(), "{at}: list");
+
+        let id = list.app.focused;
+        list.update(directory_message((
+            id,
+            dirview::Message::Menu(dirview::menu::Message::Open),
+        )));
+        list.drawn();
+        assert!(list.find("New Folder").is_some(), "{at}: menu");
+        list.update(directory_message((
+            id,
+            dirview::Message::Menu(dirview::menu::Message::Close),
+        )));
+
+        list.app.undo_toast = Some(Toast::new("Moved".to_owned(), std::time::Instant::now()));
+        list.draw_again();
+        list.drawn();
+        assert!(list.find("Undo").is_some(), "{at}: toast");
+
+        open(&mut list, Modal::ConfirmDelete);
+        list.drawn();
+        assert!(list.find("Cancel").is_some(), "{at}: dialog");
+
+        let mut grid = screen_with("view = \"grid\"");
+        grid.app.theme = theme.clone();
+        grid.draw_again();
+        grid.drawn();
+        assert!(grid.find("file-05").is_some(), "{at}: grid");
+
+        let scratch = Scratch::new();
+        let mut trash = screen();
+        trash.app.theme = theme;
+        show_trash(&mut trash, &scratch);
+        trash.draw_again();
+        trash.drawn();
+        assert!(trash.find("trashed-05").is_some(), "{at}: trash");
+    }
 }

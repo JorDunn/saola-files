@@ -18,8 +18,9 @@
 
 use iced::widget::{button, container, row, text};
 use iced::{Center, Element, Fill};
-use saola_theme::icon::{self, Icon};
-use saola_theme::{Chrome, ColorExt, Surface, Theme, convert, style, widget};
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
+use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
 use crate::config::View;
 use crate::core::vfs::Caps;
@@ -28,22 +29,11 @@ use crate::tr;
 use crate::ui::breadcrumbs;
 use crate::ui::dirview::{self, DirectoryView};
 
-pub fn view<'a>(
-    t: &'a Theme,
-    s: Surface,
-    state: &'a DirectoryView,
-) -> Element<'a, dirview::Message> {
+pub fn view<'a>(t: &'a Theme, state: &'a DirectoryView) -> Element<'a, dirview::Message> {
     let mut items: Vec<Element<'a, dirview::Message>> = vec![
+        nav_button(t, Icon::ArrowLeft, state.can_go_back(), Action::HistoryBack),
         nav_button(
             t,
-            s,
-            Icon::ArrowLeft,
-            state.can_go_back(),
-            Action::HistoryBack,
-        ),
-        nav_button(
-            t,
-            s,
             Icon::ArrowRight,
             state.can_go_forward(),
             Action::HistoryForward,
@@ -51,20 +41,20 @@ pub fn view<'a>(
         // Ascend is always wired: at the filesystem root `location.parent()`
         // is `None`, so `apply_action` already degrades that to "no event"
         // rather than needing this button to know the root in advance.
-        nav_button(t, s, Icon::ArrowUp, true, Action::Ascend),
-        breadcrumbs::view(t, s, state),
-        view_switcher(t, s, state.view_mode()),
-        hidden_toggle(t, s, state.show_hidden()),
+        nav_button(t, Icon::ArrowUp, true, Action::Ascend),
+        breadcrumbs::view(t, state),
+        view_switcher(t, state.view_mode()),
+        hidden_toggle(t, state.show_hidden()),
     ];
 
     // Capability-honest UI (CLAUDE.md): a backend that can already signal
     // changes (`Caps::WATCH`) doesn't get a manual refresh button — one
     // would just be redundant chrome, not a real affordance.
     if !state.caps().contains(Caps::WATCH) {
-        items.push(nav_button(t, s, Icon::RefreshCw, true, Action::Refresh));
+        items.push(nav_button(t, Icon::RefreshCw, true, Action::Refresh));
     }
 
-    items.push(overflow_button(t, s));
+    items.push(overflow_button(t));
 
     let content = row(items)
         .spacing(t.sizes.pill_gap)
@@ -83,7 +73,7 @@ pub fn view<'a>(
     // window edge and from the listing below comes from `ui::explorer`
     // (`sizes.island_gap`), not from here.
     container(content)
-        .style(style::container::inset(t, s))
+        .style(style::container::inset(t, Chrome::Window))
         .width(Fill)
         .height(t.sizes.window_header)
         .padding([0.0, t.sizes.pill_gap])
@@ -103,19 +93,18 @@ pub fn view<'a>(
 /// (not the button style) must choose.
 fn nav_button<'a>(
     t: &'a Theme,
-    s: Surface,
     glyph: Icon,
     enabled: bool,
     action: Action,
 ) -> Element<'a, dirview::Message> {
     let tint = if enabled {
-        widget::role(t, s, widget::Emphasis::Rest)
+        widget::role(t, Chrome::Window, widget::Emphasis::Rest)
     } else {
-        widget::role(t, s, widget::Emphasis::Disabled)
+        widget::role(t, Chrome::Window, widget::Emphasis::Disabled)
     };
     widget::icon_button(
         t,
-        s,
+        Chrome::Window,
         glyph,
         None,
         tint,
@@ -128,10 +117,9 @@ fn nav_button<'a>(
 /// label-only `segmented_row` adoption had to drop (that constructor has
 /// no icon slot; the icon-only sibling was added upstream for exactly
 /// this view-switcher shape, per its doc comment).
-fn view_switcher<'a>(t: &'a Theme, s: Surface, mode: View) -> Element<'a, dirview::Message> {
+fn view_switcher<'a>(t: &'a Theme, mode: View) -> Element<'a, dirview::Message> {
     widget::segmented_row_icons(
         t,
-        s,
         Chrome::Window,
         &[(View::List, Icon::List), (View::Grid, Icon::LayoutGrid)],
         &mode,
@@ -144,7 +132,7 @@ fn view_switcher<'a>(t: &'a Theme, s: Surface, mode: View) -> Element<'a, dirvie
     )
 }
 
-/// The hidden-files toggle: an ordinary pill that's `active` (terracotta)
+/// The hidden-files toggle: an ordinary pill that's `active` (filled)
 /// when dotfiles are showing, `rest` otherwise — the same on/off language
 /// as the segmented switcher above, just a single control instead of two.
 /// The glyph itself tracks the same state the label does: an open eye
@@ -152,26 +140,27 @@ fn view_switcher<'a>(t: &'a Theme, s: Surface, mode: View) -> Element<'a, dirvie
 /// `style::button::emphasis` (Stage 12) picks between the two recipes
 /// behind one closure type — the exact constraint that helper's own doc
 /// comment names this call site as an example of.
-fn hidden_toggle<'a>(t: &'a Theme, s: Surface, active: bool) -> Element<'a, dirview::Message> {
+fn hidden_toggle<'a>(t: &'a Theme, active: bool) -> Element<'a, dirview::Message> {
     let glyph = if active { Icon::Eye } else { Icon::EyeOff };
-    // Active means the pill is filled terracotta, whose foreground is ivory
-    // on either ground — so that arm is `palette.paper`, not a role read.
+    // The glyph is tinted here, not by the button, so it takes the label
+    // color of the filled or resting control it sits in.
+    let ground = t.ground(Chrome::Window);
     let color = if active {
-        t.palette.paper
+        ground.interaction.on_active
     } else {
-        t.on(s).primary
+        ground.control.rest_text
     };
     let content = row![
-        icon::icon(glyph, t.sizes.icon_row, color.into_iced()),
+        icon::icon(t, glyph, t.sizes.icon_row, color.into_iced()),
         text(tr!("header-hidden"))
-            .size(t.typography.size.label)
+            .size(t.typography.roles.label.size)
             .font(convert::ui_font(t)),
     ]
     .spacing(t.sizes.gap_tight)
     .align_y(Center);
     button(content)
-        .style(style::button::emphasis(t, s, Chrome::Window, active))
-        .padding(t.paddings.pill_button)
+        .style(style::button::emphasis(t, Chrome::Window, active))
+        .padding(PADDINGS.pill_button)
         .on_press(dirview::Message::Action(Action::ToggleHidden))
         .into()
 }
@@ -179,13 +168,13 @@ fn hidden_toggle<'a>(t: &'a Theme, s: Surface, active: bool) -> Element<'a, dirv
 /// The overflow menu trigger: opens `ui::menus`'s context menu
 /// (`menu::Message::Open`) — Stage 6's real wiring of the chrome slot Stage 4
 /// reserved.
-fn overflow_button<'a>(t: &'a Theme, s: Surface) -> Element<'a, dirview::Message> {
+fn overflow_button<'a>(t: &'a Theme) -> Element<'a, dirview::Message> {
     widget::icon_button(
         t,
-        s,
+        Chrome::Window,
         Icon::Ellipsis,
         None,
-        t.on(s).primary.into_iced(),
+        t.ground(Chrome::Window).text.primary.into_iced(),
         Some(dirview::Message::Menu(dirview::menu::Message::Open)),
     )
 }

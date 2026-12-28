@@ -69,7 +69,7 @@ fluent-bundle = "0.16"
 futures = "0.3"
 
 # GUI toolkit. Surveyed 2026-08-08: iced is the only toolkit the Saola
-# ecosystem targets (saola-theme is an iced style crate; panel, capture and
+# ecosystem targets (libmidgard is an iced style crate; panel, capture and
 # lockscreen are all iced 0.14), so there was no real alternative to weigh —
 # GTK/Qt would orphan the design system. Unlike the panel/capture this app is
 # an ordinary toplevel window, not a layer-shell surface, so there is no
@@ -132,6 +132,15 @@ jiff = { version = "1.1", default-features = false, features = [
     "tz-system",
     "tzdb-zoneinfo",
 ] }
+
+# The Midgard design system: theme roles, iced style helpers and widgets
+# (imported as `midgard`). `tag` and `version` must move together, never
+# `branch = "main"`, and bumping them is a deliberate, reviewed change (see
+# AGENTS.md "Design language"). Pinned 2026-12-28 at 2.6.0, replacing
+# saola-theme, without the `live` feature: the app draws the built-in Classic
+# theme and does not follow `theme.toml` yet. 2.7.0 was left out: it shipped
+# with known faults.
+libmidgard = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "libmidgard-v2.6.0", version = "2.6.0" }
 
 # `core::thumbs` (Stage 11) — writing the freedesktop thumbnail spec's
 # required `tEXt` metadata chunks (`Thumb::URI`/`Thumb::MTime`) and reading
@@ -298,60 +307,6 @@ russh-sftp = { version = "2.4", optional = true, default-features = true }
 #    crate for one number and only reports available space, not total/free.
 rustix = { version = "1", default-features = false, features = ["fs", "std"] }
 
-# The Saola design system: tokens (colors, typography, radii, sizes) and
-# iced style helpers. `tag` and `version` must move together — cargo errors
-# if they disagree, which is the guard against drifting off a released tag.
-# Never point this at `branch = "main"`; bumping the tag is a deliberate,
-# reviewed change (see CLAUDE.md "Design language").
-# Pinned 2026-08-08 at the same tag the panel and capture use.
-# Bumped 2026-08-10 to v0.9.0 for `saola_theme::overflow::truncate` — the
-# design language's shared answer to text that doesn't fit (style guide §7's
-# default mode: cut at a character limit, one `…`, no motion). `ui/dirview/
-# grid.rs` calls it on tile labels; before the bump a long filename wrapped
-# and overflowed the fixed tile-row height the grid's virtualization math
-# assumes. Ported into the theme rather than written locally per CLAUDE.md's
-# "if a style is missing, add it to saola-theme — never restyle locally".
-# Bumped again 2026-08-10 to v0.10.0: `truncate`'s budget is now counted in
-# UAX #11 East-Asian *width units* (wide/fullwidth char = 2, narrow = 1,
-# control = 0) instead of raw `char`s. This is the upstream fix for the
-# limitation grid.rs used to disclose — a 13-character CJK label was cut to
-# 13 *characters*, which paints ~145 px in a 96 px tile and spilled into the
-# neighbouring label. Same "add it to saola-theme, never patch locally" rule:
-# every surface with a width cap gets the fix at once. Narrow-only input is
-# unaffected (for all-narrow text the arithmetic is exactly the old character
-# count), so Latin labels render byte-for-byte as they did at 0.9.0.
-# Bumped again 2026-08-11 to v0.11.0 for `saola_theme::overflow::unit_budget`
-# — the pixels → width-units conversion that used to live here as grid.rs's
-# private `LABEL_AVG_ADVANCE_EM` + `label_unit_budget`. The list view needs
-# the same arithmetic for its flexible name column, and two surfaces sharing
-# a calibration constant is exactly the "shared helpers go upstream" rule:
-# the 0.55 em average advance and the floor-of-4 rationale now have one home
-# (and one test suite) instead of a copy per view. Behaviour at today's
-# tokens is identical — `unit_budget(96.0, 12.5)` is still 13.
-# Bumped 2026-08-17 to v0.13.0 for two breaking changes, both resolving items
-# tracked in docs/UPSTREAM-THEME-DEBT.md: rest-recipe helpers now take a
-# `Chrome` (`Chrome::Shell` for panel/popover-style ink chrome,
-# `Chrome::Window` for controls inside this app's own window) so an
-# unselected control no longer paints a full-opacity ivory pill on an ink
-# window; and `widget::breadcrumb` takes a trailing width budget, replacing
-# this app's stopgap scrollable wrapper (`ui/breadcrumbs.rs`) with the real
-# upstream fix.
-# Bumped again 2026-09-06 to v0.15.0 to track the family's current release.
-# 0.14.0 made the notification card kit alpha-aware — `icon_tile` and
-# `life_rule` now take the card's `alpha` so the tile and countdown rule fade
-# at the same rate as the card they sit on — and gave `toast_alpha` an
-# ease-out entrance. 0.15.0 added `bar_row_container`, `avatar::placeholder`,
-# and their supporting tokens, none of which this app uses yet.
-# Bumped again 2026-11-19 to v0.17.0 to track the release. 0.16.0 added
-# `notification::icon_tile_colored` and 0.17.0 added launcher grid tiles and
-# touch-size tokens (`button::app_tile`, `list_row_touch`, edge-strip sizes);
-# both are additive and unused here. saola-tokens moved 0.9.0 -> 0.10.0 with it.
-# Bumped again 2026-11-20 to v0.20.0 for the window status bar. 0.18.0 added 41
-# Lucide glyphs, 0.19.0 added `widget::status_bar`, `capacity_meter` and
-# `text::meta` (status bar, issue #23), 0.20.0 added `widget::search_field`.
-# All additive; nothing here needed migrating.
-saola-theme = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "saola-theme-v0.20.0", version = "0.20.0" }
-
 # `modules::local`'s `spawn_blocking` calls (Stage 3 — CLAUDE.md: "One
 # async runtime: iced's tokio executor and zbus's tokio integration share
 # it; never construct a second"). Already pulled in transitively by iced's
@@ -393,7 +348,7 @@ unic-langid = "0.9"
 # Unicode rules (UAX #29) in pure Rust and is already in the build through
 # iced's text stack (`cosmic-text`). Hand-written rules would be large and go
 # stale; `icu_segmenter` does the same with much more data and is not already
-# built; `saola_theme::overflow` cuts between `char`s by design.
+# built; `midgard::overflow` cuts between `char`s by design.
 unicode-segmentation = "1.12"
 
 # `core::clipboard_interop` (Stage 10) — writing `text/uri-list` +

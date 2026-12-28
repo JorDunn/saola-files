@@ -602,19 +602,12 @@ mod tests {
         mode(0o755);
 
         assert_eq!(here(&app), folder.here());
-        let theme = saola_theme::Theme::saola();
+        let theme = midgard::Theme::classic(midgard::theme::Mode::Light);
         let mime = core::mime::MimeDb::default();
         let thumbs = core::thumbs::ThumbCache::new(1);
         let apps = core::apps::AppsDb::build(&[], &[]);
         let view = app.focused_view().expect("a view");
-        let drawn = view.view(
-            &theme,
-            saola_theme::Surface::Paper,
-            &mime,
-            &thumbs,
-            &apps,
-            false,
-        );
+        let drawn = view.view(&theme, &mime, &thumbs, &apps, false);
         let said = iced_test::simulator(drawn)
             .find(skidbladnir::tr!("dirview-left-out").as_str())
             .is_ok();

@@ -24,7 +24,7 @@
 #[cfg(test)]
 use iced::keyboard;
 use iced::{Point, Rectangle, Size, Task};
-use saola_theme::tokens::Sizes;
+use midgard::theme::Sizes;
 
 use crate::config::View;
 
@@ -210,6 +210,7 @@ pub(super) fn cursor_row_anchor(
 mod tests {
     use super::super::test_support::*;
     use super::*;
+    use midgard::theme::SIZES;
     use std::ffi::OsString;
 
     fn selected_names(view: &DirectoryView) -> Vec<OsString> {
@@ -377,7 +378,7 @@ mod tests {
 
     #[test]
     fn list_cursor_row_anchor_sits_under_the_header_and_follows_the_scroll() {
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let rect = cursor_row_anchor(View::List, Some(3), 0.0, 1, &sizes);
         assert_eq!(rect.x, sizes.pill_gap);
         assert_eq!(rect.y, sizes.list_row * 4.0);
@@ -390,7 +391,7 @@ mod tests {
 
     #[test]
     fn grid_cursor_row_anchor_uses_the_tile_column_and_row() {
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         // Index 7 in 3 columns: row 2, column 1.
         let rect = cursor_row_anchor(View::Grid, Some(7), 0.0, 3, &sizes);
         let tile_height = sizes.grid_tile + sizes.grid_tile_label;
@@ -407,14 +408,14 @@ mod tests {
 
     #[test]
     fn a_grid_with_zero_columns_does_not_divide_by_zero() {
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let rect = cursor_row_anchor(View::Grid, Some(4), 0.0, 0, &sizes);
         assert!(rect.x.is_finite() && rect.y.is_finite());
     }
 
     #[test]
     fn no_cursor_anchors_at_the_listing_corner_with_no_height() {
-        let sizes = Sizes::default();
+        let sizes = SIZES;
         let rect = cursor_row_anchor(View::List, None, 0.0, 1, &sizes);
         assert_eq!(rect.height, 0.0);
         assert_eq!(rect.y, sizes.list_row);
