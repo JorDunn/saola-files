@@ -1475,6 +1475,7 @@ mod tests {
         let (_disk, id) = delete_on_a_disk(&mut bench);
         bench.app.trash_view = TrashView::new(true).with_home_trash(bench.scratch.join("Trash"));
         let applied = undo::Applied {
+            log: None,
             result: Ok(undo::Undone::Reverted),
             retry: None,
             unsettled: Vec::new(),

@@ -438,17 +438,63 @@ pub fn name_in_a_reason(name: &str) -> String {
     shorten_name(&name, NAME_IN_A_REASON)
 }
 
+/// Why an undo, or a part of it, failed: worded once for the person and
+/// once for the log. Nothing here writes to the log; whoever shows `said`
+/// writes `log`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoError {
+    /// Short, naming files without the folders above them.
+    pub said: String,
+    /// The same with full paths.
+    pub log: String,
+}
+
+impl UndoError {
+    /// Adds `path` to the log's wording, unless it is there already.
+    pub fn at(mut self, path: impl std::fmt::Display) -> Self {
+        let path = path.to_string();
+        if !self.log.contains(&path) {
+            self.log = format!("{} ({path})", self.log);
+        }
+        self
+    }
+
+    /// This reason, then `next`.
+    pub fn then(self, next: UndoError) -> Self {
+        UndoError {
+            said: tr!("undo-reasons", first = self.said, second = next.said),
+            log: format!("{}; {}", self.log, next.log),
+        }
+    }
+}
+
+/// A sentence with nothing to shorten reads the same in the log.
+impl From<String> for UndoError {
+    fn from(said: String) -> Self {
+        UndoError {
+            log: said.clone(),
+            said,
+        }
+    }
+}
+
+impl From<UndoError> for Cause {
+    fn from(why: UndoError) -> Self {
+        Cause::from(why.said)
+    }
+}
+
 /// `err` in words that name only the file, not the folders above it. For the
 /// undo engine, which reports plain text: a full path in front of "already
-/// exists" left no room for those words. The full error goes to the log.
-pub fn naming_only_the_file(err: VfsError) -> String {
-    eprintln!("skidbladnir: couldn't undo: {err}");
+/// exists" left no room for those words. The full error is kept for the log.
+pub fn naming_only_the_file(err: VfsError) -> UndoError {
+    let log = err.to_string();
     let cut = |name: &str| name_in_a_reason(name);
     let short = |location: String| match file_name(&location) {
         Some(name) => quoted(&cut(&name)),
         None => location,
     };
-    match err {
+    let said = match err {
         VfsError::NotFound { location } => VfsError::NotFound {
             location: short(location),
         },
@@ -468,8 +514,11 @@ pub fn naming_only_the_file(err: VfsError) -> String {
             message: without_folders(&message, &cut),
         },
         other => other,
+    };
+    UndoError {
+        said: said.to_string(),
+        log,
     }
-    .to_string()
 }
 
 /// [`reason_text`] for a part of the core that words a reason of its own
@@ -719,18 +768,18 @@ mod tests {
         let taken = VfsError::AlreadyExists {
             location: format!("{folder}/a.txt"),
         };
-        assert_eq!(naming_only_the_file(taken), "“a.txt” already exists");
+        assert_eq!(naming_only_the_file(taken).said, "“a.txt” already exists");
         let system = other(&format!(
             "{folder}/a.txt: Directory not empty (os error 39)"
         ));
         assert_eq!(
-            naming_only_the_file(system),
+            naming_only_the_file(system).said,
             "“a.txt”: Directory not empty (os error 39)"
         );
         let long = VfsError::AlreadyExists {
             location: format!("{folder}/{}.txt", "n".repeat(200)),
         };
-        let words = naming_only_the_file(long);
+        let words = naming_only_the_file(long).said;
         assert!(
             words.chars().count() < 80 && words.contains(".txt”"),
             "{words}"

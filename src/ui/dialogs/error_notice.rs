@@ -69,9 +69,14 @@
 //!
 //! # Severity is wording
 //!
-//! No danger colour exists in the style guide. The strip is the same
-//! `footer_strip` the progress strip and undo toast use, with an
-//! `Icon::Info` glyph; the sentence says what is wrong.
+//! No danger colour exists in the style guide. A strip looks like the
+//! `widget::footer_strip` of the progress strip and undo toast, with an
+//! `Icon::Info` glyph; the sentence says what is wrong. It is drawn here,
+//! not by that function, because it has to grow with a long sentence.
+//!
+//! A strip can grow taller than the room for notices, which then scrolls.
+//! The glyph and the buttons stay at its top, so the close button is in view
+//! without scrolling.
 //!
 //! State lives here and is mutated by [`update`]; `App` owns the [`Slot`]
 //! and the Esc routing. Like the other dialogs this module holds no clock
@@ -81,7 +86,7 @@ use iced::widget::text::Wrapping;
 use iced::widget::{
     Space, button, column, container, keyed_column, responsive, row, scrollable, text,
 };
-use iced::{Center, Element, Fill, Padding, Shrink};
+use iced::{Center, Element, Fill, Shrink};
 use midgard::icon::{self, Icon};
 use midgard::theme::PADDINGS;
 use midgard::{Chrome, ColorExt, Theme, convert, style};
@@ -569,20 +574,24 @@ fn notice_view<'a>(
         font,
     );
 
-    // As tall as the theme's footer strip, or as the sentence if it is taller:
-    // `widget::footer_strip` has a fixed height, so this is its own recipe
-    // with the height as a least one.
+    // As tall as the theme's footer strip, or as the sentence if it is taller.
+    // TODO(libmidgard): `widget::footer_strip` has a fixed height, so this is
+    // its own recipe with the height as a least one. libmidgard needs to let
+    // `footer_strip` take a least height (or add a variant that does); then
+    // draw the strip with it.
     let edge = t.sizes.pill_gap / 2.0;
-    let least_height = Space::new().height(t.sizes.ops_strip - 2.0 * edge);
-    let mut strip = row![least_height, glyph, headline]
-        .spacing(t.sizes.pill_gap)
+    let band_height = t.sizes.ops_strip - 2.0 * edge;
+    // What stands beside the sentence is centred in a band as tall as the
+    // least strip, at the top: in the middle of a very tall strip the close
+    // button would be scrolled out of view.
+    let in_band =
+        move |control: Element<'a, Message>| container(control).height(band_height).align_y(Center);
+    let sentence = row![Space::new().height(band_height), headline]
         .align_y(Center)
         .width(Fill);
-    // The spacer takes no width, so it must not add a gap either.
-    strip = strip.padding(Padding {
-        left: -t.sizes.pill_gap,
-        ..Padding::ZERO
-    });
+    let mut strip = row![in_band(glyph.into()), sentence]
+        .spacing(t.sizes.pill_gap)
+        .width(Fill);
 
     if has_details {
         let label = if open {
@@ -596,30 +605,30 @@ fn notice_view<'a>(
         } else {
             Message::ToggleDetails(notice.id)
         };
-        strip = strip.push(
+        strip = strip.push(in_band(
             button(text(label).size(font_size).font(font))
                 .style(style::button::bare(t, Chrome::Window))
                 .padding(PADDINGS.strip)
-                .on_press(press),
-        );
+                .on_press(press)
+                .into(),
+        ));
     }
 
-    strip = strip.push(
-        FreshPointer::new(
-            button(icon::icon(
-                t,
-                Icon::X,
-                t.sizes.icon_row,
-                t.ground(Chrome::Window).text.primary.into_iced(),
-            ))
-            .style(style::button::bare(t, Chrome::Window))
-            .padding(PADDINGS.strip)
-            .on_press(Message::Dismiss(notice.id)),
-        )
-        // With its place: when a notice below goes, this button can land under
-        // a pointer that is still double-clicking.
-        .for_item(notice.id.0, below),
-    );
+    let close = FreshPointer::new(
+        button(icon::icon(
+            t,
+            Icon::X,
+            t.sizes.icon_row,
+            t.ground(Chrome::Window).text.primary.into_iced(),
+        ))
+        .style(style::button::bare(t, Chrome::Window))
+        .padding(PADDINGS.strip)
+        .on_press(Message::Dismiss(notice.id)),
+    )
+    // With its place: when a notice below goes, this button can land under
+    // a pointer that is still double-clicking.
+    .for_item(notice.id.0, below);
+    strip = strip.push(in_band(close.into()));
 
     let strip = container(strip)
         .style(style::container::card(t, Chrome::Window))
