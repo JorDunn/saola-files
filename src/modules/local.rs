@@ -27,6 +27,10 @@
 //! only ever resolves one `futures` in the graph, so the types are
 //! identical either way `use` names them).
 //!
+//! The task, and with it the inotify instance (a per-user limit that other
+//! programs share), lasts as long as the returned stream: dropping the stream
+//! ends it, also when nothing ever changes in the folder.
+//!
 //! Two inotify gotchas this stage handles explicitly (verified against the
 //! `inotify` crate's own docs, see `EventMask`):
 //! - **Renames split across two raw events** (`IN_MOVED_FROM`/
@@ -50,15 +54,17 @@ use std::ffi::OsString;
 use std::fs;
 use std::future::Future;
 use std::io;
+use std::ops::ControlFlow;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::pin::Pin;
+use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime};
 
 use async_trait::async_trait;
 use futures::SinkExt;
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
+use futures::future;
 use futures::sink::Sink;
 use futures::stream::{BoxStream, StreamExt};
 use inotify::{EventMask, EventStream, Inotify, WatchMask};
@@ -92,7 +98,7 @@ const WATCH_BUFFER_BYTES: usize = 4096;
 /// How many translated [`DirEvent`]s may sit in [`LocalBackend::watch`]'s
 /// bridge channel before `try_send` starts failing (CLAUDE.md: bounded,
 /// `try_send`, never blocking) — past this, [`process_watch_stream`] stops
-/// trying to deliver individual events and waits for room to deliver one
+/// trying to deliver individual events and owes the consumer one
 /// [`DirEvent::Overflow`] instead (see the module docs' "queue overflow"
 /// gotcha).
 const WATCH_CHANNEL_CAPACITY: usize = 64;
@@ -923,53 +929,70 @@ impl Backend for LocalBackend {
     }
 
     fn watch(&self, location: &Location) -> Option<BoxStream<'static, DirEvent>> {
-        let inotify = match Inotify::init() {
-            Ok(inotify) => inotify,
-            Err(err) => {
-                eprintln!("skidbladnir: could not start watching {location}: {err}");
-                return None;
-            }
-        };
+        spawn_watch(location).map(|(events, _task)| events)
+    }
+}
 
-        // `MODIFY`/`ATTRIB`/`CLOSE_WRITE` all fold into `DirEvent::Changed`
-        // downstream (`process_watch_stream`) — kept as separate mask bits
-        // here only because that's how inotify itself reports them.
-        let mask = WatchMask::CREATE
-            | WatchMask::DELETE
-            | WatchMask::MOVED_FROM
-            | WatchMask::MOVED_TO
-            | WatchMask::MODIFY
-            | WatchMask::ATTRIB
-            | WatchMask::CLOSE_WRITE
-            | WatchMask::DELETE_SELF
-            | WatchMask::MOVE_SELF;
-        if let Err(err) = inotify.watches().add(&location.path, mask) {
-            eprintln!("skidbladnir: could not watch {location}: {err}");
+/// [`LocalBackend::watch`], which also hands back the task it spawns so that
+/// a test can wait for it to end.
+fn spawn_watch(location: &Location) -> Option<(BoxStream<'static, DirEvent>, JoinHandle<()>)> {
+    let inotify = match Inotify::init() {
+        Ok(inotify) => inotify,
+        Err(err) => {
+            eprintln!("skidbladnir: could not start watching {location}: {err}");
             return None;
         }
+    };
 
-        let stream = match inotify.into_event_stream(vec![0u8; WATCH_BUFFER_BYTES]) {
-            Ok(stream) => stream,
-            Err(err) => {
-                eprintln!("skidbladnir: could not start an inotify stream for {location}: {err}");
-                return None;
-            }
-        };
-
-        let (tx, rx) = mpsc::channel::<DirEvent>(WATCH_CHANNEL_CAPACITY);
-        // Detached, like `read`/`write`'s spawned work above: the returned
-        // `rx` (boxed below) is what governs how long this runs — dropping
-        // it (the view navigated away, or the whole app shut down) makes
-        // every subsequent `try_send` below fail, which
-        // `process_watch_stream` treats as "nobody's listening anymore"
-        // and exits on. Uses `tokio::spawn` (not `spawn_blocking`, unlike
-        // this file's other backend calls): the inotify `EventStream` is
-        // genuinely non-blocking async I/O against the shared runtime's
-        // `AsyncFd`, not a blocking syscall wrapped for the blocking pool.
-        tokio::spawn(process_watch_stream(stream, tx));
-
-        Some(rx.boxed())
+    // `MODIFY`/`ATTRIB`/`CLOSE_WRITE` all fold into `DirEvent::Changed`
+    // downstream (`process_watch_stream`) — kept as separate mask bits
+    // here only because that's how inotify itself reports them.
+    let mask = WatchMask::CREATE
+        | WatchMask::DELETE
+        | WatchMask::MOVED_FROM
+        | WatchMask::MOVED_TO
+        | WatchMask::MODIFY
+        | WatchMask::ATTRIB
+        | WatchMask::CLOSE_WRITE
+        | WatchMask::DELETE_SELF
+        | WatchMask::MOVE_SELF;
+    if let Err(err) = inotify.watches().add(&location.path, mask) {
+        eprintln!("skidbladnir: could not watch {location}: {err}");
+        return None;
     }
+
+    let stream = match inotify.into_event_stream(vec![0u8; WATCH_BUFFER_BYTES]) {
+        Ok(stream) => stream,
+        Err(err) => {
+            eprintln!("skidbladnir: could not start an inotify stream for {location}: {err}");
+            return None;
+        }
+    };
+
+    let (tx, rx) = mpsc::channel::<DirEvent>(WATCH_CHANNEL_CAPACITY);
+    // A quiet folder never sends, so the task cannot learn from `tx` that the
+    // receiver is gone. `alive` goes into the returned stream and is dropped
+    // with it, which completes `dropped` and wakes the task.
+    let (alive, dropped) = oneshot::channel::<()>();
+    // Detached, like `read`/`write`'s spawned work above. Uses `tokio::spawn`
+    // (not `spawn_blocking`, unlike this file's other backend calls): the
+    // inotify `EventStream` is genuinely non-blocking async I/O against the
+    // shared runtime's `AsyncFd`, not a blocking syscall wrapped for the
+    // blocking pool.
+    let task = tokio::spawn(async move {
+        // `select` returns as soon as either side is done and drops the
+        // other. Dropping the watcher drops the `EventStream` it owns, which
+        // closes the inotify instance.
+        future::select(pin!(process_watch_stream(stream, tx)), dropped).await;
+    });
+    // A `move` closure takes what it names into itself, so naming `alive` is
+    // enough to give it the same lifetime as the stream.
+    let events = rx.map(move |event| {
+        let _ = &alive;
+        event
+    });
+
+    Some((events.boxed(), task))
 }
 
 /// Translate one directory's raw inotify events into [`DirEvent`]s and
@@ -1012,7 +1035,10 @@ async fn process_watch_stream(mut events: EventStream<Vec<u8>>, mut tx: mpsc::Se
                         .collect();
                     pending_moves.retain(|_, &mut (_, at)| at > now);
                     for name in expired {
-                        send_or_mark_overflow(&mut tx, &mut overflowed, DirEvent::Removed(name));
+                        let removed = DirEvent::Removed(name);
+                        if send_or_mark_overflow(&mut tx, &mut overflowed, removed).is_break() {
+                            return;
+                        }
                     }
                     continue;
                 }
@@ -1033,57 +1059,54 @@ async fn process_watch_stream(mut events: EventStream<Vec<u8>>, mut tx: mpsc::Se
             }
         };
 
-        if event.mask.contains(EventMask::Q_OVERFLOW) {
+        let dir_event = if event.mask.contains(EventMask::Q_OVERFLOW) {
             // The kernel dropped events we can't identify — any rename
             // we're mid-pairing on is now unrecoverable too.
             pending_moves.clear();
-            send_or_mark_overflow(&mut tx, &mut overflowed, DirEvent::Overflow);
-            continue;
-        }
-        if event.mask.contains(EventMask::IGNORED) {
+            DirEvent::Overflow
+        } else if event.mask.contains(EventMask::IGNORED) {
             // The watch itself is gone (directory deleted, filesystem
             // unmounted) — no further events will arrive for it.
             break;
-        }
+        } else {
+            // Events on the watched directory itself (self-moved, attrib
+            // change on the dir) carry no `name` and aren't a row in this
+            // directory's listing — nothing for the view to apply.
+            let Some(name) = event.name else {
+                continue;
+            };
 
-        // Events on the watched directory itself (self-moved, attrib
-        // change on the dir) carry no `name` and aren't a row in this
-        // directory's listing — nothing for the view to apply.
-        let Some(name) = event.name else {
-            continue;
+            if event.mask.contains(EventMask::MOVED_FROM) {
+                pending_moves.insert(
+                    event.cookie,
+                    (name, TokioInstant::now() + RENAME_PAIR_WINDOW),
+                );
+                continue;
+            }
+            if event.mask.contains(EventMask::MOVED_TO) {
+                match pending_moves.remove(&event.cookie) {
+                    Some((from, _)) => DirEvent::Renamed { from, to: name },
+                    // No pending `MOVED_FROM` with this cookie — moved in
+                    // from outside the watched directory, so there's nothing
+                    // to pair with; it's a plain creation.
+                    None => DirEvent::Created(name),
+                }
+            } else if event.mask.contains(EventMask::CREATE) {
+                DirEvent::Created(name)
+            } else if event.mask.contains(EventMask::DELETE) {
+                DirEvent::Removed(name)
+            } else if event
+                .mask
+                .intersects(EventMask::MODIFY | EventMask::ATTRIB | EventMask::CLOSE_WRITE)
+            {
+                DirEvent::Changed(name)
+            } else {
+                continue;
+            }
         };
 
-        if event.mask.contains(EventMask::MOVED_FROM) {
-            pending_moves.insert(
-                event.cookie,
-                (name, TokioInstant::now() + RENAME_PAIR_WINDOW),
-            );
-            continue;
-        }
-        if event.mask.contains(EventMask::MOVED_TO) {
-            let dir_event = match pending_moves.remove(&event.cookie) {
-                Some((from, _)) => DirEvent::Renamed { from, to: name },
-                // No pending `MOVED_FROM` with this cookie — moved in from
-                // outside the watched directory, so there's nothing to
-                // pair with; it's a plain creation.
-                None => DirEvent::Created(name),
-            };
-            send_or_mark_overflow(&mut tx, &mut overflowed, dir_event);
-            continue;
-        }
-        if event.mask.contains(EventMask::CREATE) {
-            send_or_mark_overflow(&mut tx, &mut overflowed, DirEvent::Created(name));
-            continue;
-        }
-        if event.mask.contains(EventMask::DELETE) {
-            send_or_mark_overflow(&mut tx, &mut overflowed, DirEvent::Removed(name));
-            continue;
-        }
-        if event
-            .mask
-            .intersects(EventMask::MODIFY | EventMask::ATTRIB | EventMask::CLOSE_WRITE)
-        {
-            send_or_mark_overflow(&mut tx, &mut overflowed, DirEvent::Changed(name));
+        if send_or_mark_overflow(&mut tx, &mut overflowed, dir_event).is_break() {
+            break;
         }
     }
 }
@@ -1096,15 +1119,51 @@ async fn process_watch_stream(mut events: EventStream<Vec<u8>>, mut tx: mpsc::Se
 /// single [`DirEvent::Overflow`] instead of `event` — the view will do a
 /// full re-list off that, which supersedes whatever this one event would
 /// have told it anyway.
-fn send_or_mark_overflow(tx: &mut mpsc::Sender<DirEvent>, overflowed: &mut bool, event: DirEvent) {
-    if *overflowed {
-        if tx.try_send(DirEvent::Overflow).is_ok() {
-            *overflowed = false;
-        }
-        return;
+///
+/// `Break` means the receiver is gone: there is nobody left to watch for.
+// TODO: a pending `Overflow` is only sent along with a later event, so a
+// burst that fills the channel and then stops is never reported.
+fn send_or_mark_overflow(
+    tx: &mut mpsc::Sender<DirEvent>,
+    overflowed: &mut bool,
+    event: DirEvent,
+) -> ControlFlow<()> {
+    let event = if *overflowed {
+        DirEvent::Overflow
+    } else {
+        event
+    };
+    match tx.try_send(event) {
+        Ok(()) => *overflowed = false,
+        Err(err) if err.is_disconnected() => return ControlFlow::Break(()),
+        // The only other way `try_send` fails is a full channel.
+        Err(_) => *overflowed = true,
     }
-    if tx.try_send(event).is_err() {
-        *overflowed = true;
+    ControlFlow::Continue(())
+}
+
+/// What tests use to see which inotify instances are still open.
+#[cfg(test)]
+pub(crate) mod probe {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Path;
+
+    /// How many inotify instances of this process watch `dir`.
+    ///
+    /// The kernel lists an instance's watches, by inode number, in
+    /// `/proc/self/fdinfo`. Counting by the inode of a test's own folder
+    /// leaves out the watches that other tests have open at the same time.
+    pub(crate) fn instances_watching(dir: &Path) -> usize {
+        let inode = format!(" ino:{:x} ", std::fs::metadata(dir).unwrap().ino());
+        std::fs::read_dir("/proc/self/fdinfo")
+            .unwrap()
+            // A descriptor can close between the listing and the read.
+            .filter_map(|entry| std::fs::read_to_string(entry.ok()?.path()).ok())
+            .filter(|info| {
+                info.lines()
+                    .any(|line| line.starts_with("inotify wd:") && line.contains(&inode))
+            })
+            .count()
     }
 }
 
@@ -1341,6 +1400,93 @@ mod tests {
 
         cleanup(dir);
         cleanup(outside);
+    }
+
+    /// Waits for watch tasks to end. The limit is only a safety net, so that
+    /// a task that never ends fails the test instead of hanging it.
+    async fn ended(tasks: Vec<JoinHandle<()>>) {
+        tokio::time::timeout(Duration::from_secs(10), futures::future::join_all(tasks))
+            .await
+            .expect("a watch task outlived its receiver")
+            .into_iter()
+            .for_each(|task| task.expect("a watch task panicked"));
+    }
+
+    #[tokio::test]
+    async fn dropped_watches_close_their_inotify_instances_in_a_quiet_folder() {
+        let dir = tempdir();
+        // A few dozen only: the limit is shared with the whole session.
+        let (streams, tasks): (Vec<_>, Vec<_>) = (0..32)
+            .map(|_| spawn_watch(&Location::local(&dir)).unwrap())
+            .unzip();
+        assert_eq!(probe::instances_watching(&dir), 32);
+
+        drop(streams);
+        // Nothing happens in the folder from here on.
+        ended(tasks).await;
+
+        assert_eq!(probe::instances_watching(&dir), 0);
+        cleanup(dir);
+    }
+
+    #[tokio::test]
+    async fn a_watch_dropped_while_a_rename_waits_for_its_partner_ends() {
+        let dir = tempdir();
+        let outside = tempdir();
+        std::fs::write(dir.join("leaving"), b"x").unwrap();
+        let (stream, task) = spawn_watch(&Location::local(&dir)).unwrap();
+
+        std::fs::rename(dir.join("leaving"), outside.join("leaving")).unwrap();
+        drop(stream);
+        ended(vec![task]).await;
+
+        assert_eq!(probe::instances_watching(&dir), 0);
+        cleanup(dir);
+        cleanup(outside);
+    }
+
+    #[tokio::test]
+    async fn the_watch_of_a_deleted_folder_ends_its_stream() {
+        let dir = tempdir();
+        let (mut stream, task) = spawn_watch(&Location::local(&dir)).unwrap();
+
+        std::fs::remove_dir(&dir).unwrap();
+
+        let next = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
+        assert_eq!(next.expect("the stream did not end"), None);
+        ended(vec![task]).await;
+    }
+
+    #[test]
+    fn a_full_channel_is_reported_as_an_overflow() {
+        // A buffer of 0 still holds one message for its one sender.
+        let (mut tx, mut rx) = mpsc::channel(0);
+        let mut overflowed = false;
+        let mut send = |name: &str, overflowed: &mut bool| {
+            send_or_mark_overflow(&mut tx, overflowed, DirEvent::Created(name.into()))
+        };
+
+        assert!(send("a", &mut overflowed).is_continue());
+        assert!(send("b", &mut overflowed).is_continue());
+        assert!(overflowed);
+        assert_eq!(rx.try_recv().ok(), Some(DirEvent::Created("a".into())));
+        assert!(send("c", &mut overflowed).is_continue());
+        assert!(!overflowed);
+        assert_eq!(rx.try_recv().ok(), Some(DirEvent::Overflow));
+    }
+
+    #[test]
+    fn a_receiver_that_is_gone_is_not_an_overflow() {
+        for mut overflowed in [false, true] {
+            let before = overflowed;
+            let (mut tx, rx) = mpsc::channel(0);
+            drop(rx);
+
+            let sent = send_or_mark_overflow(&mut tx, &mut overflowed, DirEvent::Overflow);
+
+            assert!(sent.is_break());
+            assert_eq!(overflowed, before);
+        }
     }
 
     #[tokio::test]

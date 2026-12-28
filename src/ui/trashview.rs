@@ -1089,6 +1089,47 @@ fn item_row<'a>(
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn leaving_and_reopening_the_trash_view_leaves_no_watch_behind() {
+        use crate::modules::local::probe::instances_watching;
+
+        let trash_dir = std::env::temp_dir().join(format!(
+            "skidbladnir-trash-watch-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(trash_dir.join("files")).unwrap();
+        std::fs::create_dir(trash_dir.join("info")).unwrap();
+        let folders = trash::folders_to_watch(&trash_dir);
+        assert_eq!(folders.len(), 2);
+
+        for _ in 0..10 {
+            let mut open = Vec::new();
+            for folder in &folders {
+                let mut messages = watch(&(None, folder.clone()));
+                // The first message says that the watch is in place.
+                assert!(messages.next().await.is_some());
+                open.push(messages);
+            }
+            drop(open);
+        }
+
+        // This runtime has one thread, so each yield lets the watch tasks
+        // that are ready run. The count is a safety net, not a delay.
+        let left = || -> usize { folders.iter().map(|f| instances_watching(&f.path)).sum() };
+        for _ in 0..1000 {
+            if left() == 0 {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(left(), 0);
+        std::fs::remove_dir_all(trash_dir).unwrap();
+    }
+
     /// Today's tokens, spelled out once: `sizes.pill_gap` 8,
     /// `sizes.icon_row` 16, `typography.size.body` 13.5,
     /// `typography.size.secondary` 12.5.
