@@ -19,13 +19,14 @@
 //! of them that comes with the end of a batch. Each is expected once, in the
 //! order they were made. One that is expected and comes after the listing
 //! has landed takes no pick away, so an open menu stays. Nothing is expected
-//! unless the folder was shown and watched from the start of the batch on.
+//! unless the folder's watch was in place from the start of the batch on, and
+//! no longer once a report may be missing (`DirectoryView::reports_lost`).
 
 use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 
 use super::DirectoryView;
-use crate::core::vfs::{Caps, Location};
+use crate::core::vfs::Location;
 
 type Pair = (OsString, OsString);
 
@@ -46,6 +47,9 @@ pub(super) struct Batch {
     /// Reports of the running batch's names, in the order they came. Which
     /// of them are its own steps is only known when it ends.
     seen: Vec<Pair>,
+    /// Names reported as removed or made while the batch ran: a step with
+    /// one of them may have been reported that way, in two halves.
+    broken: HashSet<OsString>,
     /// Steps of ended batches whose reports are still to come.
     awaited: VecDeque<Pair>,
 }
@@ -61,7 +65,18 @@ impl Batch {
     pub(super) fn reports_lost(&mut self) {
         self.watched = false;
         self.seen.clear();
+        self.broken.clear();
         self.awaited.clear();
+    }
+
+    /// Both names of every step still awaited.
+    pub(super) fn awaited_names(&self) -> impl Iterator<Item = &OsString> {
+        self.awaited.iter().flat_map(|(from, to)| [from, to])
+    }
+
+    /// Gives up the steps that have one of `names`.
+    fn forget_steps(steps: &mut VecDeque<Pair>, names: &HashSet<OsString>) {
+        steps.retain(|(from, to)| !names.contains(from) && !names.contains(to));
     }
 }
 
@@ -78,10 +93,11 @@ fn take_step(steps: &mut VecDeque<Pair>, report: &Pair) -> bool {
 impl DirectoryView {
     /// `Message::BulkRenameStarted`: a batch of renames in `dir` begins.
     pub(super) fn on_bulk_rename_started(&mut self, dir: Location, moves: Vec<Pair>) {
-        let watched = dir == self.location && self.caps().contains(Caps::WATCH);
+        let watched = dir == self.location && self.watch_heard;
         let batch = self.batches.entry(dir).or_default();
         batch.watched = watched;
         batch.seen.clear();
+        batch.broken.clear();
         batch.running = true;
         batch.landing = None;
         for (from, to) in moves {
@@ -100,11 +116,13 @@ impl DirectoryView {
         let batch = self.batches.entry(dir).or_default();
         batch.running = false;
         let seen = std::mem::take(&mut batch.seen);
+        let broken = std::mem::take(&mut batch.broken);
         if std::mem::take(&mut batch.watched) {
             let mut left = VecDeque::from(steps);
             for report in &seen {
                 take_step(&mut left, report);
             }
+            Batch::forget_steps(&mut left, &broken);
             batch.awaited.append(&mut left);
         }
         // The listing that is asked for next.
@@ -218,6 +236,10 @@ impl DirectoryView {
             batch
                 .awaited
                 .retain(|(from, to)| from != name && to != name);
+            // The steps of a running batch are only known when it ends.
+            if batch.running && batch.watched {
+                batch.broken.insert(name.to_owned());
+            }
         }
     }
 

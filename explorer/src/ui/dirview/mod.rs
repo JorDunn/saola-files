@@ -261,6 +261,9 @@ pub enum Message {
     /// The watch with this number ended by itself: the folder it watched is
     /// no longer what is at this location (`folder_lost.rs`).
     WatchLost(Location, u64),
+    /// The watch of this folder is in place: changes are reported from now
+    /// on. The number tells it from one that has since been replaced.
+    WatchStarted(Location, u64),
 }
 
 /// What the owner (the app, via `ui::explorer`) decides to act on. The
@@ -563,6 +566,11 @@ pub struct DirectoryView {
     unmounted: bool,
     /// Which watch of the folder is running: a new number starts a new one.
     watches: u64,
+    /// Goes up when the watch is replaced without having ended by itself,
+    /// so that the next one is another subscription and announces itself.
+    watch_generation: u64,
+    /// The current watch has said that it is in place.
+    watch_heard: bool,
     /// How many listings have landed, and how many had when the last file
     /// work started.
     landed: u64,
@@ -650,6 +658,8 @@ impl DirectoryView {
             mount_table: PathBuf::from(mounts::TABLE),
             unmounted: false,
             watches: 0,
+            watch_generation: 0,
+            watch_heard: false,
             landed: 0,
             landed_before_work: 0,
             prune_next: false,
@@ -745,7 +755,7 @@ impl DirectoryView {
         // A folder that could not be read has nothing to watch, but a disk
         // that is mounted there can change that.
         let waiting = self.error.is_some() && self.caps().contains(Caps::WATCH | Caps::LOCAL_PATH);
-        watch::subscription(&self.location, self.watches, waiting)
+        watch::subscription(&self.location, self.watches, waiting, self.watch_generation)
     }
 
     /// Whether the context menu is open — `ui::menus::overlay` reads this.
@@ -920,6 +930,10 @@ impl DirectoryView {
                 self.dispatch(Message::Watch(events))
             }
             Message::WatchLost(location, watch) => self.on_watch_lost(location, watch),
+            Message::WatchStarted(location, generation) => {
+                self.on_watch_started(location, generation);
+                (Task::none(), None)
+            }
         }
     }
 

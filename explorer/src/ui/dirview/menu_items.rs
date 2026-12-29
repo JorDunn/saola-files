@@ -297,6 +297,13 @@ impl DirectoryView {
             .collect()
     }
 
+    /// Whether the Open-with list has had a row, as far as it has been drawn.
+    pub(crate) fn menu_lists_apps(&self) -> bool {
+        self.menu_items
+            .as_ref()
+            .is_some_and(|menu| menu.apps.try_borrow().is_ok_and(|shown| !shown.is_empty()))
+    }
+
     /// The rows of the Open-with list, by desktop-id: the applications it has
     /// shown before, in their places, then the new ones of `now`.
     pub(crate) fn menu_apps(&self, now: &[&str]) -> Vec<String> {
@@ -365,6 +372,7 @@ mod tests {
     use super::*;
     use crate::action::Action;
     use crate::core::apps::AppsDb;
+    use crate::core::fs::bulk_rename::schedule;
     use crate::core::fs::create::NewKind;
     use crate::core::fs::entry::FileEntry;
     use crate::core::mime::MimeDb;
@@ -1224,9 +1232,16 @@ mod tests {
     fn ran(mode: View, batch: &Batched) -> DirectoryView {
         let mut view = listed_view(files(batch.before));
         view.view_mode = mode;
+        watching(&mut view);
         start(&mut view, batch.moves);
         end(&mut view, batch.steps, batch.after);
         view
+    }
+
+    /// The folder's watch says that it is in place.
+    fn watching(view: &mut DirectoryView) {
+        let started = Message::WatchStarted(view.location.clone(), view.watch_generation);
+        let _ = view.update(started);
     }
 
     /// The ways to cut `events` into the batches they arrive in: all at
@@ -1273,6 +1288,7 @@ mod tests {
         let events = reports(SWAP.steps);
         for early in 0..=events.len() {
             let mut view = listed_view(files(SWAP.before));
+            watching(&mut view);
             start(&mut view, SWAP.moves);
             watch_all(&mut view, events[..early].to_vec());
             end(&mut view, SWAP.steps, SWAP.after);
@@ -1320,6 +1336,7 @@ mod tests {
         for mode in [View::List, View::Grid] {
             let mut view = listed_view(files(&["a", "b", "c"]));
             view.view_mode = mode;
+            watching(&mut view);
             start(&mut view, &moves);
             end(&mut view, &moves, &["b", "c", "z"]);
             let _ = view.update(Message::Action(Action::SelectAll));
@@ -1386,6 +1403,7 @@ mod tests {
         for (case, gap) in gaps {
             for during in [false, true] {
                 let mut view = listed_view(files(SWAP.before));
+                watching(&mut view);
                 start(&mut view, SWAP.moves);
                 if during {
                     gap(&mut view);
@@ -1430,17 +1448,504 @@ mod tests {
         assert!(view.menu_open());
     }
 
+    // ── what is awaited holds only while every report is heard ──────────
+
+    fn refresh(view: &mut DirectoryView, listing: Result<Vec<FileEntry>, VfsError>) {
+        let _ = view.update(Message::Action(Action::Refresh));
+        let number = std::sync::Arc::new(view.readings);
+        let _ = view.update(Message::Read(number, here(), listing));
+    }
+
+    fn denied() -> Result<Vec<FileEntry>, VfsError> {
+        Err(VfsError::PermissionDenied {
+            location: here().to_string(),
+        })
+    }
+
+    /// Opens the menu on `a` after `SWAP` and `gap`, then lets another
+    /// program move `b` onto it.
+    fn assert_replaced_after(case: &str, mut view: DirectoryView) {
+        menu_on(&mut view, "a");
+        watch_all(&mut view, vec![renamed("b", "a")]);
+        assert!(!view.menu_open(), "{case}");
+    }
+
+    #[test]
+    fn a_failed_listing_ends_the_wait_for_reports() {
+        // The listing after the batch fails.
+        let mut view = listed_view(files(SWAP.before));
+        watching(&mut view);
+        start(&mut view, SWAP.moves);
+        let _ = view.update(Message::BulkRenameEnded(here(), pairs(SWAP.steps)));
+        refresh(&mut view, denied());
+        refresh(&mut view, Ok(files(SWAP.after)));
+        watching(&mut view);
+        assert_replaced_after("after the batch", view);
+
+        // A later one fails.
+        let mut view = ran(View::List, &SWAP);
+        refresh(&mut view, denied());
+        refresh(&mut view, Ok(files(SWAP.after)));
+        watching(&mut view);
+        assert_replaced_after("later", view);
+    }
+
+    #[test]
+    fn nothing_is_awaited_of_a_batch_that_starts_without_a_watch() {
+        type Gap = fn(&mut DirectoryView);
+        let gaps: [(&str, Gap); 3] = [
+            ("the folder shows an error", |view| {
+                refresh(view, denied());
+            }),
+            ("the watch never started", |_| {}),
+            ("the watch was replaced", |view| {
+                watching(view);
+                refresh(view, denied());
+                refresh(view, Ok(files(SWAP.before)));
+            }),
+        ];
+        for (case, gap) in gaps {
+            let mut view = listed_view(files(SWAP.before));
+            gap(&mut view);
+            start(&mut view, SWAP.moves);
+            end(&mut view, SWAP.steps, SWAP.after);
+            // A watch that starts now has not heard the batch.
+            watching(&mut view);
+            menu_on(&mut view, "a");
+            watch_all(&mut view, vec![renamed("b", "a")]);
+            assert!(!view.menu_open(), "{case}");
+        }
+    }
+
+    /// An announcement that was still queued when its watch was replaced.
+    #[test]
+    fn a_late_announcement_of_a_replaced_watch_is_not_believed() {
+        let mut view = listed_view(files(SWAP.before));
+        let old = Message::WatchStarted(here(), view.watch_generation);
+        refresh(&mut view, denied());
+        refresh(&mut view, Ok(files(SWAP.before)));
+        let _ = view.update(old);
+        start(&mut view, SWAP.moves);
+        end(&mut view, SWAP.steps, SWAP.after);
+        assert_replaced_after("queued", view);
+    }
+
+    #[test]
+    fn a_folder_that_went_or_was_left_ends_the_wait_for_reports() {
+        type Gap = fn(&mut DirectoryView);
+        let gaps: [(&str, Gap); 2] = [
+            ("moved, removed or unmounted", |view| {
+                let lost = Message::WatchLost(here(), view.watches);
+                let _ = view.update(lost);
+            }),
+            ("another folder and back", |view| {
+                let _ = view.navigate(Location::local("/other"));
+                let _ = view.go_back();
+            }),
+        ];
+        for (case, gap) in gaps {
+            let mut view = ran(View::List, &SWAP);
+            gap(&mut view);
+            refresh(&mut view, Ok(files(SWAP.after)));
+            watching(&mut view);
+            menu_on(&mut view, "a");
+            watch_all(&mut view, vec![renamed("b", "a")]);
+            assert!(!view.menu_open(), "{case}");
+        }
+    }
+
+    /// The reports that are missing may hide a change of an awaited name.
+    #[test]
+    fn a_menu_on_an_awaited_name_closes_when_reports_are_lost() {
+        let mut view = ran(View::List, &SWAP);
+        menu_on(&mut view, "a");
+        watch(&mut view, DirEvent::Overflow);
+        assert!(!view.menu_open());
+
+        // Once every report has come, the menu is as sure as before.
+        let mut view = ran(View::List, &SWAP);
+        watch_all(&mut view, reports(SWAP.steps));
+        menu_on(&mut view, "a");
+        watch(&mut view, DirEvent::Overflow);
+        assert!(view.menu_open());
+    }
+
+    /// The step is reported as two halves while the batch still runs.
+    #[test]
+    fn a_step_reported_in_halves_during_the_batch_is_not_awaited() {
+        let mut view = listed_view(files(SWAP.before));
+        watching(&mut view);
+        start(&mut view, SWAP.moves);
+        watch_all(&mut view, vec![renamed("a", ".t")]);
+        let halves = vec![DirEvent::Removed("b".into()), DirEvent::Created("a".into())];
+        watch_all(&mut view, halves);
+        watch_all(&mut view, vec![renamed(".t", "b")]);
+        end(&mut view, SWAP.steps, SWAP.after);
+        assert_replaced_after("halves", view);
+    }
+
+    // ── random runs against a model ─────────────────────────────────────
+
+    /// A folder, the watch of one view on it and what has not reached that
+    /// view yet. Each file has a number, shown as its size, which stays with
+    /// it through renames.
+    struct Model {
+        seed: u64,
+        random: u64,
+        disk: std::collections::BTreeMap<String, u64>,
+        next: u64,
+        view: DirectoryView,
+        reports: std::collections::VecDeque<DirEvent>,
+        /// The watcher's queue ran over and it has not said so yet.
+        overflowed: bool,
+        /// Every step made so far, which another program may repeat.
+        steps: Vec<(String, String)>,
+        /// The last batch, to undo.
+        last: Vec<(String, String)>,
+        /// The menu's item and its file's number, while a menu is open.
+        menu: Option<(String, u64)>,
+        /// A change by another program went unreported while it was open.
+        unheard: bool,
+    }
+
+    impl Model {
+        fn below(&mut self, limit: usize) -> usize {
+            self.random ^= self.random << 13;
+            self.random ^= self.random >> 7;
+            self.random ^= self.random << 17;
+            (self.random % limit.max(1) as u64) as usize
+        }
+
+        fn listing(&self) -> Vec<FileEntry> {
+            let row = |(name, id): (&String, &u64)| FileEntry {
+                size: *id,
+                ..file(name)
+            };
+            self.disk.iter().map(row).collect()
+        }
+
+        fn list(&mut self) {
+            let listing = self.listing();
+            refresh(&mut self.view, Ok(listing));
+        }
+
+        /// Renames on disk unless the new name is taken.
+        fn rename(&mut self, from: &str, to: &str) -> bool {
+            if self.disk.contains_key(to) {
+                return false;
+            }
+            let Some(id) = self.disk.remove(from) else {
+                return false;
+            };
+            self.disk.insert(to.to_owned(), id);
+            true
+        }
+
+        fn report(&mut self, event: DirEvent, outside: bool) {
+            if self.overflowed {
+                // What is sent in its place says only that reports are lost.
+                self.overflowed = false;
+                self.unheard |= outside;
+                self.reports.push_back(DirEvent::Overflow);
+            } else {
+                self.reports.push_back(event);
+            }
+        }
+
+        fn deliver(&mut self, count: usize) {
+            let count = count.min(self.reports.len());
+            if count == 0 {
+                return;
+            }
+            let events: Vec<DirEvent> = self.reports.drain(..count).collect();
+            watch_all(&mut self.view, events);
+            // As the look at the reported names does, which a test does not
+            // run: the rows show the folder as it is.
+            self.list();
+        }
+
+        /// Renames some files among their names and free ones, through
+        /// temporary names, perhaps stopping part way and rolling back.
+        fn batch(&mut self, moves: Vec<(String, String)>) {
+            if moves.is_empty() {
+                return;
+            }
+            let strings = |moves: &[(String, String)]| {
+                moves
+                    .iter()
+                    .map(|(a, b)| (a.into(), b.into()))
+                    .collect::<Vec<(OsString, OsString)>>()
+            };
+            let _ = self
+                .view
+                .update(Message::BulkRenameStarted(here(), strings(&moves)));
+            // Ordered as the app orders them: most steps go from one real
+            // name to another, which another program can do as well.
+            let taken = self.disk.keys().map(OsString::from).collect();
+            let text = |name: OsString| name.to_string_lossy().into_owned();
+            let mut steps: Vec<(String, String)> = schedule(&strings(&moves), &taken)
+                .into_iter()
+                .map(|step| (text(step.from), text(step.to)))
+                .collect();
+            if self.below(5) == 0 {
+                steps.truncate(self.below(steps.len()));
+                let back: Vec<_> = steps.iter().rev().cloned().map(|(a, b)| (b, a)).collect();
+                steps.extend(back);
+                self.last.clear();
+            } else {
+                self.last = moves.iter().cloned().map(|(a, b)| (b, a)).collect();
+            }
+            let mut made = Vec::new();
+            for (from, to) in steps {
+                if self.rename(&from, &to) {
+                    self.report(renamed(&from, &to), false);
+                    self.steps.push((from.clone(), to.clone()));
+                    made.push((from, to));
+                }
+                // Reports can come while the batch runs.
+                if self.below(4) == 0 {
+                    let count = self.below(3);
+                    self.deliver(count);
+                }
+            }
+            let _ = self
+                .view
+                .update(Message::BulkRenameEnded(here(), strings(&made)));
+            // The listing that follows can fail.
+            if self.below(4) == 0 {
+                self.failed_listing();
+            } else {
+                self.list();
+            }
+        }
+
+        fn random_batch(&mut self) {
+            let present: Vec<String> = self.disk.keys().cloned().collect();
+            let mut targets = present.clone();
+            targets.extend(["p", "q"].map(str::to_owned));
+            targets.retain(|name| !name.starts_with('.'));
+            targets.dedup();
+            let mut moves = Vec::new();
+            for from in present {
+                if self.below(2) == 0 || targets.is_empty() {
+                    continue;
+                }
+                let at = self.below(targets.len());
+                let to = targets.swap_remove(at);
+                moves.push((from, to));
+            }
+            // A target must be free or be given up by this batch.
+            loop {
+                let before = moves.len();
+                let sources: Vec<String> = moves.iter().map(|(from, _)| from.clone()).collect();
+                moves.retain(|(_, to)| !self.disk.contains_key(to) || sources.contains(to));
+                if moves.len() == before {
+                    break;
+                }
+            }
+            moves.retain(|(from, to)| from != to);
+            self.batch(moves);
+        }
+
+        fn undo(&mut self) {
+            let mut moves = std::mem::take(&mut self.last);
+            moves.retain(|(current, _)| self.disk.contains_key(current));
+            loop {
+                let before = moves.len();
+                let sources: Vec<String> = moves.iter().map(|(from, _)| from.clone()).collect();
+                moves.retain(|(_, to)| !self.disk.contains_key(to) || sources.contains(to));
+                if moves.len() == before {
+                    break;
+                }
+            }
+            self.batch(moves);
+        }
+
+        /// Another program changes a file.
+        fn outside(&mut self) {
+            let present: Vec<String> = self.disk.keys().cloned().collect();
+            if present.is_empty() {
+                return;
+            }
+            // Often a rename that the app has made before, and onto the menu's
+            // item if there is one: the change hardest to tell from its own.
+            let mut again: Vec<(String, String)> = self
+                .steps
+                .iter()
+                .filter(|(from, _)| self.disk.contains_key(from) && !from.starts_with('.'))
+                .filter(|(_, to)| !to.starts_with('.'))
+                .cloned()
+                .collect();
+            if let Some((name, _)) = &self.menu
+                && again.iter().any(|(_, to)| to == name)
+            {
+                again.retain(|(_, to)| to == name);
+            }
+            if !again.is_empty() && self.below(4) != 0 {
+                let (from, to) = again[self.below(again.len())].clone();
+                let id = self.disk.remove(&from).unwrap_or_default();
+                self.disk.insert(to.clone(), id);
+                self.report(renamed(&from, &to), true);
+                return;
+            }
+            let from = present[self.below(present.len())].clone();
+            match self.below(3) {
+                0 => {
+                    let to = ["p", "q", "a", "b"][self.below(4)].to_owned();
+                    if from != to {
+                        let id = self.disk.remove(&from).unwrap_or_default();
+                        self.disk.insert(to.clone(), id);
+                        self.report(renamed(&from, &to), true);
+                    }
+                }
+                1 => {
+                    self.disk.remove(&from);
+                    self.report(DirEvent::Removed(from.into()), true);
+                }
+                _ => {
+                    self.next += 1;
+                    self.disk.insert(from.clone(), self.next);
+                    self.report(DirEvent::Created(from.into()), true);
+                }
+            }
+        }
+
+        /// The listing fails; what was still to be reported is lost with the
+        /// watch, and another program may change things before the next one.
+        fn failed_listing(&mut self) {
+            refresh(&mut self.view, denied());
+            self.reports.clear();
+            self.overflowed = false;
+            if self.below(2) == 0 {
+                self.outside();
+                self.reports.clear();
+            }
+            self.list();
+            watching(&mut self.view);
+        }
+
+        fn open_menu(&mut self) {
+            let rows = self.view.visible.len();
+            if rows == 0 {
+                return;
+            }
+            let _ = self.view.update(Message::Menu(menu::Message::Close));
+            let row = self.below(rows);
+            let _ = self
+                .view
+                .update(Message::Context(context::Message::RowPressed(row)));
+            self.menu = None;
+            // Opened while a loss is still to be told, its row can be of a
+            // file that is gone, which no report will say.
+            self.unheard = self.overflowed || self.reports.contains(&DirEvent::Overflow);
+            if self.view.menu_open() {
+                let entry = self.view.entry_at(row).expect("a row");
+                let name = entry.name.to_string_lossy().into_owned();
+                self.menu = Some((name, entry.size));
+            }
+        }
+
+        /// Once every report is in, an open menu is on the file it was
+        /// opened on.
+        fn check(&mut self, after: &str) {
+            if !self.view.menu_open() {
+                self.menu = None;
+            }
+            if !self.reports.is_empty() || self.overflowed || self.unheard {
+                return;
+            }
+            if let Some((name, id)) = &self.menu {
+                assert_eq!(
+                    self.disk.get(name),
+                    Some(id),
+                    "seed {}, after {after}: menu on {name}",
+                    self.seed
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn random_runs_leave_no_menu_on_a_changed_file() {
+        let mut kept = 0;
+        for seed in 1..=1500_u64 {
+            let disk: std::collections::BTreeMap<String, u64> = ["a", "b", "c"]
+                .into_iter()
+                .map(str::to_owned)
+                .zip(1..)
+                .collect();
+            let mut model = Model {
+                seed,
+                random: seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1,
+                disk,
+                next: 3,
+                view: listed_view(Vec::new()),
+                reports: Default::default(),
+                overflowed: false,
+                steps: Vec::new(),
+                last: Vec::new(),
+                menu: None,
+                unheard: false,
+            };
+            model.list();
+            watching(&mut model.view);
+            let mut done = Vec::new();
+            for _ in 0..16 {
+                let what = match model.below(12) {
+                    0..=1 => {
+                        model.random_batch();
+                        "a batch"
+                    }
+                    2 => {
+                        model.undo();
+                        "an undo"
+                    }
+                    3 => {
+                        model.failed_listing();
+                        "a failed listing"
+                    }
+                    4 => {
+                        // The queue runs over.
+                        model.reports.clear();
+                        model.overflowed = true;
+                        "a full queue"
+                    }
+                    5 => {
+                        model.outside();
+                        "another program"
+                    }
+                    6..=8 => {
+                        model.open_menu();
+                        "a menu"
+                    }
+                    _ => {
+                        let count = 1 + model.below(5);
+                        let open = model.view.menu_open();
+                        model.deliver(count);
+                        kept += usize::from(open && model.view.menu_open());
+                        "reports"
+                    }
+                };
+                done.push(what);
+                model.check(&done.join(", "));
+            }
+            model.deliver(usize::MAX);
+            model.check(&done.join(", "));
+        }
+        assert!(kept > 100, "only {kept} menus outlived a report");
+    }
+
     // ── a menu whose item changes its type (#284) ───────────────────────
 
     const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
 
-    fn at(seconds: u64) -> std::time::SystemTime {
+    fn at_time(seconds: u64) -> std::time::SystemTime {
         std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
     }
 
     fn picture(seconds: u64) -> FileEntry {
         FileEntry {
-            modified: Some(at(seconds)),
+            modified: Some(at_time(seconds)),
             ..file("picture")
         }
     }
@@ -1503,7 +2008,7 @@ mod tests {
         fn sniffed(&mut self, seconds: u64, bytes: &[u8]) {
             let dir = here();
             self.mime
-                .record_sniff(&dir, OsStr::new("picture"), at(seconds), bytes);
+                .record_sniff(&dir, OsStr::new("picture"), at_time(seconds), bytes);
         }
 
         /// Where the row `label` is drawn, and whether a click on it does
@@ -1576,5 +2081,72 @@ mod tests {
         assert!(works);
         assert!(viewer_at > reader_at);
         assert_eq!(menu.row("Reader"), Some((reader_at, false)));
+    }
+
+    /// The note that no application is known is small; the list that takes
+    /// its place gets the room it needs, though the menu was near the edge.
+    #[test]
+    fn apps_that_appear_late_get_their_height_near_the_bottom_edge() {
+        use iced_test::core::renderer::Headless;
+        use iced_test::core::widget::operation;
+        use iced_test::runtime::user_interface::{Cache, UserInterface};
+        use iced_test::selector::Selector;
+
+        let data = crate::test_dir::TestDir::new("menu-late-apps");
+        std::fs::create_dir(data.join("applications")).unwrap();
+        for n in 1..=5 {
+            let id = format!("Viewer{n}.desktop");
+            let path = data.join("applications").join(&id);
+            std::fs::write(path, app(&id, "image/png")).unwrap();
+        }
+        let apps = AppsDb::build(&[], &[data.to_path_buf()]);
+        let mut view = listed_view(vec![file("picture")]);
+        view.entries = vec![picture(1)];
+        let at = iced::Point::new(100.0, 880.0);
+        let _ = view.update(Message::Context(context::Message::PointerPressed(at)));
+        let _ = view.update(Message::Context(context::Message::RowPressed(0)));
+        let _ = view.update(Message::Menu(menu::Message::OpenWithRequested));
+        let mime = MimeDb::new();
+
+        let theme = Theme::classic(midgard::theme::Mode::Light);
+        let thumbs = ThumbCache::new(1);
+        let size = iced::Size::new(900.0, 900.0);
+        let mut renderer = iced_test::futures::futures::executor::block_on(
+            <iced_test::renderer::Renderer as Headless>::new(
+                iced::Font::DEFAULT,
+                iced::Pixels(16.0),
+                None,
+            ),
+        )
+        .expect("a renderer");
+        // One frame, keeping the widgets' state for the next.
+        let mut frame = |cache: Cache, label: &str| {
+            let padding = iced::Padding::ZERO;
+            let drawn = view.view(&theme, &mime, &thumbs, &apps, false, padding);
+            let mut ui = UserInterface::build(drawn, size, cache, &mut renderer);
+            let mut find = Selector::find(label);
+            ui.operate(&renderer, &mut operation::black_box(&mut find));
+            let found = match operation::Operation::finish(&find) {
+                operation::Outcome::Some(found) => found,
+                _ => None,
+            };
+            let bounds = found.map(|text| (text.bounds(), text.visible_bounds()));
+            (ui.into_cache(), bounds)
+        };
+
+        let note = crate::tr!("menu-no-known-app");
+        let (cache, found) = frame(Cache::default(), &note);
+        assert!(found.is_some(), "the note");
+        let dir = here();
+        mime.record_sniff(&dir, OsStr::new("picture"), at_time(1), PNG);
+        let (_, found) = frame(cache, "Viewer5");
+        let (bounds, visible) = found.expect("the last app");
+        // The whole row is on screen.
+        let shown = visible.map_or(0.0, |visible| visible.height);
+        assert!(
+            shown > bounds.height - 0.5,
+            "cut off: {shown} of {bounds:?}"
+        );
+        assert!(bounds.y + bounds.height < at.y, "{bounds:?}");
     }
 }

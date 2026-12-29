@@ -95,11 +95,11 @@ pub fn overlay<'a>(
     let layers = state.menu_anchor_rect(&t.sizes).and_then(|anchor| {
         let popover = open_popover(t, state, mime_db, apps_db, clipboard_has_contents)?;
         // The list of "Open with" is placed for itself, not where the menu was.
-        Some(popover_layers(
-            t,
-            popover,
-            Some((anchor, state.open_with_open())),
-        ))
+        // Its note that no application is known keeps no place: it has no row
+        // to move, and a list that takes its place needs room of its own.
+        let list = state.open_with_open();
+        let keep = (!list || state.menu_lists_apps()).then_some(list);
+        Some(popover_layers(t, popover, Some((anchor, keep))))
     });
     layers::over(content, layers.into_iter().flatten())
 }
@@ -155,7 +155,7 @@ fn open_popover<'a>(
 fn popover_layers<'a>(
     t: &'a Theme,
     popover: Element<'a, Message>,
-    anchor: Option<(Rectangle, bool)>,
+    anchor: Option<(Rectangle, Option<bool>)>,
 ) -> [Element<'a, Message>; 2] {
     // The scrim closes on a right press as well: a right-click outside the
     // menu dismisses it rather than falling through to the list behind.
@@ -171,9 +171,13 @@ fn popover_layers<'a>(
         .on_right_press(swallow);
     let placed: Element<'a, Message> = match anchor {
         // Beside the click/row; flips at the edges (`ui::anchored`).
-        Some((rect, list)) => Anchored::new(popover, rect, t.sizes.gap_tight)
-            .keep_place(list)
-            .into(),
+        Some((rect, keep)) => {
+            let popover = Anchored::new(popover, rect, t.sizes.gap_tight);
+            match keep {
+                Some(list) => popover.keep_place(list).into(),
+                None => popover.into(),
+            }
+        }
         None => container(popover)
             .width(Fill)
             .height(Fill)

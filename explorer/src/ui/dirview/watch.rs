@@ -71,11 +71,18 @@ const MAX_BATCH: usize = 256;
 /// `watch` is in the identity so that a watch that ended can be replaced, and
 /// `waiting` so that a view whose folder could not be read listens to the
 /// mount table instead.
-pub fn subscription(location: &Location, watch: u64, waiting: bool) -> Subscription<Message> {
-    Subscription::run_with((location.clone(), watch, waiting), build)
+pub fn subscription(
+    location: &Location,
+    watch: u64,
+    waiting: bool,
+    generation: u64,
+) -> Subscription<Message> {
+    Subscription::run_with((location.clone(), watch, waiting, generation), build)
 }
 
-fn build((location, watch, waiting): &(Location, u64, bool)) -> BoxStream<'static, Message> {
+fn build(
+    (location, watch, waiting, generation): &(Location, u64, bool, u64),
+) -> BoxStream<'static, Message> {
     let (location, watch) = (location.clone(), *watch);
     if *waiting {
         // Its first message comes once it listens, so nothing mounted
@@ -93,8 +100,10 @@ fn build((location, watch, waiting): &(Location, u64, bool)) -> BoxStream<'stati
     };
     let location = location.clone();
     let lost = Message::WatchLost(location.clone(), watch);
-    debounced(events)
-        .map(move |events| Message::WatchedIn(location.clone(), events))
+    // Said only here, where there is a watch: it may have failed to start.
+    let started = Message::WatchStarted(location.clone(), *generation);
+    stream::once(std::future::ready(started))
+        .chain(debounced(events).map(move |events| Message::WatchedIn(location.clone(), events)))
         // Reached only if the watch ends by itself: a view that leaves the
         // folder drops the whole stream.
         .chain(stream::once(std::future::ready(lost)))
@@ -103,7 +112,7 @@ fn build((location, watch, waiting): &(Location, u64, bool)) -> BoxStream<'stati
 
 #[cfg(test)]
 pub(super) fn build_for_test(location: &Location, watch: u64) -> BoxStream<'static, Message> {
-    build(&(location.clone(), watch, false))
+    build(&(location.clone(), watch, false, 0))
 }
 
 /// Groups a raw `DirEvent` stream into `Vec<DirEvent>` batches. A batch ends
@@ -142,6 +151,44 @@ async fn step(
 }
 
 impl DirectoryView {
+    /// `Message::WatchStarted`: from now on every change is reported.
+    pub(super) fn on_watch_started(&mut self, location: Location, generation: u64) {
+        // Not one that was still queued when its watch was replaced.
+        if location == self.location && generation == self.watch_generation && self.error.is_none()
+        {
+            self.watch_heard = true;
+        }
+    }
+
+    /// Reports of the shown folder may be missing. Every one still awaited
+    /// is given up here, and only here: what is awaited holds only while all
+    /// reports since were heard. One that comes later is another program's.
+    pub(super) fn reports_lost(&mut self) {
+        // A missing report may hide a change of a name whose own report was
+        // still to come, so a menu on one is no longer sure.
+        let awaited: Vec<OsString> = self
+            .batches
+            .get(&self.location)
+            .map(|batch| batch.awaited_names().cloned().collect())
+            .unwrap_or_default();
+        for name in &awaited {
+            self.note_name_taken(name);
+        }
+        self.own_creates.reports_lost();
+        self.sent_renames.reports_lost();
+        self.batches
+            .values_mut()
+            .for_each(|batch| batch.reports_lost());
+    }
+
+    /// The watch of the shown folder is ended or replaced. Nothing is heard
+    /// until the next one says that it has started.
+    pub(super) fn watch_dropped(&mut self) {
+        self.watch_heard = false;
+        self.watch_generation = self.watch_generation.wrapping_add(1);
+        self.reports_lost();
+    }
+
     /// `update`'s `Message::WatchRefreshed` arm, moved here verbatim.
     pub(super) fn on_watch_refreshed(
         &mut self,
@@ -185,11 +232,7 @@ impl DirectoryView {
                     self.note_name_taken(name);
                 }
             }
-            self.own_creates.reports_lost();
-            self.sent_renames.reports_lost();
-            self.batches
-                .values_mut()
-                .for_each(|batch| batch.reports_lost());
+            self.reports_lost();
             self.details.forget_removed();
             return self.load();
         }
@@ -610,7 +653,7 @@ mod tests {
         };
         // No panic, no runtime needed — `build` degrades synchronously
         // before ever touching a stream.
-        let _ = build(&(location, 0, false));
+        let _ = build(&(location, 0, false, 0));
     }
 
     // ── Stage 5: watch events ────────────────────────────────────────────
