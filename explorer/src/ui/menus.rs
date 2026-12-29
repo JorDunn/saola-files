@@ -453,6 +453,8 @@ fn open_with_row<'a>(
 
 /// `midgard::widget::menu_row` for a label that is not the app's own string:
 /// theirs only borrows its label.
+// TODO(libmidgard): `widget::menu_row` still borrows its label in 2.7.1. Once
+// it takes an owned one (`impl Into<Cow<'a, str>>`), remove this copy.
 fn marked_menu_row<'a>(
     t: &'a Theme,
     glyph: Icon,

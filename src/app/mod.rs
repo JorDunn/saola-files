@@ -45,6 +45,8 @@ mod sniff;
 mod statusbar;
 mod subscription;
 #[cfg(test)]
+mod surface_tests;
+#[cfg(test)]
 mod test_support;
 mod thumbs;
 #[cfg(test)]

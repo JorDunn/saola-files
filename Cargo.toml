@@ -72,9 +72,9 @@ image = "0.25"
 # `branch = "main"`, and bumping them is a deliberate, reviewed change (see
 # AGENTS.md "Design language"). Pinned 2026-12-28 at 2.6.0, replacing
 # saola-theme, without the `live` feature: the app draws the built-in Classic
-# theme and does not follow `theme.toml` yet. 2.7.0 was left out: it shipped
-# with known faults.
-libmidgard = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "libmidgard-v2.6.0", version = "2.6.0" }
+# theme and does not follow `theme.toml` yet. Moved 2026-12-29 to 2.7.1, for
+# surfaces with no see-through edge; 2.7.0 shipped with known faults.
+libmidgard = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "libmidgard-v2.7.1", version = "2.7.1" }
 
 # `modules::local`'s `spawn_blocking` calls (Stage 3 — CLAUDE.md: "One
 # async runtime: iced's tokio executor and zbus's tokio integration share

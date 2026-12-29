@@ -55,6 +55,23 @@ impl Screen {
             .now_or_never()
             .flatten()
             .expect("the software renderer needs no device");
+        Screen::drawn_by(renderer, app, width, height)
+    }
+
+    /// A window drawn by the GPU renderer, for what only its shaders do.
+    /// `None` on a machine without a usable adapter.
+    pub(super) fn on_gpu(app: App, width: f32, height: f32) -> Option<Self> {
+        let font = midgard::convert::ui_font(&app.theme);
+        // Asking for a device can take a while, so this one is waited for.
+        let renderer = iced::futures::executor::block_on(<iced::Renderer as Headless>::new(
+            font,
+            Pixels(16.0),
+            Some("wgpu"),
+        ))?;
+        Some(Screen::drawn_by(renderer, app, width, height))
+    }
+
+    fn drawn_by(renderer: iced::Renderer, app: App, width: f32, height: f32) -> Self {
         let mut screen = Screen {
             app,
             size: Size::new(width, height),
@@ -479,6 +496,11 @@ impl Screen {
 
     /// The window as the software renderer paints it: rows of RGBA pixels.
     pub(super) fn screenshot(&mut self) -> Vec<u8> {
+        self.screenshot_over(iced::Color::WHITE)
+    }
+
+    /// [`Self::screenshot`] with `behind` wherever the window lets it through.
+    pub(super) fn screenshot_over(&mut self, behind: iced::Color) -> Vec<u8> {
         let (size, cursor) = (self.size, self.cursor);
         let theme = self.app.theme();
         let style = iced::advanced::renderer::Style {
@@ -488,7 +510,7 @@ impl Screen {
             ui.draw(renderer, &theme, &style, cursor);
         });
         let size = Size::new(size.width as u32, size.height as u32);
-        self.renderer.screenshot(size, 1.0, iced::Color::WHITE)
+        self.renderer.screenshot(size, 1.0, behind)
     }
 
     /// Resizes the window and draws it.

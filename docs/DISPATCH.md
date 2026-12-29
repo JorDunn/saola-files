@@ -83,7 +83,7 @@ legacy mode).
 When a task needs something the theme crate (`libmidgard`,
 `MidgardDesktop/libmidgard`) does not have (token, style, glyph, style-guide
 exception; see the
-[style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.6.0/design/MIDGARD-STYLE-GUIDE.md)):
+[style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.7.1/design/MIDGARD-STYLE-GUIDE.md)):
 
 1.  File an issue in `MidgardDesktop/libmidgard`, label `theme-request`, and add it
     to the board.
