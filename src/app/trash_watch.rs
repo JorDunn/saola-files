@@ -2,6 +2,8 @@
 //! window's own file work ends, and when another program changes the trash
 //! (see `ui::trashview`). Off screen there is nothing to do, because opening
 //! the view reads it.
+//!
+//! Disks that come and go are watched the same way, by the mount table.
 
 use iced::{Subscription, Task};
 
@@ -22,5 +24,12 @@ impl App {
             return Subscription::none();
         }
         self.trash_view.subscription().map(Message::Trash)
+    }
+
+    pub(super) fn trash_mounts_subscription(&self) -> Subscription<Message> {
+        if !self.trash_active {
+            return Subscription::none();
+        }
+        self.trash_view.mounts_subscription().map(Message::Trash)
     }
 }

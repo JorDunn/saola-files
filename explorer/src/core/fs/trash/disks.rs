@@ -44,12 +44,22 @@ pub fn list_disk(topdir: &Path) -> Result<DiskTrash, VfsError> {
 
 /// [`list_disk`] for `account`, so a test can be somebody else.
 fn list_disk_for(topdir: &Path, account: &Account) -> DiskTrash {
+    // A top folder this person can't enter holds nothing of theirs. It is also
+    // what the folder of a mount point looks like before the disk is over it
+    // and after it has gone, when a word about permissions would be wrong.
+    let own = topdir.join(own_name(account.uid));
+    if let Err(err) = fs::symlink_metadata(&own)
+        && err.kind() == io::ErrorKind::PermissionDenied
+    {
+        return DiskTrash::default();
+    }
+
     let mut candidates = Vec::new();
     let shared = topdir.join(SHARED);
     if is_valid_shared_trash(&shared) {
         candidates.push(shared.join(account.uid.to_string()));
     }
-    candidates.push(topdir.join(own_name(account.uid)));
+    candidates.push(own);
 
     let mut found = DiskTrash::default();
     for trash in candidates {
@@ -227,6 +237,18 @@ mod tests {
         assert_eq!(found.problems, Vec::new());
         let trash = disk.join(own_name(account.uid));
         assert_eq!(fs::read_dir(trash).unwrap().count(), 2, "nothing is left");
+    }
+
+    /// What the folder of a mount point is while a disk is being mounted
+    /// there or after it has gone: closed to the person, and empty.
+    #[test]
+    fn a_top_folder_that_cannot_be_entered_says_nothing() {
+        let disk = tempdir();
+        let mode = |bits| fs::set_permissions(&*disk, fs::Permissions::from_mode(bits)).unwrap();
+        mode(0o000);
+        let found = list_disk(&disk);
+        mode(0o755);
+        assert_eq!(found, Ok(DiskTrash::default()));
     }
 
     #[test]
