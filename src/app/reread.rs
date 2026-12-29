@@ -168,7 +168,7 @@ fn name_in(item: &Location, folder: &Location) -> Option<OsString> {
 }
 
 /// Whether `folder` is `item` or lies inside it.
-fn is_within(folder: &Location, item: &Location) -> bool {
+pub(super) fn is_within(folder: &Location, item: &Location) -> bool {
     folder.scheme == item.scheme
         && folder.authority == item.authority
         && folder.path.starts_with(&item.path)

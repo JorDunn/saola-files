@@ -6,6 +6,7 @@ pub mod apps;
 pub mod failure;
 pub mod fs;
 pub mod mime;
+pub mod mounts;
 pub mod places;
 pub mod remote;
 pub mod thumbs;
