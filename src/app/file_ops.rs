@@ -81,7 +81,10 @@ impl App {
             }
             ops::OpEvent::CancelledWithErrors => {
                 // Its own notice, reported first so the errors lie on top.
-                if let Some(request) = &self.active_op {
+                // Not when the app cancelled: that has been said.
+                if let Some(request) = &self.active_op
+                    && !self.lost_ops.stopped(request)
+                {
                     let operation = Operation::Cancelled(request.kind);
                     let folder = Failure::at(&request.dest_dir, String::new());
                     self.report_new(operation, vec![folder]);
@@ -96,12 +99,16 @@ impl App {
                 // The same entry (and toast) the pre-engine trash path
                 // pushed per item; see `core::fs::undo`.
                 self.trash_view.note_trashed(&id);
-                return self.push_undo(undo::UndoEntry::Trash { id, original });
+                let undo = self.push_undo(undo::UndoEntry::Trash { id, original });
+                self.distrust_lost_folder();
+                return undo;
             }
             ops::OpEvent::Moved(record) => {
                 // Before the last event, however the Move ends: what a
                 // cancelled or partly failed one did move can be undone too.
-                return self.push_undo(undo::UndoEntry::Move(record));
+                let undo = self.push_undo(undo::UndoEntry::Move(record));
+                self.distrust_lost_folder();
+                return undo;
             }
             ops::OpEvent::Conflict { conflict, reply } => {
                 // The item at the destination may be replaced (`reread.rs`).
@@ -139,6 +146,7 @@ impl App {
                 if let Some((operation, failures)) = reported {
                     self.report_failures_omitting(incident, operation, failures, omitted);
                 }
+                self.note_op_end(incident, &errors);
 
                 self.active_op = None;
                 self.active_op_progress = None;

@@ -700,6 +700,65 @@ pub fn summarize(operation: Operation, shown: &[Failure], total: usize) -> Optio
     })
 }
 
+/// An operation the app stopped because a folder it worked in was lost: its
+/// disk unmounted, or the folder deleted, renamed or replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stopped {
+    /// The name of the lost folder.
+    pub folder: OsString,
+    /// A Move whose originals are not in that folder: what it had not moved
+    /// is where it was.
+    pub originals_stay: bool,
+}
+
+/// What a stopped operation's notice says, `cut` shortening the folder's name
+/// as in [`describe_with`]. It says nothing about what had already arrived:
+/// that may be on a disk that was pulled out, and nobody can look.
+pub fn describe_stopped(
+    operation: Operation,
+    stopped: &Stopped,
+    cut: &dyn Fn(&str) -> String,
+) -> String {
+    let name = cut(&stopped.folder.to_string_lossy());
+    let name = name.as_str();
+    match operation {
+        Operation::Move if stopped.originals_stay => {
+            tr!("notice-stopped-move-originals-stay", name = name)
+        }
+        Operation::Move => tr!("notice-stopped-move", name = name),
+        Operation::Trash => tr!("notice-stopped-trash", name = name),
+        Operation::Delete => tr!("notice-stopped-delete", name = name),
+        // Only the four file operations are stopped.
+        _ => tr!("notice-stopped-copy", name = name),
+    }
+}
+
+/// [`summarize`] for a stopped operation: the headline says why it stopped,
+/// and every failure, also a single one, is a detail line.
+pub fn summarize_stopped(operation: Operation, stopped: &Stopped, shown: &[Failure]) -> Summary {
+    Summary {
+        headline: describe_stopped(operation, stopped, &str::to_owned),
+        details: shown.iter().map(|f| describe(operation, f)).collect(),
+    }
+}
+
+/// Whether `err` is one that work on a disk that was just pulled out fails
+/// with: nothing at the path any more, an input/output error, no device, or a
+/// disk that has turned read-only.
+pub fn may_be_lost_disk(err: &VfsError) -> bool {
+    match err {
+        VfsError::NotFound { .. } | VfsError::Unavailable { .. } => true,
+        VfsError::Other { message } => {
+            let tail = message.trim_end();
+            // EIO, ENXIO, ENODEV, EROFS, ENOTCONN, ESTALE.
+            [5, 6, 19, 30, 107, 116]
+                .iter()
+                .any(|errno| tail.ends_with(&format!("(os error {errno})")))
+        }
+        _ => false,
+    }
+}
+
 /// The count headline for `count` (two or more) failures of `operation`.
 /// Counts go into the catalogue as integers so each language picks its own
 /// plural form.
@@ -1126,5 +1185,21 @@ mod tests {
             assert!(!headline.starts_with("failure-"), "{op:?}: {headline}");
             assert!(headline.contains('2'), "{op:?}: {headline}");
         }
+    }
+
+    #[test]
+    fn what_a_pulled_disk_fails_with_is_told_from_other_failures() {
+        for errno in [5, 6, 19, 30, 107, 116] {
+            let err = other(&format!("/x: it broke (os error {errno})"));
+            assert!(may_be_lost_disk(&err), "{errno}");
+        }
+        assert!(may_be_lost_disk(&VfsError::NotFound {
+            location: "/x".to_owned()
+        }));
+        assert!(!may_be_lost_disk(&permission_denied()));
+        assert!(!may_be_lost_disk(&other("/x: full (os error 28)")));
+        assert!(!may_be_lost_disk(&other(
+            "/x (os error 5): busy (os error 16)"
+        )));
     }
 }
