@@ -81,6 +81,9 @@ use crate::ui::dirview::debounced;
 use crate::ui::display_name::{self, readable, readable_words};
 use crate::ui::fitted_line::FittedLine;
 use crate::ui::fitted_sentence::{Cut, FittedSentence};
+use crate::ui::fresh_pointer::FreshPointer;
+use crate::ui::question_strip::QuestionStrip;
+use crate::ui::short_window::{Ends, Fit};
 use crate::{tr, tr_static};
 
 /// The two fixed cells at the tail of a trash row. Layout-specific to this
@@ -204,7 +207,7 @@ fn whole_wrapping(line: &str) -> text::Wrapping {
 const PATIENCE: Duration = Duration::from_secs(3);
 
 /// The longest disk name shown, in width units, so that a question with two
-/// of them still fits beside its buttons.
+/// of them stays short.
 const DISK_NAME_UNITS: usize = 24;
 
 /// A disk's name as the question before emptying and the notes show it. A
@@ -1037,16 +1040,20 @@ fn toolbar<'a>(t: &'a Theme, can_empty: bool) -> Element<'a, Message> {
     // The trash browser's toolbar is the same chrome region `ui::header`'s
     // is, so it takes the same recessed `style::container::inset` ground
     // (Stage 12) rather than sitting on the listing's plain surface.
+    // In a narrow window the button goes under the title, so that its words
+    // stay on one line. The strip then grows; the empty `Space` holds it at
+    // the header's height otherwise.
+    let ends = Ends::new(title, empty_button, t.sizes.pill_gap, Fit::default()).or_stacked();
     container(
-        row![title, Space::new().width(Fill), empty_button]
-            .align_y(Center)
-            .width(Fill),
+        row![
+            Space::new().height(t.sizes.window_header),
+            container(ends).padding([t.sizes.pill_gap, 0.0]),
+        ]
+        .align_y(Center),
     )
     .style(style::container::inset(t, Chrome::Window))
     .width(Fill)
-    .height(t.sizes.window_header)
     .padding([0.0, t.sizes.pill_gap])
-    .align_y(Center)
     .into()
 }
 
@@ -1061,12 +1068,18 @@ fn confirm_strip<'a>(
     t: &'a Theme,
     question: impl Fn(&Cut<'_>) -> String + 'a,
 ) -> Element<'a, Message> {
-    // Takes the width the buttons leave and stays in it, so a question that
-    // names disks never pushes them out of a narrow window. It takes as many
-    // lines as it needs.
+    // Takes as many lines as it needs, and scrolls where the window is too
+    // low for them all.
     let label = FittedSentence::new(question, t.typography.roles.body.size, convert::ui_font(t))
         .color(t.ground(Chrome::Window).text.primary.into_iced())
         .lines(u8::MAX);
+    let label = scrollable(label)
+        .direction(scrollable::Direction::Vertical(
+            // Beside the words, not over the ends of their lines.
+            scrollable::Scrollbar::new().spacing(0.0),
+        ))
+        .style(style::scrollable::rest(t, Chrome::Window))
+        .width(Fill);
 
     let cancel = button(
         text(tr!("action-cancel"))
@@ -1085,28 +1098,27 @@ fn confirm_strip<'a>(
     .style(style::button::rest(t, Chrome::Window))
     .padding(PADDINGS.pill_button)
     .on_press(Message::EmptyConfirmClicked);
+    // A double-click on the toolbar's button must not land on this one, which
+    // can't be undone.
+    let confirm = FreshPointer::new(confirm).clear_of_surroundings();
 
     // Takes the toolbar's own `style::container::inset` ground (Stage 12):
     // it *replaces* the toolbar in place, so it has to occupy the same
     // region, on the same surface — otherwise confirming would look like the
-    // chrome band vanished. It is as high as the toolbar, and higher only
-    // when the question needs it: the empty `Space` holds up the first, and
-    // gives the row its left padding through the row's spacing.
-    container(
-        row![
-            Space::new().height(t.sizes.window_header),
-            container(label)
-                .width(Fill)
-                .padding([t.sizes.pill_gap, 0.0]),
-            cancel,
-            confirm
-        ]
-        .spacing(t.sizes.pill_gap)
-        .align_y(Center),
-    )
+    // chrome band vanished. It is as high as the toolbar, and higher when the
+    // question needs it. Beside the buttons the question keeps at least the
+    // sidebar's width, as a row's name and path do; narrower, it goes above
+    // them.
+    container(QuestionStrip::new(
+        label,
+        cancel,
+        confirm,
+        t.sizes.pill_gap,
+        t.sizes.window_header,
+        t.sizes.window_sidebar,
+    ))
     .style(style::container::inset(t, Chrome::Window))
     .width(Fill)
-    .padding(iced::Padding::ZERO.right(t.sizes.pill_gap))
     .into()
 }
 
@@ -1908,8 +1920,8 @@ mod tests {
         }
     }
 
-    /// The question as drawn, names and all, beside its buttons. At widths
-    /// where it can be read: narrower ones are a matter of the layout (#278).
+    /// The question as drawn, names and all, beside its buttons. The layout
+    /// in narrower windows is tested in `app::empty_question_tests`.
     #[test]
     fn the_empty_question_shows_unusual_disk_names_in_a_narrow_window() {
         let (mut view, _root, usb, nas) = with_disks("narrow-question");
@@ -2011,11 +2023,12 @@ mod tests {
             let mut offsets = Offsets(Vec::new());
             ui.operate(&renderer, &mut offsets);
             cache = ui.into_cache();
-            offsets.0
+            // The list is the last; the question above it has its own.
+            offsets.0.last().copied()
         };
 
         let before = frame(&view, -500.0);
-        assert_eq!(before, [500.0]);
+        assert_eq!(before, Some(500.0));
         let _ = view.update(Message::EmptyRequested);
         assert!(view.confirming_empty);
         assert_eq!(frame(&view, 0.0), before, "while asking");

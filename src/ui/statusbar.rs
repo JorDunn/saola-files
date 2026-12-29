@@ -14,6 +14,7 @@
 //! | nothing selected        | `42 items` / `42 items, 3 hidden`           |
 //! | empty folder            | `No items`                                  |
 //! | rename still running    | `Nothing selected while a rename is running`|
+//! | key that has to wait    | `Nothing opens while a rename is running`   |
 //! | files selected          | `3 of 42 selected, 12.4 MB`                 |
 //! | files and folders       | `3 of 42 selected, 12.4 MB in files`        |
 //! | only folders selected   | `2 of 42 selected` (no size: not known)     |
@@ -45,7 +46,9 @@ pub fn start_text(summary: &ViewSummary) -> String {
         Phase::Failed => tr!("statusbar-unavailable"),
         Phase::Listed => {
             let selection = &summary.selection;
-            if summary.waiting {
+            if summary.blocked {
+                tr!("statusbar-rename-running")
+            } else if summary.waiting {
                 tr!("statusbar-waiting-rename")
             } else if selection.count() == 0 {
                 if summary.hidden > 0 {
@@ -150,6 +153,7 @@ mod tests {
             hidden,
             selection,
             waiting: false,
+            blocked: false,
         }
     }
 

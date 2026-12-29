@@ -695,6 +695,10 @@ mod tests {
                 if running == "an empty trash" && operation == Operation::EmptyTrash {
                     continue;
                 }
+                // So is Enter again in the field of a running rename.
+                if running == "a rename" && asked == "rename" {
+                    continue;
+                }
                 let mut bench = Bench::new(Ending::Success);
                 let _work = start(&mut bench);
                 assert!(bench.app.file_work_busy(), "{running} counts as running");
@@ -1363,6 +1367,9 @@ mod tests {
         assert!(screen.find_starting(question).is_some());
 
         let button = screen.text_bounds("Empty Trash").expect("the button");
+        // Where the toolbar's button was: it is pressed only by a pointer
+        // that has been elsewhere since.
+        screen.leave();
         screen.move_to(button.center());
         let pressed = screen.messages_of_a_click();
         assert_eq!(pressed.len(), 1);

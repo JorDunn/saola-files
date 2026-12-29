@@ -142,16 +142,11 @@ impl DirectoryView {
     }
 
     /// Whether something is open that holds text nothing else does: the path
-    /// editor, or a rename field whose text has not been sent. A field still
-    /// showing the name it sent has nothing to lose; that rename finishes,
-    /// or reports its failure, without it.
+    /// editor, or a rename field whose text has not been sent. A field whose
+    /// rename runs has nothing to lose; that rename finishes, or reports its
+    /// failure, without it.
     pub fn is_typing(&self) -> bool {
-        let unsent = |state: &RenameState| {
-            state
-                .sent
-                .as_ref()
-                .is_none_or(|sent| state.typed() != sent.new_name)
-        };
+        let unsent = |state: &RenameState| state.sent.is_none();
         self.path_edit.is_some() || self.rename.as_ref().is_some_and(unsent)
     }
 
@@ -340,6 +335,9 @@ mod tests {
     #[test]
     fn text_typed_after_a_rename_was_sent_turns_a_request_down() {
         let (mut view, _sent) = renaming();
+        // The field that sent it takes no text; one opened again does.
+        let _ = view.update(Message::RenameCancelled);
+        let _ = view.update(Message::Action(Action::Rename));
         let _ = view.update(Message::RenameChanged("b2".to_owned()));
         assert!(view.is_typing());
         request(&mut view, "c", &["a", "c"]);

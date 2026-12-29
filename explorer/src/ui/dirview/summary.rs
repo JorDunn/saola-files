@@ -101,6 +101,9 @@ pub struct ViewSummary {
     /// Nothing is selected, and has not been for a while, because a rename
     /// is still running.
     pub waiting: bool,
+    /// A key was pressed that has to wait for the running rename of the
+    /// field's item.
+    pub blocked: bool,
 }
 
 /// The cached totals plus the stamps that say when they are stale.
@@ -205,6 +208,10 @@ impl super::DirectoryView {
             hidden: self.entries.len().saturating_sub(self.visible.len()),
             selection: self.summary.totals,
             waiting: self.waits_for_rename(),
+            blocked: self
+                .rename
+                .as_ref()
+                .is_some_and(|state| state.sent.is_some() && state.blocked),
         }
     }
 
