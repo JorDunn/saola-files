@@ -63,6 +63,13 @@
 //!
 //! Whoever is refused is told. The check and the rename or remove after it
 //! are two steps, so a swap exactly between them is not seen.
+//!
+//! **A disk that was mounted again** can have another device number, and on
+//! some filesystems (FAT, exFAT) its items get other inode numbers. Its old
+//! numbers can by then be another disk's. So only the same device, inode and
+//! creation time make an item certainly the same one; anything else is left
+//! alone, and the sentence says that the disk may have been mounted again
+//! rather than claiming that the item was replaced.
 
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
@@ -419,10 +426,15 @@ impl UndoStack {
         if made_again.is_empty() {
             return;
         }
+        // A map, because a large Move has many folders and many items, and
+        // this runs on the thread that draws the window.
+        let mut now_of = HashMap::with_capacity(made_again.len());
+        for (was, now) in made_again {
+            now_of.entry(*was).or_insert(*now);
+        }
         for (_, step) in &mut self.steps {
             for known in step.known.values_mut() {
-                let is_it = |(was, _): &&(FileId, FileId)| known.id == Some(*was);
-                if let Some((_, now)) = made_again.iter().find(is_it) {
+                if let Some(now) = known.id.and_then(|was| now_of.get(&was)) {
                     known.id = Some(*now);
                 }
             }
@@ -600,6 +612,8 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
     let (mut back, mut left) = (0, 0);
     let mut unsettled = Vec::new();
     let mut made = Vec::new();
+    // Where the Move put things, to be asked for each folder it made.
+    let held: HashSet<&Location> = record.held_at().collect();
     // Folders that could not be made again or put back. Nothing goes to their
     // names: a link may be there now, and lead anywhere.
     let mut missing: HashSet<Location> = HashSet::new();
@@ -614,7 +628,7 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
         let done = if is_lost {
             None
         } else {
-            Some(undo_move_step(&step, record, known, &mut made).await)
+            Some(undo_move_step(&step, record, &held, known, &mut made).await)
         };
         let is_done = matches!(done, Some(Ok(())));
         if let UndoMoveStep::PutBack { .. } = &step {
@@ -644,8 +658,11 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
         .filter_map(|(folder, now)| Some((folder.id?, now?)))
         .collect();
     let failed = failed.map(|mut first| {
+        // Appended to the one string: a new one for each would copy all the
+        // earlier lines again.
         for log in also_failed {
-            first.log = format!("{}; {log}", first.log);
+            first.log.push_str("; ");
+            first.log.push_str(&log);
         }
         match left {
             0 | 1 => first,
@@ -735,6 +752,7 @@ fn is_in_any(at: &Location, folders: &HashSet<Location>) -> bool {
 async fn undo_move_step(
     step: &UndoMoveStep,
     record: &MoveRecord,
+    held: &HashSet<&Location>,
     known: &HashMap<Location, Known>,
     made: &mut Vec<(RemovedFolder, Option<FileId>)>,
 ) -> Result<(), UndoError> {
@@ -752,7 +770,7 @@ async fn undo_move_step(
             rename_back(to, from, known).await
         }
         UndoMoveStep::RemoveFolder(folder) => {
-            let opened = open_made_parent(record, folder, known).await;
+            let opened = open_made_parent(held, folder, known).await;
             let removed = remove_made_folder(folder, known).await;
             if removed.is_err()
                 && let Some((parent, mode)) = opened
@@ -769,12 +787,12 @@ async fn undo_move_step(
 /// it is still the one the Move made. Returns it with that mode, to be given
 /// back if the removal fails.
 async fn open_made_parent(
-    record: &MoveRecord,
+    held: &HashSet<&Location>,
     folder: &Location,
     known: &HashMap<Location, Known>,
 ) -> Option<(Location, u32)> {
     let parent = folder.parent()?;
-    if !record.held_at().any(|made| *made == parent) {
+    if !held.contains(&parent) {
         return None;
     }
     let backend = resolve(&parent).ok()?;
@@ -814,7 +832,7 @@ async fn check_leads_there(record: &MoveRecord, place: &Location) -> Result<(), 
         })),
         // One that is gone fails with a reason of its own.
         Ok(_) | Err(VfsError::NotFound { .. } | VfsError::Unsupported { .. }) => Ok(()),
-        Err(err) => Err(naming_only_the_file(err)),
+        Err(err) => Err(naming_only_the_file(err).at(&folder)),
     }
 }
 
@@ -860,14 +878,14 @@ async fn make_folder_again(folder: &RemovedFolder) -> Result<bool, UndoError> {
             return Err(naming_only_the_file(VfsError::AlreadyExists { location }));
         }
         Err(VfsError::NotFound { .. }) => {}
-        Err(err) => return Err(naming_only_the_file(err)),
+        Err(err) => return Err(naming_only_the_file(err).at(&folder.at)),
     }
-    let words = naming_only_the_file;
+    let words = |err| naming_only_the_file(err).at(&folder.at);
     backend.mkdir_private(&folder.at).await.map_err(words)?;
     if let Some(mode) = folder.mode
         && let Err(Unset { err, .. }) = set_mode(backend.as_ref(), &folder.at, mode | 0o700).await
     {
-        let mut why = words(err).at(&folder.at);
+        let mut why = words(err);
         // Still empty, and `remove` takes only an empty folder.
         if let Err(left) = backend.remove(&folder.at).await {
             why.log = format!("{}; {left}", why.log);
@@ -898,7 +916,7 @@ async fn finish_folder(folder: &RemovedFolder) -> Result<(), UndoError> {
     match folder.mode {
         Some(mode) if mode & 0o700 != 0o700 => {
             let done = set_mode(backend.as_ref(), &folder.at, mode).await;
-            done.map_err(|unset| naming_only_the_file(unset.err))
+            done.map_err(|unset| naming_only_the_file(unset.err).at(&folder.at))
         }
         _ => Ok(()),
     }
@@ -1097,12 +1115,14 @@ async fn look(
     if now == Some(id) {
         return Ok(Found::Same);
     }
-    // Another item, but it can be the same file, saved as a new one.
+    // Another item, but it can be the same file, saved as a new one. That one
+    // is on the same device; on another, the disk was mounted again or it is
+    // another disk.
     let may_be_saved = !item.doubted
         && check == Check::IfDoubted
         && !id.is_folder
         && !id.is_link
-        && !now.is_some_and(|now| now.is_folder || now.is_link);
+        && now.is_none_or(|now| now.device == id.device && !now.is_folder && !now.is_link);
     if may_be_saved && is_same_folder(backend, location, known).await? {
         return Ok(Found::Same);
     }
@@ -1138,7 +1158,7 @@ async fn check_same(
         Ok(Found::Same) => Ok(()),
         Ok(Found::Another) => Err(about(called, |name| tr!("undo-item-replaced", name = name))),
         Ok(Found::Unsure) => Err(about(called, |name| tr!("undo-item-unsure", name = name))),
-        Err(err) => Err(naming_only_the_file(err)),
+        Err(err) => Err(naming_only_the_file(err).at(location)),
     }
 }
 
@@ -1161,7 +1181,8 @@ async fn rename_back(
         return Ok(());
     }
     let Some(backend) = crate::modules::resolve(from) else {
-        return Err(tr!("error-no-backend", scheme = from.scheme.as_str()).into());
+        let none = UndoError::from(tr!("error-no-backend", scheme = from.scheme.as_str()));
+        return Err(none.at(from));
     };
     check_same(backend.as_ref(), from, from, known, Check::IfDoubted).await?;
     backend
@@ -1171,8 +1192,10 @@ async fn rename_back(
 }
 
 fn resolve(location: &Location) -> Result<Box<dyn Backend>, UndoError> {
-    crate::modules::resolve(location)
-        .ok_or_else(|| tr!("error-no-backend", scheme = location.scheme.as_str()).into())
+    crate::modules::resolve(location).ok_or_else(|| {
+        let none = tr!("error-no-backend", scheme = location.scheme.as_str());
+        UndoError::from(none).at(location)
+    })
 }
 
 /// The sentence that `said` builds around the name of `location`; the log's
@@ -1206,7 +1229,7 @@ async fn take_back_new_file(
     trash_root: Option<&Path>,
     trashed: &mut Option<TrashId>,
 ) -> Result<Undone, UndoError> {
-    let words = naming_only_the_file;
+    let words = |err| naming_only_the_file(err).at(created);
     let entry = backend.metadata(created).await.map_err(words)?;
     if entry.kind != EntryKind::File {
         return Err(about(created, |name| tr!("undo-new-replaced", name = name)));
@@ -1280,7 +1303,7 @@ async fn remove_new_folder(backend: &dyn Backend, created: &Location) -> Result<
     let entry = backend
         .metadata(created)
         .await
-        .map_err(naming_only_the_file)?;
+        .map_err(|err| naming_only_the_file(err).at(created))?;
     // `remove` would delete a file or a symlink that took the name.
     if entry.kind != EntryKind::Directory {
         return Err(about(created, |name| tr!("undo-new-replaced", name = name)));
@@ -1945,6 +1968,136 @@ mod tests {
     fn inode(path: &Path) -> Option<u64> {
         use std::os::unix::fs::MetadataExt;
         std::fs::symlink_metadata(path).map(|meta| meta.ino()).ok()
+    }
+
+    // ── after its disk was mounted again ─────────────────────────────────
+
+    /// `step` as it would be had its disk been mounted again since: the
+    /// system can give it another device number then.
+    fn from_before_a_remount(mut step: UndoStep) -> UndoStep {
+        for known in step.known.values_mut() {
+            if let Some(id) = &mut known.id {
+                id.device = id.device.wrapping_add(1);
+            }
+        }
+        step
+    }
+
+    #[tokio::test]
+    async fn after_a_remount_nothing_is_touched_and_the_reason_allows_for_it() {
+        for kind in ["file", "folder", "rename", "move", "bulk"] {
+            let dir = tempdir();
+            let at = Location::local;
+            let (old, new) = (dir.join("old"), dir.join("new"));
+            match kind {
+                "folder" => std::fs::create_dir(&new).unwrap(),
+                _ => std::fs::write(&new, b"").unwrap(),
+            }
+            let entry = match kind {
+                "file" => UndoEntry::created(NewKind::File, at(&new)),
+                "folder" => UndoEntry::created(NewKind::Folder, at(&new)),
+                "rename" => UndoEntry::Rename {
+                    from: at(&old),
+                    to: at(&new),
+                },
+                "move" => UndoEntry::Move(MoveRecord::of_renames([(at(&old), at(&new))])),
+                _ => UndoEntry::BulkRename {
+                    dir: at(&dir.to_path_buf()),
+                    moves: vec![("new".into(), "old".into())],
+                },
+            };
+            let step = from_before_a_remount(identified(entry).await);
+            let before = inode(&new);
+
+            let undone = apply_in(step, Some(&dir.join("Trash"))).await;
+            assert_eq!(inode(&new), before, "{kind}: it was touched");
+            assert!(!old.exists(), "{kind}");
+            let error = undone.expect_err(kind);
+            assert!(
+                error.contains("its disk was mounted again"),
+                "{kind}: {error}"
+            );
+        }
+    }
+
+    /// A file saved as a new one stays in its folder, and so on its disk.
+    #[tokio::test]
+    async fn a_file_on_another_device_is_not_taken_for_a_saved_one() {
+        let dir = tempdir();
+        let (old, new) = (dir.join("old"), dir.join("new"));
+        std::fs::write(&new, b"").unwrap();
+        let entry = UndoEntry::Rename {
+            from: Location::local(&old),
+            to: Location::local(&new),
+        };
+        let mut step = from_before_a_remount(identified(entry).await);
+        // As when the folder could not be looked at.
+        step.known.remove(&Location::local(&*dir));
+
+        let undone = apply(step).await;
+        assert!(new.exists() && !old.exists(), "{undone:?}");
+        assert!(undone.is_err());
+    }
+
+    // ── what the log says of a failed undo ──────────────────────────────
+
+    #[tokio::test]
+    async fn the_log_has_the_path_of_an_error_that_names_none() {
+        let denied = VfsError::Other {
+            message: "Failure".to_owned(),
+        };
+        let dir = tempdir();
+        let path = dir.join("New File");
+        std::fs::write(&path, b"").unwrap();
+        let at = Location::local(&path);
+        let shown = path.display().to_string();
+        let failing = |disk: Disk| Disk {
+            no_trash: true,
+            ..disk
+        };
+        for disk in [
+            failing(Disk {
+                metadata_fails: Some(denied.clone()),
+                ..Disk::default()
+            }),
+            failing(Disk {
+                read_fails: Some(denied.clone()),
+                ..Disk::default()
+            }),
+            failing(Disk {
+                remove_fails: Some(denied.clone()),
+                ..Disk::default()
+            }),
+        ] {
+            let why = take_back_new_file(&disk, &at, None, &mut None)
+                .await
+                .unwrap_err();
+            assert!(why.log.contains(&shown), "{}", why.log);
+        }
+        let disk = Disk {
+            metadata_fails: Some(denied.clone()),
+            ..Disk::default()
+        };
+        let why = remove_new_folder(&disk, &at).await.unwrap_err();
+        assert!(why.log.contains(&shown), "{}", why.log);
+
+        // A backend that isn't there.
+        let gone = |name: &str| Location {
+            scheme: "gopher".to_owned(),
+            authority: None,
+            path: PathBuf::from("/srv").join(name),
+        };
+        for entry in [
+            UndoEntry::Rename {
+                from: gone("old"),
+                to: gone("new"),
+            },
+            UndoEntry::created(NewKind::Folder, gone("new")),
+            UndoEntry::created(NewKind::File, gone("new")),
+        ] {
+            let log = apply_step(entry.into()).await.log.expect("a failure");
+            assert!(log.contains("/srv/new"), "{log}");
+        }
     }
 
     #[tokio::test]
