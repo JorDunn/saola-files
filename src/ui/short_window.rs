@@ -360,7 +360,7 @@ where
 }
 
 /// One thing at the left end and one at the right, `gap` or more apart,
-/// each at its natural width. Reports to `fit` when there isn't room for
+/// each at its natural width, centred on one line. Reports to `fit` when there isn't room for
 /// that, and squeezes the right one. With [`Self::or_stacked`] the right one
 /// goes under the left one instead, and only one too wide by itself is
 /// reported.
@@ -449,13 +449,18 @@ where
         };
         let left = left.as_widget_mut().layout(left_tree, renderer, &within);
         let right = right.as_widget_mut().layout(right_tree, renderer, &within);
-        let (y, height) = if stacked {
-            let y = left.size().height + self.gap;
-            (y, y + right.size().height)
+        let (left_height, right_height) = (left.size().height, right.size().height);
+        // Beside each other, both are centred on one line.
+        let (left_y, y, height) = if stacked {
+            let y = left_height + self.gap;
+            (0.0, y, y + right_height)
         } else {
-            (0.0, left.size().height.max(right.size().height))
+            let height = left_height.max(right_height);
+            let middle = |part: f32| (height - part) / 2.0;
+            (middle(left_height), middle(right_height), height)
         };
         let x = max.width - right.size().width;
+        let left = left.translate(Vector::new(0.0, left_y));
         let right = right.translate(Vector::new(x, y));
         layout::Node::with_children(Size::new(max.width, height), vec![left, right])
     }
