@@ -209,7 +209,13 @@ async fn a_file_that_grows_while_it_is_copied_gets_the_time_from_before_and_stay
 }
 
 #[tokio::test]
-async fn a_cancelled_copy_does_not_date_the_folder_it_did_not_fill() {
+async fn a_cancelled_copy_or_move_dates_what_it_finished_and_no_folder_it_did_not_fill() {
+    for kind in [OpKind::Copy, OpKind::Move] {
+        cancel_between_two_files(kind).await;
+    }
+}
+
+async fn cancel_between_two_files(kind: OpKind) {
     let (src, dst) = (Scratch::new(), Scratch::new());
     src.dir("d", 0o755);
     src.file("d/a", 0o644);
@@ -222,7 +228,7 @@ async fn a_cancelled_copy_does_not_date_the_folder_it_did_not_fill() {
         ..Dest::default()
     };
 
-    paste_on(disk, OpKind::Copy, &[&src.at("d")], &dst.0).await;
+    paste_on(disk, kind, &[&src.at("d")], &dst.0).await;
 
     assert_eq!(dated(&dst.at("d/a")), then(1));
     assert!(!dst.at("d/b").exists());
@@ -277,6 +283,146 @@ async fn replace_and_lose_the_answer(kind: OpKind) {
 
     assert_eq!(std::fs::read(dst.at("f")).unwrap(), b"new");
     assert_eq!(errors.len(), 2, "the second is left out: {errors:?}");
+}
+
+/// A folder `real` holding `f` and `tree/g`, and `alias`, a second way to it
+/// that the backend does not know to be one.
+fn one_folder_under_two_names() -> (Scratch, Dest) {
+    let dir = Scratch::new();
+    dir.dir("real/tree", 0o755);
+    dir.file("real/f", 0o644);
+    dir.file("real/tree/g", 0o644);
+    for path in ["real/f", "real/tree/g", "real/tree"] {
+        date(&dir.at(path), then(1));
+    }
+    symlink(dir.at("real"), dir.at("alias")).unwrap();
+    let disk = Dest {
+        blind: true,
+        ..Dest::default()
+    };
+    (dir, disk)
+}
+
+#[tokio::test]
+async fn a_move_that_replaced_a_file_with_itself_keeps_it() {
+    for (item, kept) in [("alias/f", "real/f"), ("alias/tree", "real/tree/g")] {
+        let (dir, disk) = one_folder_under_two_names();
+        let contents = std::fs::read(dir.at(kept)).unwrap();
+
+        let (errors, _) = paste_on(disk, OpKind::Move, &[&dir.at(item)], &dir.at("real")).await;
+
+        let now = std::fs::read(dir.at(kept)).ok();
+        assert_eq!(now, Some(contents), "{item}: {errors:?}");
+        assert!(!errors.is_empty(), "{item}");
+    }
+}
+
+/// The new file can show the very size and time of the original: a server
+/// counts in whole seconds. Another time set on it shows whether it is the
+/// original, and where none can be set, nothing does.
+#[tokio::test]
+async fn a_replacement_that_looks_like_the_original_keeps_it() {
+    for (item, kept) in [("alias/f", "real/f"), ("alias/tree", "real/tree/g")] {
+        for no_times in [false, true] {
+            let (dir, mut disk) = one_folder_under_two_names();
+            let real = std::fs::canonicalize(dir.at(kept)).unwrap();
+            disk.clock = Some((real, then(1)));
+            disk.no_times = no_times;
+
+            let (errors, _) = paste_on(disk, OpKind::Move, &[&dir.at(item)], &dir.at("real")).await;
+
+            let case = format!("{item}, no times: {no_times}");
+            assert!(dir.at(kept).exists(), "{case}");
+            let said: String = errors.iter().map(|(_, err)| err.to_string()).collect();
+            assert!(said.contains("may be the same file"), "{case}: {said}");
+            if !no_times {
+                assert_eq!(dated(&dir.at(kept)), then(1), "{case}");
+            }
+        }
+    }
+}
+
+/// Two files that only look alike: the Move goes on.
+#[tokio::test]
+async fn a_replacement_that_only_looks_like_the_original_is_moved() {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    src.file("f", 0o644);
+    dst.file("f", 0o644);
+    std::fs::write(src.at("f"), "new").unwrap();
+    date(&src.at("f"), then(1));
+    let disk = Dest {
+        clock: Some((std::fs::canonicalize(dst.at("f")).unwrap(), then(1))),
+        ..Dest::default()
+    };
+
+    let (errors, _) = paste_on(disk, OpKind::Move, &[&src.at("f")], &dst.0).await;
+
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(!src.at("f").exists());
+    assert_eq!(std::fs::read(dst.at("f")).unwrap(), b"new");
+    assert_eq!(dated(&dst.at("f")), then(1));
+}
+
+#[tokio::test]
+async fn folders_and_files_that_a_move_puts_in_a_links_place_get_their_times() {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    src.dir("d/inner", 0o755);
+    src.file("d/inner/f", 0o644);
+    date(&src.at("d/inner/f"), then(1));
+    date(&src.at("d/inner"), then(2));
+    let target = dst.dir("target", 0o755);
+    symlink(&target, dst.at("d")).unwrap();
+
+    let (errors, _) = paste_on(Dest::default(), OpKind::Move, &[&src.at("d")], &dst.0).await;
+
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(dated(&dst.at("d/inner/f")), then(1));
+    assert_eq!(dated(&dst.at("d/inner")), then(2));
+}
+
+/// The size to compare with is that of what was written, not what was seen
+/// before the question.
+#[tokio::test]
+async fn a_file_that_changed_during_the_question_counts_as_there() {
+    for kind in [OpKind::Copy, OpKind::Move] {
+        let (src, dst) = (Scratch::new(), Scratch::new());
+        std::fs::write(src.at("f"), "new").unwrap();
+        std::fs::write(dst.at("f"), "longer").unwrap();
+        date(&dst.at("f"), then(1));
+        symlink(&*dst.0, src.at("alias")).unwrap();
+        let disk = Dest {
+            loses_renames: true,
+            asked: Some((src.at("f"), "newest", then(1))),
+            ..Dest::default()
+        };
+        let sources = [src.at("f"), src.at("alias/f")];
+        let sources: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+
+        let (errors, _) = paste_on(disk, kind, &sources, &dst.0).await;
+
+        assert_eq!(errors.len(), 2, "{kind:?}: {errors:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_link_copied_over_a_file_like_its_target_counts_as_there() {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    std::fs::write(src.at("target"), "new").unwrap();
+    std::fs::write(dst.at("f"), "old").unwrap();
+    date(&src.at("target"), then(1));
+    date(&dst.at("f"), then(1));
+    symlink(src.at("target"), src.at("f")).unwrap();
+    symlink(&*dst.0, src.at("alias")).unwrap();
+    let disk = Dest {
+        loses_renames: true,
+        ..Dest::default()
+    };
+    let sources = [src.at("f"), src.at("alias/f")];
+    let sources: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+
+    let (errors, _) = paste_on(disk, OpKind::Copy, &sources, &dst.0).await;
+
+    assert_eq!(errors.len(), 2, "{errors:?}");
 }
 
 #[tokio::test]

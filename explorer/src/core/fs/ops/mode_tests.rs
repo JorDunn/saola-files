@@ -354,6 +354,16 @@ pub(super) struct Dest {
     /// A rename that may replace is done, also into another folder, and its
     /// answer lost.
     pub(super) loses_renames: bool,
+    /// Like a server reached under a second name: two paths to one file are
+    /// not known to be that.
+    pub(super) blind: bool,
+    /// The time this file is shown with until one is set on it, as when it is
+    /// written again within the same second.
+    pub(super) clock: Option<(PathBuf, SystemTime)>,
+    /// A time was set on the file of [`Self::clock`].
+    pub(super) stamped: Arc<AtomicBool>,
+    /// Written to a file, with its time, while a question is open.
+    pub(super) asked: Option<(PathBuf, &'static str, SystemTime)>,
 }
 
 fn denied(at: &Location) -> VfsError {
@@ -383,6 +393,12 @@ impl Backend for Dest {
         let hidden = self.hides_modes_in.as_ref();
         if self.hides_modes || hidden.is_some_and(|folder| l.path.starts_with(folder)) {
             entry.mode = None;
+        }
+        if let Some((path, time)) = &self.clock
+            && !self.stamped.load(Ordering::Relaxed)
+            && std::fs::canonicalize(&l.path).is_ok_and(|real| real == *path)
+        {
+            entry.modified = Some(*time);
         }
         Ok(entry)
     }
@@ -422,13 +438,24 @@ impl Backend for Dest {
         Ok(sink)
     }
     async fn same_file(&self, a: &Location, b: &Location) -> Result<bool, VfsError> {
-        LocalBackend::new().same_file(a, b).await
+        match self.blind {
+            true => Ok(a == b),
+            false => LocalBackend::new().same_file(a, b).await,
+        }
     }
     async fn is_inside(&self, l: &Location, folder: &Location) -> Result<bool, VfsError> {
-        LocalBackend::new().is_inside(l, folder).await
+        match self.blind {
+            true => Ok(l.path.starts_with(&folder.path)),
+            false => LocalBackend::new().is_inside(l, folder).await,
+        }
     }
     async fn real_path(&self, l: &Location) -> Result<Location, VfsError> {
-        LocalBackend::new().real_path(l).await
+        match self.blind {
+            true => Err(VfsError::Unsupported {
+                operation: String::new(),
+            }),
+            false => LocalBackend::new().real_path(l).await,
+        }
     }
     async fn mkdir(&self, l: &Location) -> Result<(), VfsError> {
         LocalBackend::new().mkdir(l).await
@@ -477,7 +504,14 @@ impl Backend for Dest {
     ) -> Result<(), VfsError> {
         match self.no_times {
             true => Err(denied(l)),
-            false => LocalBackend::new().set_times(l, accessed, modified).await,
+            false => {
+                if let Some((path, _)) = &self.clock
+                    && std::fs::canonicalize(&l.path).is_ok_and(|real| real == *path)
+                {
+                    self.stamped.store(true, Ordering::Relaxed);
+                }
+                LocalBackend::new().set_times(l, accessed, modified).await
+            }
         }
     }
     async fn set_permissions(&self, l: &Location, mode: u32) -> Result<(), VfsError> {
@@ -515,6 +549,7 @@ pub(super) async fn paste_on(
         cancel: cancel.unwrap_or_else(|| request.cancel.clone()),
         ..request
     };
+    let asked = disk.asked.clone();
     let resolve = move |_: &Location| Some(Box::new(disk.clone()) as Box<dyn Backend>);
     let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     tokio::spawn(execute(request, tx, Arc::new(resolve)));
@@ -529,6 +564,11 @@ pub(super) async fn paste_on(
                 reply.try_send(decision).unwrap();
             }
             OpEvent::Conflict { mut reply, .. } => {
+                if let Some((path, contents, time)) = &asked {
+                    std::fs::write(path, contents).unwrap();
+                    let file = std::fs::File::open(path).unwrap();
+                    file.set_modified(*time).unwrap();
+                }
                 let decision = ConflictDecision {
                     choice: ConflictChoice::Overwrite,
                     apply_to_all: false,

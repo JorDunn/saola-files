@@ -395,6 +395,11 @@ impl ExecContext {
                     // one that is here to stay.
                     for moved in self.moved.iter_mut().skip(swap.moved_before) {
                         moved.step = folder.replaced_link();
+                        if let Some(dating) = &mut moved.dating
+                            && let Ok(rest) = dating.at.path.strip_prefix(&folder.dest.path)
+                        {
+                            dating.at = swap.link.join(rest);
+                        }
                     }
                     return true;
                 }

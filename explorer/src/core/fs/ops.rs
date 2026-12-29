@@ -1467,6 +1467,16 @@ impl Seen {
     }
 }
 
+/// A file that was just written, for [`ExecContext::finish_file`].
+struct Written {
+    at: Location,
+    /// The time it gets; `None` for a link.
+    modified: Option<SystemTime>,
+    /// Whether it took the place of something, which can have been the
+    /// original under another name.
+    replaced: bool,
+}
+
 /// Something a Move has copied and still has to remove.
 struct Moved {
     source: Location,
@@ -1478,6 +1488,8 @@ struct Moved {
     copied_mode: Option<u32>,
     /// What to write down once it is removed.
     step: Option<MoveStep>,
+    /// For a file: its copy, which gets its time after this is dealt with.
+    dating: Option<times::Dating>,
 }
 
 impl ExecContext {
@@ -1596,6 +1608,7 @@ impl ExecContext {
                     stays: None,
                     copied_mode: done.made.then_some(done.before.mode).flatten(),
                     step: Some(step),
+                    dating: None,
                 });
             }
         }
@@ -1765,6 +1778,8 @@ impl ExecContext {
     /// Each is removed from an open folder where the backend has that
     /// ([`Self::remove_original`]).
     ///
+    /// The copies get their times at the end ([`times`]).
+    ///
     /// Only what was copied is removed. What is no longer that stays, and is
     /// reported. A folder in [`Self::kept`] stays without a word, because something in
     /// it was skipped, and so does the folder around it. `Backend::remove` on
@@ -1779,9 +1794,15 @@ impl ExecContext {
             .skip(errors_before)
             .any(|(_, err)| *err == VfsError::TooDeep);
         if self.cancelled || too_deep || moved.is_empty() {
+            // Nothing is removed now, and what was copied is complete.
+            for dating in moved.into_iter().filter_map(|moved| moved.dating) {
+                dating.give(self.dest_backend.as_ref()).await;
+            }
             return;
         }
         let total = moved.len();
+        // Given when every original has been looked at.
+        let mut datings = Vec::new();
         for (done, moved) in moved.into_iter().enumerate() {
             let Moved {
                 source,
@@ -1789,7 +1810,9 @@ impl ExecContext {
                 stays,
                 copied_mode,
                 step,
+                dating,
             } = moved;
+            datings.extend(dating);
             let more = self.more_sources;
             try_send_event(&mut self.tx, OpEvent::Removing { done, total, more });
             if kept.contains(&source) || self.unset_modes.holds_back(&source) {
@@ -1804,6 +1827,9 @@ impl ExecContext {
                 Ok(()) => step.into_iter().for_each(|step| self.record.push(step)),
                 Err(err) => self.errors.push((source, err)),
             }
+        }
+        for dating in datings {
+            dating.give(self.dest_backend.as_ref()).await;
         }
         self.emit_progress();
     }
@@ -2095,10 +2121,12 @@ impl ExecContext {
                 sync: self.is_move,
                 owner_only: true,
             };
+            let mut time = None;
             let outcome = match &link {
                 Some(link) => self.make_link(&link.path, &dest, size).await,
                 None => match self.look_before_reading(source_backend, &source).await {
                     Ok(Original { mode, modified }) => {
+                        time = modified;
                         copy_bytes(
                             source_backend,
                             self.dest_backend.as_ref(),
@@ -2110,7 +2138,6 @@ impl ExecContext {
                                 bytes_done: &mut self.bytes_done,
                                 tx: &mut self.tx,
                                 mode,
-                                modified,
                                 unset_modes: &mut self.unset_modes,
                             },
                         )
@@ -2120,7 +2147,12 @@ impl ExecContext {
                 },
             };
             self.note_written(&dest, None, &outcome).await;
-            self.finish_file(source_backend, source, outcome, true)
+            let written = Written {
+                at: dest,
+                modified: time,
+                replaced: false,
+            };
+            self.finish_file(source_backend, source, outcome, true, Some(written))
                 .await;
             return;
         };
@@ -2177,17 +2209,17 @@ impl ExecContext {
                 // and times. That rename replaces `dest` or changes nothing.
                 if self.may_rename() {
                     // Looked at now: a rename that happened but says it failed
-                    // leaves nothing at `source`, and size and time may be all
-                    // that could tell.
-                    let incoming = source_backend.metadata(&source).await;
-                    let modified = incoming.ok().and_then(|entry| entry.modified);
+                    // leaves nothing at `source`, and size and time, which it
+                    // keeps, may be all that could tell.
+                    let incoming = source_backend.metadata(&source).await.ok();
                     match self.dest_backend.rename(&source, &dest).await {
                         Ok(()) => {
                             self.picked.arrive(&dest);
                             self.bytes_done += size;
                             self.record.push(replaced);
                             let done = Ok(CopyOutcome::Done);
-                            self.finish_file(source_backend, source, done, false).await;
+                            self.finish_file(source_backend, source, done, false, None)
+                                .await;
                             return;
                         }
                         // The two answers a copy can do something about: the
@@ -2211,8 +2243,8 @@ impl ExecContext {
                         // permissions, so `dest` is replaced as asked, the
                         // source stays and the failed removal is reported.
                         Err(err) => {
-                            let was =
-                                (!times::looks_the_same(&was, size, modified)).then_some(&was);
+                            let alike = times::looks_the_same(&was, incoming.as_ref());
+                            let was = (!alike).then_some(&was);
                             self.arrive_if_changed(&dest, was).await;
                             self.errors.push((source, err));
                             return;
@@ -2220,8 +2252,7 @@ impl ExecContext {
                     }
                 }
                 self.landing = Some(replaced);
-                // What is written looks like what it replaces.
-                let mut alike = false;
+                let mut time = None;
                 let outcome = match &link {
                     Some(LinkTarget { path: target, .. }) => {
                         let placed =
@@ -2234,7 +2265,7 @@ impl ExecContext {
                     }
                     None => match self.look_before_reading(source_backend, &source).await {
                         Ok(Original { mode, modified }) => {
-                            alike = times::looks_the_same(&was, size, modified);
+                            time = modified;
                             // A Copy onto a file leaves that file's mode, as
                             // `cp` does; a Move brings its own, as a rename
                             // does. Set-ID bits are dropped: the kernel clears
@@ -2261,7 +2292,6 @@ impl ExecContext {
                                     bytes_done: &mut self.bytes_done,
                                     tx: &mut self.tx,
                                     mode,
-                                    modified,
                                     unset_modes: &mut self.unset_modes,
                                 },
                             )
@@ -2270,9 +2300,13 @@ impl ExecContext {
                         Err(err) => Err(err),
                     },
                 };
-                self.note_written(&dest, (!alike).then_some(&was), &outcome)
-                    .await;
-                self.finish_file(source_backend, source, outcome, true)
+                self.note_written(&dest, Some(&was), &outcome).await;
+                let written = Written {
+                    at: dest,
+                    modified: time,
+                    replaced: true,
+                };
+                self.finish_file(source_backend, source, outcome, true, Some(written))
                     .await;
             }
             ConflictChoice::RenameCopy => {
@@ -2301,10 +2335,12 @@ impl ExecContext {
                     sync: self.is_move && !same,
                     owner_only: true,
                 };
+                let mut time = None;
                 let outcome = match &link {
                     Some(link) => self.make_link(&link.path, &target, size).await,
                     None => match self.look_before_reading(source_backend, &source).await {
                         Ok(Original { mode, modified }) => {
+                            time = modified;
                             copy_bytes(
                                 source_backend,
                                 self.dest_backend.as_ref(),
@@ -2316,7 +2352,6 @@ impl ExecContext {
                                     bytes_done: &mut self.bytes_done,
                                     tx: &mut self.tx,
                                     mode,
-                                    modified,
                                     unset_modes: &mut self.unset_modes,
                                 },
                             )
@@ -2328,7 +2363,12 @@ impl ExecContext {
                 self.note_written(&target, None, &outcome).await;
                 // Keep both onto itself keeps both, even for a Move: the
                 // source is the original the copy sits beside.
-                self.finish_file(source_backend, source, outcome, !same)
+                let written = Written {
+                    at: target,
+                    modified: time,
+                    replaced: false,
+                };
+                self.finish_file(source_backend, source, outcome, !same, Some(written))
                     .await;
             }
         }
@@ -2476,12 +2516,16 @@ impl ExecContext {
     /// source, and only when `remove_source` says the source is not the
     /// copy's own original. Inside a folder that waits until the whole folder
     /// is done ([`Self::remove_moved`]).
+    ///
+    /// `written` is the file to date, `None` where nothing was written. A Copy
+    /// dates it at once, a Move once the original is dealt with ([`times`]).
     async fn finish_file(
         &mut self,
         source_backend: &dyn Backend,
         source: Location,
         outcome: Result<CopyOutcome, VfsError>,
         remove_source: bool,
+        written: Option<Written>,
     ) {
         let leftover = match outcome {
             Ok(CopyOutcome::Done) => None,
@@ -2504,15 +2548,45 @@ impl ExecContext {
             self.errors.push((source.clone(), err));
         }
         if !self.is_move || !remove_source {
+            if let Some(written) = written {
+                let backend = self.dest_backend.as_ref();
+                times::set_modified(backend, &written.at, written.modified).await;
+            }
             return;
         }
+        let replaced = written.as_ref().is_some_and(|written| written.replaced);
+        let mut dating = match written {
+            Some(written) => {
+                let backend = self.dest_backend.as_ref();
+                Some(times::Dating::new(backend, written.at, written.modified).await)
+            }
+            None => None,
+        };
         let step = self.landing.take();
         let before = self.before.take();
         // Looked at by path, as the copy read it: if the path leads to another
         // file by now (a folder on the way was swapped for a link, say), the
         // copy may be of that one. The removal looks in the folder held open,
         // where nothing shows this.
-        let by_path = check_unchanged(source_backend, &source, before.as_ref()).await;
+        let mut by_path = check_unchanged(source_backend, &source, before.as_ref()).await;
+        // What was replaced may have been the original, under another name,
+        // and the new file looks like it.
+        if by_path.is_ok()
+            && replaced
+            && let (Some(before), Some(dating)) = (&before, &mut dating)
+            && dating.is_dated()
+            && dating.may_be(before)
+        {
+            let apart = dating.mark(self.dest_backend.as_ref(), before).await
+                && check_unchanged(source_backend, &source, Some(before))
+                    .await
+                    .is_ok();
+            if !apart {
+                by_path = Err(VfsError::Other {
+                    message: crate::tr!("move-file-maybe-same"),
+                });
+            }
+        }
         if self.in_partly_read() {
             // The original stays anyway, but a copy that is older than it
             // has to be said: not where the copy is about to be given up.
@@ -2520,6 +2594,9 @@ impl ExecContext {
                 && let Err(err) = by_path
             {
                 self.errors.push((source, err));
+            }
+            if let Some(dating) = dating {
+                dating.give(self.dest_backend.as_ref()).await;
             }
             return;
         }
@@ -2530,11 +2607,15 @@ impl ExecContext {
                 stays: by_path.err(),
                 copied_mode: None,
                 step,
+                dating,
             });
             return;
         }
         // Its copy is open to more people; that is told at the end.
         if self.unset_modes.holds_back(&source) {
+            if let Some(dating) = dating {
+                dating.give(self.dest_backend.as_ref()).await;
+            }
             return;
         }
         let removed = match by_path {
@@ -2544,6 +2625,9 @@ impl ExecContext {
         match removed {
             Ok(()) => step.into_iter().for_each(|step| self.record.push(step)),
             Err(err) => self.errors.push((source, err)),
+        }
+        if let Some(dating) = dating {
+            dating.give(self.dest_backend.as_ref()).await;
         }
     }
 
@@ -2871,8 +2955,6 @@ struct Transfer<'a> {
     /// The mode the new file gets when it is complete; `None` leaves it as
     /// it was created, for its owner only.
     mode: Option<NewMode>,
-    /// The time the new file gets when it is complete ([`times`]).
-    modified: Option<SystemTime>,
     unset_modes: &'a mut UnsetModes,
 }
 
@@ -2896,7 +2978,6 @@ async fn copy_bytes(
             .unset_modes
             .set(dest_backend, source, dest, transfer.mode)
             .await;
-        times::set_modified(dest_backend, dest, transfer.modified).await;
     }
     Ok(outcome)
 }
@@ -3101,7 +3182,6 @@ async fn replace_file(
         .unset_modes
         .set(dest_backend, source, &temp, transfer.mode)
         .await;
-    times::set_modified(dest_backend, &temp, transfer.modified).await;
     place_over(dest_backend, &temp, dest).await
 }
 
@@ -4490,7 +4570,6 @@ mod safety_tests {
                 bytes_done: &mut bytes_done,
                 tx: &mut tx,
                 mode: None,
-                modified: None,
                 unset_modes: &mut UnsetModes::default(),
             },
         )
@@ -6566,7 +6645,6 @@ mod tests {
                 bytes_done: &mut bytes_done,
                 tx: &mut tx,
                 mode: None,
-                modified: None,
                 unset_modes: &mut UnsetModes::default(),
             },
         )

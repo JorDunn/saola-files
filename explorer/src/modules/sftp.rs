@@ -2602,6 +2602,91 @@ mod tests {
         let _ = child.wait();
     }
 
+    /// Moves `source` into `dest`, answering "Replace" to every question, on a
+    /// server known by any authority.
+    async fn move_replacing(
+        server: &SftpBackend,
+        source: Location,
+        dest: Location,
+    ) -> Vec<(Location, VfsError)> {
+        use crate::core::fs::ops::{
+            ConflictChoice, ConflictDecision, OpEvent, OpIdSource, OpKind, OpRequest, run_with,
+        };
+        use futures::StreamExt;
+        let request = OpRequest::new(
+            OpIdSource::default().alloc(),
+            OpKind::Move,
+            vec![source],
+            dest,
+        );
+        let server = server.clone();
+        let resolve = move |location: &Location| -> Option<Box<dyn Backend>> {
+            match location.is_local() {
+                true => Some(Box::new(crate::modules::local::LocalBackend::new())),
+                false => Some(Box::new(server.clone())),
+            }
+        };
+        let mut events = run_with(&request, resolve);
+        while let Some(event) = events.next().await {
+            match event {
+                OpEvent::Conflict { mut reply, .. } => {
+                    let decision = ConflictDecision {
+                        choice: ConflictChoice::Overwrite,
+                        apply_to_all: true,
+                    };
+                    reply.try_send(decision).unwrap();
+                }
+                OpEvent::Finished { errors, .. } => return errors,
+                _ => {}
+            }
+        }
+        panic!("the op never finished");
+    }
+
+    /// One folder reached as two places the engine can't know to be one. A
+    /// Move from one into the other that replaces must not remove what it
+    /// just wrote.
+    #[tokio::test]
+    async fn a_move_onto_the_same_file_by_another_name_keeps_it() {
+        let Some((server, mut child)) = local_server(&[]).await else {
+            return;
+        };
+        let other = |path: std::path::PathBuf| Location {
+            authority: Some("other".to_owned()),
+            ..on_server(path)
+        };
+        // Files long unchanged, and just written.
+        for old in [true, false] {
+            for item in ["private", ""] {
+                for shape in ["two names", "local path", "local source"] {
+                    let root = private_tree(0o755);
+                    let kept = root.join("here/tree/private");
+                    if old {
+                        date(&kept, then());
+                    }
+                    let (item_at, into) = match item {
+                        "" => (root.join("here/tree"), root.join("here")),
+                        name => (root.join("here/tree").join(name), root.join("here/tree")),
+                    };
+                    let (source, dest) = match shape {
+                        "two names" => (on_server(item_at), other(into)),
+                        "local path" => (on_server(item_at), Location::local(into)),
+                        _ => (Location::local(item_at), on_server(into)),
+                    };
+
+                    let errors = move_replacing(&server, source, dest).await;
+
+                    let case = format!("old: {old}, item: {item:?}, {shape}");
+                    let contents = std::fs::read_to_string(&kept).ok();
+                    assert_eq!(contents.as_deref(), Some("p"), "{case}: {errors:?}");
+                    assert!(!errors.is_empty(), "{case}");
+                }
+            }
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
     #[tokio::test]
     async fn a_server_that_sets_no_times_fails_no_copy() {
         let refused = ["-P", "setstat,fsetstat"];
