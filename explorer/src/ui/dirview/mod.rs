@@ -922,6 +922,9 @@ impl DirectoryView {
         }
     }
 
+    /// `around` is what the host has around the view that the card about a
+    /// name may cover when the view has no room for it.
+    #[allow(clippy::too_many_arguments)]
     pub fn view<'a>(
         &'a self,
         theme: &'a Theme,
@@ -929,10 +932,11 @@ impl DirectoryView {
         thumb_cache: &'a ThumbCache,
         apps_db: &'a AppsDb,
         clipboard_has_contents: bool,
+        around: iced::Padding,
     ) -> Element<'a, Message> {
         let content = match self.view_mode {
-            View::List => list::view(self, theme, mime_db, thumb_cache),
-            View::Grid => grid::view(self, theme, mime_db, thumb_cache),
+            View::List => list::view(self, theme, mime_db, thumb_cache, around),
+            View::Grid => grid::view(self, theme, mime_db, thumb_cache, around),
         };
         // Report right-clicks with their position (see `context.rs`); the
         // popover overlay is stacked over this same area, so both share one

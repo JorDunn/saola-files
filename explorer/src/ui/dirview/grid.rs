@@ -26,7 +26,7 @@
 use iced::widget::{
     Space, button, column, container, mouse_area, row, scrollable, sensor, text, text_input,
 };
-use iced::{Center, Element, Fill, Length};
+use iced::{Center, Element, Fill, Length, Padding};
 use midgard::icon;
 use midgard::style::pane_grid::PaneTheme;
 use midgard::theme::{SIZES, Sizes};
@@ -174,6 +174,7 @@ pub(super) fn view<'a>(
     t: &'a Theme,
     mime_db: &'a MimeDb,
     thumb_cache: &'a ThumbCache,
+    around: Padding,
 ) -> Element<'a, Message> {
     if let Some(err) = &state.error {
         return empty_state_owned(t, display_name::readable_words(&err.to_string()));
@@ -232,10 +233,10 @@ pub(super) fn view<'a>(
                 .iter()
                 .enumerate()
                 .filter_map(|(offset, &entry_index)| {
-                    drawn
-                        .entries
-                        .get(entry_index)
-                        .map(|entry| tile(state, t, mime_db, thumb_cache, start + offset, entry))
+                    drawn.entries.get(entry_index).map(|entry| {
+                        let n = start + offset;
+                        tile(state, t, mime_db, thumb_cache, n, entry, around)
+                    })
                 });
             row(tiles)
                 .spacing(t.sizes.grid_tile_gap)
@@ -279,13 +280,14 @@ fn tile<'a>(
     thumb_cache: &'a ThumbCache,
     visible_index: usize,
     entry: &'a FileEntry,
+    around: Padding,
 ) -> Element<'a, Message> {
     // Stage 8: same inline-rename swap `list.rs::entry_row` does — see
     // that function's doc comment for why this checks by name.
     if let Some(rename) = state.rename_state()
         && rename.original == entry.name
     {
-        return renaming_tile(t, state, mime_db, entry, rename);
+        return renaming_tile(t, state, mime_db, entry, rename, around);
     }
 
     let selected = state.selection.is_selected(&entry.name);
@@ -403,6 +405,7 @@ fn renaming_tile<'a>(
     mime_db: &'a MimeDb,
     entry: &'a FileEntry,
     rename: &'a super::rename::RenameState,
+    around: Padding,
 ) -> Element<'a, Message> {
     let glyph = icon::icon(
         t,
@@ -427,7 +430,7 @@ fn renaming_tile<'a>(
             .height(Length::Fixed(t.sizes.grid_tile))
             .align_x(iced::alignment::Horizontal::Center)
             .align_y(Center),
-        NoteBeside::new(field, state.rename_note(), t),
+        NoteBeside::new(field, state.rename_note(), t).around(around),
     ]
     .width(Length::Fixed(t.sizes.grid_tile))
     .align_x(Center);

@@ -6,6 +6,8 @@
 
 use iced::Task;
 
+use crate::action::Action;
+
 use crate::core::fs::create::NewKind;
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::vfs::Location;
@@ -70,6 +72,9 @@ pub enum Message {
     /// A click on the popover's own padding: swallowed, so it neither
     /// reaches the scrim (which would close the menu) nor the list behind.
     Swallow,
+    /// A toolbar button that a narrow window has no room for, chosen in the
+    /// header button's menu (`ui::header`).
+    ToolbarAction(Action),
 }
 
 impl DirectoryView {
@@ -102,6 +107,13 @@ impl DirectoryView {
             Message::BulkRenameRequested => self.on_menu_bulk_rename_requested(),
             Message::FolderPropertiesRequested => self.on_menu_folder_properties_requested(),
             Message::Swallow => (Task::none(), None),
+            Message::ToolbarAction(action) => {
+                // Closed as by Escape, so that an open field has the keys
+                // again: the row stands in for a button, not for leaving it.
+                let refocus = self.close_popover();
+                let (task, event) = self.apply_action(action);
+                (Task::batch([refocus, task]), event)
+            }
         }
     }
 

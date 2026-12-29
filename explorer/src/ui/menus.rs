@@ -52,20 +52,22 @@
 //! hang from the pointer or the cursor row (`DirectoryView::
 //! menu_anchor_rect`) and are placed by `ui::anchored`, which flips them at
 //! the window edge once the menu's real size is known (the rule itself is
-//! `ui::menu_placement`). Opened from the header's overflow button they
-//! keep the simpler top-right anchoring, roughly under where that button
-//! always renders: a precise "grow from the trigger" placement would need
-//! the trigger's on-screen rect, which iced's plain `view()` cannot learn.
+//! `ui::menu_placement`). Opened from the header's overflow button they are
+//! drawn over the whole explorer (`header_layer`), at the top right, under
+//! that button: it stays at the right end of the toolbar's first line.
 
 use std::ffi::OsStr;
 
-use iced::widget::{Space, button, column, container, mouse_area, row, text};
-use iced::{Element, Fill, Rectangle};
+use iced::widget::{
+    Space, Stack, button, column, container, mouse_area, responsive, row, scrollable, text,
+};
+use iced::{Element, Fill, Rectangle, Shrink};
 use midgard::icon::{self, Icon};
 use midgard::theme::PADDINGS;
 use midgard::widget::{self as saola_widget, Emphasis};
 use midgard::{Chrome, ColorExt, Theme, convert, style};
 
+use crate::action::Action;
 use crate::core::apps::{AppsDb, DesktopEntry};
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::mime::MimeDb;
@@ -76,12 +78,12 @@ use crate::{msg, tr_static};
 use super::anchored::Anchored;
 use super::dirview::{DirectoryView, Message, menu};
 use super::display_name;
-use super::layers;
+use super::{header, layers};
 
-/// Stacks whichever popover is open, if any, over `content` (the ordinary
-/// directory view). With none open it is still a stack, of `content` alone,
-/// so that the widget tree keeps its shape (`ui::layers`). Called from
-/// `DirectoryView::view` once per frame.
+/// Stacks a popover opened by a right-click or the Menu key, if one is open,
+/// over `content` (the ordinary directory view). With none it is still a
+/// stack, of `content` alone, so that the widget tree keeps its shape
+/// (`ui::layers`). Called from `DirectoryView::view` once per frame.
 pub fn overlay<'a>(
     t: &'a Theme,
     state: &'a DirectoryView,
@@ -90,21 +92,61 @@ pub fn overlay<'a>(
     clipboard_has_contents: bool,
     content: Element<'a, Message>,
 ) -> Element<'a, Message> {
-    // `None` = opened from the header's overflow button (legacy top-right);
-    // `Some` = opened by a right-click or the Menu key, anchored there.
-    let anchor = state.menu_anchor_rect(&t.sizes);
-    let popover = if state.open_with_open() {
-        Some(open_with_popover(t, state, mime_db, apps_db))
-    } else if state.menu_open() {
-        Some(context_menu(t, state, mime_db, clipboard_has_contents))
-    } else {
-        None
-    };
-    let popover = popover.map(|popover| popover_layers(t, popover, anchor));
-    layers::over(content, popover.into_iter().flatten())
+    let layers = state.menu_anchor_rect(&t.sizes).and_then(|anchor| {
+        let popover = open_popover(t, state, mime_db, apps_db, clipboard_has_contents)?;
+        Some(popover_layers(t, popover, Some(anchor)))
+    });
+    layers::over(content, layers.into_iter().flatten())
 }
 
-/// The scrim and the placed popover that are drawn over the listing.
+/// The layer of a popover opened from the header's overflow button, which
+/// hangs under that button; none while there is none. It goes over the whole
+/// explorer: the menu needs more width than a narrow listing has, and more
+/// height than a short one.
+pub fn header_layer<'a>(
+    t: &'a Theme,
+    state: &'a DirectoryView,
+    mime_db: &'a MimeDb,
+    apps_db: &'a AppsDb,
+    clipboard_has_contents: bool,
+) -> Option<Element<'a, Message>> {
+    let open = state.menu_open() || state.open_with_open();
+    if !open || state.menu_anchor_rect(&t.sizes).is_some() {
+        return None;
+    }
+    // `responsive` tells us the explorer's width, and so the toolbar's: what
+    // that has no room for is in the context menu.
+    let layer = responsive(move |size| {
+        let toolbar = size.width - t.sizes.window_sidebar - 3.0 * t.sizes.island_gap;
+        let popover = if state.open_with_open() {
+            open_with_popover(t, state, mime_db, apps_db)
+        } else {
+            let left_out = header::left_out(t, state, toolbar);
+            context_menu(t, state, mime_db, clipboard_has_contents, &left_out)
+        };
+        Stack::with_children(popover_layers(t, popover, None)).into()
+    });
+    Some(layer.into())
+}
+
+/// The context menu or the Open-with list, whichever is open.
+fn open_popover<'a>(
+    t: &'a Theme,
+    state: &'a DirectoryView,
+    mime_db: &'a MimeDb,
+    apps_db: &'a AppsDb,
+    clipboard_has_contents: bool,
+) -> Option<Element<'a, Message>> {
+    if state.open_with_open() {
+        Some(open_with_popover(t, state, mime_db, apps_db))
+    } else if state.menu_open() {
+        Some(context_menu(t, state, mime_db, clipboard_has_contents, &[]))
+    } else {
+        None
+    }
+}
+
+/// The scrim and the placed popover.
 fn popover_layers<'a>(
     t: &'a Theme,
     popover: Element<'a, Message>,
@@ -129,8 +171,9 @@ fn popover_layers<'a>(
             .width(Fill)
             .height(Fill)
             .padding(iced::Padding {
-                top: t.sizes.window_header,
-                right: t.sizes.pill_gap,
+                // Under the toolbar's first line, inside the explorer's edges.
+                top: t.sizes.island_gap + t.sizes.window_header,
+                right: t.sizes.island_gap + t.sizes.pill_gap,
                 bottom: 0.0,
                 left: 0.0,
             })
@@ -230,6 +273,7 @@ fn context_menu<'a>(
     state: &'a DirectoryView,
     mime_db: &'a MimeDb,
     clipboard_has_contents: bool,
+    left_out: &[Action],
 ) -> Element<'a, Message> {
     let selected = state.menu_item_count();
     let ctx = MenuContext {
@@ -239,16 +283,19 @@ fn context_menu<'a>(
         can_trash: selected > 0 && state.caps().contains(Caps::TRASH),
     };
 
-    let mut items: Vec<Element<'a, Message>> = visible_entries(&ctx)
-        .map(|entry| {
-            menu_row(
-                t,
-                entry.glyph,
-                crate::i18n::lookup_static(entry.label_id),
-                Message::Menu(entry.message.clone()),
-            )
-        })
+    // The toolbar's buttons come first, as they are above the rest.
+    let mut items: Vec<Element<'a, Message>> = left_out
+        .iter()
+        .map(|action| toolbar_row(t, state, *action))
         .collect();
+    items.extend(visible_entries(&ctx).map(|entry| {
+        menu_row(
+            t,
+            entry.glyph,
+            crate::i18n::lookup_static(entry.label_id),
+            Message::Menu(entry.message.clone()),
+        )
+    }));
 
     if selected > 0 && !state.actions().is_empty() {
         let applicable = state.menu_actions(|entries| {
@@ -280,7 +327,44 @@ fn context_menu<'a>(
         }
     }
 
-    popover_container(t, column(items).width(t.sizes.menu_width))
+    // Scrolls only in a window too short for all of it.
+    let rows = scrollable(column(items).width(t.sizes.menu_width))
+        .style(style::scrollable::rest(t, Chrome::Window))
+        .width(Shrink);
+    popover_container(t, rows)
+}
+
+/// A toolbar button that has no room there, as a menu row.
+fn toolbar_row<'a>(t: &'a Theme, state: &'a DirectoryView, action: Action) -> Element<'a, Message> {
+    let (glyph, label) = match action {
+        Action::HistoryBack => (Icon::ArrowLeft, tr_static!("menu-back")),
+        Action::HistoryForward => (Icon::ArrowRight, tr_static!("menu-forward")),
+        Action::Ascend => (Icon::ArrowUp, tr_static!("menu-up")),
+        Action::SetViewGrid => (Icon::LayoutGrid, tr_static!("menu-grid-view")),
+        Action::SetViewList => (Icon::List, tr_static!("menu-list-view")),
+        Action::ToggleHidden if state.show_hidden() => (Icon::Eye, tr_static!("menu-hide-hidden")),
+        Action::ToggleHidden => (Icon::EyeOff, tr_static!("menu-show-hidden")),
+        // Only the toolbar's actions get here; refresh is the last of them.
+        _ => (Icon::RefreshCw, tr_static!("menu-refresh")),
+    };
+    let enabled = match action {
+        Action::HistoryBack => state.can_go_back(),
+        Action::HistoryForward => state.can_go_forward(),
+        _ => true,
+    };
+    let emphasis = if enabled {
+        Emphasis::Quiet
+    } else {
+        Emphasis::Disabled
+    };
+    saola_widget::menu_row(
+        t,
+        Chrome::Window,
+        Some(glyph),
+        label,
+        saola_widget::role(t, Chrome::Window, emphasis),
+        enabled.then_some(Message::Menu(menu::Message::ToolbarAction(action))),
+    )
 }
 
 fn open_with_popover<'a>(

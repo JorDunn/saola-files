@@ -10,9 +10,10 @@
 
 use std::path::{Component, PathBuf};
 
-use iced::widget::{container, row, text_input};
-use iced::{Center, Element, Fill};
+use iced::widget::{container, responsive, row, text_input};
+use iced::{Center, Element, Fill, Shrink};
 use midgard::icon::Icon;
+use midgard::theme::PADDINGS;
 use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
 use crate::action::Action;
@@ -20,6 +21,7 @@ use crate::core::vfs::Location;
 use crate::tr_static;
 use crate::ui::dirview::{self, DirectoryView};
 use crate::ui::display_name;
+use crate::ui::fitted_line::natural_width;
 
 /// Widget id for the path/URI editor. `ui::dirview`'s `Action::EditPath`
 /// handler focuses and select-alls this exact id when Ctrl+L (or the
@@ -48,6 +50,15 @@ fn editor<'a>(t: &'a Theme, buffer: &'a str) -> Element<'a, dirview::Message> {
         .size(t.typography.roles.secondary.size)
         .width(Fill)
         .into()
+}
+
+/// `name`, shortened in the middle if it is wider than `room`.
+fn fitted(t: &Theme, name: &str, room: f32) -> String {
+    let size = t.typography.roles.secondary.size;
+    let font = convert::ui_font(t);
+    display_name::shorten_until(name, |text| natural_width(text, size, font) <= room)
+        // Not even the shortest form fits.
+        .unwrap_or_else(|| "…".to_owned())
 }
 
 /// The trail is `widget::breadcrumb` since saola-theme 0.8.0: its labels
@@ -110,14 +121,19 @@ fn pills<'a>(t: &'a Theme, location: &'a Location) -> Element<'a, dirview::Messa
         ));
     }
 
-    // `widget::breadcrumb` (saola-theme 0.13.0) takes the trailing width
-    // budget itself now: it lays the trail out in a horizontal scrollable
-    // anchored to the current (rightmost) crumb, so a deep path no longer
-    // paints over the toolbar controls beside it, and — unlike the earlier
-    // stopgap wrapper this replaced — the trailing crumb is always the one
-    // in view without a manual scroll. This toolbar shares its row with the
-    // nav buttons/edit-pencil/view-switcher, so it passes `Fill`.
-    let trail = widget::breadcrumb(t, Chrome::Window, crumbs, Fill);
+    // `widget::breadcrumb` scrolls inside its width, anchored to the current
+    // (last) crumb, so it is the front of a deep path that goes out of view.
+    // A current folder's name wider than all of that would lose its start
+    // with no sign, so it is shortened to the width, which `responsive`
+    // tells us.
+    let trail = responsive(move |size| {
+        let mut crumbs = crumbs.clone();
+        if let Some((name, _)) = crumbs.last_mut() {
+            *name = fitted(t, name, size.width - 2.0 * PADDINGS.breadcrumb[1]);
+        }
+        widget::breadcrumb(t, Chrome::Window, crumbs, Fill)
+    })
+    .height(Shrink);
 
     // The edit-pencil gives a mouse-only path into `Action::EditPath` —
     // Ctrl+L is the primary trigger, this is parity for anyone not
