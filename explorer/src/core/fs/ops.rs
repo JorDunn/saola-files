@@ -180,9 +180,11 @@ use crate::core::vfs::{Backend, Caps, FileId, LinkTarget, Location, VfsError, Wr
 
 mod chain;
 mod links;
+mod picked;
 
 use chain::{Chain, Holders, folder_moved};
 pub use links::{LinkChoice, LinkConflict, LinkDecision, MergeOffer};
+use picked::Picked;
 
 /// Chunk size the engine re-batches a backend's own read-stream chunks
 /// into before handing them to the destination's write sink — PLAN.md's
@@ -553,6 +555,37 @@ fn same_backend(a: &Location, b: &Location) -> bool {
 /// passes one that hands back its own backend.
 type Resolve = Arc<dyn Fn(&Location) -> Option<Box<dyn Backend>> + Send + Sync>;
 
+/// Whether a rename with this result may have put something at its new name:
+/// it did, or its answer may have been lost. The errors named here are answers
+/// that say nothing was done.
+fn may_have_arrived(renamed: &Result<(), VfsError>) -> bool {
+    !matches!(
+        renamed,
+        Err(VfsError::AlreadyExists { .. }
+            | VfsError::CrossDevice { .. }
+            | VfsError::NotFound { .. }
+            | VfsError::NotADirectory { .. }
+            | VfsError::IsADirectory { .. }
+            | VfsError::PermissionDenied { .. })
+    )
+}
+
+/// [`Picked::real`], with the folder noted for `source` known under that
+/// spelling too.
+fn where_picked(
+    picked: &Picked,
+    holders: &mut Holders,
+    source: &Location,
+) -> Result<Location, VfsError> {
+    let real = picked.real(source)?;
+    if real != *source
+        && let (Some(spelled), Some(folder)) = (source.parent(), real.parent())
+    {
+        holders.respell(&spelled, &folder);
+    }
+    Ok(real)
+}
+
 async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Resolve) {
     if request.is_removal() {
         execute_removal(request, tx, &|location: &Location| resolve(location)).await;
@@ -577,7 +610,12 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
                 let _ = holders.note(backend.as_ref(), &parent).await;
             }
         }
-        real_names = links::RealNames::of(&request.sources, &request.dest_dir, &resolve).await;
+    }
+    // Where each picked item really is, before anything is changed.
+    let names = links::RealNames::of(&request.sources, &request.dest_dir, &resolve).await;
+    let picked = Picked::new(&request.sources, &request.dest_dir, &names);
+    if is_move {
+        real_names = names;
         record.set_destination(request.dest_dir.clone());
         for source in request.sources {
             // Cut and pasted into the folder it is already in: it is where
@@ -597,24 +635,33 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
                 continue;
             };
             let dest = request.dest_dir.join(&name);
+            // Not what arrived at its place since it was picked.
+            let picked_as = source;
+            let source = match where_picked(&picked, &mut holders, &picked_as) {
+                Ok(real) => real,
+                Err(err) => {
+                    errors.push((picked_as, err));
+                    continue;
+                }
+            };
             // The rename goes by path: not from a folder that was swapped
             // for another since the start.
             if let Some(parent) = source.parent()
                 && let Err(err) = holders.still_there(backend.as_ref(), &parent).await
             {
-                errors.push((source, err));
+                errors.push((picked_as, err));
                 continue;
             }
             // Any failure — a taken name and cross-device EXDEV included —
             // falls through to the generic path below, which prompts for a
             // taken name; see the module doc comment.
             if backend.rename_noreplace(&source, &dest).await.is_err() {
-                remaining.push(source);
+                remaining.push(picked_as);
             } else {
                 let from = source.clone();
                 let id = backend.identity(&dest).await.ok().flatten();
                 record.push(MoveStep::Renamed { from, to: dest, id });
-                record.end_item(source);
+                record.end_item(picked_as);
             }
         }
     } else {
@@ -645,11 +692,20 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
     let (mut files_total, mut bytes_total) = (0, 0);
     let mut accepted = Vec::with_capacity(remaining.len());
     for source in remaining {
-        match refuse_into_itself(dest_backend.as_ref(), is_move, &source, &dest_dir).await {
+        // Looked at where it will be walked: the first renames may have taken
+        // a name that its path goes through.
+        let real = match picked.real(&source) {
+            Ok(real) => real,
+            Err(err) => {
+                errors.push((source, err));
+                continue;
+            }
+        };
+        match refuse_into_itself(dest_backend.as_ref(), is_move, &real, &dest_dir).await {
             Some(err) => errors.push((source, err)),
             None => {
-                let dest = source.path.file_name().map(|name| dest_dir.join(name));
-                match count_tree(&resolve, &source, dest.as_ref(), &request.cancel).await {
+                let dest = real.path.file_name().map(|name| dest_dir.join(name));
+                match count_tree(&resolve, &real, dest.as_ref(), &request.cancel).await {
                     Ok(size) => {
                         files_total += size.files;
                         bytes_total += size.bytes;
@@ -700,6 +756,8 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         settled: false,
         kept: HashSet::new(),
         real_names,
+        picked,
+        spelled: None,
     };
 
     while !ctx.cancelled
@@ -713,8 +771,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
             continue;
         };
         let dest = ctx.dest_dir.join(&name);
-        ctx.root = source.clone();
-        ctx.copy_item(source.clone(), dest).await;
+        ctx.copy_picked(source.clone(), dest).await;
         ctx.record.end_item(source);
     }
     ctx.real_names
@@ -1340,6 +1397,10 @@ struct ExecContext {
     kept: HashSet<Location>,
     /// For a Move: where its paths really led before it changed anything.
     real_names: links::RealNames,
+    /// What was picked, and what has been put in place since.
+    picked: Picked,
+    /// Where the item being walked really is, and the path it was picked by.
+    spelled: Option<(Location, Location)>,
 }
 
 /// A folder a copy or move is inside.
@@ -1392,6 +1453,48 @@ impl ExecContext {
             self.cancelled = true;
         }
         self.cancelled
+    }
+
+    /// [`Self::copy_item`] for a picked item, from where it really is.
+    async fn copy_picked(&mut self, source: Location, dest: Location) {
+        let real = match where_picked(&self.picked, &mut self.holders, &source) {
+            Ok(real) => real,
+            Err(err) => {
+                // By where it was, once its path may lead elsewhere.
+                let at = match self.settled {
+                    true => self.picked.noted_place(&source),
+                    false => source,
+                };
+                self.errors.push((at, err));
+                return;
+            }
+        };
+        self.root = real.clone();
+        self.spelled = (real != source).then(|| (real.clone(), source));
+        let errors_before = self.errors.len();
+        self.copy_item(real, dest).await;
+        let mut errors = self.errors.split_off(errors_before);
+        for (at, _) in &mut errors {
+            *at = self.as_picked(at);
+        }
+        self.errors.append(&mut errors);
+    }
+
+    /// `at` as the person knows it, for errors and questions: by the path that
+    /// was picked. Not once a link was replaced, which that path may go
+    /// through: it can lead elsewhere now.
+    fn as_picked(&self, at: &Location) -> Location {
+        if let Some((real, picked)) = &self.spelled
+            && !self.settled
+            && same_backend(at, real)
+            && let Ok(rest) = at.path.strip_prefix(&real.path)
+        {
+            return match rest.as_os_str().is_empty() {
+                true => picked.clone(),
+                false => picked.join(rest),
+            };
+        }
+        at.clone()
     }
 
     /// Copies `source` to `dest`; a folder with everything in it.
@@ -1737,6 +1840,7 @@ impl ExecContext {
         match self.real_folder_at(&final_dest).await {
             Ok(false) => {}
             Ok(true) => {
+                self.picked.arrive(&final_dest);
                 let id = self.identity_there(&final_dest).await;
                 self.record.push(MoveStep::FolderMade {
                     from: source.clone(),
@@ -1745,6 +1849,11 @@ impl ExecContext {
                 });
             }
             Err(err) => {
+                // Where the name was free, the answer may be all that was
+                // lost.
+                if existing_kind.is_none() || final_dest != dest {
+                    self.arrive_if_changed(&final_dest, None).await;
+                }
                 self.errors.push((source, err));
                 return;
             }
@@ -1894,6 +2003,7 @@ impl ExecContext {
                     Err(err) => Err(err),
                 },
             };
+            self.note_written(&dest, None, &outcome).await;
             self.finish_file(source_backend, source, outcome, true)
                 .await;
             return;
@@ -1944,12 +2054,15 @@ impl ExecContext {
                     from: source.clone(),
                     to: dest.clone(),
                 };
+                // To tell after a failure whether anything was done.
+                let was = Seen::new(self.dest_backend.as_ref(), &dest, existing.clone()).await;
                 // A Move on one backend: the source itself takes the old
                 // file's place in one rename, keeping its own permissions
                 // and times. That rename replaces `dest` or changes nothing.
                 if self.may_rename() {
                     match self.dest_backend.rename(&source, &dest).await {
                         Ok(()) => {
+                            self.picked.arrive(&dest);
                             self.bytes_done += size;
                             self.record.push(replaced);
                             let done = Ok(CopyOutcome::Done);
@@ -1977,6 +2090,7 @@ impl ExecContext {
                         // permissions, so `dest` is replaced as asked, the
                         // source stays and the failed removal is reported.
                         Err(err) => {
+                            self.arrive_if_changed(&dest, Some(&was)).await;
                             self.errors.push((source, err));
                             return;
                         }
@@ -2012,6 +2126,7 @@ impl ExecContext {
                         Err(err) => Err(err),
                     },
                 };
+                self.note_written(&dest, Some(&was), &outcome).await;
                 self.finish_file(source_backend, source, outcome, true)
                     .await;
             }
@@ -2062,6 +2177,7 @@ impl ExecContext {
                         Err(err) => Err(err),
                     },
                 };
+                self.note_written(&target, None, &outcome).await;
                 // Keep both onto itself keeps both, even for a Move: the
                 // source is the original the copy sits beside.
                 self.finish_file(source_backend, source, outcome, !same)
@@ -2115,15 +2231,17 @@ impl ExecContext {
     /// failed in a way copying may not (another filesystem). The error is
     /// dropped on purpose; whatever is really wrong stops the copy too.
     async fn move_by_rename(&mut self, source: &Location, dest: &Location) -> bool {
-        if !self.may_rename()
-            || self
-                .dest_backend
-                .rename_noreplace(source, dest)
-                .await
-                .is_err()
-        {
+        if !self.may_rename() {
             return false;
         }
+        let renamed = self.dest_backend.rename_noreplace(source, dest).await;
+        if renamed.is_err() {
+            if may_have_arrived(&renamed) {
+                self.arrive_if_changed(dest, None).await;
+            }
+            return false;
+        }
+        self.picked.arrive(dest);
         let id = self.identity_there(dest).await;
         self.record.push(MoveStep::Renamed {
             from: source.clone(),
@@ -2132,6 +2250,37 @@ impl ExecContext {
         });
         self.count_tree_done(dest).await;
         true
+    }
+
+    /// Tells [`Picked`] of a write to `at` that ended with `outcome`. `was`
+    /// is what had the name before, or `None` for a free one.
+    async fn note_written(
+        &mut self,
+        at: &Location,
+        was: Option<&Seen>,
+        outcome: &Result<CopyOutcome, VfsError>,
+    ) {
+        match outcome {
+            Ok(CopyOutcome::Done | CopyOutcome::DoneLeavingOldFile(_)) => self.picked.arrive(at),
+            _ => self.arrive_if_changed(at, was).await,
+        }
+    }
+
+    /// A write to `at` failed. Something new counts as there, unless the name
+    /// is as it was: free, or holding what `was`.
+    async fn arrive_if_changed(&mut self, at: &Location, was: Option<&Seen>) {
+        let now = self.dest_backend.metadata(at).await;
+        let unchanged = match (was, now) {
+            (None, Err(VfsError::NotFound { .. })) => true,
+            (Some(was), Ok(now)) => {
+                let id = self.dest_backend.identity(at).await.ok().flatten();
+                now.is_symlink == was.entry.is_symlink && compare(Some(was), id, &now).is_ok()
+            }
+            _ => false,
+        };
+        if !unchanged {
+            self.picked.arrive(at);
+        }
     }
 
     /// Counts everything under `location` as done, for a folder settled in
@@ -2256,11 +2405,12 @@ impl ExecContext {
             Some(choice) => choice,
             None => {
                 let (reply_tx, mut reply_rx) = mpsc::channel(1);
+                let asked_about = self.as_picked(source);
                 let delivered = send_event(
                     &mut self.tx,
                     OpEvent::Conflict {
                         conflict: Conflict {
-                            source: source.clone(),
+                            source: asked_about,
                             dest: dest.clone(),
                         },
                         reply: reply_tx,
@@ -2849,8 +2999,27 @@ async fn place_over(
         return Err(refused.unwrap_or(first));
     };
     if dest_backend.rename_noreplace(dest, &backup).await.is_err() {
+        // The answer may be all that was lost, with the old file moved.
+        let never_moved = matches!(
+            dest_backend.metadata(&backup).await,
+            Err(VfsError::NotFound { .. })
+        );
+        // Twice, so that one lost request doesn't cost it its name.
+        let back = never_moved
+            || dest_backend.rename_noreplace(&backup, dest).await.is_ok()
+            || dest_backend.rename_noreplace(&backup, dest).await.is_ok();
         let _ = dest_backend.remove(temp).await;
-        return Err(first);
+        return Err(if back {
+            first
+        } else {
+            VfsError::Other {
+                message: crate::tr!(
+                    "copy-replace-moved-aside",
+                    name = file_name_of(dest),
+                    old = file_name_of(&backup)
+                ),
+            }
+        });
     }
     match dest_backend.rename_noreplace(temp, dest).await {
         Ok(()) => match dest_backend.remove(&backup).await {
@@ -3554,6 +3723,8 @@ mod safety_tests {
             settled: false,
             kept: HashSet::new(),
             real_names: links::RealNames::default(),
+            picked: Default::default(),
+            spelled: None,
         };
         (ctx, rx)
     }

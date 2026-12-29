@@ -7,6 +7,7 @@ use super::depth_tests::DeepDir;
 use super::*;
 use crate::core::fs::move_record::UndoMoveStep;
 use crate::core::fs::undo::{Applied, UndoEntry, UndoStack, Undone, apply_step, identify};
+use crate::core::fs::undo_told::Told;
 use std::os::unix::fs::PermissionsExt;
 use std::time::{Duration, SystemTime};
 
@@ -424,6 +425,92 @@ async fn nothing_is_put_through_what_took_a_removed_folders_name() {
     assert!(undone.is_err());
     assert_eq!(read(&dir, "out/p/a").as_deref(), Some("new"));
     assert!(!exists(&dir, "elsewhere/a"));
+}
+
+/// Items from two folders, one of them opened through a link, pasted into a
+/// folder reached through a link: the offer names the folder pasted into, and
+/// the undo puts each item back into the folder it was picked in (issue #233).
+#[tokio::test]
+async fn a_move_from_two_folders_through_links_is_undone_to_where_it_was_picked() {
+    // The last item is the link that the second was picked through.
+    for (one_disk, merged, with_link) in [
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+        (false, true, false),
+    ] {
+        let what = format!("one disk {one_disk}, merged {merged}, with link {with_link}");
+        let dir = fixture(&["a"]);
+        put(&dir, "other/b/inside", "new");
+        link_at(&dir, "via", "other");
+        link_at(&dir, "into", "out");
+        if merged {
+            put(&dir, "out/b/theirs", "old");
+        }
+        let folders = ["src", "other", "out"];
+        let before = folders.map(|side| tree(&dir, side));
+        let at = |path: &str| Location::local(dir.at(path));
+        let mut request = request(&dir, OpKind::Move, &["a"]);
+        request.sources.push(at("via/b"));
+        if with_link {
+            request.sources.push(at("via"));
+        }
+        request.dest_dir = at("into");
+        let count = request.sources.len();
+        let (record, last) = move_on(disk(one_disk), request, SKIP).await;
+        assert_eq!(errors(&last), [], "{what}");
+        assert_eq!(read(&dir, "out/a").as_deref(), Some("new"), "{what}");
+        assert_eq!(read(&dir, "out/b/inside").as_deref(), Some("new"), "{what}");
+        assert!(!exists(&dir, "src/a") && !exists(&dir, "other/b"), "{what}");
+
+        let record = record.expect("moved");
+        assert_eq!(record.items().len(), count, "{what}");
+        // A link that was picked and moved leaves no certainty about which
+        // folder was meant by the paths through it: no undo then.
+        let comes_back = one_disk && !with_link;
+        assert_eq!(record.can_be_undone(), comes_back, "{what}");
+        let entry = UndoEntry::Move(record.clone());
+        let cut = |name: &str| name.to_owned();
+        let offered = Told::offered(&entry);
+        assert_eq!(
+            offered.sentence(None, &cut),
+            format!("Moved {count} items to “into”"),
+            "{what}"
+        );
+        // Looked at by either path, the folder needs no naming.
+        for shown in ["into", "out"] {
+            let said = offered.sentence(Some(&at(shown)), &cut);
+            assert_eq!(said, format!("Moved {count} items"), "{what}: {shown}");
+        }
+        let told = Told::undone(&entry).sentence(None, &cut);
+        assert_eq!(
+            told,
+            format!("Undone: moved {count} items back to several folders"),
+            "{what}"
+        );
+
+        let moved = folders.map(|side| tree(&dir, side));
+        let result = undo(record).await.result;
+        if comes_back {
+            assert_eq!(result, Ok(Undone::Reverted), "{what}");
+            let after = folders.map(|side| tree(&dir, side));
+            assert_eq!(after, before, "{what}");
+            let via = std::fs::read_link(dir.at("via")).unwrap();
+            assert_eq!(via, Path::new("other"), "{what}");
+        } else {
+            let says = if with_link {
+                "couldn't be looked up"
+            } else {
+                "copied"
+            };
+            let error = result.unwrap_err();
+            assert!(error.contains(says), "{what}: {error}");
+            let after = folders.map(|side| tree(&dir, side));
+            assert_eq!(after, moved, "{what}: nothing is changed");
+        }
+    }
 }
 
 // ── every kind of thing a Move can leave ────────────────────────────────

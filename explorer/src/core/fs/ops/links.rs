@@ -273,12 +273,14 @@ impl ExecContext {
         if self.may_rename() && !self.on_two_disks(&source, &parent).await {
             match self.swap_in(&source, &dest, was.as_deref()).await {
                 Ok(leftover) => {
+                    self.picked.arrive(&dest);
                     self.record.push(replaced);
                     self.count_tree_done(&dest).await;
                     return leftover.map_or(Ok(()), Err);
                 }
                 Err(SwapFailed::Refused(err)) => return Err(err),
                 Err(SwapFailed::Stranded(err)) => {
+                    self.picked.arrive(&dest);
                     // It may have been moved all the same.
                     if let Err(VfsError::NotFound { .. }) = source_backend.metadata(&source).await {
                         self.record.push(replaced);
@@ -373,6 +375,7 @@ impl ExecContext {
                 .await
             {
                 Ok(leftover) => {
+                    self.picked.arrive(&swap.link);
                     if let Some(err) = leftover {
                         self.errors.push((folder.source.clone(), err));
                     }
@@ -384,6 +387,7 @@ impl ExecContext {
                     return true;
                 }
                 Err(SwapFailed::Stranded(err)) => {
+                    self.picked.arrive(&swap.link);
                     self.moved.truncate(swap.moved_before);
                     self.errors.push((folder.source.clone(), err));
                     return false;
@@ -520,30 +524,48 @@ impl ExecContext {
     /// Every Overwrite of `dest` with a file or a link begins here. If `dest`
     /// is a link that paths of this operation may go through, they are turned
     /// into real ones first: afterwards the link leads elsewhere or is gone,
-    /// and a Move would remove an item nobody picked. Returns `source` and
-    /// `dest` as they are to be used from now on. (A folder that replaces a
-    /// link always settles the paths; see [`Self::overwrite_link`].)
+    /// and a Move would remove an item nobody picked. A link to a file counts
+    /// too: another program can have swapped a folder behind it for that file
+    /// while the question was open. Returns `source` and `dest` as they are to
+    /// be used from now on. (A folder that replaces a link always settles the
+    /// paths; see [`Self::overwrite_link`].)
     pub(super) async fn before_replacing(
         &mut self,
         source: &Location,
         dest: &Location,
     ) -> Result<(Location, Location), VfsError> {
+        let unchanged = (source.clone(), dest.clone());
         // Looked at now: the question may have been open for a while.
-        let is_link = match self.dest_backend.metadata(dest).await {
-            Ok(entry) => entry.is_symlink,
-            Err(VfsError::NotFound { .. }) => false,
+        match self.dest_backend.metadata(dest).await {
+            Ok(entry) if entry.is_symlink => {}
+            Ok(_) | Err(VfsError::NotFound { .. }) => return Ok(unchanged),
             Err(err) => return Err(err),
-        };
-        let leads_to = match self.dest_backend.read_link(dest).await {
-            Ok(link) if is_link => link.leads_to,
-            _ => None,
-        };
-        // No path goes through a link to a file. One that can't be followed
-        // now is treated like a link to a folder.
-        if !is_link || leads_to.is_some_and(|kind| kind != EntryKind::Directory) {
-            return Ok((source.clone(), dest.clone()));
         }
-        self.settle_paths(source, dest).await
+        match self.settle_paths(source, dest).await {
+            // No item to be read is where the link is, so none of their paths
+            // goes through it: a link to a file can go without real paths.
+            Err(_) if !self.reads_from(dest) && self.leads_to_no_folder(dest).await => {
+                Ok(unchanged)
+            }
+            settled => settled,
+        }
+    }
+
+    /// Whether any item still to be read is on the backend of `at`.
+    fn reads_from(&self, at: &Location) -> bool {
+        std::iter::once(&self.root)
+            .chain(&self.waiting)
+            .any(|source| same_backend(source, at))
+    }
+
+    /// Whether the link at `at` is known to lead to something else than a
+    /// folder.
+    async fn leads_to_no_folder(&self, at: &Location) -> bool {
+        let link = self.dest_backend.read_link(at).await;
+        link.is_ok_and(|link| {
+            link.leads_to
+                .is_some_and(|kind| kind != EntryKind::Directory)
+        })
     }
 
     /// Looks whether the paths of a Move still lead where they did, after a
@@ -560,11 +582,11 @@ impl ExecContext {
     }
 
     /// Turns every path this operation still uses into its real one, so that
-    /// none goes through a link that is about to be replaced. An item whose
-    /// folder is gone is reported and left out: its path could lead to
-    /// another item later. What was written down for the undo is turned too
-    /// ([`RealNames`]). Changes nothing if anything else fails. Returns
-    /// `source` and `dest` the same way.
+    /// none goes through a link that is about to be replaced. The waiting
+    /// items stay spelled as picked: [`Picked`] knows where they really are.
+    /// What was written down for the undo is turned too ([`RealNames`]).
+    /// Changes nothing if anything fails. Returns `source` and `dest` the same
+    /// way.
     async fn settle_paths(
         &mut self,
         source: &Location,
@@ -576,31 +598,20 @@ impl ExecContext {
         if self.real_names.incomplete {
             return Err(path_unknown());
         }
+        // A Move has looked at this above. For a Copy it is only the items
+        // still to come that matter.
+        if self
+            .waiting
+            .iter()
+            .any(|source| self.picked.is_untold(source))
+        {
+            return Err(path_unknown());
+        }
         self.confirm_paths().await;
-        let mut real = RealPaths {
-            resolve: self.resolve.clone(),
-            must_know: self.dest_dir.clone(),
-            seen: Vec::new(),
-        };
+        let mut real = RealPaths::new(self.resolve.clone(), self.dest_dir.clone());
         let root = real.entry(&self.root).await?;
         let new_dest = real.entry(dest).await?;
         let dest_dir = real.folder(&self.dest_dir).await?;
-        let mut waiting = VecDeque::with_capacity(self.waiting.len());
-        let mut gone = Vec::new();
-        // Folders noted under one spelling and used under another from here on.
-        let mut respelled = vec![(self.root.clone(), root.clone())];
-        for source in &self.waiting {
-            match real.entry(source).await {
-                Ok(real) => {
-                    respelled.push((source.clone(), real.clone()));
-                    waiting.push_back(real);
-                }
-                Err(err @ (VfsError::NotFound { .. } | VfsError::NotADirectory { .. })) => {
-                    gone.push((source.clone(), err));
-                }
-                Err(err) => return Err(err),
-            }
-        }
         let mut open_dests = Vec::with_capacity(self.open.len());
         for folder in &self.open {
             open_dests.push(real.folder(&folder.dest).await?);
@@ -608,10 +619,8 @@ impl ExecContext {
 
         // The walk never follows a link in the source, so all it holds is
         // spelled as the top-level folder plus real folders.
-        for (old, new) in respelled {
-            if let (Some(old), Some(new)) = (old.parent(), new.parent()) {
-                self.holders.respell(&old, &new);
-            }
+        if let (Some(old), Some(new)) = (self.root.parent(), root.parent()) {
+            self.holders.respell(&old, &new);
         }
         let old_root = std::mem::replace(&mut self.root, root);
         let rebase = |at: &Location| match at.path.strip_prefix(&old_root.path) {
@@ -632,8 +641,6 @@ impl ExecContext {
         }
         self.kept = self.kept.iter().map(rebase).collect();
         self.record.respell(|step| self.real_names.respell(step));
-        self.waiting = waiting;
-        self.errors.extend(gone);
         self.dest_dir = dest_dir;
         self.settled = true;
         Ok((new_source, new_dest))
@@ -648,9 +655,14 @@ impl ExecContext {
 #[derive(Default)]
 pub(super) struct RealNames {
     /// Each picked item.
-    sources: HashMap<Location, Location>,
+    pub(super) sources: HashMap<Location, Location>,
     /// The destination folder.
-    dest: HashMap<Location, Location>,
+    pub(super) dest: HashMap<Location, Location>,
+    /// The picked items that could not be looked at, and why. They are left
+    /// out.
+    pub(super) lost: HashMap<Location, VfsError>,
+    /// The picked items that are there, but where can't be told.
+    pub(super) untold: HashSet<Location>,
     /// Something couldn't be looked up, so no such link may be replaced.
     incomplete: bool,
     /// Something is known to be reached in a way that can't be looked up, so
@@ -663,11 +675,7 @@ pub(super) struct RealNames {
 
 impl RealNames {
     pub(super) async fn of(sources: &[Location], dest_dir: &Location, resolve: &Resolve) -> Self {
-        let mut real = RealPaths {
-            resolve: resolve.clone(),
-            must_know: dest_dir.clone(),
-            seen: Vec::new(),
-        };
+        let mut real = RealPaths::new(resolve.clone(), dest_dir.clone());
         let mut names = RealNames::default();
         let mut found = real.folder(dest_dir).await;
         if found.is_err() {
@@ -689,9 +697,16 @@ impl RealNames {
                 Ok(found) => {
                     names.sources.insert(source.clone(), found);
                 }
-                // Gone already, so nothing of it will be moved.
-                Err(VfsError::NotFound { .. } | VfsError::NotADirectory { .. }) => {}
-                Err(err) => names.miss(&err),
+                Err(err) => match item_error(resolve, source).await {
+                    Some(why) => {
+                        names.lost.insert(source.clone(), why);
+                    }
+                    // It is there, and only where it is can't be told.
+                    None => {
+                        names.untold.insert(source.clone());
+                        names.miss(&err);
+                    }
+                },
             }
         }
         for (spelled, real) in real.seen {
@@ -714,11 +729,7 @@ impl RealNames {
     pub(super) async fn still_lead_there(&self, resolve: &Resolve, settled: bool) -> bool {
         for (spelled, real, id) in &self.folders {
             let spelled = if settled { real } else { spelled };
-            let mut now = RealPaths {
-                resolve: resolve.clone(),
-                must_know: real.clone(),
-                seen: Vec::new(),
-            };
+            let mut now = RealPaths::new(resolve.clone(), real.clone());
             let mut found = now.folder(spelled).await;
             if found.is_err() {
                 found = now.folder(spelled).await;
@@ -778,6 +789,18 @@ impl RealNames {
     }
 }
 
+/// Why the item at `at` can't be looked at, or `None` if it can.
+async fn item_error(resolve: &Resolve, at: &Location) -> Option<VfsError> {
+    let Some(backend) = resolve(at) else {
+        return Some(no_backend(at));
+    };
+    if backend.metadata(at).await.is_ok() {
+        return None;
+    }
+    // Again, so that one lost request leaves nothing out.
+    backend.metadata(at).await.err()
+}
+
 async fn identity_of(resolve: &Resolve, at: &Location) -> Option<FileId> {
     resolve(at)?.identity(at).await.ok().flatten()
 }
@@ -808,6 +831,14 @@ struct RealPaths {
 }
 
 impl RealPaths {
+    fn new(resolve: Resolve, must_know: Location) -> Self {
+        RealPaths {
+            resolve,
+            must_know,
+            seen: Vec::new(),
+        }
+    }
+
     /// The real path of the item `at` itself: a link is not followed, the
     /// folder it is in is.
     async fn entry(&mut self, at: &Location) -> Result<Location, VfsError> {
