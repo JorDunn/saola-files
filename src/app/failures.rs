@@ -83,6 +83,11 @@ impl Incidents {
         self.ops.insert(id, Incident::mint());
     }
 
+    /// The incident of op `id`, while it runs.
+    pub(super) fn of(&self, id: ops::OpId) -> Option<Incident> {
+        self.ops.get(&id).copied()
+    }
+
     /// Op `id` is over: hands back its incident (minting one if somehow
     /// absent) and forgets it.
     pub(super) fn end_op(&mut self, id: Option<ops::OpId>) -> Incident {
@@ -114,6 +119,16 @@ pub(super) fn escape_route(event: &keyboard::Event) -> KeyRoute {
     }
 }
 
+/// The [`Operation`] an op of `kind` is to the person.
+pub(super) fn op_operation(kind: OpKind) -> Operation {
+    match kind {
+        OpKind::Copy => Operation::Copy,
+        OpKind::Move => Operation::Move,
+        OpKind::Trash => Operation::Trash,
+        OpKind::Delete => Operation::Delete,
+    }
+}
+
 /// The failures of a copy/move op, as the notice wants them: each error
 /// names the item it hit, going to `dest_dir` (omitted when the error is
 /// about the destination folder itself, where "move X to X" would read as
@@ -123,12 +138,7 @@ pub(super) fn op_failures(
     dest_dir: &Location,
     errors: &[(Location, VfsError)],
 ) -> (Operation, Vec<Failure>) {
-    let operation = match kind {
-        OpKind::Copy => Operation::Copy,
-        OpKind::Move => Operation::Move,
-        OpKind::Trash => Operation::Trash,
-        OpKind::Delete => Operation::Delete,
-    };
+    let operation = op_operation(kind);
     // Trash and delete have no destination: "to <folder>" would be wrong.
     let has_destination = matches!(kind, OpKind::Copy | OpKind::Move);
     let failures = errors

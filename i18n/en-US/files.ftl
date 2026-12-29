@@ -519,6 +519,15 @@ notice-cancelled-copy = You cancelled the copy. What it had copied by then is in
 notice-cancelled-move = You cancelled the move. What it had moved or copied by then is in “{ $name }”, and the rest is where it was.
 notice-cancelled-delete = You cancelled the delete. What it had not reached is still there.
 notice-cancelled-trash = You cancelled moving to the trash. What it had not reached is where it was.
+# The app stopped an operation because a folder it worked in is gone, with its
+# disk or on its own. `{ $name }` is that folder. What had arrived there may be
+# out of reach, so nothing is said about it. A move adds the second form where
+# the originals are somewhere else.
+notice-stopped-copy = The copy stopped because the folder “{ $name }” is gone: it was moved, removed or replaced.
+notice-stopped-move = The move stopped because the folder “{ $name }” is gone: it was moved, removed or replaced.
+notice-stopped-move-originals-stay = The move stopped because the folder “{ $name }” is gone: it was moved, removed or replaced. What had not been moved is still where it was.
+notice-stopped-delete = The delete stopped because the folder “{ $name }” is gone: it was moved, removed or replaced.
+notice-stopped-trash = Moving to the trash stopped because the folder “{ $name }” is gone: it was moved, removed or replaced.
 failure-show = Couldn't show “{ $name }”: { $reason }.
 failure-show-unnamed = Couldn't show what was asked for: { $reason }.
 

@@ -700,6 +700,48 @@ pub fn summarize(operation: Operation, shown: &[Failure], total: usize) -> Optio
     })
 }
 
+/// An operation the app stopped because a folder it worked in was lost: its
+/// disk unmounted, or the folder deleted, renamed or replaced.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Stopped {
+    /// The name of the lost folder.
+    pub folder: OsString,
+    /// A Move whose originals are not in that folder: what it had not moved
+    /// is where it was.
+    pub originals_stay: bool,
+}
+
+/// What a stopped operation's notice says, `cut` shortening the folder's name
+/// as in [`describe_with`]. It says nothing about what had already arrived:
+/// that may be on a disk that was pulled out, and nobody can look.
+pub fn describe_stopped(
+    operation: Operation,
+    stopped: &Stopped,
+    cut: &dyn Fn(&str) -> String,
+) -> String {
+    let name = cut(&stopped.folder.to_string_lossy());
+    let name = name.as_str();
+    match operation {
+        Operation::Move if stopped.originals_stay => {
+            tr!("notice-stopped-move-originals-stay", name = name)
+        }
+        Operation::Move => tr!("notice-stopped-move", name = name),
+        Operation::Trash => tr!("notice-stopped-trash", name = name),
+        Operation::Delete => tr!("notice-stopped-delete", name = name),
+        // Only the four file operations are stopped.
+        _ => tr!("notice-stopped-copy", name = name),
+    }
+}
+
+/// [`summarize`] for a stopped operation: the headline says why it stopped,
+/// and every failure, also a single one, is a detail line.
+pub fn summarize_stopped(operation: Operation, stopped: &Stopped, shown: &[Failure]) -> Summary {
+    Summary {
+        headline: describe_stopped(operation, stopped, &str::to_owned),
+        details: shown.iter().map(|f| describe(operation, f)).collect(),
+    }
+}
+
 /// The count headline for `count` (two or more) failures of `operation`.
 /// Counts go into the catalogue as integers so each language picks its own
 /// plural form.

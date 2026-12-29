@@ -32,6 +32,12 @@
 //! originals. For the same reason a late failure of a notice that was
 //! already dismissed is shown, as a new notice holding only what is new.
 //!
+//! # A stopped operation
+//!
+//! One that the app stopped, because a folder it worked in was lost, has one
+//! notice: the headline says that it stopped and why, and every failure, also
+//! a single one, is behind Details. It is never counted together with another.
+//!
 //! # Refusals and caveats
 //!
 //! "Another file operation is still running" and "opened a read-only copy"
@@ -65,7 +71,9 @@
 //! add up and some failures of each stay listed. The newest notice is never
 //! joined, so what just failed is always named. That leaves at most
 //! `MAX_NOTICES` notices or, if that is more, one per kind of operation, a
-//! refusal, the caveats and the newest.
+//! refusal, the caveats and the newest. Those of stopped operations come on
+//! top of that, one each: it takes a lost folder to make one. What is not
+//! drawn is counted in the "earlier notices" line.
 //!
 //! # Severity is wording
 //!
@@ -91,7 +99,7 @@ use midgard::icon::{self, Icon};
 use midgard::theme::PADDINGS;
 use midgard::{Chrome, ColorExt, Theme, convert, style};
 
-use crate::core::failure::{self, Failure, Incident, Operation, Summary};
+use crate::core::failure::{self, Failure, Incident, Operation, Stopped, Summary};
 use crate::tr;
 use crate::ui::display_name;
 use crate::ui::fitted_sentence::FittedSentence;
@@ -141,6 +149,8 @@ pub struct Notice {
     unasked: bool,
     /// Nothing failed; the request was turned down (module docs).
     refusal: bool,
+    /// The app stopped the operation (module docs, A stopped operation).
+    stopped: Option<Stopped>,
     /// Text for `failures`/`total`, rebuilt only when they change.
     summary: Summary,
 }
@@ -157,6 +167,7 @@ impl Notice {
             expanded: false,
             unasked: false,
             refusal: false,
+            stopped: None,
             summary: Summary {
                 headline: String::new(),
                 details: Vec::new(),
@@ -180,7 +191,20 @@ impl Notice {
         self.failures
             .drain(..self.failures.len().saturating_sub(kept));
         self.failures.extend(failures.into_iter().take(room));
-        if let Some(summary) = failure::summarize(self.operation, &self.failures, self.total) {
+        self.word();
+    }
+
+    /// Rebuilds the text from what the notice holds.
+    fn word(&mut self) {
+        let summary = match &self.stopped {
+            Some(stopped) => Some(failure::summarize_stopped(
+                self.operation,
+                stopped,
+                &self.failures,
+            )),
+            None => failure::summarize(self.operation, &self.failures, self.total),
+        };
+        if let Some(summary) = summary {
             self.summary = summary;
         }
     }
@@ -198,6 +222,12 @@ impl Notice {
                     | Operation::NotPasted
                     | Operation::Cancelled(_)
             )
+    }
+
+    /// Whether it can be counted together with another. A stopped operation
+    /// can't: its headline says what happened to that one.
+    fn is_joinable(&self) -> bool {
+        self.is_failure() && self.stopped.is_none()
     }
 
     pub fn id(&self) -> NoticeId {
@@ -296,6 +326,23 @@ impl Slot {
         self.push(notice);
     }
 
+    /// Says that the operation of `incident` was stopped, and why. Failures
+    /// reported for it afterwards join this notice.
+    pub fn report_stopped(&mut self, incident: Incident, operation: Operation, stopped: Stopped) {
+        let mut notice = Notice::new(incident, operation);
+        notice.stopped = Some(stopped);
+        notice.word();
+        self.push(notice);
+    }
+
+    /// Takes back [`Self::report_stopped`] for an operation that turned out
+    /// to have done all of its work, so it has no failures to keep.
+    pub fn withdraw_stopped(&mut self, incident: Incident) {
+        self.notices.retain(|notice| {
+            notice.incident != incident || notice.stopped.is_none() || notice.total > 0
+        });
+    }
+
     /// Shows that a request was turned down because something else is
     /// running (module docs, Refusals and caveats).
     pub fn report_refusal(&mut self, operation: Operation, failures: Vec<Failure>) {
@@ -351,10 +398,10 @@ impl Slot {
             let newer = earlier
                 .iter()
                 .skip(old + 1)
-                .position(|other| other.is_failure() && other.operation == notice.operation)?;
+                .position(|other| other.is_joinable() && other.operation == notice.operation)?;
             // `newer` counts from `old + 1`; once `old` is taken out,
             // everything after it is one place earlier.
-            notice.is_failure().then_some((old, old + newer))
+            notice.is_joinable().then_some((old, old + newer))
         });
         let Some((old, newer)) = pair else {
             return;
@@ -569,9 +616,10 @@ fn notice_view<'a>(
         _ => None,
     };
     let headline = FittedSentence::new(
-        move |cut| match single {
-            Some(failure) => failure::describe_with(notice.operation, failure, cut),
-            None => notice.summary.headline.clone(),
+        move |cut| match (&notice.stopped, single) {
+            (Some(stopped), _) => failure::describe_stopped(notice.operation, stopped, cut),
+            (None, Some(failure)) => failure::describe_with(notice.operation, failure, cut),
+            (None, None) => notice.summary.headline.clone(),
         },
         font_size,
         font,
@@ -1174,5 +1222,56 @@ mod tests {
                 let _element = view(&theme, &slot);
             }
         }
+    }
+
+    fn stopped() -> Stopped {
+        Stopped {
+            folder: "disk".into(),
+            originals_stay: false,
+        }
+    }
+
+    #[test]
+    fn a_stopped_operation_has_its_failures_behind_details_also_a_single_one() {
+        let mut slot = Slot::default();
+        let (incident, _) = two_incidents();
+        slot.report_stopped(incident, Operation::Copy, stopped());
+        let notice = slot.notice().expect("a notice");
+        assert_eq!(notice.total(), 0);
+        assert!(notice.summary().details.is_empty());
+
+        slot.report(incident, Operation::Copy, vec![failure("a")]);
+        assert_eq!(shown(&slot), [(Operation::Copy, 1)]);
+        let summary = slot.notice().expect("a notice").summary();
+        assert!(summary.headline.starts_with("The copy stopped"));
+        assert_eq!(summary.details.len(), 1);
+    }
+
+    #[test]
+    fn only_a_stopped_notice_with_no_failures_is_taken_back() {
+        let mut slot = Slot::default();
+        let (first, second) = two_incidents();
+        slot.report(first, Operation::Copy, vec![failure("a")]);
+        slot.report_stopped(second, Operation::Copy, stopped());
+        slot.withdraw_stopped(first);
+        assert_eq!(slot.notices().count(), 2);
+        slot.withdraw_stopped(second);
+        assert_eq!(shown(&slot), [(Operation::Copy, 1)]);
+    }
+
+    #[test]
+    fn a_stopped_operation_is_never_counted_together_with_another() {
+        let mut slot = Slot::default();
+        let (incident, _) = two_incidents();
+        slot.report_stopped(incident, Operation::Copy, stopped());
+        for name in ["a", "b", "c", "d"] {
+            report_new(&mut slot, Operation::Copy, name);
+        }
+        let oldest = slot.notices().last().expect("a notice").summary();
+        assert!(
+            oldest.headline.starts_with("The copy stopped"),
+            "{oldest:?}"
+        );
+        assert_eq!(slot.notices().count(), MAX_NOTICES);
     }
 }
