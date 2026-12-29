@@ -470,6 +470,9 @@ pub(crate) struct App {
     home_trash: Option<PathBuf>,
     /// Incident bookkeeping for failure notices (see `failures`).
     incidents: failures::Incidents,
+    /// What is remembered about operations and lost folders
+    /// (`folder_lost.rs`).
+    lost_ops: folder_lost::LostOps,
     /// Where downloaded copies of server files are kept, from [`Folders`].
     open_copy_root: Option<PathBuf>,
     /// The download whose completion launches an app on a read-only copy,
@@ -657,6 +660,7 @@ impl App {
             free_space: statusbar::FreeSpace::default(),
             home_trash,
             incidents: failures::Incidents::default(),
+            lost_ops: folder_lost::LostOps::default(),
             open_copy_root: open_copies.clone(),
             pending_open: None,
             session,
