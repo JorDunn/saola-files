@@ -182,7 +182,7 @@ fn judge(previous: Option<char>, c: char, next: Option<char>, right_to_left: boo
         // Mongolian selectors and vowel separator.
         '\u{180B}'..='\u{180F}' => kept(after(|c| matches!(c, '\u{1800}'..='\u{18AF}'))),
         // The grapheme joiner, between combining marks.
-        '\u{034F}' => kept(after(|c| c != '\u{034F}' && is_zero_width(c))),
+        '\u{034F}' => kept(after(|c| is_visible(c) && is_zero_width(c))),
         // Khmer inherent vowels.
         '\u{17B4}' | '\u{17B5}' => kept(after(|c| matches!(c, '\u{1780}'..='\u{17FF}'))),
         // Shorthand and musical controls.
@@ -648,7 +648,8 @@ mod tests {
     fn a_blank_at_either_end_is_marked() {
         assert_eq!(read("  a b.txt "), "\u{FFFD}\u{FFFD}a b.txt\u{FFFD}");
         assert_eq!(read("a.txt\u{3164}"), "a.txt\u{FFFD}");
-        assert_eq!(read("a.txt \u{200B}"), "a.txt\u{FFFD}");
+        // A blank before something that is left out is at the end too.
+        assert_eq!(read("ד.txt \u{200F}"), "ד.txt\u{FFFD}");
         // What only changes the letter before it is not a blank.
         assert_eq!(read("\u{2764}\u{FE0F}"), "\u{2764}\u{FE0F}");
     }
