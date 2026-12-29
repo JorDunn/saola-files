@@ -19,6 +19,14 @@ use super::{DeleteMode, DirectoryView, Event, Message};
 /// doesn't change either way.
 const PAGE_ROWS: isize = 10;
 
+/// Whether a key press would have changed the text of a field.
+fn is_edit(key: &keyboard::Key, modifiers: keyboard::Modifiers, text: Option<&str>) -> bool {
+    use keyboard::key::Named;
+    let erases = matches!(key, keyboard::Key::Named(Named::Backspace | Named::Delete));
+    let writes = text.is_some_and(|text| text.chars().any(|c| !c.is_control()));
+    erases || (writes && !modifiers.command() && !modifiers.alt())
+}
+
 impl DirectoryView {
     /// True while this view has something its own Escape handling would
     /// close or cancel (the menu, the Open-with popover, an inline rename,
@@ -56,6 +64,7 @@ impl DirectoryView {
                 key,
                 modifiers,
                 repeat,
+                text,
                 ..
             } => {
                 // While the context menu/Open-with popover is open, the
@@ -83,13 +92,25 @@ impl DirectoryView {
                 // already consuming. Escape cancels; everything else is
                 // the text_input's job via `Message::RenameChanged`/
                 // `RenameSubmitted`.
-                if self.rename.is_some() {
+                //
+                // Once the rename is sent the text_input takes nothing, so
+                // its keys end up here: F5 still works, and a key that has
+                // to wait says so.
+                if let Some(state) = self.rename.as_mut() {
                     if matches!(
                         key,
                         iced::keyboard::Key::Named(iced::keyboard::key::Named::Escape)
                     ) && modifiers.is_empty()
                     {
                         self.rename = None;
+                    } else if state.sent.is_some() {
+                        match self.shortcuts.resolve(&key, modifiers) {
+                            Some(Action::Refresh) => return (self.load(), None),
+                            action => {
+                                state.blocked |= action == Some(Action::Descend)
+                                    || is_edit(&key, modifiers, text.as_deref());
+                            }
+                        }
                     }
                     return (Task::none(), None);
                 }

@@ -60,7 +60,8 @@ impl App {
 #[cfg(test)]
 mod tests {
     use iced::keyboard::{Modifiers, key::Named};
-    use skidbladnir::core::failure::{Failure, Operation};
+    use skidbladnir::core::failure::{Failure, Incident, Operation};
+    use skidbladnir::core::fs::create::NewKind;
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
     use skidbladnir::core::vfs::{Location, VfsError};
     use skidbladnir::keymap::Action;
@@ -200,6 +201,39 @@ mod tests {
     }
 
     #[test]
+    fn enter_twice_in_the_field_of_a_new_item_reports_nothing() {
+        for kind in [NewKind::Folder, NewKind::File] {
+            let mut screen = window("list");
+            let location = view(&screen).location().clone();
+            in_view(
+                &mut screen,
+                dirview::Message::CreateResult(
+                    Incident::mint(),
+                    location.clone(),
+                    kind,
+                    "new".into(),
+                    Ok(()),
+                ),
+            );
+            let entries = vec![FileEntry {
+                name: "new".into(),
+                kind: EntryKind::File,
+                size: 0,
+                modified: None,
+                is_symlink: false,
+                mode: None,
+            }];
+            in_view(&mut screen, dirview::Message::Listed(location, Ok(entries)));
+            assert!(screen.focused_field().is_some(), "{kind:?}");
+            type_key(&mut screen, "n");
+            screen.press(Named::Enter, Modifiers::empty());
+            screen.press(Named::Enter, Modifiers::empty());
+            assert!(!screen.app.error_notice.is_showing(), "{kind:?}");
+            assert_eq!(name_in_field(&screen).as_deref(), Some("n"), "{kind:?}");
+        }
+    }
+
+    #[test]
     fn typing_goes_on_after_a_rename_refused_for_other_work() {
         let mut screen = window("list");
         start_rename(&mut screen);
@@ -215,6 +249,28 @@ mod tests {
         assert!(screen.app.error_notice.is_showing());
         escape(&mut screen);
         assert!(!screen.app.error_notice.is_showing());
+    }
+
+    #[test]
+    fn a_sent_rename_takes_no_text_and_says_why_nothing_opens() {
+        const WORDS: &str = "Nothing opens while a rename is running";
+        for layout in ["list", "grid"] {
+            let mut screen = window(layout);
+            start_rename(&mut screen);
+            type_key(&mut screen, "n");
+            screen.press(Named::Enter, Modifiers::empty());
+            assert!(screen.find(WORDS).is_none(), "{layout}: once is not twice");
+            // The answer never comes here.
+            type_key(&mut screen, "2");
+            assert_eq!(name_in_field(&screen).as_deref(), Some("n"), "{layout}");
+            assert!(screen.find(WORDS).is_some(), "{layout}");
+            screen.press(Named::Enter, Modifiers::empty());
+            assert!(!screen.app.error_notice.is_showing(), "{layout}");
+            escape(&mut screen);
+            assert_eq!(name_in_field(&screen), None, "{layout}");
+            assert!(screen.find(WORDS).is_none(), "{layout}");
+            assert_keys_reach_the_list(&mut screen);
+        }
     }
 
     #[test]

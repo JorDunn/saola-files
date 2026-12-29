@@ -3,6 +3,7 @@
 
 use std::ffi::OsString;
 
+use iced::keyboard;
 use skidbladnir::ui::explorer;
 
 use super::*;
@@ -67,10 +68,18 @@ fn headline(bench: &Bench) -> Option<String> {
 const FAILED: &str = "Couldn't rename “a” to “typed”: permission denied.";
 const FAILED_ELSEWHERE: &str = "Couldn't rename “a” to “typed” in “srv”: permission denied.";
 
+/// Escape and F2: a field on the same item again, which takes text while the
+/// rename runs.
+fn open_again(bench: &mut Bench) {
+    let _ = bench.view(dirview::Message::RenameCancelled);
+    let _ = bench.view(dirview::Message::Action(Action::Rename));
+}
+
 #[tokio::test]
-async fn text_typed_during_a_rename_changes_neither_the_row_nor_the_undo_entry() {
+async fn a_new_name_typed_after_a_rename_is_sent_for_the_item_as_it_is_then() {
     let mut bench = Bench::new(Ending::Success);
     let work = RENAME(&mut bench);
+    open_again(&mut bench);
     type_name(&mut bench, "later");
     finish(&mut bench, work).await;
 
@@ -91,20 +100,175 @@ async fn text_typed_during_a_rename_changes_neither_the_row_nor_the_undo_entry()
     assert_eq!(new_undo(&mut bench), Some(second));
 }
 
+const RUNNING_WORDS: &str = "Nothing opens while a rename is running";
+
+fn status(bench: &Bench) -> String {
+    let view = bench.app.focused_view().expect("a view");
+    skidbladnir::ui::statusbar::start_text(&view.summary())
+}
+
+/// A key that no widget used, as the list hears it.
+fn key(key: keyboard::Key, text: Option<&str>) -> dirview::Message {
+    dirview::Message::Keyboard(keyboard::Event::KeyPressed {
+        key: key.clone(),
+        modified_key: key,
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: keyboard::Modifiers::empty(),
+        text: text.map(Into::into),
+        repeat: false,
+    })
+}
+
+fn named(named: keyboard::key::Named) -> dirview::Message {
+    key(keyboard::Key::Named(named), None)
+}
+
+/// Sends the rename, then does `between`, then presses Enter again, as the
+/// field and the list would hear it. Nothing more may be asked of the server
+/// or said, and the one rename ends as ever.
+async fn second_enter_does_nothing(between: &[dirview::Message], enter: dirview::Message) -> Bench {
+    let mut bench = Bench::new(Ending::Success);
+    let work = RENAME(&mut bench);
+    for message in between {
+        let _ = bench.view(message.clone());
+    }
+    let _ = bench.view(enter);
+    assert_eq!(headline(&bench), None);
+    finish(&mut bench, work).await;
+    assert_eq!(headline(&bench), None);
+    assert_eq!(new_undo(&mut bench), Some(sent(&bench)));
+    bench
+}
+
 #[tokio::test]
-async fn a_name_refused_during_a_rename_is_still_in_the_field_afterwards() {
-    // "a" is the name the item had: that is a change too by now.
-    for name in ["later", "a"] {
+async fn enter_twice_renames_once_and_reports_nothing() {
+    use keyboard::key::Named;
+    // From the field, and from a key that the list hears.
+    for enter in [dirview::Message::RenameSubmitted, named(Named::Enter)] {
+        let bench = second_enter_does_nothing(&[], enter).await;
+        assert_eq!(field(&bench), None);
+        assert_eq!(selected(&bench), ["typed"]);
+    }
+}
+
+#[tokio::test]
+async fn enter_after_f5_says_why_nothing_opens() {
+    use keyboard::key::Named;
+    let mut bench = Bench::new(Ending::Success);
+    let work = RENAME(&mut bench);
+    let refresh = bench.view(named(Named::F5));
+    assert!(refresh.units() > 0, "F5 reads the folder again");
+    assert_ne!(status(&bench), RUNNING_WORDS, "nothing asked for yet");
+    let enter = bench.view(named(Named::Enter));
+    assert_eq!(enter.units(), 0);
+    assert_eq!(status(&bench), RUNNING_WORDS);
+    assert_eq!(headline(&bench), None);
+    finish(&mut bench, work).await;
+    assert_ne!(status(&bench), RUNNING_WORDS);
+    assert_eq!(headline(&bench), None);
+}
+
+#[tokio::test]
+async fn enter_after_escape_or_a_click_elsewhere_reports_no_failed_rename() {
+    use keyboard::key::Named;
+    let escape = named(Named::Escape);
+    for between in [escape, dirview::Message::RowClicked(2)] {
         let mut bench = Bench::new(Ending::Success);
         let work = RENAME(&mut bench);
-        type_name(&mut bench, name);
-        assert_eq!(RENAME(&mut bench).units(), 0, "{name}");
-        let refused = "Couldn't rename “a”: another file operation is still running.";
-        assert_eq!(headline(&bench).as_deref(), Some(refused), "{name}");
+        let _ = bench.view(between);
+        let _ = bench.view(dirview::Message::RenameSubmitted);
+        assert_eq!(headline(&bench), None);
         finish(&mut bench, work).await;
-        assert_eq!(field(&bench), open_field("typed", name));
+        assert_eq!(headline(&bench), None);
         assert_eq!(new_undo(&mut bench), Some(sent(&bench)));
     }
+}
+
+#[tokio::test]
+async fn enter_after_f2_on_another_item_reports_no_failed_rename() {
+    use keyboard::key::Named;
+    let f2 = key(keyboard::Key::Named(Named::F2), None);
+    let between = [dirview::Message::RowClicked(2), f2];
+    let bench = second_enter_does_nothing(&between, named(Named::Enter)).await;
+    assert_eq!(field(&bench), None);
+}
+
+#[tokio::test]
+async fn a_rename_of_another_item_during_a_rename_is_refused_once_by_name() {
+    let mut bench = Bench::new(Ending::Success);
+    let work = RENAME(&mut bench);
+    let _ = bench.view(dirview::Message::RenameCancelled);
+    let _ = bench.view(dirview::Message::RowClicked(2));
+    let _ = bench.view(dirview::Message::Action(Action::Rename));
+    type_name(&mut bench, "c2");
+    assert_eq!(RENAME(&mut bench).units(), 0);
+    let refused = "Couldn't rename “c”: another file operation is still running.";
+    assert_eq!(headline(&bench).as_deref(), Some(refused));
+    finish(&mut bench, work).await;
+    assert_eq!(field(&bench), open_field("c", "c2"));
+}
+
+#[tokio::test]
+async fn what_is_typed_during_a_rename_is_turned_down_in_words_and_never_sent() {
+    use keyboard::key::Named;
+    let character = key(keyboard::Key::Character("x".into()), Some("x"));
+    for typed in [character, named(Named::Backspace), named(Named::Delete)] {
+        let mut bench = Bench::new(Ending::Success);
+        let work = RENAME(&mut bench);
+        type_name(&mut bench, "later");
+        assert_eq!(field(&bench), open_field("a", "typed"));
+        let _ = bench.view(typed);
+        assert_eq!(status(&bench), RUNNING_WORDS);
+        finish(&mut bench, work).await;
+        assert_eq!(field(&bench), None);
+        assert_eq!(selected(&bench), ["typed"]);
+    }
+}
+
+#[tokio::test]
+async fn a_rename_that_fails_after_a_second_enter_is_told_once_and_can_be_retried() {
+    let mut bench = Bench::new(Ending::Failure);
+    let work = RENAME(&mut bench);
+    let _ = bench.view(dirview::Message::RenameSubmitted);
+    finish(&mut bench, work).await;
+    assert_eq!(field(&bench), Some(("a".into(), "typed".to_owned(), true)));
+    assert_eq!(headline(&bench), None);
+    assert_ne!(status(&bench), RUNNING_WORDS);
+    type_name(&mut bench, "later");
+    assert_eq!(field(&bench), open_field("a", "later"));
+    assert!(RENAME(&mut bench).units() > 0, "sent again");
+}
+
+#[tokio::test]
+async fn a_rename_that_is_never_answered_leaves_the_field_to_escape() {
+    use keyboard::key::Named;
+    let mut bench = Bench::new(Ending::Success);
+    let _work = RENAME(&mut bench);
+    let _ = bench.view(dirview::Message::RenameSubmitted);
+    assert_eq!(status(&bench), RUNNING_WORDS);
+    let _ = bench.view(named(Named::Escape));
+    assert_eq!(field(&bench), None);
+    assert_ne!(status(&bench), RUNNING_WORDS);
+    assert_eq!(headline(&bench), None);
+}
+
+#[tokio::test]
+async fn a_view_that_leaves_during_a_rename_keeps_no_words_about_it() {
+    let mut bench = Bench::new(Ending::Success);
+    let work = RENAME(&mut bench);
+    let _ = bench.view(dirview::Message::RenameSubmitted);
+    let elsewhere = Location::parse("sftp://elsewhere.invalid/");
+    let id = bench.app.focused;
+    let view = explorer::find_mut(&mut bench.app.views, id).expect("a view");
+    let _ = view.navigate(elsewhere.clone());
+    let _ = bench.view(dirview::Message::Listed(elsewhere, Ok(files())));
+    assert_ne!(status(&bench), RUNNING_WORDS);
+    let _ = bench.view(dirview::Message::RenameSubmitted);
+    finish(&mut bench, work).await;
+    assert_eq!(headline(&bench), None);
 }
 
 #[tokio::test]
@@ -190,6 +354,7 @@ async fn a_field_opened_again_on_the_same_item_follows_its_new_name() {
 async fn a_failure_is_not_shown_as_if_it_were_about_newer_text() {
     let mut bench = Bench::new(Ending::Failure);
     let work = RENAME(&mut bench);
+    open_again(&mut bench);
     type_name(&mut bench, "later");
     finish(&mut bench, work).await;
     assert_eq!(field(&bench), open_field("a", "later"));
@@ -258,6 +423,7 @@ async fn typing_goes_on_when_the_renamed_row_moves() {
         let contents = format!("view = \"{layout}\"");
         let mut bench = Bench::with_config(Ending::Success, &contents);
         let work = RENAME(&mut bench);
+        open_again(&mut bench);
         type_name(&mut bench, "later");
         let mut screen = screen(&mut bench, (1100.0, 720.0));
         let focus = iced::widget::operation::focus(dirview::RENAME_INPUT_ID);
@@ -283,6 +449,7 @@ async fn typing_goes_on_when_the_renamed_row_moves_out_of_view() {
         many.extend((0..400).map(|n| file(&format!("b{n:03}"))));
         let _ = bench.view(dirview::Message::Listed(bench.dir.clone(), Ok(many)));
         let work = RENAME(&mut bench);
+        open_again(&mut bench);
         type_name(&mut bench, "later");
         if elsewhere {
             let _ = bench.view(dirview::Message::RowClicked(3));
@@ -306,6 +473,7 @@ async fn typing_goes_on_when_the_renamed_row_moves_out_of_view() {
 async fn a_renamed_row_that_moves_takes_no_focus_from_a_question() {
     let mut bench = Bench::new(Ending::Success);
     let work = RENAME(&mut bench);
+    open_again(&mut bench);
     type_name(&mut bench, "later");
     let _ = bench.app.ask_to_delete(vec![bench.dir.join("b")]);
     let mut screen = screen(&mut bench, (1100.0, 720.0));

@@ -1,11 +1,10 @@
 //! An inline rename from the moment it is sent, kept apart from the rename
 //! field.
 //!
-//! A rename can be slow (a server), and the person goes on: types more,
-//! presses Escape, renames another item, leaves the folder, closes the view.
-//! So nothing about a finished rename is read from the field.
-//! [`SentRename`] holds everything it needs and comes back inside
-//! `Message::RenameResult`.
+//! A rename can be slow (a server), and the person goes on: presses Escape,
+//! renames another item, leaves the folder, closes the view. So nothing about
+//! a finished rename is read from the field. [`SentRename`] holds everything
+//! it needs and comes back inside `Message::RenameResult`.
 //!
 //! In a watched folder the same rename arrives twice, as its result and as
 //! the watcher's report, in either order and sometimes long apart. The first
@@ -321,7 +320,7 @@ impl DirectoryView {
             if row.is_none() {
                 // Without its row the field would take the keys unseen.
                 self.rename = None;
-            } else if sender && state.typed() == sent.new_name && !self.covered {
+            } else if sender && !self.covered {
                 // Short on purpose: beside the field, the usual "<path>
                 // already exists" says where before it says what is wrong.
                 state.error = Some(match err {
@@ -338,10 +337,12 @@ impl DirectoryView {
     /// The rename worked and its folder is the one shown.
     fn finish_rename(&mut self, known: &Tracked) -> Task<Message> {
         let sent = &known.sent;
-        // Unchanged since Enter: the field has done its work.
-        if self.rename.as_ref().is_some_and(|state| {
-            state.sent.as_ref() == Some(sent) && state.typed() == sent.new_name
-        }) {
+        // The field that sent it has done its work.
+        if self
+            .rename
+            .as_ref()
+            .is_some_and(|state| state.sent.as_ref() == Some(sent))
+        {
             self.rename = None;
         }
         let reported = known.heard == Heard::Report;
@@ -366,11 +367,6 @@ impl DirectoryView {
                 self.sent_renames.expect_report(sent.clone());
             }
             task = self.show_new_name(known, &mut self.marks());
-        }
-        if let Some(state) = self.rename.as_mut()
-            && state.sent.as_ref() == Some(sent)
-        {
-            state.sent = None;
         }
         if out_of_date {
             task = Task::batch([task, self.load()]);
@@ -724,6 +720,13 @@ mod tests {
         view.submit_rename()
     }
 
+    /// Escape and F2, then `text`: the field whose rename runs takes none.
+    fn type_again(view: &mut DirectoryView, text: &str) {
+        let _ = view.update(Message::RenameCancelled);
+        let _ = view.update(Message::Action(Action::Rename));
+        let _ = view.update(Message::RenameChanged(text.to_owned()));
+    }
+
     async fn rename(view: &mut DirectoryView, from: &str, to: &str) {
         let task = send(view, OsStr::new(from), to);
         let event = deliver(view, task).await;
@@ -843,7 +846,7 @@ mod tests {
         let folder = Folder::new(&names(&["a", "b"]));
         let mut view = folder.view().await;
         let task = send(&mut view, OsStr::new("a"), "x");
-        let _ = view.update(Message::RenameChanged("later".to_owned()));
+        type_again(&mut view, "later");
         let result = run(task).await;
         report_str(&mut view, "a", "x").await;
         assert_eq!(chosen(&view), ["x"]);
@@ -921,7 +924,7 @@ mod tests {
         let folder = Folder::new(&names(&["a", "b"]));
         let mut view = folder.view().await;
         let task = send(&mut view, OsStr::new("a"), ".a");
-        let _ = view.update(Message::RenameChanged("later".to_owned()));
+        type_again(&mut view, "later");
         deliver(&mut view, task).await;
         assert_eq!(rows(&view), ["b"]);
         assert!(view.rename_state().is_none());
@@ -1135,7 +1138,7 @@ mod tests {
         let folder = Folder::new(&names(&["a", "b"]));
         let mut view = folder.view().await;
         let task = send(&mut view, OsStr::new("a"), "x");
-        let _ = view.update(Message::RenameChanged("later".to_owned()));
+        type_again(&mut view, "later");
         // Another program is quicker with the same rename.
         renamed(&mut view, &folder, "a", "x").await;
         let event = deliver(&mut view, task).await;
@@ -1685,7 +1688,7 @@ mod tests {
             self.renamed_is_picked = true;
             match dice.below(3) {
                 0 => drop(self.view.update(Message::RenameCancelled)),
-                1 => drop(self.view.update(Message::RenameChanged("later".into()))),
+                1 => type_again(&mut self.view, "later"),
                 _ => {}
             }
         }

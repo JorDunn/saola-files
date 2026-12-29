@@ -66,9 +66,12 @@ pub struct RenameState {
     /// (CLAUDE.md's capability-honest posture: EACCES is a normal
     /// Tuesday). Cleared the moment the buffer changes again.
     pub error: Option<String>,
-    /// The rename this field sent that is still running. What is typed
-    /// meanwhile is not part of it.
+    /// The rename this field sent that is still running. Until it ends the
+    /// field takes no text and sends nothing; Escape closes it.
     pub sent: Option<SentRename>,
+    /// A key that has to wait for that rename was pressed, so the status bar
+    /// says why nothing happens.
+    pub(super) blocked: bool,
     /// A running rename of this field's item, set when the rows no longer
     /// show which file has the old name. A field without it, opened on that
     /// name later, is about another file.
@@ -86,6 +89,7 @@ impl RenameState {
             buffer,
             error: None,
             sent: None,
+            blocked: false,
             follows: None,
             unsure: false,
         }
@@ -171,7 +175,9 @@ impl DirectoryView {
 
     /// `update`'s `Message::RenameChanged` arm, moved here verbatim.
     pub(super) fn on_rename_changed(&mut self, value: String) -> (Task<Message>, Option<Event>) {
-        if let Some(state) = self.rename.as_mut() {
+        // The widget takes no text while its rename runs; this is for a
+        // change made before it was drawn that way.
+        if let Some(state) = self.rename.as_mut().filter(|state| state.sent.is_none()) {
             state.buffer = value;
             state.error = None;
         }
@@ -256,19 +262,25 @@ impl DirectoryView {
     /// silently meaningless or, for `/`, attempt to rename into a
     /// different directory entirely, which "Rename" must never do —
     /// that's what cut+paste is for). Typing the same name back commits to
-    /// a silent no-op, matching every mainstream file manager.
+    /// a silent no-op, matching every mainstream file manager. Enter again
+    /// while the rename runs asks for nothing.
     pub(super) fn on_rename_submitted(&mut self) -> (Task<Message>, Option<Event>) {
         let Some(mut state) = self.rename.take() else {
             return (Task::none(), None);
         };
+        // Already sent. Asking again would be refused as other file work,
+        // which reads as if this rename had failed.
+        if state.sent.is_some() {
+            state.blocked = true;
+            self.rename = Some(state);
+            return (Task::none(), None);
+        }
         // The batch is over, so the app would start the rename, and another
         // file can have the name. While it runs the app refuses as busy.
         if state.unsure && !self.batch_is_running() {
             return (Task::none(), None);
         }
-        // While a rename of this item runs, its old name is a change too.
-        let renaming = state.sent.is_some();
-        if !renaming && state.is_untouched() {
+        if state.is_untouched() {
             return (Task::none(), None);
         }
         let trimmed = state.buffer.trim().to_owned();
@@ -277,7 +289,7 @@ impl DirectoryView {
             self.rename = Some(state);
             return (Task::none(), None);
         }
-        if !renaming && trimmed == state.original.to_string_lossy() {
+        if trimmed == state.original.to_string_lossy() {
             return (Task::none(), None);
         }
         self.rename = Some(state);
@@ -288,8 +300,9 @@ impl DirectoryView {
     /// has passed [`Self::on_rename_submitted`]'s checks.
     pub fn submit_rename(&mut self) -> Task<Message> {
         // Stays `Some` (not cleared) while the async call is in flight, so
-        // the row stays in edit mode showing what was just submitted —
-        // `Message::RenameResult` is what finally clears it, on success.
+        // the row shows what was just submitted, not editable —
+        // `Message::RenameResult` is what clears it, on success, or opens it
+        // for another try.
         let Some(state) = self.rename.as_mut() else {
             return Task::none();
         };
@@ -300,6 +313,7 @@ impl DirectoryView {
             new_name: state.typed().to_owned(),
         };
         state.sent = Some(sent.clone());
+        state.blocked = false;
         self.sent_renames.sent(sent.clone());
         let from = sent.dir.join(&sent.old_name);
         let to = sent.dir.join(&sent.new_name);
