@@ -46,6 +46,17 @@ impl Mounts {
         Mounts(mounts.collect())
     }
 
+    /// Whether reading `path` would make an automounter mount something: the
+    /// mount it is on is an automount point with nothing mounted over it.
+    pub fn would_automount(&self, path: &Path) -> bool {
+        self.holding(path).is_some_and(|line| {
+            // The filesystem type is the first field after a lone `-`.
+            let mut fields = line.split(|byte| *byte == b' ');
+            fields.by_ref().find(|field| *field == b"-");
+            fields.next() == Some(b"autofs")
+        })
+    }
+
     /// The mount that `path` is on. It is another one, or says something else,
     /// after a disk at or above `path` was mounted or unmounted.
     pub fn holding(&self, path: &Path) -> Option<&[u8]> {
@@ -144,6 +155,20 @@ mod tests {
         let mounts = Mounts::parse(format!("{over}92 91 0:51 / /run/media/me rw").as_bytes());
         let line = mounts.holding(Path::new("/run/media/me")).unwrap();
         assert!(line.starts_with(b"92 "));
+    }
+
+    #[test]
+    fn reading_below_an_idle_automount_would_mount_it() {
+        let idle = "25 1 8:2 / / rw - ext4 /dev/sda2 rw\n\
+            60 25 0:40 / /mnt/disk rw shared:3 - autofs systemd-1 rw\n";
+        let mounted = format!("{idle}61 60 8:17 / /mnt/disk rw - vfat /dev/sdb1 rw\n");
+        let would = |table: &str, path: &str| {
+            Mounts::parse(table.as_bytes()).would_automount(Path::new(path))
+        };
+        assert!(would(idle, "/mnt/disk"));
+        assert!(would(idle, "/mnt/disk/folder"));
+        assert!(!would(idle, "/mnt"));
+        assert!(!would(&mounted, "/mnt/disk/folder"));
     }
 
     #[test]

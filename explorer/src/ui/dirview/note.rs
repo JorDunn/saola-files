@@ -1,6 +1,8 @@
 //! What is said about the open name field, such as why its name was refused:
 //! a card drawn over the listing, directly below the field, or above it when
 //! there is no room below. It may cover other rows and tiles while it shows.
+//! In a window so low that neither side of the listing holds it, it may also
+//! cover what the host has around the listing.
 //!
 //! [`NoteBeside`] wraps the thing the card must not cover and works the place
 //! out while it is drawn. Only then is it known what of the listing is on
@@ -15,7 +17,7 @@ use iced::advanced::text::{self as core_text, Paragraph as _, Renderer as _};
 use iced::advanced::widget::{self, Tree, Widget};
 use iced::advanced::{Clipboard, Shell, overlay};
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
-use iced::{Element, Event, Font, Length, Pixels, Point, Rectangle, Size, Vector, mouse};
+use iced::{Element, Event, Font, Length, Padding, Pixels, Point, Rectangle, Size, Vector, mouse};
 use midgard::{Chrome, Theme, convert, style};
 
 use crate::ui::display_name;
@@ -98,6 +100,9 @@ pub(super) struct NoteBeside<'a, Message> {
     note: Option<Note>,
     theme: &'a Theme,
     headroom: f32,
+    /// What is around the listing that a card may cover when the listing has
+    /// no room for it.
+    around: Padding,
     /// Where the card starts, from the left of `content`; `None` centres it.
     inset: Option<f32>,
 }
@@ -115,6 +120,7 @@ impl<'a, Message> NoteBeside<'a, Message> {
             note,
             theme,
             headroom: 0.0,
+            around: Padding::ZERO,
             inset: None,
         }
     }
@@ -123,6 +129,14 @@ impl<'a, Message> NoteBeside<'a, Message> {
     /// list's column header. A small window has little room without it.
     pub(super) fn headroom(mut self, headroom: f32) -> Self {
         self.headroom = headroom;
+        self
+    }
+
+    /// A card that no side of the listing holds may go this far past it. A
+    /// low window has a few lines of listing, and how many lines a card
+    /// takes depends on the fonts.
+    pub(super) fn around(mut self, around: Padding) -> Self {
+        self.around = around;
         self
     }
 
@@ -184,24 +198,16 @@ impl<'a, Message> NoteBeside<'a, Message> {
             })
     }
 
-    /// Where the card goes and what it says: `(the part of the listing it is
-    /// drawn in, the card, the text, how it wraps and in what width)`. `None` while `anchor` is out of sight.
-    fn place(
+    /// What the card says if it keeps to `view`: `(view, the text, the width
+    /// it is wrapped to, whether a side of `anchor` holds all of it)`.
+    fn fit(
         &self,
+        note: &Note,
         anchor: Rectangle,
         view: Rectangle,
-    ) -> Option<(Rectangle, Rectangle, String, (Wrapping, f32))> {
-        let note = self.note.as_ref()?;
-        if anchor.y >= view.y + view.height || anchor.y + anchor.height <= view.y {
-            return None;
-        }
+    ) -> (Rectangle, String, f32, bool) {
         let sizes = &self.theme.sizes;
         let (pad, gap) = (self.padding(), sizes.pill_gap / 4.0);
-        let view = Rectangle {
-            y: view.y - self.headroom,
-            height: view.height + self.headroom,
-            ..view
-        };
         // Clear of the scrollbar, which lies over the right of the listing.
         let right = sizes.grid_tile_gap;
         let widest = (view.width - gap - right - 2.0 * pad.width).max(1.0);
@@ -221,13 +227,48 @@ impl<'a, Message> NoteBeside<'a, Message> {
             widest
         };
         let text = note.fitted(|text| fits(text, width));
+        let fits = fits(&text, width);
+        (view, text, width, fits)
+    }
+
+    /// Where the card goes and what it says: `(the part of the window it is
+    /// drawn in, the card, the text, how it wraps and in what width)`. `None` while `anchor` is out of sight.
+    fn place(
+        &self,
+        anchor: Rectangle,
+        view: Rectangle,
+    ) -> Option<(Rectangle, Rectangle, String, (Wrapping, f32))> {
+        let note = self.note.as_ref()?;
+        if anchor.y >= view.y + view.height || anchor.y + anchor.height <= view.y {
+            return None;
+        }
+        let view = Rectangle {
+            y: view.y - self.headroom,
+            height: view.height + self.headroom,
+            ..view
+        };
+        let (mut view, mut text, mut width, fits) = self.fit(note, anchor, view);
+        if !fits {
+            let Padding { top, left, .. } = self.around;
+            let wider = Rectangle {
+                x: view.x - left,
+                y: view.y - top,
+                width: view.width + left,
+                height: view.height + top,
+            };
+            (view, text, width, _) = self.fit(note, anchor, wider);
+        }
+        let sizes = &self.theme.sizes;
+        let (pad, gap) = (self.padding(), sizes.pill_gap / 4.0);
+        // Clear of the scrollbar, which lies over the right of the listing.
+        let right = sizes.grid_tile_gap;
         let (wrapping, wrap_width, words) = self.wrapped(&text, width);
         let size = Size::new(
             words.width + 2.0 * pad.width,
             words.height + 2.0 * pad.height,
         );
         let (part, below) = side(anchor, view, size.height, gap);
-        // By the field, moved in from the edges of the listing.
+        // By the field, moved in from the edges of the area.
         let x = self
             .inset
             .map_or(anchor.center_x() - size.width / 2.0, |inset| {

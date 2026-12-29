@@ -176,7 +176,8 @@ impl App {
             return Task::none();
         };
         let location = view.location().clone();
-        let supported = view.caps().contains(Caps::STATFS);
+        // Nor where asking would mount a disk that was just let go.
+        let supported = view.caps().contains(Caps::STATFS) && !view.unmounted();
         if !self.free_space.request(id, &location, supported) {
             return Task::none();
         }

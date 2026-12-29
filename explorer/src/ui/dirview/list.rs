@@ -16,7 +16,7 @@
 use iced::widget::{
     Space, button, column, container, mouse_area, row, scrollable, sensor, text, text_input,
 };
-use iced::{Element, Fill, Length};
+use iced::{Element, Fill, Length, Padding};
 use midgard::icon::{self, Icon};
 use midgard::style::pane_grid::PaneTheme;
 use midgard::theme::Sizes;
@@ -165,6 +165,7 @@ pub(super) fn view<'a>(
     t: &'a Theme,
     mime_db: &'a MimeDb,
     thumb_cache: &'a ThumbCache,
+    around: Padding,
 ) -> Element<'a, Message> {
     if let Some(err) = &state.error {
         // `err.to_string()` is owned, so `empty_state` gets a `String` it
@@ -233,7 +234,17 @@ pub(super) fn view<'a>(
             .filter_map(|(offset, &entry_index)| {
                 drawn.entries.get(entry_index).map(|entry| {
                     let n = first + offset;
-                    entry_row(state, t, mime_db, thumb_cache, n, entry, units, columns)
+                    entry_row(
+                        state,
+                        t,
+                        mime_db,
+                        thumb_cache,
+                        n,
+                        entry,
+                        units,
+                        columns,
+                        around,
+                    )
                 })
             });
 
@@ -418,6 +429,7 @@ fn entry_row<'a>(
     entry: &'a FileEntry,
     units: usize,
     columns: Columns,
+    around: Padding,
 ) -> Element<'a, Message> {
     // Stage 8: a row mid-inline-rename swaps its label for a `text_input`
     // and stops being a clickable button entirely (there is nothing sane
@@ -427,7 +439,7 @@ fn entry_row<'a>(
     if let Some(rename) = state.rename_state()
         && rename.original == entry.name
     {
-        return renaming_row(t, state, mime_db, entry, rename, columns);
+        return renaming_row(t, state, mime_db, entry, rename, columns, around);
     }
 
     let selected = state.selection.is_selected(&entry.name);
@@ -555,6 +567,7 @@ fn renaming_row<'a>(
     entry: &'a FileEntry,
     rename: &'a super::rename::RenameState,
     columns: Columns,
+    around: Padding,
 ) -> Element<'a, Message> {
     let icon = icon::icon(
         t,
@@ -596,6 +609,7 @@ fn renaming_row<'a>(
     // The column header is one row tall too.
     NoteBeside::new(row, state.rename_note(), t)
         .headroom(t.sizes.list_row)
+        .around(around)
         // Past the row's padding, the glyph and the gap after it.
         .inset(t.sizes.pill_gap + t.sizes.icon_row + t.sizes.pill_gap)
         .into()

@@ -3,9 +3,9 @@
 //! refresh button (only when the backend can't signal changes itself),
 //! and an overflow menu slot.
 //!
-//! Sized at `sizes.window_header` (46px) — the same token `ui::window`'s
-//! own title bar uses, deliberately reused (not a new hardcoded literal)
-//! so this toolbar reads at the same rhythm as the window chrome above it.
+//! While it is one line it is `sizes.window_header` (46px) high — the same
+//! token `ui::window`'s own title bar uses, so the two read at the same
+//! rhythm. In a narrow window it takes a second line (`ui::toolbar_layout`).
 //!
 //! Every control here emits a [`crate::ui::dirview::Message`] directly —
 //! there is no separate `header::Message`. Most controls send
@@ -28,9 +28,78 @@ use crate::options::View;
 use crate::tr;
 use crate::ui::breadcrumbs;
 use crate::ui::dirview::{self, DirectoryView};
+use crate::ui::fitted_line::natural_width;
+use crate::ui::toolbar_layout::{self, Metrics, Parts, Toolbar};
+
+/// The widths of the toolbar's children, in tree order (`toolbar_layout`),
+/// worked out from the measures they are built with.
+fn widths(t: &Theme, state: &DirectoryView) -> Vec<f32> {
+    let s = &t.sizes;
+    let button = s.icon_row + 2.0 * PADDINGS.icon_button[1];
+    // Two segments of one glyph each, in their track.
+    let switcher = 2.0 * (s.icon_row + 2.0 * s.island_gap) + s.segment_inset + 2.0 * s.track_inset;
+    let label = natural_width(
+        &tr!("header-hidden"),
+        t.typography.roles.label.size,
+        convert::ui_font(t),
+    );
+    let hidden = (s.icon_row + s.gap_tight + label).ceil() + 2.0 * PADDINGS.pill_button[1];
+    // Back, forward, up, the path (laid out in what is left), and so on.
+    let mut widths = vec![button, button, button, 0.0, switcher, hidden];
+    if refreshes(state) {
+        widths.push(button);
+    }
+    widths.push(button);
+    widths
+}
+
+// Capability-honest UI (CLAUDE.md): a backend that can already signal
+// changes (`Caps::WATCH`) doesn't get a manual refresh button — one would
+// just be redundant chrome, not a real affordance.
+fn refreshes(state: &DirectoryView) -> bool {
+    !state.caps().contains(Caps::WATCH)
+}
+
+fn metrics(t: &Theme) -> Metrics {
+    Metrics {
+        gap: t.sizes.pill_gap,
+        tight_gap: t.sizes.gap_tight,
+        // Room for a folder's name of the usual length and the pencil.
+        path_min: t.sizes.window_sidebar,
+        line: t.sizes.hit_target_bar,
+        height: t.sizes.window_header,
+    }
+}
+
+/// What a toolbar `width` wide has no room for: the menu of its button
+/// offers these instead (`ui::menus`), in the order given.
+pub(crate) fn left_out(t: &Theme, state: &DirectoryView, width: f32) -> Vec<Action> {
+    let widths = widths(t, state);
+    let arrangement = toolbar_layout::arrange(&widths, width, metrics(t));
+    let other_view = match state.view_mode() {
+        View::List => Action::SetViewGrid,
+        View::Grid => Action::SetViewList,
+    };
+    // Child index, and what a click on it does.
+    let mut buttons = vec![
+        (0, Action::HistoryBack),
+        (1, Action::HistoryForward),
+        (2, Action::Ascend),
+        (4, other_view),
+        (5, Action::ToggleHidden),
+    ];
+    if refreshes(state) {
+        buttons.push((6, Action::Refresh));
+    }
+    buttons
+        .into_iter()
+        .filter(|&(index, _)| !arrangement.shows(index))
+        .map(|(_, action)| action)
+        .collect()
+}
 
 pub fn view<'a>(t: &'a Theme, state: &'a DirectoryView) -> Element<'a, dirview::Message> {
-    let mut items: Vec<Element<'a, dirview::Message>> = vec![
+    let nav = [
         nav_button(t, Icon::ArrowLeft, state.can_go_back(), Action::HistoryBack),
         nav_button(
             t,
@@ -42,24 +111,27 @@ pub fn view<'a>(t: &'a Theme, state: &'a DirectoryView) -> Element<'a, dirview::
         // is `None`, so `apply_action` already degrades that to "no event"
         // rather than needing this button to know the root in advance.
         nav_button(t, Icon::ArrowUp, true, Action::Ascend),
-        breadcrumbs::view(t, state),
+    ];
+
+    let mut controls = vec![
         view_switcher(t, state.view_mode()),
         hidden_toggle(t, state.show_hidden()),
     ];
-
-    // Capability-honest UI (CLAUDE.md): a backend that can already signal
-    // changes (`Caps::WATCH`) doesn't get a manual refresh button — one
-    // would just be redundant chrome, not a real affordance.
-    if !state.caps().contains(Caps::WATCH) {
-        items.push(nav_button(t, Icon::RefreshCw, true, Action::Refresh));
+    if refreshes(state) {
+        controls.push(nav_button(t, Icon::RefreshCw, true, Action::Refresh));
     }
 
-    items.push(overflow_button(t));
-
-    let content = row(items)
-        .spacing(t.sizes.pill_gap)
-        .align_y(Center)
-        .width(Fill);
+    // What gives way in a narrow window is in `toolbar_layout`.
+    let content = Toolbar::new(
+        Parts {
+            nav,
+            path: breadcrumbs::view(t, state),
+            controls,
+            menu: overflow_button(t),
+        },
+        widths(t, state),
+        metrics(t),
+    );
 
     // The toolbar is the second of the window's two chrome regions (the
     // places sidebar is the first) and takes the same recessed ground:
@@ -75,9 +147,6 @@ pub fn view<'a>(t: &'a Theme, state: &'a DirectoryView) -> Element<'a, dirview::
     container(content)
         .style(style::container::inset(t, Chrome::Window))
         .width(Fill)
-        .height(t.sizes.window_header)
-        .padding([0.0, t.sizes.pill_gap])
-        .align_y(Center)
         .into()
 }
 

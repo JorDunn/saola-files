@@ -219,15 +219,22 @@ fn inside(inner: Rectangle, outer: Rectangle) -> bool {
         && inner.y + inner.height <= outer.y + outer.height + 0.5
 }
 
-/// The card is whole inside the listing, clear of the field and next to it.
-/// Returns its words.
+/// The card is whole, clear of the field and next to it: inside the listing,
+/// unless no side of the field has room for it there.
 fn assert_beside(screen: &mut Screen, view: &str, when: &str) {
     let (field, _) = field_and_listing(screen);
-    let listing = card_area(screen, view);
+    let mut area = card_area(screen, view);
     let (words, text) = card(screen).unwrap_or_else(|| panic!("{when}: no card"));
+    if !inside(words, area) {
+        assert!(
+            !room_in_listing(screen, view, &text),
+            "{when}: {words:?} left {area:?} with room in it"
+        );
+        area = explorer_area(screen, view);
+    }
     assert!(
-        inside(words, listing),
-        "{when}: {text:?} at {words:?} is cut off by {listing:?}"
+        inside(words, area),
+        "{when}: {text:?} at {words:?} is cut off by {area:?}"
     );
     assert!(!overlap(words, field), "{when}: the card covers the field");
     // In a list the card keeps off the whole row, which is some taller.
@@ -378,7 +385,8 @@ fn a_field_in_the_middle_of_a_small_window_loses_only_what_has_no_room() {
 
 /// The card is clear of what it is about and inside the listing from side to
 /// side, its first line is in sight, and its end is cut off only if neither
-/// side has room for all of it.
+/// side has room for all of it. It leaves the listing only when no side of
+/// the field has room for it there.
 fn assert_as_whole_as_the_room_allows(screen: &mut Screen, view: &str, when: &str) {
     let sizes = &screen.app.theme.sizes;
     // The card's padding above and below, and its distance from the field.
@@ -390,8 +398,15 @@ fn assert_as_whole_as_the_room_allows(screen: &mut Screen, view: &str, when: &st
         anchor.y = anchor.center_y() - row / 2.0;
         anchor.height = row;
     }
-    let area = card_area(screen, view);
+    let mut area = card_area(screen, view);
     let (words, text) = card(screen).unwrap_or_else(|| panic!("{when}: no card"));
+    if !inside(words, area) {
+        assert!(
+            !room_in_listing(screen, view, &text),
+            "{when}: {words:?} left {area:?} with room in it"
+        );
+        area = explorer_area(screen, view);
+    }
     let at = format!("{when}: {words:?} by {anchor:?} in {area:?}");
 
     assert!(words.x >= area.x - 0.5, "{at}: cut at the left");
@@ -439,6 +454,25 @@ fn assert_as_whole_as_the_room_allows(screen: &mut Screen, view: &str, when: &st
     );
 }
 
+/// Whether a side of the open field has room for a card saying `text` inside
+/// the listing.
+fn room_in_listing(screen: &mut Screen, view: &str, text: &str) -> bool {
+    let (mut anchor, _) = field_and_listing(screen);
+    let sizes = &screen.app.theme.sizes;
+    // In a list the card keeps off the whole row, not only the field.
+    if view == "list" {
+        anchor.y = anchor.center_y() - sizes.list_row / 2.0;
+        anchor.height = sizes.list_row;
+    }
+    let (pad, gap) = (sizes.pill_gap / 4.0, sizes.pill_gap / 4.0);
+    let (side_pad, clear) = (sizes.pill_gap, sizes.grid_tile_gap);
+    let area = card_area(screen, view);
+    let above = anchor.y - gap - area.y;
+    let below = area.y + area.height - (anchor.y + anchor.height + gap);
+    let widest = area.width - gap - clear - 2.0 * side_pad;
+    height_at(&screen.app.theme, text, widest) + 2.0 * pad <= above.max(below) + 0.5
+}
+
 /// How high `text` is when wrapped to `width` in the face of the card.
 fn height_at(theme: &Theme, text: &str, width: f32) -> f32 {
     type Paragraph = <iced::Renderer as Renderer>::Paragraph;
@@ -482,6 +516,67 @@ fn an_unusual_name_is_warned_about_on_the_card_in_both_views() {
     }
 }
 
+/// Where a card may be when the listing has no room for it: the explorer,
+/// from under the window's title bar, over the toolbar and the sidebar.
+fn explorer_area(screen: &mut Screen, view: &str) -> Rectangle {
+    let area = card_area(screen, view);
+    let sizes = &screen.app.theme.sizes;
+    let (gap, toolbar) = (sizes.island_gap, sizes.window_header);
+    Rectangle {
+        x: gap,
+        y: area.y - gap - toolbar,
+        width: area.x + area.width - gap,
+        height: area.y + area.height - (area.y - gap - toolbar),
+    }
+}
+
+/// Which fonts a machine has decides how many lines a card takes, so a card
+/// a line or more taller than the tallest the warning alone makes must be
+/// whole in the lowest windows too.
+#[test]
+fn a_taller_card_is_whole_in_a_low_window() {
+    let taller = longer(&[warning()]).pop().expect("a reason");
+    for view in ["grid", "list"] {
+        for size in [
+            (420.0, 360.0),
+            (MIN_WINDOW_SIZE.width, MIN_WINDOW_SIZE.height),
+        ] {
+            for row in ["first", "middle", "last"] {
+                let when = format!("{view}, {size:?}, the {row} row");
+                let folder = Folder::new(0);
+                let mut screen = screen(view, &folder.shown, 40, size);
+                let file = if row == "first" { 0 } else { 30 };
+                rename(&mut screen, file);
+                if row != "first" {
+                    to_bottom_edge(&mut screen);
+                }
+                if row == "middle" {
+                    let (field, listing) = field_and_listing(&mut screen);
+                    wheel(&mut screen, field.center_y() - listing.center_y());
+                }
+                let answer = VfsError::Other {
+                    message: taller.clone(),
+                };
+                enter(&mut screen, "new", Some(answer));
+                let _ = std::fs::rename(folder.shown.join("new"), folder.shown.join(name(file)));
+
+                let (field, _) = field_and_listing(&mut screen);
+                let area = explorer_area(&mut screen, view);
+                let (words, text) = card(&mut screen).expect("a card");
+                assert_eq!(text, taller, "{when}");
+                assert!(
+                    inside(words, area),
+                    "{when}: {words:?} is cut off by {area:?}"
+                );
+                assert!(!overlap(words, field), "{when}: the card covers the field");
+                let away =
+                    (words.y - (field.y + field.height)).max(field.y - (words.y + words.height));
+                assert!(away <= 24.0, "{when}: {away} px from the field");
+            }
+        }
+    }
+}
+
 #[test]
 fn a_name_that_holds_the_replacement_character_has_no_card() {
     let real = OsString::from("caf\u{FFFD}.txt");
@@ -505,7 +600,7 @@ fn a_card_that_is_cut_off_does_not_paint_over_the_field_row() {
         rename(&mut screen, 30);
         to_bottom_edge(&mut screen);
         let answer = VfsError::Other {
-            message: [warning(), warning(), warning(), warning()].join(" "),
+            message: vec![warning(); 12].join(" "),
         };
         enter(&mut screen, "new", Some(answer));
         let _ = std::fs::rename(folder.shown.join("new"), folder.shown.join(name(30)));
@@ -991,7 +1086,7 @@ fn a_right_to_left_name_is_painted_inside_the_undo_notice() {
 }
 
 #[test]
-fn a_reason_with_a_right_to_left_path_keeps_its_card_inside_the_listing() {
+fn a_reason_with_a_right_to_left_path_keeps_its_card_inside_its_area() {
     let folder = Folder::new(0);
     let names: Vec<OsString> = mixed_names().into_iter().map(Into::into).collect();
     for view in ["grid", "list"] {
@@ -1011,12 +1106,16 @@ fn a_reason_with_a_right_to_left_path_keeps_its_card_inside_the_listing() {
                     let message = reason.to_string();
                     enter(&mut screen, "new", Some(VfsError::Other { message }));
                     let _ = std::fs::rename(folder.shown.join("new"), folder.shown.join(&names[n]));
-                    let listing = card_area(&mut screen, view);
+                    let mut area = card_area(&mut screen, view);
                     let (words, text) = card(&mut screen).expect("a card");
+                    // In a low window the card may leave the listing.
+                    if !inside(words, area) {
+                        area = explorer_area(&mut screen, view);
+                    }
                     assert!(
-                        words.x >= listing.x - 0.5
-                            && words.x + words.width <= listing.x + listing.width + 0.5,
-                        "{view} {size:?}: {text:?} at {words:?} in {listing:?}"
+                        words.x >= area.x - 0.5
+                            && words.x + words.width <= area.x + area.width + 0.5,
+                        "{view} {size:?}: {text:?} at {words:?} in {area:?}"
                     );
                 }
                 send(&mut screen, dirview::Message::RenameCancelled);

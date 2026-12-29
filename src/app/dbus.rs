@@ -617,7 +617,7 @@ mod tests {
         let thumbs = core::thumbs::ThumbCache::new(1);
         let apps = core::apps::AppsDb::build(&[], &[]);
         let view = app.focused_view().expect("a view");
-        let drawn = view.view(&theme, &mime, &thumbs, &apps, false);
+        let drawn = view.view(&theme, &mime, &thumbs, &apps, false, iced::Padding::ZERO);
         let said = iced_test::simulator(drawn)
             .find(skidbladnir::tr!("dirview-left-out").as_str())
             .is_ok();

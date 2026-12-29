@@ -24,6 +24,7 @@ mod escape;
 mod failures;
 mod file_ops;
 mod file_work;
+mod folder_lost;
 mod folders;
 #[cfg(test)]
 mod link_conflict_tests;
@@ -47,6 +48,8 @@ mod subscription;
 #[cfg(test)]
 mod test_support;
 mod thumbs;
+#[cfg(test)]
+mod toolbar_tests;
 mod trash_watch;
 #[cfg(test)]
 mod undo_told_tests;
