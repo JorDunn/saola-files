@@ -518,6 +518,9 @@ pub struct Applied {
     /// renamed, also by an undo that failed part way. Moves between folders
     /// are not listed.
     pub renamed: Vec<(Location, Location)>,
+    /// Every rename an undone bulk rename made, as names in
+    /// [`Self::bulk_rename`], see `bulk_rename::ApplyReport::steps`.
+    pub steps: Vec<(OsString, OsString)>,
 }
 
 /// [`apply`], but also says what the stack has to be told afterwards.
@@ -591,6 +594,7 @@ pub async fn apply_step_in(step: UndoStep, trash_root: Option<&Path>) -> Applied
         bulk_rename: None,
         trashed,
         renamed,
+        steps: Vec::new(),
     }
 }
 
@@ -732,6 +736,7 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
         bulk_rename: None,
         trashed: None,
         renamed: Vec::new(),
+        steps: Vec::new(),
     }
 }
 
@@ -991,6 +996,7 @@ async fn undo_bulk_rename(
             bulk_rename: None,
             trashed: None,
             renamed: Vec::new(),
+            steps: Vec::new(),
         };
     };
     // Without the folder there is nothing to undo, now or later. Keeping the
@@ -1007,6 +1013,7 @@ async fn undo_bulk_rename(
             bulk_rename: None,
             trashed: None,
             renamed: Vec::new(),
+            steps: Vec::new(),
         };
     }
     // The step for `left`, `(name now, original name)`, keeping what is
@@ -1061,6 +1068,7 @@ async fn undo_bulk_rename(
                     bulk_rename: None,
                     trashed: None,
                     renamed: Vec::new(),
+                    steps: Vec::new(),
                 };
             }
         }
@@ -1087,6 +1095,7 @@ async fn undo_bulk_rename(
         bulk_rename: None,
         trashed: None,
         renamed,
+        steps: outcome.steps,
     }
 }
 

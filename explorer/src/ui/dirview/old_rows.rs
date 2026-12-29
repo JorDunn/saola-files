@@ -68,8 +68,7 @@ impl DirectoryView {
         self.end_reveal(tr!("show-reason-left"));
         self.revealed = None;
         self.rows_ready = false;
-        self.sent_renames.reports_lost();
-        self.own_creates.reports_lost();
+        self.watch_dropped();
         self.rows_revision = self.rows_revision.wrapping_add(1);
         // A new watch has no late reports about a batch that is done.
         self.batches.retain(|_, batch| batch.is_active());

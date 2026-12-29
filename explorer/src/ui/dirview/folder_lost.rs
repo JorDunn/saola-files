@@ -306,6 +306,26 @@ mod tests {
         assert!(view.is_loading() && !view.unmounted());
     }
 
+    /// Without it the view would await no report of its own renames.
+    #[tokio::test]
+    async fn a_watch_that_is_in_place_says_so_first() {
+        let root = TestDir::new("stream-started");
+        let location = Location::local(folder(&root, "a"));
+        let mut stream = super::super::watch::build_for_test(&location, 7);
+
+        let first = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
+        let first = first.expect("nothing was said");
+        assert!(
+            matches!(&first, Some(Message::WatchStarted(at, 0)) if *at == location),
+            "{first:?}"
+        );
+
+        // A folder that cannot be watched says nothing.
+        let missing = Location::local(root.join("missing"));
+        let mut stream = super::super::watch::build_for_test(&missing, 7);
+        assert!(stream.next().await.is_none());
+    }
+
     /// The stream iced runs, from the folder going to the view being told.
     #[tokio::test]
     async fn the_watch_of_a_folder_that_goes_ends_with_the_loss() {

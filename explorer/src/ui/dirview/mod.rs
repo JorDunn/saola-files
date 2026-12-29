@@ -217,8 +217,9 @@ pub enum Message {
     /// they join what is selected (`show.rs`).
     AlsoShow(Vec<OsString>),
     /// A bulk rename, or its undo, ended in this folder. Sent to every view,
-    /// ahead of the listing that follows; see `batch.rs`.
-    BulkRenameEnded(Location),
+    /// ahead of the listing that follows, with the renames that were made as
+    /// `(from, to)` names in their order; see `batch.rs`.
+    BulkRenameEnded(Location, Vec<(OsString, OsString)>),
     /// A bulk rename, or its undo, of these `(from, to)` items in this
     /// folder is starting. Sent to every view.
     BulkRenameStarted(Location, Vec<(OsString, OsString)>),
@@ -260,6 +261,9 @@ pub enum Message {
     /// The watch with this number ended by itself: the folder it watched is
     /// no longer what is at this location (`folder_lost.rs`).
     WatchLost(Location, u64),
+    /// The watch of this folder is in place: changes are reported from now
+    /// on. The number tells it from one that has since been replaced.
+    WatchStarted(Location, u64),
 }
 
 /// What the owner (the app, via `ui::explorer`) decides to act on. The
@@ -562,6 +566,11 @@ pub struct DirectoryView {
     unmounted: bool,
     /// Which watch of the folder is running: a new number starts a new one.
     watches: u64,
+    /// Goes up when the watch is replaced without having ended by itself,
+    /// so that the next one is another subscription and announces itself.
+    watch_generation: u64,
+    /// The current watch has said that it is in place.
+    watch_heard: bool,
     /// How many listings have landed, and how many had when the last file
     /// work started.
     landed: u64,
@@ -649,6 +658,8 @@ impl DirectoryView {
             mount_table: PathBuf::from(mounts::TABLE),
             unmounted: false,
             watches: 0,
+            watch_generation: 0,
+            watch_heard: false,
             landed: 0,
             landed_before_work: 0,
             prune_next: false,
@@ -744,7 +755,7 @@ impl DirectoryView {
         // A folder that could not be read has nothing to watch, but a disk
         // that is mounted there can change that.
         let waiting = self.error.is_some() && self.caps().contains(Caps::WATCH | Caps::LOCAL_PATH);
-        watch::subscription(&self.location, self.watches, waiting)
+        watch::subscription(&self.location, self.watches, waiting, self.watch_generation)
     }
 
     /// Whether the context menu is open — `ui::menus::overlay` reads this.
@@ -875,8 +886,8 @@ impl DirectoryView {
             }
             // --- features (alphabetical) ---
             Message::AlsoShow(names) => (Task::none(), self.on_also_show(names)),
-            Message::BulkRenameEnded(dir) => {
-                self.on_bulk_rename_ended(dir);
+            Message::BulkRenameEnded(dir, steps) => {
+                self.on_bulk_rename_ended(dir, steps);
                 (Task::none(), None)
             }
             Message::BulkRenameStarted(dir, moves) => {
@@ -919,6 +930,10 @@ impl DirectoryView {
                 self.dispatch(Message::Watch(events))
             }
             Message::WatchLost(location, watch) => self.on_watch_lost(location, watch),
+            Message::WatchStarted(location, generation) => {
+                self.on_watch_started(location, generation);
+                (Task::none(), None)
+            }
         }
     }
 
