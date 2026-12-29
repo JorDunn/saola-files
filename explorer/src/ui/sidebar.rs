@@ -35,6 +35,8 @@ use crate::core::places::Place;
 use crate::core::udisks::{Mount, MountsSource, UdisksMounts};
 use crate::core::vfs::Location;
 use crate::tr_static;
+use crate::ui::display_name;
+use crate::ui::fitted_line::FittedLine;
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -188,7 +190,7 @@ fn place_row<'a>(t: &'a Theme, place: &'a Place, selected: bool) -> Element<'a, 
     row_button(
         t,
         crate::icons::for_place(place.kind),
-        &place.label,
+        label(t, &place.label),
         selected,
         Message::PlaceClicked(place.location.clone()),
     )
@@ -202,26 +204,41 @@ fn connect_row<'a>(t: &'a Theme) -> Element<'a, Message> {
     row_button(
         t,
         Icon::Globe,
-        tr_static!("sidebar-connect"),
+        label(t, tr_static!("sidebar-connect")),
         false,
         Message::ConnectClicked,
     )
 }
 
 fn mount_row<'a>(t: &'a Theme, mount: &'a Mount, selected: bool) -> Element<'a, Message> {
+    // A drive is called whatever its disk was formatted with, or its UUID:
+    // the name ends in "…" where the row does, and stays on one line.
+    let name = FittedLine::new(
+        display_name::readable(mount.label.as_ref()),
+        t.typography.roles.body.size,
+        convert::ui_font(t),
+    );
     row_button(
         t,
         crate::icons::for_mount(mount.removable),
-        &mount.label,
+        name.into(),
         selected,
         Message::MountClicked(Location::local(mount.mount_point.clone())),
     )
 }
 
+/// A row's words as they are.
+fn label<'a>(t: &'a Theme, words: &'a str) -> Element<'a, Message> {
+    text(words)
+        .size(t.typography.roles.body.size)
+        .font(convert::ui_font(t))
+        .into()
+}
+
 fn row_button<'a>(
     t: &'a Theme,
     glyph: Icon,
-    label: &'a str,
+    label: Element<'a, Message>,
     selected: bool,
     on_press: Message,
 ) -> Element<'a, Message> {
@@ -250,9 +267,7 @@ fn row_button<'a>(
     // the glyph and label on the row's centre line.
     let content = row![
         icon::icon(t, glyph, t.sizes.icon_row, icon_color.into_iced()),
-        text(label)
-            .size(t.typography.roles.body.size)
-            .font(convert::ui_font(t)),
+        label,
     ]
     .spacing(t.sizes.pill_gap)
     .height(Fill)
@@ -312,6 +327,56 @@ mod tests {
             event,
             Some(Event::OpenDirectory(Location::local("/media/usb")))
         );
+    }
+
+    /// The words drawn that start with `start`, and where they are.
+    fn drawn(sidebar: &Sidebar, start: &str) -> (String, iced::Rectangle) {
+        use iced_test::selector::Candidate;
+
+        let theme = Theme::classic(midgard::theme::Mode::Light);
+        let current = Location::local("/");
+        let start = start.to_owned();
+        iced_test::simulator(sidebar.view(&theme, &current))
+            .find(move |candidate: Candidate<'_>| match candidate {
+                Candidate::Text {
+                    content, bounds, ..
+                } if content.starts_with(&start) => Some((content.to_owned(), bounds)),
+                _ => None,
+            })
+            .expect("the words are drawn")
+    }
+
+    #[test]
+    fn a_long_drive_name_is_shortened_to_one_line_inside_the_sidebar() {
+        let theme = Theme::classic(midgard::theme::Mode::Light);
+        let with = |label: &str| {
+            let mut sidebar = Sidebar::new(vec![]);
+            sidebar.update(Message::MountsUpdated(vec![Mount {
+                label: label.to_owned(),
+                mount_point: std::path::PathBuf::from("/run/media/u/x"),
+                removable: true,
+            }]));
+            sidebar
+        };
+        let short = with("9f1c");
+        let uuid = "9f1c2d7e-5b0a-4c3e-9d21-7a4f0c8e6b35";
+        // A label is whatever the disk was formatted with, newlines too.
+        for label in [uuid.to_owned(), format!("9f1c\n{uuid}")] {
+            let long = with(&label);
+            let (words, bounds) = drawn(&long, "9f1c");
+            assert!(words.ends_with('…'), "{words:?}");
+            assert!(
+                bounds.height <= drawn(&short, "9f1c").1.height,
+                "{bounds:?}"
+            );
+            assert!(
+                bounds.x + bounds.width <= theme.sizes.window_sidebar,
+                "{bounds:?}"
+            );
+            // The row below has not moved.
+            let below = tr_static!("sidebar-connect");
+            assert_eq!(drawn(&long, below).1.y, drawn(&short, below).1.y);
+        }
     }
 
     #[test]
