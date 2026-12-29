@@ -80,11 +80,11 @@ pub struct RenameState {
     /// an earlier rename of the same item ends while the field is open.
     pub original: OsString,
     /// The live `text_input` buffer. Where the name has a character that
-    /// can't be seen, or would break the field, it holds a stand-in for it
+    /// can't be seen, or would break the field, it holds a mark for it
     /// (`stand_ins.rs`), so it is not always the name: see
     /// [`Self::typed_text`].
     pub buffer: String,
-    /// What the stand-ins in `buffer` stand for.
+    /// What the marks in `buffer` stand for.
     stand_ins: StandIns,
     /// Set after a failed rename (a name collision, permission
     /// denial, …) — the row stays in edit mode so the typed name isn't
@@ -109,8 +109,7 @@ pub struct RenameState {
 
 impl RenameState {
     pub fn new(original: OsString) -> Self {
-        let mut stand_ins = StandIns::default();
-        let buffer = stand_ins.show(&original.to_string_lossy());
+        let (stand_ins, buffer) = StandIns::open(&original.to_string_lossy());
         RenameState {
             original,
             buffer,
@@ -123,33 +122,40 @@ impl RenameState {
         }
     }
 
-    /// The name that Enter would give the item.
-    pub(super) fn typed(&self) -> OsString {
-        OsString::from(self.stand_ins.real(self.buffer.trim()))
+    /// The name that Enter would give the item. `None` if the field holds a
+    /// `�` that may or may not be a mark.
+    pub(super) fn typed(&self) -> Option<OsString> {
+        // The trimming is of what is shown: a mark is never blank, so a line
+        // break that a name ends in stays.
+        let skipped = self.buffer.chars().count() - self.buffer.trim_start().chars().count();
+        self.stand_ins
+            .real(self.buffer.trim(), skipped)
+            .map(OsString::from)
     }
 
-    /// What has been typed, with the characters the stand-ins stand for.
+    /// What has been typed, with the characters the marks stand for, or as
+    /// the field shows it where that can't be told.
     pub(super) fn typed_text(&self) -> String {
-        self.stand_ins.real(&self.buffer)
+        let real = self.stand_ins.real(&self.buffer, 0);
+        real.unwrap_or_else(|| self.buffer.clone())
     }
 
-    /// Takes what the field now holds. A character that can't be seen, such
-    /// as a pasted one, gets its stand-in at once.
-    fn set_text(&mut self, value: &str) {
-        let real = self.stand_ins.real(value);
-        self.buffer = self.stand_ins.show(&real);
+    /// Takes what the field now holds.
+    fn set_text(&mut self, value: &str, pasted: bool) {
+        self.buffer = self.stand_ins.edit(&self.buffer, value, pasted);
     }
 
     /// Shows `name` in the field instead, for an item that has been renamed.
     pub(super) fn show_name(&mut self, name: &OsStr) {
-        self.stand_ins = StandIns::default();
-        self.buffer = self.stand_ins.show(&name.to_string_lossy());
+        (self.stand_ins, self.buffer) = StandIns::open(&name.to_string_lossy());
     }
 
     /// Whether the field still reads as the item's name does. Compared as
     /// shown, because a name that is not valid text can't be typed back.
     pub(super) fn is_untouched(&self) -> bool {
-        self.typed_text() == self.original.to_string_lossy()
+        self.stand_ins
+            .real(&self.buffer, 0)
+            .is_some_and(|real| real == self.original.to_string_lossy())
     }
 }
 
@@ -199,20 +205,30 @@ async fn rename_item(from: &Location, to: &Location) -> Result<(), VfsError> {
 impl DirectoryView {
     /// What the open rename field must say before Enter. The name of its
     /// item is not text, so the field shows “�” where it has other bytes, and
-    /// a changed name is saved as it is shown. Or the field holds stand-ins
-    /// for characters that can't be seen.
+    /// a changed name is saved as it is shown. Or the field holds marks for
+    /// characters that can't be seen. Or a `�` was put in that looks like
+    /// such a mark and is none.
     ///
-    /// The first is not for a server item, whose rename is refused with its
-    /// own reason.
+    /// Unreadable bytes are not said of a server item, whose rename is
+    /// refused with its own reason.
     pub(super) fn rename_warning(&self) -> Option<&'static str> {
         let state = self.rename.as_ref()?;
-        if self.location.is_local() && state.original.to_str().is_none() {
-            return Some(tr_static!("dirview-rename-inexact"));
+        let unreadable = state.original.to_str().is_none();
+        let marks = state.stand_ins.has_marks();
+        if unreadable && self.location.is_local() {
+            return Some(if marks {
+                tr_static!("dirview-rename-inexact-hidden")
+            } else {
+                tr_static!("dirview-rename-inexact")
+            });
         }
-        state
-            .stand_ins
-            .are_in(&state.buffer)
-            .then(|| tr_static!("dirview-rename-hidden"))
+        if marks {
+            return Some(tr_static!("dirview-rename-hidden"));
+        }
+        // A `�` that the name itself holds goes without saying.
+        let typed = !state.original.to_string_lossy().contains('\u{FFFD}')
+            && state.stand_ins.has_plain_sign(&state.buffer);
+        typed.then(|| tr_static!("dirview-rename-plain-sign"))
     }
 
     /// What is said beside the open name field, wherever it is (`note.rs`).
@@ -226,12 +242,16 @@ impl DirectoryView {
         Some(Note::new(text, [folder, name]))
     }
 
-    /// `update`'s `Message::RenameChanged` arm, moved here verbatim.
-    pub(super) fn on_rename_changed(&mut self, value: String) -> (Task<Message>, Option<Event>) {
+    /// `update`'s `Message::RenameChanged` and `Message::RenamePasted` arms.
+    pub(super) fn on_rename_changed(
+        &mut self,
+        value: String,
+        pasted: bool,
+    ) -> (Task<Message>, Option<Event>) {
         // The widget takes no text while its rename runs; this is for a
         // change made before it was drawn that way.
         if let Some(state) = self.rename.as_mut().filter(|state| state.sent.is_none()) {
-            state.set_text(&value);
+            state.set_text(&value, pasted);
             state.error = None;
         }
         // It has the focus.
@@ -336,7 +356,12 @@ impl DirectoryView {
         if state.is_untouched() {
             return (Task::none(), None);
         }
-        let trimmed = state.stand_ins.real(state.buffer.trim());
+        let Some(typed) = state.typed() else {
+            state.error = Some(tr!("dirview-rename-unknown-mark"));
+            self.rename = Some(state);
+            return (Task::none(), None);
+        };
+        let trimmed = typed.to_string_lossy();
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
             state.error = Some(tr!("dirview-rename-invalid"));
             self.rename = Some(state);
@@ -359,11 +384,15 @@ impl DirectoryView {
         let Some(state) = self.rename.as_mut() else {
             return Task::none();
         };
+        // It passed the checks above, so it has a name.
+        let Some(new_name) = state.typed() else {
+            return Task::none();
+        };
         let sent = SentRename {
             id: Incident::mint(),
             dir: self.location.clone(),
             old_name: state.original.clone(),
-            new_name: state.typed(),
+            new_name,
         };
         state.sent = Some(sent.clone());
         state.blocked = false;
@@ -486,16 +515,17 @@ mod tests {
         for (typed, expected) in [
             // The stand-in stays where it was; the extension changes.
             ("c \u{FFFD}gnp.zip", "c \u{202E}gnp.zip"),
-            ("\u{FFFD}c gnp.exe", "\u{202E}c gnp.exe"),
+            // Moved, it is no longer known to be the mark.
+            ("\u{FFFD}c gnp.exe", "\u{FFFD}c gnp.exe"),
             ("c gnp.exe", "c gnp.exe"),
             // A pasted one is shown at once, and saved.
             ("a\u{202D}b", "a\u{202D}b"),
         ] {
             let mut view = listed_view(vec![file("c \u{202E}gnp.exe")]);
             let _ = view.start_rename_named(OsString::from("c \u{202E}gnp.exe"));
-            let _ = view.on_rename_changed(typed.to_owned());
+            let _ = view.on_rename_changed(typed.to_owned(), true);
             let state = view.rename_state().unwrap();
-            assert_eq!(state.typed(), OsString::from(expected), "{typed:?}");
+            assert_eq!(state.typed(), Some(expected.into()), "{typed:?}");
             assert!(
                 !state.buffer.contains(['\u{202D}', '\u{202E}']),
                 "{typed:?}"
@@ -509,11 +539,84 @@ mod tests {
     fn a_line_break_at_the_end_of_a_name_survives_an_edit() {
         let mut view = listed_view(vec![file("a.txt\n")]);
         let _ = view.start_rename_named(OsString::from("a.txt\n"));
-        let _ = view.on_rename_changed("b.txt\u{FFFD}".to_owned());
+        let _ = view.on_rename_changed("b.txt\u{FFFD}".to_owned(), false);
+        assert_eq!(view.rename_state().unwrap().typed(), Some("b.txt\n".into()));
+    }
+
+    /// A view with the field open on `name`, then changed to each text in
+    /// turn; `true` is a paste.
+    fn editing(name: &str, changes: &[(&str, bool)]) -> DirectoryView {
+        let mut view = listed_view(vec![file(name)]);
+        let _ = view.start_rename_named(OsString::from(name));
+        for (value, pasted) in changes {
+            let _ = view.update(if *pasted {
+                Message::RenamePasted((*value).to_owned())
+            } else {
+                Message::RenameChanged((*value).to_owned())
+            });
+        }
+        view
+    }
+
+    #[test]
+    fn a_pasted_sign_is_saved_as_itself_and_the_card_says_so() {
+        let mut view = editing("c \u{202E}gnp.exe", &[("Jos\u{FFFD}.pdf", true)]);
+        let said = crate::tr!("dirview-rename-plain-sign");
+        assert_eq!(view.rename_warning(), Some(said.as_str()));
+        let (_, event) = view.on_rename_submitted();
+        assert!(matches!(event, Some(Event::RenameRequested)));
+        let typed = view.rename_state().unwrap().typed();
+        assert_eq!(typed, Some("Jos\u{FFFD}.pdf".into()));
+    }
+
+    #[test]
+    fn a_rename_is_refused_while_a_mark_cannot_be_told_apart() {
+        let mut view = editing("a\nb", &[("a\u{FFFD}\u{FFFD}b", true)]);
+        let (_, event) = view.on_rename_submitted();
+        assert!(event.is_none());
+        let state = view.rename_state().unwrap();
+        assert!(!state.is_untouched());
         assert_eq!(
-            view.rename_state().unwrap().typed(),
-            OsString::from("b.txt\n")
+            state.error,
+            Some(crate::tr!("dirview-rename-unknown-mark")),
+            "{:?}",
+            state.buffer
         );
+        // With both gone there is a name again.
+        let _ = view.update(Message::RenameChanged("ab".to_owned()));
+        let (_, event) = view.on_rename_submitted();
+        assert!(matches!(event, Some(Event::RenameRequested)));
+    }
+
+    #[test]
+    fn a_field_opened_again_after_a_refused_rename_still_knows_its_marks() {
+        for error in [
+            VfsError::AlreadyExists {
+                location: "/home/x".to_owned(),
+            },
+            VfsError::Other {
+                message: "no".to_owned(),
+            },
+        ] {
+            let mut view = editing("a\nb", &[("x\u{FFFD}b", false)]);
+            let (_, event) = view.on_rename_submitted();
+            assert!(matches!(event, Some(Event::RenameRequested)));
+            let _ = view.submit_rename();
+            let sent = view.rename_state().unwrap().sent.clone().unwrap();
+            assert_eq!(sent.new_name, "x\nb");
+            let _ = view.update(Message::RenameResult(sent, Err(error)));
+            let _ = view.update(Message::RenameChanged("y\u{FFFD}b".to_owned()));
+            let state = view.rename_state().unwrap();
+            assert_eq!(state.typed(), Some("y\nb".into()));
+        }
+    }
+
+    #[test]
+    fn the_card_is_right_for_unreadable_bytes_beside_a_hidden_character() {
+        let name: &OsStr = std::os::unix::ffi::OsStrExt::from_bytes(b"caf\xe9\n.txt");
+        let (_root, view) = renaming_on_disk("both", name);
+        let warning = crate::tr!("dirview-rename-inexact-hidden");
+        assert_eq!(view.rename_warning(), Some(warning.as_str()));
     }
 
     #[test]
@@ -1090,13 +1193,13 @@ mod tests {
         let warning = crate::tr!("dirview-rename-inexact");
         assert_eq!(view.rename_warning(), Some(warning.as_str()));
 
-        let _ = view.on_rename_changed("caf\u{FFFD}.md".to_owned());
+        let _ = view.on_rename_changed("caf\u{FFFD}.md".to_owned(), false);
         assert_eq!(view.rename_warning(), Some(warning.as_str()));
         let (_, event) = view.on_rename_submitted();
         assert!(matches!(event, Some(Event::RenameRequested)));
         let state = view.rename.as_ref().unwrap();
         let from = view.location.join(&state.original);
-        let to = view.location.join(state.typed());
+        let to = view.location.join(state.typed().unwrap());
         rename_item(&from, &to).await.unwrap();
 
         assert_eq!(names_on_disk(&root), ["caf\u{FFFD}.md"]);

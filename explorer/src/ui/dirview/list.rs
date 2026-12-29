@@ -581,6 +581,7 @@ fn renaming_row<'a>(
         // Neither while the rename runs: the field is not editable then,
         // and its keys go on to the list (`keys.rs`).
         .on_input_maybe(rename.sent.is_none().then_some(Message::RenameChanged))
+        .on_paste_maybe(rename.sent.is_none().then_some(Message::RenamePasted))
         .on_submit_maybe(rename.sent.is_none().then_some(Message::RenameSubmitted))
         .style(style::text_input::rest(t, Chrome::Window))
         .font(convert::ui_font(t))
