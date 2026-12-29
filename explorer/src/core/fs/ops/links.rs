@@ -400,6 +400,11 @@ impl ExecContext {
                         {
                             dating.at = swap.link.join(rest);
                         }
+                        if let Some(copy) = &mut moved.folder
+                            && let Ok(rest) = copy.at.path.strip_prefix(&folder.dest.path)
+                        {
+                            copy.at = swap.link.join(rest);
+                        }
                     }
                     return true;
                 }
