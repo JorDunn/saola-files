@@ -19,7 +19,8 @@ use iced::advanced::text::{self as core_text, Paragraph as _};
 use iced::advanced::widget::{self, Tree, Widget};
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
 use iced::{Color, Element, Font, Length, Pixels, Point, Rectangle, Size, mouse};
-use midgard::overflow;
+
+use crate::ui::display_name;
 
 type Paragraph = <iced::Renderer as core_text::Renderer>::Paragraph;
 
@@ -44,24 +45,25 @@ pub fn natural_width(content: &str, size: f32, font: Font) -> f32 {
         .width
 }
 
-/// `content`, or as much of it as fits in `room` with a `…` after it.
+/// `content`, or as much of it as fits in `room` with a `…` after it, cut
+/// between graphemes (see [`display_name::elide_end`]).
 fn cut_to(content: &str, size: f32, font: Font, room: f32) -> String {
     let fits = |text: &str| natural_width(text, size, font) <= room;
     if fits(content) {
         return content.to_owned();
     }
-    // Found by halving, in the width units `truncate` counts: two for a
+    // Found by halving, in the width units `elide_end` counts: two for a
     // wide letter, so twice the number of letters covers every name.
     let (mut low, mut high) = (1, content.chars().count().saturating_mul(2));
     while low < high {
         let units = low + (high - low).div_ceil(2);
-        if fits(&overflow::truncate(content, units)) {
+        if fits(&display_name::elide_end(content, units)) {
             low = units;
         } else {
             high = units - 1;
         }
     }
-    overflow::truncate(content, low)
+    display_name::elide_end(content, low)
 }
 
 pub struct FittedLine {
@@ -196,6 +198,7 @@ impl<'a, Message: 'a> From<FittedLine> for Element<'a, Message> {
 mod tests {
     use iced::advanced::renderer::Headless;
     use iced::futures::FutureExt;
+    use unicode_segmentation::UnicodeSegmentation;
 
     use super::*;
 
@@ -244,5 +247,45 @@ mod tests {
         assert_eq!(shown(&tree), "", "measured out of sight");
         draw(&tree, Rectangle::with_size(Size::new(80.0, 100.0)));
         assert!(shown(&tree).ends_with('…'), "{:?}", shown(&tree));
+    }
+
+    /// Where the line is cut, what a person sees as one character stays
+    /// whole, whatever the fonts make of the widths.
+    #[test]
+    fn a_line_is_cut_between_whole_characters() {
+        let (size, font) = (13.0, Font::DEFAULT);
+        for piece in [
+            // A joined emoji, a flag, and one spelled with tags.
+            "👩\u{200D}👩\u{200D}👧",
+            "🇸🇪",
+            "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}",
+            // Letters with several marks, some of which take room.
+            "e\u{301}\u{302}\u{323}",
+            "क\u{94D}षि",
+            "👍\u{1F3FD}",
+            // Right to left, with its points.
+            "ש\u{5C1}\u{5BC}\u{5B8}",
+        ] {
+            let name = piece.repeat(8);
+            let whole: Vec<&str> = name.graphemes(true).collect();
+            let mut shortened = 0;
+            for room in (6..400).step_by(3) {
+                let room = room as f32;
+                let cut = cut_to(&name, size, font, room);
+                let Some(head) = cut.strip_suffix('…') else {
+                    assert_eq!(cut, name, "{room}");
+                    continue;
+                };
+                shortened += 1;
+                let kept = head.graphemes(true).count();
+                let run = whole.iter().take(kept).copied().collect::<String>();
+                assert_eq!(head, run, "{piece:?} in {room} px");
+                assert!(
+                    head.is_empty() || natural_width(&cut, size, font) <= room,
+                    "{cut:?} in {room} px"
+                );
+            }
+            assert!(shortened > 0, "{piece:?} was never shortened");
+        }
     }
 }

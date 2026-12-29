@@ -483,11 +483,12 @@ fn entry_row<'a>(
     // Two belts for one job, because each covers what the other can't (the
     // same pairing `grid.rs::tile` draws, for the same reasons).
     //
-    // `truncate` is the style guide's honest answer to a name that doesn't
+    // `elide_end` is the style guide's honest answer to a name that doesn't
     // fit (§7: cut at a width limit, exactly one `…` — one glyph, never
     // three dots — and no motion), spending the budget in UAX #11 width
     // units so a CJK or emoji name lands at about the same pixel width as a
-    // Latin one instead of running twice as long. What a unit-counted
+    // Latin one instead of running twice as long, and cutting between
+    // whole characters. What a unit-counted
     // budget still can't see is the spread *within* narrow characters
     // (`mmmm` vs `llll`), so a wide-for-its-count name can paint a little
     // past where the budget said it would.
@@ -507,7 +508,7 @@ fn entry_row<'a>(
     // `FittedLine` measures what the count only estimates, so a name of wide
     // letters ends in its `…` too and not under the next column.
     let name = FittedLine::new(
-        midgard::overflow::truncate(&display_name::readable(&entry.name), units),
+        display_name::elide_end(&display_name::readable(&entry.name), units),
         t.typography.roles.body.size,
         convert::ui_font(t),
     );

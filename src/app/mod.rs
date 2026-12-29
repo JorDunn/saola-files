@@ -58,6 +58,8 @@ mod trash_watch;
 #[cfg(test)]
 mod undo_told_tests;
 mod view;
+#[cfg(test)]
+mod whole_character_tests;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;

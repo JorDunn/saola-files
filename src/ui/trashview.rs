@@ -1158,12 +1158,12 @@ fn item_row<'a>(
     let path = display_name::readable(item.original_path.as_os_str());
     let secondary = t.ground(Chrome::Window).text.secondary.into_iced();
 
-    // In columns both lines are cut to their cell. `truncate` is the style
+    // In columns both lines are cut to their cell. `elide_end` is the style
     // guide's answer to text that doesn't fit (§7: cut at a width limit,
     // exactly one `…`, no motion), spending its budget in UAX #11 width
-    // units. That count is only an estimate, for wide letters and for the
-    // mono face above all, so [`FittedLine`] also measures the line and cuts
-    // it again where it would run into the date.
+    // units, between whole characters. That count is only an estimate, for
+    // wide letters and for the mono face above all, so [`FittedLine`] also
+    // measures the line and cuts it again where it would run into the date.
     //
     // In the narrower layouts both are whole, wrapped as far as it takes
     // (see [`whole_wrapping`]).
@@ -1173,12 +1173,12 @@ fn item_row<'a>(
     let (name_text, original): (Element<'a, Message>, Element<'a, Message>) =
         if layout == RowLayout::Columns {
             let name = FittedLine::new(
-                midgard::overflow::truncate(&name, name_units),
+                display_name::elide_end(&name, name_units),
                 t.typography.roles.body.size,
                 convert::ui_font(t),
             );
             let path = FittedLine::new(
-                midgard::overflow::truncate(&path, path_units),
+                display_name::elide_end(&path, path_units),
                 t.typography.roles.secondary.size,
                 convert::mono_font(t),
             );
