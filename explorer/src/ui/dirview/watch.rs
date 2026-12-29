@@ -25,6 +25,7 @@ use iced::futures::stream::{self, BoxStream, Stream, StreamExt};
 use std::ffi::OsString;
 
 use iced::Task;
+use tokio::time::Instant;
 
 use crate::core::fs::entry::FileEntry;
 use crate::core::vfs::{DirEvent, Location};
@@ -43,16 +44,17 @@ pub(super) fn visited(_rows: usize) {
     ROWS_VISITED.with(|count| count.set(count.get() + _rows));
 }
 
-/// How long a burst of watch events must stay quiet before it's flushed as
-/// one [`Message::Watch`] batch. Bounds how many times `DirectoryView`
-/// re-sorts per burst (once per quiet gap, not once per file) while
-/// staying comfortably inside the stage's "appears within 100ms" bar —
-/// this is a fixed, generous fraction of that budget, not a tuned value.
+/// The quiet gap that ends a batch of watch events, which is flushed as one
+/// [`Message::Watch`]. Bounds how often `DirectoryView` re-sorts during a
+/// burst: once for the burst, not once per file.
 const DEBOUNCE_WINDOW: Duration = Duration::from_millis(40);
 
-/// Hard cap on how many events one batch accumulates before flushing
-/// early, so a watch that never goes quiet (something writing
-/// continuously) still surfaces changes instead of buffering forever.
+/// The longest a batch waits after its first event, for a folder that never
+/// goes quiet (a file being written to). A change still shows at once to the
+/// eye, and such a folder costs at most ten batches a second.
+const MAX_BATCH_WAIT: Duration = Duration::from_millis(100);
+
+/// Hard cap on how many events one batch holds before it is flushed early.
 const MAX_BATCH: usize = 256;
 
 /// `Subscription::run_with`'s builder must be a bare `fn` pointer, not a
@@ -80,69 +82,39 @@ fn build(location: &Location) -> BoxStream<'static, Message> {
         .boxed()
 }
 
-/// State the debounce loop below folds over one step at a time via
-/// `stream::unfold` — the raw event stream, plus whatever's been buffered
-/// for the batch currently being assembled.
-struct DebounceState {
-    events: BoxStream<'static, DirEvent>,
-    pending: Vec<DirEvent>,
-}
-
-/// Groups a raw `DirEvent` stream into `Vec<DirEvent>` batches, one per
-/// quiet gap of [`DEBOUNCE_WINDOW`] (or every [`MAX_BATCH`] events,
-/// whichever comes first).
+/// Groups a raw `DirEvent` stream into `Vec<DirEvent>` batches. A batch ends
+/// after a quiet gap of [`DEBOUNCE_WINDOW`], at the latest [`MAX_BATCH_WAIT`]
+/// after its first event, or at [`MAX_BATCH`] events.
 ///
 /// Event-driven, not polling (CLAUDE.md's signal-never-poll rule): an idle
-/// watch blocks on `events.next()` with nothing ticking — the debounce
-/// timer only exists once at least one real event has landed and a batch
-/// is actually pending, the same shape as `typeahead`'s "checked only at
-/// the next keystroke" posture, just with an explicit flush deadline
-/// instead of an inert buffer, since here nothing else is going to prompt
-/// the flush once the burst goes quiet.
+/// watch blocks on `events.next()` with nothing ticking — a timer only
+/// exists while a batch is open.
 pub fn debounced(
     events: BoxStream<'static, DirEvent>,
 ) -> impl Stream<Item = Vec<DirEvent>> + 'static {
-    stream::unfold(
-        DebounceState {
-            events,
-            pending: Vec::new(),
-        },
-        step,
-    )
+    // `unfold` calls `step` once per batch, handing the source stream from
+    // one call to the next.
+    stream::unfold(events, step)
 }
 
-async fn step(mut state: DebounceState) -> Option<(Vec<DirEvent>, DebounceState)> {
-    loop {
-        if state.pending.is_empty() {
-            match state.events.next().await {
-                Some(event) => state.pending.push(event),
-                None => return None,
-            }
-            continue;
-        }
-
-        if state.pending.len() >= MAX_BATCH {
-            let batch = std::mem::take(&mut state.pending);
-            return Some((batch, state));
-        }
-
-        match tokio::time::timeout(DEBOUNCE_WINDOW, state.events.next()).await {
-            Ok(Some(event)) => state.pending.push(event),
-            // The backend stream ended mid-burst (the view navigated away
-            // and dropped the watch, or the watched directory itself
-            // vanished): flush what's buffered now; the next call to
-            // `step` will see `events.next()` return `None` immediately
-            // and end the subscription cleanly.
-            Ok(None) => {
-                let batch = std::mem::take(&mut state.pending);
-                return Some((batch, state));
-            }
-            Err(_elapsed) => {
-                let batch = std::mem::take(&mut state.pending);
-                return Some((batch, state));
-            }
+/// Collects the next batch. `None` ends the subscription: the source ended
+/// (the view navigated away, or the watched directory vanished).
+async fn step(
+    mut events: BoxStream<'static, DirEvent>,
+) -> Option<(Vec<DirEvent>, BoxStream<'static, DirEvent>)> {
+    let mut batch = vec![events.next().await?];
+    let latest = Instant::now() + MAX_BATCH_WAIT;
+    while batch.len() < MAX_BATCH {
+        // `timeout_at` takes what is ready before it looks at the clock, so
+        // events that have already arrived still join the batch.
+        let deadline = latest.min(Instant::now() + DEBOUNCE_WINDOW);
+        match tokio::time::timeout_at(deadline, events.next()).await {
+            Ok(Some(event)) => batch.push(event),
+            // Ended mid-batch, or time is up: hand over what there is.
+            Ok(None) | Err(_) => break,
         }
     }
+    Some((batch, events))
 }
 
 impl DirectoryView {
@@ -161,10 +133,12 @@ impl DirectoryView {
             return (Task::none(), None);
         }
         let marks = self.marks();
+        let click = self.pending_click();
         self.apply_details(&location, results);
         self.doubt_sent_renames(&marks);
         self.recompute_visible();
         self.follow(&marks);
+        self.keep_click(click);
         (Task::none(), self.thumbnail_event())
     }
 
@@ -200,6 +174,7 @@ impl DirectoryView {
         let mut to_fetch: std::collections::HashSet<OsString> = std::collections::HashSet::new();
         let mut refocus = Task::none();
         let mut marks = self.marks();
+        let click = self.pending_click();
         // Names in reports that involve a bulk rename.
         let mut unpicked = std::collections::HashSet::new();
         // Built by the first event that needs it.
@@ -307,9 +282,27 @@ impl DirectoryView {
         self.recompute_visible();
         self.follow(&marks);
         self.unpick(&unpicked);
+        self.keep_click(click);
 
         self.details.want(to_fetch);
         Task::batch([refocus, self.read_details()])
+    }
+
+    /// The first half of a double-click, with the item it was on.
+    fn pending_click(&self) -> Option<(usize, std::time::Instant, OsString)> {
+        let (row, at) = self.last_click?;
+        Some((row, at, self.entry_at(row)?.name.clone()))
+    }
+
+    /// `recompute_visible` drops a pending click, as the rows may have moved.
+    /// A busy folder brings a batch between the two clicks of most
+    /// double-clicks, so it stays if its item is still on its row.
+    fn keep_click(&mut self, click: Option<(usize, std::time::Instant, OsString)>) {
+        if let Some((row, at, name)) = click
+            && self.entry_at(row).is_some_and(|entry| entry.name == name)
+        {
+            self.last_click = Some((row, at));
+        }
     }
 
     /// Puts `results` into the rows: a name with details is added or
@@ -341,6 +334,7 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
     use crate::action::Action;
+    use iced::futures::FutureExt;
     use std::ffi::{OsStr, OsString};
 
     fn created(name: &str) -> DirEvent {
@@ -348,11 +342,8 @@ mod tests {
     }
 
     /// Drives `debounced` over a stream that fires several events with no
-    /// gap, then ends — proves a burst collapses into one batch (not one
-    /// message per event) without needing to fake real time (the "quiet
-    /// gap" flush itself needs a live timer/tokio runtime and is exercised
-    /// by `modules::local`'s own temp-dir tests plus the manual
-    /// done-criterion instead).
+    /// gap, then ends: one batch, not one message per event. The waits are
+    /// tested in paused time further down.
     #[tokio::test]
     async fn a_burst_with_no_gaps_collapses_into_one_batch_when_the_source_ends() {
         let raw = stream::iter(vec![created("a"), created("b"), created("c")]).boxed();
@@ -382,6 +373,189 @@ mod tests {
 
         let second = batches.next().await.unwrap();
         assert_eq!(second.len(), 5);
+    }
+
+    // ── how long a batch may wait (#287), in paused time ────────────────
+
+    /// A source that sends its n-th event `at_ms[n]` milliseconds after
+    /// `start`, and then ends or, with `stays_open`, says nothing more.
+    fn source(at_ms: Vec<u64>, start: Instant, stays_open: bool) -> BoxStream<'static, DirEvent> {
+        let events = stream::iter(at_ms.into_iter().enumerate()).then(move |(n, at)| async move {
+            tokio::time::sleep_until(start + Duration::from_millis(at)).await;
+            created(&n.to_string())
+        });
+        if stays_open {
+            events.chain(stream::pending()).boxed()
+        } else {
+            events.boxed()
+        }
+    }
+
+    /// For each batch, when it came in milliseconds and how many events it
+    /// held. Checks that no event is lost or out of order.
+    async fn batches_of(at_ms: Vec<u64>, stays_open: bool) -> Vec<(u64, usize)> {
+        let start = Instant::now();
+        let count = at_ms.len();
+        let mut batches = debounced(source(at_ms, start, stays_open)).boxed();
+        let (mut seen, mut names) = (Vec::new(), Vec::new());
+        while names.len() < count {
+            let batch = batches.next().await.expect("a batch");
+            seen.push((start.elapsed().as_millis() as u64, batch.len()));
+            names.extend(batch);
+        }
+        let sent: Vec<DirEvent> = (0..count).map(|n| created(&n.to_string())).collect();
+        assert_eq!(names, sent);
+        seen
+    }
+
+    /// Events every `every` ms for two seconds: each batch must come at the
+    /// latest `MAX_BATCH_WAIT` after its first event.
+    async fn a_steady_stream_keeps_the_limit(every: u64) {
+        let at: Vec<u64> = (0..2000 / every).map(|n| n * every).collect();
+        let limit = MAX_BATCH_WAIT.as_millis() as u64;
+        let mut first = 0;
+        for (came, held) in batches_of(at.clone(), true).await {
+            let waited = came - at[first];
+            assert!(waited <= limit + 1, "{every} ms apart: waited {waited} ms");
+            first += held;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_with_an_event_each_25_ms_is_handed_over_in_time() {
+        a_steady_stream_keeps_the_limit(25).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_stream_with_an_event_each_39_ms_is_handed_over_in_time() {
+        a_steady_stream_keeps_the_limit(39).await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_busy_folder_gives_few_batches() {
+        let at: Vec<u64> = (0..80).map(|n| n * 25).collect();
+        let batches = batches_of(at, true).await;
+        assert!(batches.len() <= 2000 / 100 + 1, "{batches:?}");
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_burst_is_cut_only_at_the_size_limit() {
+        let batches = batches_of(vec![0; 1000], true).await;
+        assert_eq!(batches, [(0, 256), (0, 256), (0, 256), (40, 232)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_end_of_the_source_hands_over_at_once() {
+        assert_eq!(batches_of(vec![0, 30, 60], false).await, [(60, 3)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_single_event_waits_only_for_the_quiet_gap() {
+        assert_eq!(batches_of(vec![0], true).await, [(40, 1)]);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn events_that_stop_near_the_limit_are_all_handed_over_in_time() {
+        // Quiet before the limit: the gap ends the batch.
+        assert_eq!(batches_of(vec![0, 30, 59], true).await, [(99, 3)]);
+        // The last one just before the limit.
+        assert_eq!(batches_of(vec![0, 33, 66, 99], true).await, [(100, 4)]);
+        // And just after it: a batch of its own.
+        assert_eq!(
+            batches_of(vec![0, 33, 66, 101], true).await,
+            [(100, 3), (141, 1)]
+        );
+    }
+
+    /// Polled outside a runtime, a timer panics: none may exist while
+    /// nothing is waiting to be handed over.
+    #[test]
+    fn an_idle_watch_has_no_timer() {
+        let (mut sender, receiver) = iced::futures::channel::mpsc::channel(4);
+        let mut batches = debounced(receiver.boxed()).boxed();
+        assert!(batches.next().now_or_never().is_none());
+
+        sender.try_send(created("a")).expect("room");
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_time()
+            .start_paused(true)
+            .build()
+            .expect("a runtime");
+        // The batch already waited for by the poll above is finished here.
+        let batch = runtime.block_on(batches.next());
+        assert_eq!(batch, Some(vec![created("a")]));
+        drop(runtime);
+
+        assert!(batches.next().now_or_never().is_none());
+    }
+
+    // ── a pair of changes split over two batches ────────────────────────
+
+    /// What a person sees of their own marks after `events`, delivered as
+    /// the batches `split` cuts them into.
+    fn after(events: &[DirEvent], split: usize) -> (Option<String>, Option<String>, Vec<String>) {
+        let mut view = on_a();
+        let (first, second) = events.split_at(split);
+        for batch in [first, second] {
+            if !batch.is_empty() {
+                watch(&mut view, batch.to_vec());
+            }
+        }
+        (cursor_name(&view), anchor_name(&view), selected(&view))
+    }
+
+    #[test]
+    fn renames_split_over_two_batches_keep_the_marks_as_one_batch_does() {
+        let pairs = [
+            vec![renamed("a", "z"), DirEvent::Changed("c".into())],
+            vec![renamed("a", "y"), renamed("b", "a")],
+            vec![renamed("a", "tmp"), renamed("b", "a"), renamed("tmp", "b")],
+            vec![renamed("a", "c"), created("a")],
+            vec![DirEvent::Removed("a".into()), created("a")],
+        ];
+        for events in pairs {
+            let whole = after(&events, events.len());
+            for split in 0..events.len() {
+                assert_eq!(after(&events, split), whole, "{events:?} cut at {split}");
+            }
+        }
+    }
+
+    // ── a click that is half of a double-click ──────────────────────────
+
+    /// A batch for a file that is written to, with what is read for it.
+    fn written_to(view: &mut DirectoryView, name: &str) {
+        watch(view, vec![DirEvent::Changed(name.into())]);
+        let now = FileEntry {
+            size: 99,
+            ..file(name)
+        };
+        let _ = view.update(Message::WatchRefreshed(
+            Location::local("/home"),
+            vec![(name.into(), Some(now))],
+        ));
+    }
+
+    #[test]
+    fn a_double_click_works_while_a_file_is_written_to() {
+        let mut view = listed_view(vec![dir("docs"), file("log")]);
+        let _ = view.update(Message::RowClicked(0));
+        written_to(&mut view, "log");
+
+        let (_, event) = view.update(Message::RowClicked(0));
+
+        assert!(matches!(event, Some(Event::OpenDirectory(_))), "{event:?}");
+    }
+
+    #[test]
+    fn a_click_does_not_pair_when_another_item_has_taken_the_row() {
+        let mut view = listed_view(vec![dir("docs"), file("log")]);
+        let _ = view.update(Message::RowClicked(0));
+        watch(&mut view, vec![DirEvent::Removed("docs".into())]);
+
+        let (_, event) = view.update(Message::RowClicked(0));
+
+        assert!(event.is_none(), "{event:?}");
     }
 
     #[test]
