@@ -11,6 +11,7 @@ pub mod dialogs;
 pub mod fitted_sentence;
 pub mod fresh_pointer;
 pub mod pinned_footer;
+pub mod question_strip;
 pub mod shield;
 pub mod short_window;
 pub mod statusbar;
