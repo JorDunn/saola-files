@@ -24,7 +24,8 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 
-use iced::Task;
+use iced::widget::{TextInput, mouse_area};
+use iced::{Element, Task};
 
 use crate::core::failure::{Failure, Incident, Operation};
 use crate::core::fs::create::{self, NewKind};
@@ -35,6 +36,7 @@ use crate::{tr, tr_static};
 // A module importing itself by name: the methods below moved here from
 // `mod.rs`, where they spelled these items `rename::RenameState` etc.;
 // this keeps those paths resolving unchanged.
+use super::menu;
 use super::note::Note;
 use super::rename;
 use super::sent_rename::SentRename;
@@ -46,6 +48,24 @@ use super::{DirectoryView, Event, Message};
 /// select_all operations" (`DirectoryView::start_rename_named`) — the same
 /// split `breadcrumbs::PATH_INPUT_ID` already has, and for the same reason.
 pub const RENAME_INPUT_ID: &str = "skidbladnir-rename-input";
+
+/// The rename `field`, which keeps every press to itself while the rename
+/// runs. iced's read-only field holds a left press or a tap, but lets the
+/// other buttons through to the listing, which would open its own menu. The
+/// wrapper is always there, so that the field keeps its state.
+pub(super) fn holding_presses<'a>(
+    field: TextInput<'a, Message>,
+    sent: bool,
+) -> Element<'a, Message> {
+    let area = mouse_area(field);
+    if !sent {
+        return area.into();
+    }
+    let nothing = Message::Menu(menu::Message::Swallow);
+    area.on_right_press(nothing.clone())
+        .on_middle_press(nothing)
+        .into()
+}
 
 /// Inline-rename UI state: `Some` on `DirectoryView` while a row is
 /// mid-edit.

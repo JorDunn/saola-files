@@ -7,7 +7,7 @@ built in Rust (iced 0.14 + zbus) targeting the niri Wayland compositor.
 An ordinary toplevel window — the first in the DE — with a self-drawn 46 px
 header. It is drawn with the Classic theme of `libmidgard`, light (or, by
 config, dark), following the
-[Midgard style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.6.0/design/MIDGARD-STYLE-GUIDE.md).
+[Midgard style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.7.1/design/MIDGARD-STYLE-GUIDE.md).
 
 ## Status
 

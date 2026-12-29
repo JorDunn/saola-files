@@ -39,7 +39,7 @@ use crate::tr_static;
 use crate::ui::display_name;
 
 use super::note::NoteBeside;
-use super::rename::RENAME_INPUT_ID;
+use super::rename::{RENAME_INPUT_ID, holding_presses};
 use super::rows::drawn_rows;
 use super::{DirectoryView, Message, row_icon, thumbnail_for};
 
@@ -422,6 +422,8 @@ fn renaming_tile<'a>(
         .style(style::text_input::rest(t, Chrome::Window))
         .font(convert::ui_font(t))
         .size(t.typography.roles.secondary.size);
+
+    let field = holding_presses(field, rename.sent.is_some());
 
     let content = column![
         container(glyph)
