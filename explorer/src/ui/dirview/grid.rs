@@ -37,6 +37,7 @@ use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::tr_static;
 use crate::ui::display_name;
+use crate::ui::fitted_line::FittedLine;
 
 use super::note::NoteBeside;
 use super::rename::{RENAME_INPUT_ID, holding_presses};
@@ -321,43 +322,25 @@ fn tile<'a>(
             .into(),
         };
 
-    // Two belts for one job, because each covers what the other can't.
-    // `truncate` is the *style guide's* answer to a name that doesn't fit
-    // (§7's default overflow mode: cut at a width limit, exactly one `…`,
-    // never three dots, no motion) — it makes the label honest about being
-    // elided, and since saola-theme 0.10 it counts that limit in UAX #11
-    // width units, so a CJK or emoji name spends its budget twice as fast
-    // as a Latin one and lands at about the same pixel width. What the
-    // budget still can't see is the spread *within* narrow characters
-    // (`mmmm` vs `llll` — see `LABEL_AVG_ADVANCE_EM`), so an unusually
-    // wide-for-its-count Latin name can still paint a little over the
-    // tile — see `midgard::overflow`'s module docs for the full
-    // calibration essay (the 0.55 em average advance, what it does and
-    // doesn't cover); it lives upstream since 0.11.0 because the list view
-    // needs the same arithmetic and a shared constant deserves one home.
-    // `Wrapping::None` is the hard guarantee for that residue, and
-    // it is the one that actually matters here: a few pixels of horizontal
-    // lean into the tile gap is cosmetic, whereas a second line would push
-    // the tile past `grid_tile + grid_tile_label` and break the fixed row
-    // height every spacer offset in `view()` above is computed from —
-    // labels would then drift out of sync with the scroll position, which
-    // is the bug this whole change exists to kill. Rendering is what
-    // shortens the name; nothing here touches `entry.name`, so rename,
-    // selection and the sort still see the real one.
+    // Two belts for one job. `truncate` is the style guide's answer to a
+    // name that doesn't fit (§7: cut at a width limit, exactly one `…`), in
+    // UAX #11 width units, so a CJK or emoji name spends its budget twice as
+    // fast as a Latin one (`midgard::overflow`'s docs have the calibration).
+    // The count can't see that `mmmm` is wider than `llll`, so `FittedLine`
+    // measures the line and cuts again where the tile ends. It is always one
+    // line, which the fixed row height that every spacer offset in `view()`
+    // is computed from needs, and it centres the words whichever way they
+    // are written. Only the drawing is shortened: nothing here touches
+    // `entry.name`, so rename, selection and the sort see the real one.
     let max_units =
         midgard::overflow::unit_budget(t.sizes.grid_tile, t.typography.roles.secondary.size);
-    let name = text(midgard::overflow::truncate(
-        &display_name::readable(&entry.name),
-        max_units,
-    ))
-    .size(t.typography.roles.secondary.size)
-    .font(convert::ui_font_regular(t))
-    .wrapping(iced::widget::text::Wrapping::None);
+    let name = FittedLine::new(
+        midgard::overflow::truncate(&display_name::readable(&entry.name), max_units),
+        t.typography.roles.secondary.size,
+        convert::ui_font_regular(t),
+    )
+    .centred();
 
-    // The column centres the label under the icon. The `text` gets no
-    // `align_x` of its own: its box is only as wide as the words, and with
-    // one set iced draws a right-to-left name at the right edge of the room
-    // it was offered instead of inside that box.
     let content = column![
         container(glyph)
             .width(Fill)
@@ -418,6 +401,7 @@ fn renaming_tile<'a>(
         // Neither while the rename runs: the field is not editable then,
         // and its keys go on to the list (`keys.rs`).
         .on_input_maybe(rename.sent.is_none().then_some(Message::RenameChanged))
+        .on_paste_maybe(rename.sent.is_none().then_some(Message::RenamePasted))
         .on_submit_maybe(rename.sent.is_none().then_some(Message::RenameSubmitted))
         .style(style::text_input::rest(t, Chrome::Window))
         .font(convert::ui_font(t))

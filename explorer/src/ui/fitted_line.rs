@@ -6,6 +6,11 @@
 //! font that draws it and cuts again only if it does not fit, so what fits
 //! looks as a plain `text` does.
 //!
+//! It starts at the left of its room, or stands [`FittedLine::centred`] in
+//! it. A `text` can't do the second: with an alignment set, iced 0.14 draws
+//! right-to-left words at the edge of the room it was offered, and without
+//! one, words wider than the room run out to one side.
+//!
 //! It takes the width it is given and is as high as its line, so laying it out
 //! measures nothing. The measuring waits until the line is drawn: a list of
 //! thousands of items pays for the ones on screen only, also while the window
@@ -18,7 +23,7 @@ use iced::advanced::renderer;
 use iced::advanced::text::{self as core_text, Paragraph as _};
 use iced::advanced::widget::{self, Tree, Widget};
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
-use iced::{Color, Element, Font, Length, Pixels, Point, Rectangle, Size, mouse};
+use iced::{Color, Element, Font, Length, Pixels, Rectangle, Size, mouse};
 use midgard::overflow;
 
 type Paragraph = <iced::Renderer as core_text::Renderer>::Paragraph;
@@ -69,6 +74,7 @@ pub struct FittedLine {
     size: f32,
     font: Font,
     color: Option<Color>,
+    centred: bool,
 }
 
 impl FittedLine {
@@ -78,6 +84,28 @@ impl FittedLine {
             size,
             font,
             color: None,
+            centred: false,
+        }
+    }
+
+    /// The words in the middle of the room.
+    pub fn centred(mut self) -> Self {
+        self.centred = true;
+        self
+    }
+
+    /// Where words `width` wide go in `bounds`.
+    fn placed(&self, bounds: Rectangle, width: f32) -> Rectangle {
+        let width = width.min(bounds.width);
+        let spare = if self.centred {
+            (bounds.width - width) / 2.0
+        } else {
+            0.0
+        };
+        Rectangle {
+            x: bounds.x + spare,
+            width,
+            ..bounds
         }
     }
 
@@ -154,11 +182,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedLine {
         _renderer: &iced::Renderer,
         operation: &mut dyn widget::Operation,
     ) {
-        let mut bounds = layout.bounds();
+        let bounds = layout.bounds();
         let drawn = self.fitted(tree, bounds.width);
         // Where the words are, as a `text` reports it, not the whole room.
-        bounds.width = bounds.width.min(drawn.paragraph.min_bounds().width);
-        operation.text(None, bounds, &drawn.shown);
+        let words = self.placed(bounds, drawn.paragraph.min_bounds().width);
+        operation.text(None, words, &drawn.shown);
     }
 
     fn draw(
@@ -176,10 +204,12 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedLine {
         if !bounds.intersects(viewport) {
             return;
         }
+        let drawn = self.fitted(tree, bounds.width);
+        let words = self.placed(bounds, drawn.paragraph.min_bounds().width);
         core_text::Renderer::fill_paragraph(
             renderer,
-            self.fitted(tree, bounds.width).paragraph.raw(),
-            Point::new(bounds.x, bounds.y),
+            drawn.paragraph.raw(),
+            words.position(),
             self.color.unwrap_or(style.text_color),
             *viewport,
         );

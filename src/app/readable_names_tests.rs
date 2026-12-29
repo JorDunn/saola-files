@@ -466,3 +466,94 @@ fn a_right_to_left_name_is_drawn_where_its_text_is() {
         assert_drawn_in_place(&mut screen, name, "properties");
     }
 }
+
+/// Wider than a tile even when cut to the count of letters, each its own way.
+const WIDE: [&str; 6] = [
+    "MMMMMMMMMMMMMMMMMMMM.txt",
+    "WWWWWWWWWWWWWWWWWWWW.txt",
+    "SCREENSHOT_FINAL_COPY.png",
+    "abc.txt",
+    "דוח ממממממממממממממממממממ.docx",
+    "תקرير WWWWWWWWWWWWWWWW.pdf",
+];
+
+#[test]
+fn every_grid_label_stays_in_its_tile_and_under_its_icon() {
+    // Short names show where the middles of the tiles are.
+    let short: Vec<OsString> = ["a", "b", "c", "d", "e", "f"].map(Into::into).into();
+    let mut screen = listing("grid", "paper", &short);
+    let tile = screen.app.theme.sizes.grid_tile;
+    let labels: Vec<Rectangle> = ["a", "b", "c", "d", "e", "f"]
+        .iter()
+        .map(|name| read(&mut screen, name))
+        .collect();
+    let middles: Vec<f32> = labels.iter().map(|label| label.center_x()).collect();
+    let (top, height) = (labels[0].y.ceil(), labels[0].height.floor() - 1.0);
+
+    let wide: Vec<OsString> = WIDE.map(Into::into).into();
+    let mut screen = listing("grid", "paper", &wide);
+    // Far enough out to see words leave a tile, short of the sidebar.
+    let beside = tile / 2.0 + 6.0;
+    let left = (middles[0] - beside).floor();
+    let area = Rectangle {
+        x: left,
+        y: top,
+        width: (middles[5] + beside - left).ceil(),
+        height,
+    };
+    let pixels = screen.pixels(area);
+    let width = pixels.len() / 4 / ((area.y + area.height) as usize - area.y as usize);
+    let ground = pixels[..4].to_vec();
+    let inked: Vec<f32> = (0..width)
+        .filter(|x| {
+            pixels
+                .chunks(width * 4)
+                .any(|row| row[x * 4..x * 4 + 4] != ground[..])
+        })
+        .map(|x| left + x as f32)
+        .collect();
+    let mut seen = 0;
+    for middle in middles {
+        let of_tile: Vec<f32> = inked
+            .iter()
+            .copied()
+            .filter(|x| (x - middle).abs() <= tile / 2.0)
+            .collect();
+        let (Some(first), Some(last)) = (of_tile.first(), of_tile.last()) else {
+            panic!("no label at {middle}");
+        };
+        let off = (first + last + 1.0) / 2.0 - middle;
+        assert!(off.abs() <= 2.5, "the label at {middle} is {off} off");
+        seen += of_tile.len();
+    }
+    assert_eq!(seen, inked.len(), "words outside the tiles: {inked:?}");
+    // Each one that was cut says so.
+    let cut = texts(&mut screen)
+        .iter()
+        .filter(|(at, text)| at.y.ceil() == top && text.contains('…'))
+        .count();
+    assert_eq!(cut, 5);
+}
+
+#[test]
+fn a_paste_into_the_rename_field_is_told_apart_from_typing() {
+    use iced::keyboard;
+    for view in ["list", "grid"] {
+        let mut screen = renaming(view, "a\nb");
+        screen.focus_first_field();
+        screen.event(iced::Event::Keyboard(keyboard::Event::ModifiersChanged(
+            keyboard::Modifiers::CTRL,
+        )));
+        let sent = screen.send(iced::Event::Keyboard(keyboard::Event::KeyPressed {
+            key: keyboard::Key::Character("v".into()),
+            modified_key: keyboard::Key::Character("v".into()),
+            physical_key: keyboard::key::Physical::Code(keyboard::key::Code::KeyV),
+            location: keyboard::Location::Standard,
+            modifiers: keyboard::Modifiers::CTRL,
+            text: None,
+            repeat: false,
+        }));
+        let pasted = format!("{sent:?}").contains("RenamePasted");
+        assert!(pasted, "{view}: {sent:?}");
+    }
+}
