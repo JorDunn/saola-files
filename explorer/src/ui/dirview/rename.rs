@@ -199,6 +199,8 @@ impl DirectoryView {
         // where the view is now: both outcomes reach the owner either way,
         // but nothing is selected or renamed in the wrong folder.
         let in_place = dir_location == self.location;
+        let made = (in_place && result.is_ok()).then_some(name.as_os_str());
+        self.own_creates.ended(incident, made);
         let event = create_outcome(incident, &dir_location, kind, name.clone(), result);
         let task = if in_place && matches!(event, Event::Created(..)) {
             self.pending_select = Some(name);
@@ -328,6 +330,7 @@ impl DirectoryView {
         // slow create (a remote folder) that fails after a later action's
         // failure is older and must not replace that newer notice.
         let incident = Incident::mint();
+        self.own_creates.asked(incident);
 
         Task::perform(
             async move {
