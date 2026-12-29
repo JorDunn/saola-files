@@ -93,7 +93,7 @@ fn list_trash(
 
 #[cfg(test)]
 mod tests {
-    use super::super::tests::{cleanup, set_age, somebody_else, tempdir};
+    use super::super::tests::{set_age, somebody_else, tempdir};
     use super::super::{
         STALE_RECORD_AGE, TrashTarget, current_uid, empty, owner_of_a_new_file, restore, trash_to,
     };
@@ -152,17 +152,15 @@ mod tests {
         assert_eq!(restore(&items[0].id).as_ref(), Ok(&path));
         assert_eq!(fs::read(&path).unwrap(), b"a");
         assert!(shown(&disk).is_empty());
-        cleanup(disk);
     }
 
     #[test]
     fn listing_a_disk_without_a_trash_creates_nothing() {
         let disk = tempdir();
         assert_eq!(list_disk(&disk), Ok(DiskTrash::default()));
-        assert_eq!(fs::read_dir(&disk).unwrap().count(), 0);
+        assert_eq!(fs::read_dir(&*disk).unwrap().count(), 0);
         // Unplugged: its top folder is gone.
         assert_eq!(list_disk(&disk.join("gone")), Ok(DiskTrash::default()));
-        cleanup(disk);
     }
 
     #[test]
@@ -182,7 +180,6 @@ mod tests {
         fs::rename(disk.join(".Trash"), disk.join("real")).unwrap();
         symlink("real", disk.join(".Trash")).unwrap();
         assert_eq!(originals(&shown(&disk)), [own]);
-        cleanup(disk);
     }
 
     #[test]
@@ -195,7 +192,7 @@ mod tests {
         for link in [trash.clone(), trash.join(FILES), trash.join(INFO)] {
             throw_away(&disk, &own, "a");
             fs::remove_dir_all(&link).unwrap();
-            symlink(&elsewhere, &link).unwrap();
+            symlink(&*elsewhere, &link).unwrap();
             let found = list_disk(&disk).unwrap();
             assert_eq!(found.items, Vec::new(), "{}", link.display());
             let why = format!("{} exists and isn't a directory", link.display());
@@ -214,8 +211,6 @@ mod tests {
         let why = format!("{} belongs to another user", theirs.display());
         assert_eq!(problems(&found), [why]);
         assert!(elsewhere.join("precious").exists());
-        cleanup(disk);
-        cleanup(elsewhere);
     }
 
     #[test]
@@ -232,7 +227,6 @@ mod tests {
         assert_eq!(found.problems, Vec::new());
         let trash = disk.join(own_name(account.uid));
         assert_eq!(fs::read_dir(trash).unwrap().count(), 2, "nothing is left");
-        cleanup(disk);
     }
 
     #[test]
@@ -254,7 +248,7 @@ mod tests {
             mode(".Trash", 0o1777);
             mode(closed, bits);
             if fs::read_dir(disk.join(&named)).is_ok() {
-                cleanup(disk); // running as root, which ignores mode bits
+                // running as root, which ignores mode bits
                 return;
             }
             let found = list_disk(&disk).unwrap();
@@ -268,7 +262,6 @@ mod tests {
                 problems[0].contains(&disk.join(&named).display().to_string()),
                 "{problems:?}"
             );
-            cleanup(disk);
         }
     }
 
@@ -291,8 +284,6 @@ mod tests {
             assert!(!path.exists(), "{half}");
             assert_eq!(empty(None, items).len(), 1, "{half}: and that is said");
             assert_eq!(fs::read_dir(&away).unwrap().count(), 3, "{half}");
-            cleanup(disk);
-            cleanup(elsewhere);
         }
     }
 
@@ -308,7 +299,6 @@ mod tests {
             assert_eq!(originals(&items), [PathBuf::from("a")], "{place}");
             assert!(restore(&items[0].id).is_err(), "{place}");
             assert!(items[0].id.files_path().exists(), "{place}");
-            cleanup(disk);
         }
     }
 
@@ -344,8 +334,6 @@ mod tests {
         for disk in [disk, parent.join("unplugged")] {
             assert_eq!(shown(&disk).len(), 1, "{}", disk.display());
         }
-        cleanup(parent);
-        cleanup(home);
     }
 
     #[test]
@@ -361,7 +349,6 @@ mod tests {
         let (one, two) = (shown(&disk), shown(&again));
         assert_ne!(one[0].id, two[0].id);
         assert_eq!(one[0].id.slot(), two[0].id.slot());
-        cleanup(parent);
     }
 
     #[test]
@@ -376,8 +363,7 @@ mod tests {
         };
         mode(0o555);
         if fs::write(folder.join(FILES).join("probe"), b"").is_ok() {
-            cleanup(disk); // running as root, which ignores mode bits
-            cleanup(home);
+            // running as root, which ignores mode bits
             return;
         }
         let items = shown(&disk);
@@ -388,7 +374,5 @@ mod tests {
         assert_eq!(undeleted.len(), 1);
         assert_eq!(undeleted[0].name, "a");
         assert_eq!(originals(&shown(&disk)), [path]);
-        cleanup(disk);
-        cleanup(home);
     }
 }

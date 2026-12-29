@@ -17,7 +17,7 @@ use iced::advanced::renderer;
 use iced::advanced::text::{self as core_text, Paragraph as _};
 use iced::advanced::widget::{self, Tree, Widget};
 use iced::widget::text::{LineHeight, Shaping, Wrapping};
-use iced::{Element, Font, Length, Pixels, Point, Rectangle, Size, mouse};
+use iced::{Color, Element, Font, Length, Pixels, Point, Rectangle, Size, mouse};
 
 use crate::core::failure;
 use crate::ui::display_name;
@@ -39,6 +39,7 @@ pub struct FittedSentence<'a> {
     size: f32,
     font: Font,
     lines: f32,
+    color: Option<Color>,
     /// What the last layout chose to show.
     shown: String,
 }
@@ -50,6 +51,7 @@ impl<'a> FittedSentence<'a> {
             size,
             font,
             lines: LINES,
+            color: None,
             shown: String::new(),
         }
     }
@@ -60,12 +62,18 @@ impl<'a> FittedSentence<'a> {
         self
     }
 
+    /// Without one it takes the color of the text around it.
+    pub fn color(mut self, color: Color) -> Self {
+        self.color = Some(color);
+        self
+    }
+
     /// The sentence with every name cut to `keep` graphemes.
     fn with_names_of(&self, keep: usize) -> String {
         let cut =
             |name: &str| failure::shorten_name(&display_name::readable(OsStr::new(name)), keep);
         // The words around the names come from backends too.
-        display_name::readable(OsStr::new(&(self.sentence)(&cut)))
+        display_name::readable_words(&(self.sentence)(&cut))
     }
 }
 
@@ -76,11 +84,11 @@ impl FittedSentence<'_> {
         let (size, font) = (self.size, self.font);
         // Half a line over, for rounding.
         let most = LineHeight::default().to_absolute(Pixels(size)).0 * (self.lines + 0.5);
+        // A line that holds both directions of writing can be laid out wider
+        // than the width, so the height alone doesn't tell.
         let fits = |text: &str| {
-            Paragraph::with_text(wrapped(text, size, font, width))
-                .min_bounds()
-                .height
-                <= most
+            let taken = Paragraph::with_text(wrapped(text, size, font, width)).min_bounds();
+            taken.height <= most && taken.width <= width + 0.5
         };
         if fits(whole) {
             return whole.to_owned();
@@ -120,6 +128,26 @@ fn wrapped(content: &str, size: f32, font: Font, width: f32) -> core_text::Text<
     }
 }
 
+/// How `content` is drawn so that none of it is wider than `width`. A line
+/// that holds both directions of writing can come out too wide when words are
+/// kept together, also with its names at their shortest. It is then broken
+/// anywhere, and in a narrower box if even that is not enough.
+fn held(content: &str, size: f32, font: Font, width: f32) -> core_text::Text<&str> {
+    let fits = |text| Paragraph::with_text(text).min_bounds().width <= width + 0.5;
+    let usual = wrapped(content, size, font, width);
+    if fits(usual) {
+        return usual;
+    }
+    let step = size / 2.0;
+    std::iter::successors(Some(width), |w| Some(w - step).filter(|w| *w > step))
+        .map(|w| core_text::Text {
+            wrapping: Wrapping::Glyph,
+            ..wrapped(content, size, font, w)
+        })
+        .find(|text| fits(*text))
+        .unwrap_or(usual)
+}
+
 /// The paragraph the sentence was last drawn from, and what it was fitted
 /// from: a view is laid out again on every event, and the search for a length
 /// that fits need not be.
@@ -128,7 +156,12 @@ struct Drawn {
     paragraph: core_text::paragraph::Plain<Paragraph>,
     whole: String,
     width: f32,
+    size: f32,
+    font: Font,
     shown: String,
+    /// How often the words were measured for drawing.
+    #[cfg(test)]
+    measured: usize,
 }
 
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedSentence<'_> {
@@ -154,16 +187,25 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedSentence<'_
         let (size, font) = (self.size, self.font);
         let whole = self.with_names_of(MOST_NAME);
         let drawn = tree.state.downcast_mut::<Drawn>();
-        if drawn.shown.is_empty() || drawn.whole != whole || drawn.width != width {
+        if drawn.shown.is_empty()
+            || drawn.whole != whole
+            || drawn.width != width
+            || drawn.size != size
+            || drawn.font != font
+        {
             drawn.shown = self.fit(&whole, width);
             drawn.whole = whole;
-            drawn.width = width;
+            (drawn.width, drawn.size, drawn.font) = (width, size, font);
+            // `held` shapes the text to measure it, so only here.
+            let _ = drawn
+                .paragraph
+                .update(held(&drawn.shown, size, font, width));
+            #[cfg(test)]
+            {
+                drawn.measured += 1;
+            }
         }
         self.shown.clone_from(&drawn.shown);
-
-        let _ = drawn
-            .paragraph
-            .update(wrapped(&self.shown, size, font, width));
         let height = drawn.paragraph.min_bounds().height;
         layout::Node::new(limits.resolve(Length::Fill, Length::Shrink, Size::new(width, height)))
     }
@@ -193,7 +235,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedSentence<'_
             renderer,
             tree.state.downcast_ref::<Drawn>().paragraph.raw(),
             Point::new(bounds.x, bounds.y),
-            style.text_color,
+            self.color.unwrap_or(style.text_color),
             *viewport,
         );
     }
@@ -202,5 +244,81 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedSentence<'_
 impl<'a, Message: 'a> From<FittedSentence<'a>> for Element<'a, Message> {
     fn from(sentence: FittedSentence<'a>) -> Self {
         Element::new(sentence)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use iced::futures::FutureExt;
+
+    use super::*;
+
+    /// A line that holds both directions of writing can be laid out wider
+    /// than its box while it is no taller than it may be.
+    #[test]
+    fn a_name_read_the_other_way_is_shortened_until_it_fits_the_width() {
+        let (size, font) = (13.0, Font::DEFAULT);
+        let names = [
+            "משפחה שלום עולם דוח שנתי סיכום הנהלה",
+            "تقرير المبيعات السنوي فاتورة العملاء الشهرية",
+            "گزارش فروش سالانه شرکت خانواده پرونده",
+        ];
+        for words in names {
+            let words: Vec<&str> = words.split(' ').collect();
+            for count in 1..=words.len() {
+                let name = format!("{} 2026.docx", words[..count].join(" "));
+                let sentence =
+                    FittedSentence::new(|cut| format!("Renamed \"{}\"", cut(&name)), size, font)
+                        .lines(2);
+                for width in (150..=450).step_by(4) {
+                    let width = width as f32;
+                    let shown = sentence.fit(&sentence.with_names_of(MOST_NAME), width);
+                    let taken = Paragraph::with_text(wrapped(&shown, size, font, width))
+                        .min_bounds()
+                        .width;
+                    assert!(taken <= width + 0.5, "{taken} of {width}: {shown:?}");
+                }
+            }
+        }
+    }
+
+    /// Two names read the other way, too wide even at their shortest.
+    /// A view is laid out again on every event: nothing is measured again
+    /// unless the words or the room changed.
+    #[test]
+    fn the_same_sentence_in_the_same_room_is_measured_once() {
+        type Words<'a> = dyn Widget<(), iced::Theme, iced::Renderer> + 'a;
+        let renderer = <iced::Renderer as iced::advanced::renderer::Headless>::new(
+            Font::DEFAULT,
+            Pixels(16.0),
+            Some("tiny-skia"),
+        )
+        .now_or_never()
+        .flatten()
+        .expect("the software renderer needs no device");
+        let mut words = FittedSentence::new(|_| "Renamed it".to_owned(), 13.0, Font::DEFAULT);
+        let mut tree = Tree::new(&words as &Words<'_>);
+        let mut lay_out = |width: f32| {
+            let limits = layout::Limits::new(Size::ZERO, Size::new(width, 600.0));
+            let _ = (&mut words as &mut Words<'_>).layout(&mut tree, &renderer, &limits);
+            tree.state.downcast_ref::<Drawn>().measured
+        };
+        assert_eq!(lay_out(200.0), 1);
+        assert_eq!(lay_out(200.0), 1);
+        assert_eq!(lay_out(150.0), 2);
+    }
+
+    #[test]
+    fn a_sentence_no_shortening_brings_inside_is_broken_until_it_is() {
+        let (size, font) = (13.0, Font::DEFAULT);
+        let question = "Permanently delete 12 items in the trash? This includes the disks \
+                        “مرحبا بكم في القرص الكبير” and “אבגאבגאבגאבגאבגאבגאבגאבג”.";
+        for width in (150..=900).step_by(3) {
+            let width = width as f32;
+            let taken = Paragraph::with_text(held(question, size, font, width))
+                .min_bounds()
+                .width;
+            assert!(taken <= width + 0.5, "{taken} of {width}");
+        }
     }
 }

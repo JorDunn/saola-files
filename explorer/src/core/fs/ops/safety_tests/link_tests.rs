@@ -447,9 +447,9 @@ fn is_whole(at: &Path) -> bool {
 
 /// `home` with a file in it, `dst/<at>` a link to `target` (seen from the
 /// root) and `src/<at>` a filled folder. Returns the root.
-fn folder_meets_link(at: &str, target: &str) -> PathBuf {
+fn folder_meets_link(at: &str, target: &str) -> TestDir {
     // Its real path, so that it can be compared with what is shown.
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let root = tempdir().canonical();
     folder(root.join("home"));
     put(root.join("home/precious"), OLD);
     fill(&root.join("src").join(at));
@@ -497,7 +497,6 @@ async fn overwrite_puts_the_folder_in_the_place_of_the_link() {
                     } else {
                         assert!(!present(&first) && !present(src.join("after")), "{what}");
                     }
-                    cleanup(root);
                 }
             }
         }
@@ -551,7 +550,6 @@ async fn merge_fills_the_folder_behind_the_link_and_keeps_the_link() {
                         _ => assert!(!present(&first), "{what}: {:?}", went.errors),
                     }
                     assert_eq!(went.errors, [], "{what}: what was skipped is no error");
-                    cleanup(root);
                 }
             }
         }
@@ -614,7 +612,6 @@ async fn a_merge_that_cannot_be_done_is_not_offered_and_never_begun() {
                     if !whole_pack {
                         assert_eq!(snapshot(&root), before, "{what}");
                     }
-                    cleanup(root);
                 }
             }
         }
@@ -653,7 +650,6 @@ async fn cancel_stops_the_operation_and_leaves_what_was_done() {
                 assert_eq!(read(dst.join("later")), OLD, "{what}");
                 assert_eq!(read(src.join("later")), NEW, "{what}");
                 assert_eq!(temporaries(&dst), [""; 0], "{what}");
-                cleanup(root);
             }
         }
     }
@@ -697,7 +693,6 @@ async fn an_answer_for_all_covers_only_its_own_kind_of_question() {
                     let meta = std::fs::symlink_metadata(dst.join(name)).unwrap();
                     assert_eq!(meta.is_symlink(), merged, "{what} {name}");
                 }
-                cleanup(root);
             }
         }
     }
@@ -729,7 +724,6 @@ async fn a_merge_for_all_asks_again_where_it_is_not_possible() {
     assert_eq!(went.links.len(), 2, "a and b, but not c");
     assert!(is_whole(&root.join("home")) && is_whole(&dst.join("b")));
     assert!(is_whole(&root.join("third")));
-    cleanup(root);
 }
 
 /// Every name in the paths of an operation may go through the very link that
@@ -740,7 +734,7 @@ async fn overwrite_works_when_the_sources_are_reached_through_the_link() {
         for kind in KINDS {
             for through in ["dst/x", "alias", "home"] {
                 let what = format!("{places:?} {kind:?} {through}");
-                let root = std::fs::canonicalize(tempdir()).unwrap();
+                let root = tempdir().canonical();
                 let (home, dst) = (root.join("home"), root.join("dst"));
                 fill(&home.join("x"));
                 // Would be taken for the next source once `dst/x` is a copy
@@ -777,7 +771,6 @@ async fn overwrite_works_when_the_sources_are_reached_through_the_link() {
                 } else {
                     assert_eq!(snapshot(&home), [], "{what}: all of it was moved");
                 }
-                cleanup(root);
             }
         }
     }
@@ -789,7 +782,7 @@ async fn overwrite_deeper_in_a_tree_keeps_the_rest_of_the_source_in_reach() {
     for places in TOGETHER {
         for kind in KINDS {
             let what = format!("{places:?} {kind:?}");
-            let root = std::fs::canonicalize(tempdir()).unwrap();
+            let root = tempdir().canonical();
             let (home, dst) = (root.join("home"), root.join("dst"));
             for name in ["a", "x", "z"] {
                 fill(&home.join("pack").join(name));
@@ -804,7 +797,6 @@ async fn overwrite_deeper_in_a_tree_keeps_the_rest_of_the_source_in_reach() {
                 assert!(is_whole(&dst.join("pack").join(name)), "{what} {name}");
             }
             assert_eq!(present(home.join("pack")), kind == OpKind::Copy, "{what}");
-            cleanup(root);
         }
     }
 }
@@ -826,7 +818,6 @@ async fn overwrite_works_when_the_destination_is_reached_through_the_link() {
                 "{what}"
             );
             assert_eq!(temporaries(&dst), [""; 0], "{what}");
-            cleanup(root);
         }
     }
 }
@@ -863,7 +854,6 @@ async fn a_cancel_after_the_last_item_still_keeps_the_link() {
         assert_eq!(target_of(dst.join("x")), root.join("home"), "{kind:?}");
         assert_eq!(temporaries(&dst), [""; 0], "{kind:?}");
         assert!(source.join("last").is_dir(), "{kind:?}");
-        cleanup(root);
     }
 }
 
@@ -888,7 +878,6 @@ async fn a_move_to_another_disk_copies_before_it_touches_the_link() {
     .await;
     assert!(went.errors.is_empty(), "{:?}", went.errors);
     assert!(is_whole(&root.join("dst/x")) && !present(root.join("src/x")));
-    cleanup(root);
 }
 
 #[tokio::test]
@@ -928,7 +917,6 @@ async fn a_link_that_changed_while_asking_is_left_alone() {
                     assert_eq!(snapshot(&root.join("home")).len(), 1, "{what}");
                     assert!(is_whole(&root.join("src/x")), "{what}");
                     assert_eq!(temporaries(&root.join("dst")), [""; 0], "{what}");
-                    cleanup(root);
                 }
             }
         }
@@ -969,7 +957,6 @@ async fn a_link_that_changes_during_a_merge_sends_nothing_elsewhere() {
             assert!(went.errors.is_empty(), "{:?}", went.errors);
             assert!(is_whole(&home), "{places:?} {kind:?}");
             assert_eq!(snapshot(&root.join("other")), [], "{places:?} {kind:?}");
-            cleanup(root);
         }
     }
 }
@@ -981,7 +968,7 @@ async fn overwrite_is_refused_where_it_would_be_a_risk() {
             // A server that can't rename, or one that hides that the source
             // is reached through the link.
             let places = Places::OneServer;
-            let root = std::fs::canonicalize(tempdir()).unwrap();
+            let root = tempdir().canonical();
             fill(&root.join("home/x"));
             folder(root.join("dst"));
             link(root.join("home"), root.join("dst/x"));
@@ -1010,7 +997,6 @@ async fn overwrite_is_refused_where_it_would_be_a_risk() {
             assert_eq!(went.errors, [(source, VfsError::Other { message })]);
             assert_eq!(snapshot(&root), before);
             assert_eq!(target_of(root.join("dst/x")), root.join("home"));
-            cleanup(root);
         }
     }
 }
@@ -1050,7 +1036,6 @@ async fn overwrite_keeps_the_link_when_part_of_the_folder_cannot_be_read() {
                 }
                 assert_eq!(temporaries(&dst), [""; 0], "{what}");
                 assert_eq!(snapshot(&root.join("home")).len(), 1, "{what}");
-                cleanup(root);
             }
         }
     }
@@ -1089,7 +1074,7 @@ async fn overwrite_with_trouble(
     at: usize,
 ) -> bool {
     let what = format!("{places:?} {kind:?} through: {through} {wrong:?} at {at}");
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let root = tempdir().canonical();
     let (home, dst) = (root.join("home"), root.join("dst"));
     folder(&home);
     put(home.join("precious"), OLD);
@@ -1154,7 +1139,6 @@ async fn overwrite_with_trouble(
         assert!(arrived || !went.links.is_empty(), "{what}");
         assert_eq!(present(&source), kind == OpKind::Copy, "{what}");
     }
-    cleanup(root);
     trip.tripped()
 }
 
@@ -1163,8 +1147,8 @@ const REPLACEMENTS: [&str; 3] = ["link", "file", "folder"];
 
 /// `home/l` (a link to `home/other`, a file or a folder), and `dst/l`, a link
 /// to `home`. `home/other` has an `l` and a `z` of its own, which nobody picks.
-fn three_of_a_name(replacement: &str, third: &str) -> PathBuf {
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+fn three_of_a_name(replacement: &str, third: &str) -> TestDir {
+    let root = tempdir().canonical();
     let home = root.join("home");
     folder(home.join("other"));
     folder(root.join("dst"));
@@ -1232,7 +1216,6 @@ async fn whatever_replaces_a_link_only_what_was_picked_is_moved() {
                             assert_eq!(read(dst.join("z")), NEW, "{what}");
                         }
                         assert_eq!(temporaries(&dst), [""; 0], "{what}");
-                        cleanup(root);
                     }
                 }
             }
@@ -1258,7 +1241,6 @@ async fn whatever_replaces_a_link_later_items_land_where_they_should() {
                 assert_eq!(snapshot(&home.join("other")), other, "{what}");
                 assert!(is_replacement(replacement, &dst.join("l"), &home), "{what}");
                 assert_eq!(read(dst.join("z")), NEW, "{what}");
-                cleanup(root);
             }
         }
     }
@@ -1270,7 +1252,7 @@ async fn a_link_replaced_inside_a_tree_keeps_the_originals_right() {
     for places in TOGETHER {
         for kind in KINDS {
             let what = format!("{places:?} {kind:?}");
-            let root = std::fs::canonicalize(tempdir()).unwrap();
+            let root = tempdir().canonical();
             let (home, dst) = (root.join("home"), root.join("dst"));
             // `dst/pack/l` leads to `home`; the pack is picked through it.
             folder(home.join("pack"));
@@ -1292,7 +1274,6 @@ async fn a_link_replaced_inside_a_tree_keeps_the_originals_right() {
             }
             assert_eq!(target_of(dst.join("pack/l")), home.join("other"), "{what}");
             assert_eq!(present(home.join("pack")), kind == OpKind::Copy, "{what}");
-            cleanup(root);
         }
     }
 }
@@ -1303,7 +1284,7 @@ async fn a_moved_folder_that_the_destination_was_spelled_through_replaces_a_link
     for places in TOGETHER {
         for target in ["home", "file"] {
             let what = format!("{places:?} {target}");
-            let root = std::fs::canonicalize(folder_meets_link("x", target)).unwrap();
+            let root = folder_meets_link("x", target);
             put(root.join("file"), OLD);
             link(root.join("dst"), root.join("src/x/way"));
             let into = root.join("src/x/way");
@@ -1312,7 +1293,6 @@ async fn a_moved_folder_that_the_destination_was_spelled_through_replaces_a_link
             assert!(is_whole(&root.join("dst/x")), "{what}");
             assert!(!present(root.join("src/x")), "{what}");
             assert_eq!(temporaries(&root.join("dst")), [""; 0], "{what}");
-            cleanup(root);
         }
     }
 }
@@ -1330,7 +1310,6 @@ async fn a_later_item_that_is_gone_is_reported_and_the_link_replaced() {
     assert_eq!(at.path, sources[1]);
     assert!(is_replacement("file", &dst.join("l"), &home));
     assert_eq!(read(dst.join("z")), NEW);
-    cleanup(root);
 }
 
 /// Another program puts a link in place just before, or just after, the old
@@ -1374,7 +1353,6 @@ async fn a_link_that_another_program_puts_there_is_never_lost() {
                         assert!(said.contains(name.as_str()), "{what}: {left:?}");
                     }
                 }
-                cleanup(root);
             }
         }
     }
@@ -1438,8 +1416,8 @@ fn real_entry(at: &Path) -> Option<PathBuf> {
 const NAMES: [&str; 3] = ["l", "x", "z"];
 
 /// A random tree: folders two deep, files that all differ, and links.
-fn random_tree(dice: &mut Dice) -> PathBuf {
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+fn random_tree(dice: &mut Dice) -> TestDir {
+    let root = tempdir().canonical();
     let mut folders: Vec<PathBuf> = ["a", "b", "c"].iter().map(|name| root.join(name)).collect();
     folders.iter().for_each(folder);
     for level in 0..2 {
@@ -1589,7 +1567,6 @@ async fn random_operations_touch_only_what_was_picked() {
             .iter()
             .filter(|(_, held)| matches!(held, Some(Item::Link(_))))
             .count();
-        cleanup(root);
     }
     assert!(replaced_links > 200, "only {replaced_links} links replaced");
 }

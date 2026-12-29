@@ -1516,6 +1516,7 @@ mod swap_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use std::os::unix::ffi::OsStrExt;
 
     // ── tiny temp-dir helpers, matching `modules::local`'s/`core::fs::ops`'s
@@ -1536,23 +1537,8 @@ mod tests {
         file.set_modified(SystemTime::now() - age).unwrap();
     }
 
-    pub(super) fn tempdir() -> PathBuf {
-        let mut dir = std::env::temp_dir();
-        let unique = format!(
-            "skidbladnir-trash-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        dir.push(unique);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    pub(super) fn cleanup(dir: PathBuf) {
-        let _ = std::fs::remove_dir_all(dir);
+    pub(super) fn tempdir() -> TestDir {
+        TestDir::new("trash")
     }
 
     /// Lists the trash and empties it of that at once.
@@ -1649,7 +1635,6 @@ mod tests {
         let record = std::fs::read_to_string(&id.info_path).unwrap();
         let written = TrashInfo::parse(&record).unwrap().deletion_date;
         assert!(before <= written && written <= after, "{written}");
-        cleanup(root);
     }
 
     // ── TrashInfo parsing ────────────────────────────────────────────────
@@ -1689,8 +1674,6 @@ mod tests {
             pick_unique_slot(&files_dir, &info_dir, OsStr::new("report.txt")).unwrap();
         assert_eq!(files_path, files_dir.join("report.txt"));
         assert_eq!(info_path, info_dir.join("report.txt.trashinfo"));
-
-        cleanup(dir);
     }
 
     #[test]
@@ -1707,8 +1690,6 @@ mod tests {
             pick_unique_slot(&files_dir, &info_dir, OsStr::new("a.txt")).unwrap();
         assert_eq!(files_path, files_dir.join("a.txt.1"));
         assert_eq!(info_path, info_dir.join("a.txt.1.trashinfo"));
-
-        cleanup(dir);
     }
 
     // ── is_valid_shared_trash / resolve_topdir_trash ────────────────────
@@ -1727,8 +1708,6 @@ mod tests {
         std::os::unix::fs::PermissionsExt::set_mode(&mut perms, 0o1777);
         std::fs::set_permissions(&shared, perms).unwrap();
         assert!(is_valid_shared_trash(&shared), "sticky bit now set");
-
-        cleanup(dir);
     }
 
     #[test]
@@ -1743,8 +1722,6 @@ mod tests {
         let shared = dir.join(".Trash");
         std::os::unix::fs::symlink(&real, &shared).unwrap();
         assert!(!is_valid_shared_trash(&shared));
-
-        cleanup(dir);
     }
 
     #[test]
@@ -1765,10 +1742,8 @@ mod tests {
             target.info_dir,
             shared.join(current_uid().unwrap().to_string()).join(INFO)
         );
-        assert_eq!(target.topdir.as_deref(), Some(topdir.as_path()));
+        assert_eq!(target.topdir.as_deref(), Some(&*topdir));
         assert!(target.files_dir.is_dir());
-
-        cleanup(topdir);
     }
 
     #[test]
@@ -1783,7 +1758,6 @@ mod tests {
                 .join(FILES)
         );
         assert!(target.files_dir.is_dir());
-        cleanup(topdir);
     }
 
     #[test]
@@ -1798,7 +1772,6 @@ mod tests {
                 .join(format!(".Trash-{}", current_uid().unwrap()))
                 .join(FILES)
         );
-        cleanup(topdir);
     }
 
     #[test]
@@ -1827,7 +1800,6 @@ mod tests {
         let mine = current_uid().unwrap();
         assert!(account.check_half(&own, account.uid).is_err());
         assert_eq!(account.check_half(&own, mine), Ok(()));
-        cleanup(topdir);
     }
 
     #[test]
@@ -1848,7 +1820,6 @@ mod tests {
             assert_eq!(target.files_dir, own.join(FILES));
             let names = names_in(&own).unwrap();
             assert_eq!(names.len(), 2, "nothing is left behind: {names:?}");
-            cleanup(topdir);
         }
     }
 
@@ -1858,11 +1829,9 @@ mod tests {
             let (topdir, elsewhere) = (tempdir(), tempdir());
             let trash = topdir.join(own_name(current_uid().unwrap()));
             std::fs::create_dir(&trash).unwrap();
-            std::os::unix::fs::symlink(&elsewhere, trash.join(half)).unwrap();
+            std::os::unix::fs::symlink(&*elsewhere, trash.join(half)).unwrap();
             let account = Account::current().unwrap();
             assert!(resolve_topdir_trash(&topdir, &account).is_err(), "{half}");
-            cleanup(topdir);
-            cleanup(elsewhere);
         }
     }
 
@@ -1871,7 +1840,8 @@ mod tests {
     #[test]
     fn trash_into_and_restore_round_trip_an_ordinary_file() {
         let source_dir = tempdir();
-        let home_trash = tempdir().join("Trash");
+        let trash_parent = tempdir();
+        let home_trash = trash_parent.join("Trash");
         let path = source_dir.join("notes.txt");
         std::fs::write(&path, b"hello").unwrap();
 
@@ -1888,15 +1858,13 @@ mod tests {
             !id.info_path.exists(),
             "the .trashinfo sidecar is cleaned up too"
         );
-
-        cleanup(source_dir);
-        cleanup(home_trash.parent().unwrap().to_path_buf());
     }
 
     #[test]
     fn trash_into_and_restore_round_trip_a_non_utf8_name() {
         let source_dir = tempdir();
-        let home_trash = tempdir().join("Trash");
+        let trash_parent = tempdir();
+        let home_trash = trash_parent.join("Trash");
         let raw_name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
         let path = source_dir.join(raw_name);
         std::fs::write(&path, b"x").unwrap();
@@ -1909,15 +1877,13 @@ mod tests {
             raw_name.as_bytes()
         );
         assert_eq!(std::fs::read(&path).unwrap(), b"x");
-
-        cleanup(source_dir);
-        cleanup(home_trash.parent().unwrap().to_path_buf());
     }
 
     #[test]
     fn trash_into_writes_a_spec_shaped_trashinfo_file() {
         let source_dir = tempdir();
-        let home_trash = tempdir().join("Trash");
+        let trash_parent = tempdir();
+        let home_trash = trash_parent.join("Trash");
         let path = source_dir.join("doc.odt");
         std::fs::write(&path, b"x").unwrap();
 
@@ -1929,15 +1895,13 @@ mod tests {
             encode_percent(path.as_os_str().as_bytes())
         )));
         assert!(contents.contains("DeletionDate="));
-
-        cleanup(source_dir);
-        cleanup(home_trash.parent().unwrap().to_path_buf());
     }
 
     #[test]
     fn trash_into_never_follows_a_symlinked_directory() {
         let source_dir = tempdir();
-        let home_trash = tempdir().join("Trash");
+        let trash_parent = tempdir();
+        let home_trash = trash_parent.join("Trash");
         let real_target = source_dir.join("real-dir");
         std::fs::create_dir(&real_target).unwrap();
         std::fs::write(real_target.join("inside.txt"), b"x").unwrap();
@@ -1952,29 +1916,25 @@ mod tests {
         assert!(real_target.join("inside.txt").exists());
         let meta = std::fs::symlink_metadata(id.files_path()).unwrap();
         assert!(meta.file_type().is_symlink());
-
-        cleanup(source_dir);
-        cleanup(home_trash.parent().unwrap().to_path_buf());
     }
 
     #[test]
     fn restore_fails_without_moving_anything_when_the_original_parent_is_gone() {
         let source_dir = tempdir();
-        let home_trash = tempdir().join("Trash");
+        let trash_parent = tempdir();
+        let home_trash = trash_parent.join("Trash");
         let path = source_dir.join("orphan.txt");
         std::fs::write(&path, b"x").unwrap();
 
         let id = trash_into(&path, &home_trash).unwrap();
         // Remove the folder the file used to live in.
-        std::fs::remove_dir_all(&source_dir).unwrap();
+        std::fs::remove_dir_all(&*source_dir).unwrap();
 
         let result = restore(&id);
         assert!(result.is_err());
         assert!(id.files_path().exists(), "the trashed copy is untouched");
         assert!(id.info_path.exists(), "and so is its record");
         assert!(!source_dir.exists(), "the folder is not recreated");
-
-        cleanup(home_trash.parent().unwrap().to_path_buf());
     }
 
     // ── restore never replaces what took the old name since (#148) ──────
@@ -2059,7 +2019,6 @@ mod tests {
                 assert_eq!(restore(&id).as_ref(), Ok(&path), "{case}");
                 assert_eq!(snapshot(&path), item, "{case}");
                 assert!(!id.info_path.exists(), "{case}");
-                cleanup(root);
             }
         }
     }
@@ -2082,7 +2041,6 @@ mod tests {
         let left = list_from(&home_trash).unwrap();
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, ids[1]);
-        cleanup(root);
     }
 
     #[test]
@@ -2106,24 +2064,17 @@ mod tests {
         std::fs::remove_file(&path).unwrap();
         assert_eq!(restore(&id).as_ref(), Ok(&path));
         assert_eq!(std::fs::read(&path).unwrap(), b"old");
-        cleanup(topdir);
     }
 
     #[test]
     fn restore_onto_another_filesystem_is_refused_and_keeps_the_item() {
         // The original folder can end up on another disk than the trash (a
-        // disk mounted over it since). Needs a second filesystem: /dev/shm
-        // is one on an ordinary Linux machine.
+        // disk mounted over it since). Needs a second filesystem.
         let root = tempdir();
-        let away = Path::new("/dev/shm").join(root.file_name().unwrap());
-        let here = std::fs::metadata(&root).unwrap().dev();
-        if !std::fs::metadata("/dev/shm").is_ok_and(|meta| meta.dev() != here)
-            || std::fs::create_dir(&away).is_err()
-        {
+        let Some(away) = TestDir::on_another_disk(&root, "trash-away") else {
             eprintln!("skipped: no second filesystem at /dev/shm");
-            cleanup(root);
             return;
-        }
+        };
         let path = root.join("name");
         std::fs::write(&path, b"old").unwrap();
         let id = trash_into(&path, &root.join("Trash")).unwrap();
@@ -2136,7 +2087,6 @@ mod tests {
 
         let result = restore(&id);
         let arrived = away.join("name").exists();
-        cleanup(away);
         assert!(
             matches!(result, Err(VfsError::CrossDevice { .. })),
             "{result:?}"
@@ -2144,7 +2094,6 @@ mod tests {
         assert!(!arrived);
         assert_eq!(std::fs::read(id.files_path()).unwrap(), b"old");
         assert_eq!(std::fs::read_to_string(&id.info_path).unwrap(), record);
-        cleanup(root);
     }
 
     #[test]
@@ -2165,7 +2114,7 @@ mod tests {
         mode(0o755);
         assert_eq!(restored.as_ref(), Ok(&path), "the item is back");
         if !id.info_path.exists() {
-            cleanup(root); // running as root, which ignores mode bits
+            // running as root, which ignores mode bits
             return;
         }
         // Not listed, and restoring the same item again changes nothing.
@@ -2176,7 +2125,6 @@ mod tests {
         let next = trash_into(&path, &home_trash).unwrap();
         assert_ne!(next.info_path, id.info_path);
         assert_eq!(restore(&next).as_ref(), Ok(&path));
-        cleanup(root);
     }
 
     // ── trashing never replaces what is already in the trash ────────────
@@ -2200,7 +2148,6 @@ mod tests {
             assert_ne!(first.files_path, second.files_path, "{trashed}");
             assert_eq!(snapshot(first.files_path()), link, "{trashed}");
             assert_eq!(snapshot(second.files_path()), item, "{trashed}");
-            cleanup(root);
         }
     }
 
@@ -2220,7 +2167,6 @@ mod tests {
                 pick_unique_slot(&files_dir, &info_dir, OsStr::new("a")).unwrap();
             assert_eq!(files_path, files_dir.join("a.1"), "{taken_dir}");
             assert_eq!(info_path, info_dir.join("a.1.trashinfo"), "{taken_dir}");
-            cleanup(root);
         }
     }
 
@@ -2237,7 +2183,6 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), b"mine");
         assert_eq!(std::fs::read(&files_path).unwrap(), b"another program's");
         assert!(!info_path.exists(), "the record is taken back");
-        cleanup(root);
     }
 
     #[test]
@@ -2253,7 +2198,6 @@ mod tests {
         assert_eq!(std::fs::read(&info_path).unwrap(), b"another program's");
         assert_eq!(std::fs::read(&path).unwrap(), b"mine");
         assert!(!files_path.exists());
-        cleanup(root);
     }
 
     #[test]
@@ -2281,7 +2225,6 @@ mod tests {
             for record in taken {
                 assert_eq!(std::fs::read(record).unwrap(), b"theirs");
             }
-            cleanup(root);
         }
     }
 
@@ -2321,7 +2264,6 @@ mod tests {
             assert!(!path.exists(), "{newer}");
             assert_eq!(snapshot(new.files_path()), item, "{newer}");
             assert_eq!(restore(&new).as_ref(), Ok(&path), "{newer}");
-            cleanup(root);
         }
     }
 
@@ -2343,7 +2285,6 @@ mod tests {
             "{refused}"
         );
         assert!(old.files_path().exists());
-        cleanup(root);
     }
 
     /// `id` as it would be if its disk had been mounted again since: FAT and
@@ -2382,7 +2323,6 @@ mod tests {
                 assert_eq!(restore_or_explain(&id).as_ref(), Ok(&path), "{kind}");
                 assert_eq!(snapshot(&path), item, "{kind}");
                 assert!(!id.info_path.exists(), "{kind}: its record goes too");
-                cleanup(topdir);
             }
         }
     }
@@ -2439,7 +2379,6 @@ mod tests {
             let refused = restore_or_explain(&from_before_a_remount(&id, true)).unwrap_err();
             assert_eq!(refused.to_string(), words, "{case}");
             assert!(id.files_path.exists() && !path.exists(), "{case}");
-            cleanup(root);
         }
     }
 
@@ -2462,7 +2401,6 @@ mod tests {
             "it may have changed since it was listed, so it was left in the trash"
         );
         assert_eq!(list_from(&home_trash).unwrap().len(), 1);
-        cleanup(root);
     }
 
     // ── what a refusal says ─────────────────────────────────────────────
@@ -2506,7 +2444,6 @@ mod tests {
             spoil(&root, &id);
             let refused = restore_or_explain(&id).unwrap_err();
             assert_eq!(refused.to_string(), words);
-            cleanup(root);
         }
     }
 
@@ -2549,7 +2486,6 @@ mod tests {
         std::fs::remove_dir_all(&disk).unwrap();
         std::fs::rename(away, &disk).unwrap();
         assert_eq!(restore_or_explain(&item.id), Ok(disk.join("name")));
-        cleanup(root);
     }
 
     #[test]
@@ -2582,7 +2518,6 @@ mod tests {
                 Ok(root.join("name")),
                 "{linked}"
             );
-            cleanup(root);
         }
     }
 
@@ -2618,7 +2553,6 @@ mod tests {
             assert_eq!(empty(Some(&home_trash), items), Vec::new(), "{case}");
             assert!(is_absent(id.files_path()), "{case}");
             assert!(is_absent(&id.info_path), "{case}");
-            cleanup(root);
         }
     }
 
@@ -2658,7 +2592,6 @@ mod tests {
             std::fs::rename(root.join("unplugged"), &away).unwrap();
             assert_eq!(list_from(&home_trash).unwrap().len(), 1);
             assert_eq!(restore(&id).as_ref(), Ok(&path));
-            cleanup(root);
         }
     }
 
@@ -2667,7 +2600,8 @@ mod tests {
     #[test]
     fn list_from_reports_every_trashed_item() {
         let source_dir = tempdir();
-        let home_trash = tempdir().join("Trash");
+        let trash_parent = tempdir();
+        let home_trash = trash_parent.join("Trash");
         let a = source_dir.join("a.txt");
         let b = source_dir.join("b.txt");
         std::fs::write(&a, b"aaa").unwrap();
@@ -2682,22 +2616,20 @@ mod tests {
         assert_eq!(items[0].size, 3);
         assert_eq!(items[0].kind, EntryKind::File);
         assert_eq!(items[1].original_path, b);
-
-        cleanup(source_dir);
-        cleanup(home_trash.parent().unwrap().to_path_buf());
     }
 
     #[test]
     fn list_from_an_empty_or_absent_trash_is_an_empty_list() {
-        let home_trash = tempdir().join("Trash");
+        let trash_parent = tempdir();
+        let home_trash = trash_parent.join("Trash");
         assert!(list_from(&home_trash).unwrap().is_empty());
-        cleanup(home_trash.parent().unwrap().to_path_buf());
     }
 
     #[test]
     fn empty_from_removes_files_and_directory_trees_alike() {
         let source_dir = tempdir();
-        let home_trash = tempdir().join("Trash");
+        let trash_parent = tempdir();
+        let home_trash = trash_parent.join("Trash");
         let file = source_dir.join("solo.txt");
         std::fs::write(&file, b"x").unwrap();
         let dir = source_dir.join("a-folder");
@@ -2722,9 +2654,6 @@ mod tests {
                 .next()
                 .is_none()
         );
-
-        cleanup(source_dir);
-        cleanup(home_trash.parent().unwrap().to_path_buf());
     }
 
     #[test]
@@ -2807,7 +2736,6 @@ mod tests {
         std::fs::write(&stuck_path, b"x").unwrap();
         trash_into(&stuck_path, &home_trash).unwrap();
         let Some(stuck) = trash_undeletable(&stuck_path, &home_trash) else {
-            cleanup(root);
             return;
         };
 
@@ -2825,7 +2753,6 @@ mod tests {
         assert_eq!(left[0].id, stuck);
         assert_eq!(restore(&stuck).as_ref(), Ok(&stuck_path));
         assert_eq!(std::fs::read(stuck_path.join("kept.txt")).unwrap(), b"kept");
-        cleanup(root);
     }
 
     #[test]
@@ -2845,7 +2772,6 @@ mod tests {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].id, id);
         assert_eq!(restore(&id), Ok(new));
-        cleanup(root);
     }
 
     #[test]
@@ -2868,7 +2794,6 @@ mod tests {
 
         assert_eq!(restore(&second).as_ref(), Ok(&path));
         assert_eq!(std::fs::read(&path).unwrap(), b"second");
-        cleanup(root);
     }
 
     #[test]
@@ -2897,7 +2822,6 @@ mod tests {
         assert_eq!(empty_from(&home_trash), Ok(Vec::new()));
         assert!(new.exists());
         assert!(!old.exists());
-        cleanup(root);
     }
 
     /// A trash with one item, listed, and in its `info` an old record without
@@ -2941,7 +2865,6 @@ mod tests {
             let id = trash_into(&path, &home_trash).unwrap();
             assert_eq!(restore(&id).as_ref(), Ok(&path));
             assert_eq!(std::fs::read_dir(&away).unwrap().count(), count + 1);
-            cleanup(root);
         }
     }
 
@@ -2962,7 +2885,6 @@ mod tests {
             set_age(&leftover, 2 * STALE_RECORD_AGE);
             empty(Some(&home_trash), items);
             assert!(leftover.exists(), "{swapped:?}");
-            cleanup(root);
         }
     }
 
@@ -2983,7 +2905,6 @@ mod tests {
         assert!(!leftover.exists());
         assert!(info.join("notes.txt").exists());
         assert!(folder.join("inner").exists());
-        cleanup(root);
     }
 
     #[test]
@@ -3001,7 +2922,6 @@ mod tests {
             let listed = list_from(&home_trash).unwrap();
             assert_eq!(listed[0].original_path == path, usable, "{length}");
         }
-        cleanup(root);
     }
 
     #[test]
@@ -3022,7 +2942,6 @@ mod tests {
         let listed = list_from(&home_trash);
         mode(0o700);
         assert!(as_root || listed.is_err());
-        cleanup(root);
     }
 
     #[test]
@@ -3038,7 +2957,6 @@ mod tests {
 
         assert!(empty_from(&home_trash).is_err());
         assert!(id.files_path().exists());
-        cleanup(root);
     }
 
     // ── delete_permanently ───────────────────────────────────────────────
@@ -3050,7 +2968,6 @@ mod tests {
         std::fs::write(&file, b"x").unwrap();
         delete_permanently(&file).unwrap();
         assert!(!file.exists());
-        cleanup(dir);
     }
 
     #[test]
@@ -3061,7 +2978,6 @@ mod tests {
         std::fs::write(sub.join("nested/leaf.txt"), b"x").unwrap();
         delete_permanently(&sub).unwrap();
         assert!(!sub.exists());
-        cleanup(dir);
     }
 
     #[test]
@@ -3080,7 +2996,5 @@ mod tests {
             real.join("keep.txt").exists(),
             "the real target is untouched"
         );
-
-        cleanup(dir);
     }
 }

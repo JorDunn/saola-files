@@ -3370,6 +3370,7 @@ mod safety_tests {
     use crate::core::fs::entry::FileEntry;
     use crate::core::vfs::{DirEvent, FsStats, ReadStream, WriteSink};
     use crate::modules::local::LocalBackend;
+    use crate::test_dir::TestDir;
     use async_trait::async_trait;
     use std::os::unix::fs::PermissionsExt;
     use std::path::{Path, PathBuf};
@@ -3380,23 +3381,8 @@ mod safety_tests {
 
     /// A fresh directory (pid + time + per-process counter: see
     /// `tests::tempdir` for why the counter matters).
-    fn tempdir() -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "skidbladnir-ops-safety-{}-{nanos}-{n}",
-            std::process::id()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        dir
-    }
-
-    fn cleanup(dir: PathBuf) {
-        let _ = std::fs::remove_dir_all(dir);
+    fn tempdir() -> TestDir {
+        TestDir::new("ops")
     }
 
     /// Every engine temporary (`PARTIAL_PREFIX`/`REPLACED_PREFIX`) in `dir`.
@@ -3867,7 +3853,7 @@ mod safety_tests {
 
     /// Source with [`new_bytes`] in `src/f.bin`, destination `dst/f.bin`
     /// holding [`OLD`]. Returns `(root, source, dest)`.
-    fn overwrite_fixture() -> (PathBuf, PathBuf, PathBuf) {
+    fn overwrite_fixture() -> (TestDir, PathBuf, PathBuf) {
         let root = tempdir();
         std::fs::create_dir(root.join("src")).unwrap();
         std::fs::create_dir(root.join("dst")).unwrap();
@@ -3894,7 +3880,6 @@ mod safety_tests {
         assert_eq!(std::fs::read(&dest).unwrap(), OLD, "original untouched");
         assert_eq!(std::fs::read(&source).unwrap(), new_bytes(), "source kept");
         assert!(temporaries(&root.join("dst")).is_empty(), "no temp left");
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -3940,7 +3925,6 @@ mod safety_tests {
         assert_eq!(std::fs::read(&dest).unwrap(), OLD);
         assert_eq!(std::fs::read(&source).unwrap(), new_bytes());
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -3961,7 +3945,6 @@ mod safety_tests {
         let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o640);
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -3986,7 +3969,6 @@ mod safety_tests {
         assert_eq!(std::fs::read(dest.join("inside")).unwrap(), OLD);
         assert!(source.exists());
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -4014,7 +3996,6 @@ mod safety_tests {
             [(_, VfsError::PermissionDenied { .. })]
         ));
         assert_eq!(std::fs::read(&dest).unwrap(), OLD);
-        cleanup(root);
     }
 
     fn running_as_root() -> bool {
@@ -4047,7 +4028,6 @@ mod safety_tests {
         assert!(!std::fs::symlink_metadata(&dest).unwrap().is_symlink());
         assert_eq!(std::fs::read(&dest).unwrap(), new_bytes());
         assert_eq!(std::fs::read(&target).unwrap(), OLD, "target untouched");
-        cleanup(root);
     }
 
     // ── a file onto itself ──────────────────────────────────────────────
@@ -4058,7 +4038,7 @@ mod safety_tests {
         is_move: bool,
         choice: ConflictChoice,
         link: impl Fn(&Path) -> PathBuf,
-    ) -> (PathBuf, ExecContext) {
+    ) -> (TestDir, ExecContext) {
         let dir = tempdir();
         let file = dir.join("f.txt");
         std::fs::write(&file, OLD).unwrap();
@@ -4123,7 +4103,6 @@ mod safety_tests {
                     if let Ok(meta) = std::fs::symlink_metadata(dir.join("soft.txt")) {
                         assert!(meta.is_symlink());
                     }
-                    cleanup(dir);
                 }
             }
         }
@@ -4134,13 +4113,12 @@ mod safety_tests {
         for is_move in [false, true] {
             for spelling in [same_path as fn(&Path) -> PathBuf, dot_path, hard_link] {
                 let (dir, _ctx) = onto_itself(is_move, ConflictChoice::RenameCopy, spelling).await;
-                let copy = std::fs::read_dir(&dir)
+                let copy = std::fs::read_dir(&*dir)
                     .unwrap()
                     .filter_map(Result::ok)
                     .find(|entry| entry.file_name().to_string_lossy().contains("(copy)"))
                     .expect("a fresh name was written");
                 assert_eq!(std::fs::read(copy.path()).unwrap(), OLD);
-                cleanup(dir);
             }
         }
     }
@@ -4191,7 +4169,6 @@ mod safety_tests {
                 assert_eq!(std::fs::read(dir.join("f (copy).txt")).unwrap(), OLD);
             }
             assert!(temporaries(&dir).is_empty());
-            cleanup(dir);
         }
     }
 
@@ -4216,7 +4193,6 @@ mod safety_tests {
         assert_eq!(*seen.lock().unwrap(), Some(true), "source there at close");
         assert!(!source.exists(), "and removed after");
         assert_eq!(std::fs::read(&dest).unwrap(), new_bytes());
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -4241,7 +4217,6 @@ mod safety_tests {
             assert_eq!(ctx.files_done, 0);
             assert_eq!(std::fs::read(&source).unwrap(), new_bytes());
             assert!(!dest.exists(), "no partial file");
-            cleanup(root);
         }
     }
 
@@ -4268,7 +4243,6 @@ mod safety_tests {
         // Not ours to delete: it may belong to a copy still running.
         assert_eq!(std::fs::read(&leftover).unwrap(), b"half a file");
         assert_eq!(temporaries(&dst).len(), 1);
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -4295,7 +4269,6 @@ mod safety_tests {
         assert_eq!(std::fs::read(dir.join("free")).unwrap(), b"new");
         assert_eq!(std::fs::read(dir.join("taken-1")).unwrap(), b"leftover");
         assert_eq!(std::fs::read(&precious).unwrap(), OLD);
-        cleanup(dir);
     }
 
     #[test]
@@ -4326,7 +4299,6 @@ mod safety_tests {
         assert_eq!(std::fs::read(&dest).unwrap(), new_bytes());
         assert!(!source.exists(), "a successful Move removes its source");
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -4345,7 +4317,6 @@ mod safety_tests {
         assert_eq!(std::fs::read(&dest).unwrap(), OLD, "renamed back");
         assert_eq!(std::fs::read(&source).unwrap(), new_bytes());
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     // ── review round: the fallback, identity, permissions, clashes ──────
@@ -4407,7 +4378,6 @@ mod safety_tests {
         assert_eq!(std::fs::read(dest.join("inside")).unwrap(), OLD);
         assert_eq!(renamed.lock().unwrap().len(), 1, "only the plain rename");
         assert!(temporaries(&root.join("dst")).is_empty(), "temp removed");
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -4437,7 +4407,6 @@ mod safety_tests {
             }
             assert_eq!(renamed.lock().unwrap().len(), 1, "no aside attempt");
             assert!(temporaries(&dir).is_empty(), "temp removed");
-            cleanup(dir);
         }
     }
 
@@ -4457,7 +4426,6 @@ mod safety_tests {
         assert!(matches!(result, Err(VfsError::Other { message }) if message == "Failure"));
         assert_eq!(renamed.lock().unwrap().len(), 1, "no aside attempt");
         assert!(temporaries(&dir).is_empty());
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -4486,7 +4454,6 @@ mod safety_tests {
         assert!(message.contains(&replaced[0].0), "{message}");
         assert!(!dest.exists());
         assert_eq!(std::fs::read(&source).unwrap(), new_bytes(), "Move kept it");
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -4514,7 +4481,6 @@ mod safety_tests {
         };
         assert!(message.contains(&replaced[0].0), "{message}");
         assert!(!source.exists(), "the destination is complete, so it went");
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -4533,7 +4499,6 @@ mod safety_tests {
         assert_eq!(std::fs::read(&dest).unwrap(), OLD);
         assert_eq!(std::fs::read(&source).unwrap(), new_bytes());
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -4557,14 +4522,13 @@ mod safety_tests {
         assert_eq!(std::fs::read(&dest).unwrap(), OLD);
         assert_eq!(std::fs::read(&source).unwrap(), new_bytes());
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     #[tokio::test]
     async fn a_move_overwrite_removes_its_source_only_after_the_copy_is_in_place() {
         // The failure half (placement fails, source kept) is
         // `a_no_replace_backend_that_cannot_place_the_copy_restores_the_original`.
-        let (root, source, dest) = overwrite_fixture();
+        let (_root, source, dest) = overwrite_fixture();
         let seen = Arc::new(Mutex::new(None));
         let mut backend = FaultyBackend::new(Fault::None);
         backend.source_at_place = Some((source.clone(), seen.clone()));
@@ -4581,12 +4545,11 @@ mod safety_tests {
         assert_eq!(*seen.lock().unwrap(), Some(true), "there while placing");
         assert!(!source.exists(), "removed after");
         assert_eq!(std::fs::read(&dest).unwrap(), new_bytes());
-        cleanup(root);
     }
 
     #[tokio::test]
     async fn overwriting_a_private_file_keeps_it_private_throughout() {
-        let (root, source, dest) = overwrite_fixture();
+        let (_root, source, dest) = overwrite_fixture();
         std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(0o600)).unwrap();
         let during = Arc::new(Mutex::new(None));
         let ctx = copy_one(
@@ -4604,7 +4567,6 @@ mod safety_tests {
         let mode = std::fs::metadata(&dest).unwrap().permissions().mode();
         assert_eq!(mode & 0o777, 0o600);
         assert_eq!(std::fs::read(&dest).unwrap(), new_bytes());
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -4632,14 +4594,13 @@ mod safety_tests {
         assert_eq!(std::fs::read(&dest).unwrap(), OLD);
         assert_eq!(std::fs::read(&source).unwrap(), new_bytes());
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     #[tokio::test]
     async fn a_copy_overwrite_goes_on_when_identity_cannot_be_checked() {
         // A Copy never removes its source, so replacing by rename is safe
         // even if the two turn out to be one file.
-        let (root, source, dest) = overwrite_fixture();
+        let (_root, source, dest) = overwrite_fixture();
         let mut backend = FaultyBackend::new(Fault::None);
         backend.identity_fails = true;
         let ctx = copy_one(
@@ -4654,7 +4615,6 @@ mod safety_tests {
         assert!(ctx.errors.is_empty(), "{:?}", ctx.errors);
         assert_eq!(std::fs::read(&dest).unwrap(), new_bytes());
         assert_eq!(std::fs::read(&source).unwrap(), new_bytes());
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -4673,7 +4633,6 @@ mod safety_tests {
         assert_eq!(temp, Location::local(dir.join("free")));
         sink.close().await.unwrap();
         assert_eq!(std::fs::read(dir.join("taken")).unwrap(), b"leftover");
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -4694,7 +4653,6 @@ mod safety_tests {
         .await;
         assert!(matches!(result, Err(VfsError::NotFound { .. })));
         assert_eq!(tries, 1);
-        cleanup(dir);
     }
 
     // ── a same-backend Move never replaces without an Overwrite (#122) ───
@@ -4703,7 +4661,7 @@ mod safety_tests {
 
     /// `src/f.txt` holding [`NEW`] and `dst/f.txt` holding [`OLD`].
     /// Returns `(root, source, dest)`.
-    fn move_fixture() -> (PathBuf, PathBuf, PathBuf) {
+    fn move_fixture() -> (TestDir, PathBuf, PathBuf) {
         let root = tempdir();
         std::fs::create_dir(root.join("src")).unwrap();
         std::fs::create_dir(root.join("dst")).unwrap();
@@ -4804,7 +4762,6 @@ mod safety_tests {
                 }
             }
             assert!(temporaries(&root.join("dst")).is_empty());
-            cleanup(root);
         }
     }
 
@@ -4835,7 +4792,6 @@ mod safety_tests {
                 } else {
                     assert_eq!(read(&target), OLD);
                 }
-                cleanup(root);
             }
         }
     }
@@ -4853,12 +4809,11 @@ mod safety_tests {
         assert_eq!(before.ino(), after.ino(), "moved, not copied");
         assert_eq!(before.mtime_nsec(), after.mtime_nsec());
         assert_eq!(after.permissions().mode() & 0o777, 0o600);
-        cleanup(root);
     }
 
     /// `src/d` = `{same: NEW, only-src: NEW, sub/deep: NEW}` and `dst/d` =
     /// `{same: OLD, only-dst: OLD, sub/deep: OLD}`.
-    fn folder_fixture() -> PathBuf {
+    fn folder_fixture() -> TestDir {
         let root = tempdir();
         for (side, own, bytes) in [("src", "only-src", NEW), ("dst", "only-dst", OLD)] {
             let d = root.join(side).join("d");
@@ -4905,7 +4860,6 @@ mod safety_tests {
                 assert!(errors.is_empty(), "{errors:?}");
                 assert!(!present(&src), "nothing left to keep it for");
             }
-            cleanup(root);
         }
     }
 
@@ -4935,7 +4889,6 @@ mod safety_tests {
                     let taken_name = root.join("dst/x").display().to_string();
                     assert!(err.to_string().contains(&taken_name), "{err}");
                 }
-                cleanup(root);
             }
         }
     }
@@ -4964,7 +4917,6 @@ mod safety_tests {
             }
             assert_eq!(read(dir.join("f.txt")), OLD);
             assert_eq!(read(dir.join("full/inside")), OLD);
-            cleanup(root);
         }
     }
 
@@ -4988,7 +4940,6 @@ mod safety_tests {
             assert_eq!(read(&source), NEW, "hard={hard}: the original stays");
             assert_eq!(read(into.join("f (copy).txt")), NEW);
             assert_eq!(read(into.join("f.txt")), NEW);
-            cleanup(root);
         }
     }
 
@@ -5007,7 +4958,6 @@ mod safety_tests {
             assert_eq!(prompts, 1);
             assert!(!std::fs::symlink_metadata(&dest).unwrap().is_symlink());
             assert_eq!(read(&dest), OLD);
-            cleanup(root);
         }
     }
 
@@ -5026,7 +4976,6 @@ mod safety_tests {
         assert!(moved.is_dir(), "the only real folder");
         assert_eq!(read(root.join("dst/d/f")), OLD);
         assert!(!present(root.join("src/d")));
-        cleanup(root);
     }
 
     /// Moves `source` onto `dest` with Overwrite through `backend`, renames
@@ -5062,7 +5011,6 @@ mod safety_tests {
             assert_eq!(read(&dest), OLD);
             assert_eq!(read(&source), NEW);
             assert!(temporaries(&root.join("dst")).is_empty());
-            cleanup(root);
         }
     }
 
@@ -5076,7 +5024,6 @@ mod safety_tests {
         assert_eq!(read(&dest), NEW);
         assert!(!present(&source));
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -5103,7 +5050,6 @@ mod safety_tests {
         assert_eq!(ctx.errors.len(), 1);
         let message = ctx.errors[0].1.to_string();
         assert!(message.contains(new) && message.contains(old), "{message}");
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -5117,7 +5063,6 @@ mod safety_tests {
         assert_eq!(read(&dest), NEW);
         assert!(!present(&source));
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -5131,7 +5076,6 @@ mod safety_tests {
         assert!(!moved_aside(&renamed, &dest), "{renamed:?}");
         assert_eq!(read(&dest), OLD);
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     /// Whether a rename was asked for that takes `dest` away or puts
@@ -5146,33 +5090,24 @@ mod safety_tests {
 
     #[tokio::test]
     async fn an_overwriting_move_between_real_disks_never_moves_the_old_file_aside() {
-        use std::os::unix::fs::MetadataExt;
-        // Needs a second filesystem. /dev/shm is one on an ordinary Linux
-        // machine; where it isn't, the injected version below still runs.
-        let shm = Path::new("/dev/shm");
+        // Needs a second filesystem. Where there is none, the injected
+        // version below still runs.
         let (root, _, dest) = move_fixture();
-        let here = std::fs::metadata(&root).unwrap().dev();
-        let away = shm.join(root.file_name().unwrap());
-        if !std::fs::metadata(shm).is_ok_and(|meta| meta.dev() != here)
-            || std::fs::create_dir(&away).is_err()
-        {
+        let Some(away) = TestDir::on_another_disk(&root, "ops-away") else {
             eprintln!("skipped: no second filesystem at /dev/shm");
-            cleanup(root);
             return;
-        }
+        };
         let source = away.join("f.txt");
         std::fs::write(&source, NEW).unwrap();
         let backend = FaultyBackend::new(Fault::None);
         let renamed = backend.renamed.clone();
         let ctx = overwrite_by_rename(backend, &source, &dest).await;
         let source_left = present(&source);
-        cleanup(away);
         assert!(!moved_aside(&renamed, &dest), "{renamed:?}");
         assert!(ctx.errors.is_empty(), "{:?}", ctx.errors);
         assert_eq!(read(&dest), NEW);
         assert!(!source_left);
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -5199,7 +5134,6 @@ mod safety_tests {
         assert_eq!(read(&dest), OLD, "not half a move");
         assert_eq!(read(&source), NEW);
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -5217,7 +5151,6 @@ mod safety_tests {
         assert_eq!(read(&dest), NEW, "replaced, as asked");
         assert_eq!(read(&source), NEW, "the source stays");
         assert!(temporaries(&root.join("dst")).is_empty());
-        cleanup(root);
     }
 
     // ── a folder is never copied or moved into itself ────────────────────
@@ -5293,24 +5226,21 @@ mod safety_tests {
     }
 
     /// `src/the-folder/{f, sub/deep/g}` and an empty `dst`. Returns the root
-    /// and the folder. Remove it with [`cleanup_nest`].
+    /// and the folder; the first of the three keeps the temporary folder.
     ///
     /// The root's own path is long, so that a copy running away into itself
     /// hits the path length limit within a hundred levels. From a short path
     /// it would go on to the depth limit.
-    fn nest_fixture() -> (PathBuf, PathBuf) {
-        let mut root = tempdir();
+    fn nest_fixture() -> (TestDir, PathBuf, PathBuf) {
+        let top = tempdir();
+        let mut root = top.to_path_buf();
         root.extend(std::iter::repeat_n("p".repeat(200), PADDING_LEVELS));
         let folder = root.join("src/the-folder");
         std::fs::create_dir_all(folder.join("sub/deep")).unwrap();
         std::fs::create_dir(root.join("dst")).unwrap();
         std::fs::write(folder.join("f"), OLD).unwrap();
         std::fs::write(folder.join("sub/deep/g"), OLD).unwrap();
-        (root, folder)
-    }
-
-    fn cleanup_nest(root: PathBuf) {
-        cleanup(root.ancestors().nth(PADDING_LEVELS).unwrap().to_path_buf());
+        (top, root, folder)
     }
 
     /// The one error is `source` refused as going into itself.
@@ -5325,7 +5255,7 @@ mod safety_tests {
     async fn a_folder_is_never_copied_or_moved_into_itself() {
         for kind in [OpKind::Copy, OpKind::Move] {
             for into in ["", "sub", "sub/deep", "link", "link/deep", "sub/../sub"] {
-                let (root, folder) = nest_fixture();
+                let (_top, root, folder) = nest_fixture();
                 // A link outside the folder that leads into it: no part of
                 // the destination's own spelling names the folder.
                 std::os::unix::fs::symlink(folder.join("sub"), root.join("link")).unwrap();
@@ -5341,7 +5271,6 @@ mod safety_tests {
                 assert_refused(&errors, &folder, &what);
                 assert_eq!(prompts, 0, "{what}: nothing to ask");
                 assert_eq!(snapshot(&root), before, "{what}: nothing written");
-                cleanup_nest(root);
             }
         }
     }
@@ -5349,7 +5278,7 @@ mod safety_tests {
     #[tokio::test]
     async fn only_the_folder_going_into_itself_is_refused_and_the_rest_proceed() {
         for kind in [OpKind::Copy, OpKind::Move] {
-            let (root, folder) = nest_fixture();
+            let (_top, root, folder) = nest_fixture();
             let (file, other) = (root.join("src/file"), root.join("src/other"));
             std::fs::write(&file, NEW).unwrap();
             std::fs::create_dir(&other).unwrap();
@@ -5364,7 +5293,6 @@ mod safety_tests {
             assert_eq!(present(&file), kind == OpKind::Copy);
             assert_eq!(present(&other), kind == OpKind::Copy);
             assert_eq!(read(folder.join("f")), OLD);
-            cleanup_nest(root);
         }
     }
 
@@ -5392,7 +5320,6 @@ mod safety_tests {
                     .any(|(_, err)| err.to_string().contains("itself"));
                 assert!(!refused, "{kind:?} {through_link}: {errors:?}");
                 assert_eq!(read(real.join("foo/f")), NEW);
-                cleanup(root);
             }
         }
     }
@@ -5401,7 +5328,7 @@ mod safety_tests {
     async fn pasting_a_folder_where_it_already_is_makes_a_copy_beside_it() {
         // Directly, and through a link to its parent.
         for through_link in [false, true] {
-            let (root, folder) = nest_fixture();
+            let (_top, root, folder) = nest_fixture();
             std::os::unix::fs::symlink(root.join("src"), root.join("link")).unwrap();
             let into = root.join(if through_link { "link" } else { "src" });
             let before = snapshot(&folder);
@@ -5417,7 +5344,6 @@ mod safety_tests {
                 assert_eq!(snapshot(&copy).len(), before.len());
                 assert_eq!(snapshot(&folder), before, "the original is untouched");
             }
-            cleanup_nest(root);
         }
     }
 
@@ -5432,7 +5358,6 @@ mod safety_tests {
         assert_eq!(prompts, 0);
         let expected = [(folder, None), (root.join("v1.2 (copy)"), None)];
         assert_eq!(snapshot(&root), expected);
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -5451,13 +5376,12 @@ mod safety_tests {
         assert!(ctx.errors.is_empty(), "{:?}", ctx.errors);
         assert_eq!(snapshot(&root.join("d (copy)")), [], "theirs stays theirs");
         assert_eq!(read(root.join("d (copy 2)/f")), NEW);
-        cleanup(root);
     }
 
     // ── links ────────────────────────────────────────────────────────────
 
     /// `src/real/f`, an empty `dst`, and `src/l` linking to `target`.
-    fn link_fixture(target: &str) -> (PathBuf, PathBuf) {
+    fn link_fixture(target: &str) -> (TestDir, PathBuf) {
         let root = tempdir();
         std::fs::create_dir_all(root.join("src/real")).unwrap();
         std::fs::create_dir(root.join("dst")).unwrap();
@@ -5488,7 +5412,6 @@ mod safety_tests {
             let (_, errors) = paste(OpKind::Copy, &[&src], &dst, choice).await;
             assert!(errors.is_empty(), "{target}: {errors:?}");
             assert_eq!(target_of(dst.join("src/l")), Path::new(target));
-            cleanup(root);
         }
     }
 
@@ -5504,7 +5427,6 @@ mod safety_tests {
                 .is_symlink()
         );
         assert_eq!(read(dst.join("l")), OLD);
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -5542,7 +5464,6 @@ mod safety_tests {
                     }
                 }
                 assert_eq!(errors.is_empty(), choice != Overwrite || holder != "folder");
-                cleanup(root);
             }
         }
     }
@@ -5566,7 +5487,6 @@ mod safety_tests {
                         assert!(!present(copy));
                     }
                     assert_eq!(target_of(&link), Path::new(target), "{kind:?} {choice:?}");
-                    cleanup(root);
                 }
             }
         }
@@ -5617,7 +5537,6 @@ mod safety_tests {
                     assert_eq!(read(copied.join("planted")), NEW, "{what}");
                     assert_eq!(temporaries(copied.parent().unwrap()), [""; 0], "{what}");
                     assert_eq!(present(&pack), kind == OpKind::Copy, "{what}");
-                    cleanup(root);
                 }
             }
         }
@@ -5640,7 +5559,6 @@ mod safety_tests {
                 assert_eq!(read(root.join("kept")), OLD);
                 assert_eq!(snapshot(&root.join("folder")), []);
                 assert!(!present(root.join("gone")));
-                cleanup(root);
             }
         }
     }
@@ -5682,7 +5600,6 @@ mod safety_tests {
                     let reason = errors[0].1.to_string();
                     assert_eq!(reason, crate::tr!("copy-names-taken", name = "x"), "{what}");
                     assert_eq!(snapshot(&root), before, "{what}");
-                    cleanup(root);
                 }
             }
         }
@@ -5723,7 +5640,6 @@ mod safety_tests {
                     if taken {
                         assert_eq!(read(&dest), OLD, "{what}");
                     }
-                    cleanup(root);
                 }
             }
         }
@@ -5748,7 +5664,6 @@ mod safety_tests {
             assert_eq!(reason, crate::tr!("copy-link-missing"));
             assert_eq!(target_of(&link), Path::new("real"), "still there");
             assert_eq!(present(&dest), taken);
-            cleanup(root);
         }
     }
 
@@ -5770,7 +5685,6 @@ mod safety_tests {
             assert_eq!(snapshot(&root.join("dst")), []);
         }
         std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o700)).unwrap();
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -5784,7 +5698,6 @@ mod safety_tests {
             let (_, errors) = paste(OpKind::Copy, &[&link], &src, choice).await;
             assert!(errors.is_empty(), "{errors:?}");
             assert_eq!(target_of(src.join(expected)), Path::new(target));
-            cleanup(root);
         }
     }
 
@@ -5806,7 +5719,6 @@ mod safety_tests {
             assert_eq!(target_of(&dest), Path::new("real"));
             assert!(!present(&link));
             assert_eq!(read(root.join("src/real/f")), OLD);
-            cleanup(root);
         }
     }
 
@@ -5829,7 +5741,6 @@ mod safety_tests {
                 assert_eq!(ctx.errors[0].1, link_unsupported());
                 assert_eq!(snapshot(&root.join("dst")), []);
                 assert_eq!(target_of(&link), Path::new("real"));
-                cleanup(root);
             }
         }
     }
@@ -5837,7 +5748,7 @@ mod safety_tests {
     #[tokio::test]
     async fn a_link_to_a_folder_above_is_not_a_folder_going_into_itself() {
         for kind in [OpKind::Copy, OpKind::Move] {
-            let (root, folder) = nest_fixture();
+            let (_top, root, folder) = nest_fixture();
             let link = root.join("up");
             std::os::unix::fs::symlink(&folder, &link).unwrap();
             let dest_dir = folder.join("sub");
@@ -5850,7 +5761,6 @@ mod safety_tests {
                 assert!(errors.is_empty(), "{errors:?}");
                 assert_eq!(std::fs::read_link(dest_dir.join("up")).unwrap(), folder);
             }
-            cleanup_nest(root);
         }
     }
 
@@ -5858,7 +5768,7 @@ mod safety_tests {
     async fn a_folder_whose_destination_cannot_be_checked_is_refused() {
         // End to end: a symlink loop can't be examined.
         for kind in [OpKind::Copy, OpKind::Move] {
-            let (root, folder) = nest_fixture();
+            let (_top, root, folder) = nest_fixture();
             let looped = root.join("loop");
             std::os::unix::fs::symlink(&looped, &looped).unwrap();
             let before = snapshot(&root);
@@ -5866,7 +5776,6 @@ mod safety_tests {
             assert_eq!(errors.len(), 1, "{errors:?}");
             assert!(errors[0].1.to_string().contains("couldn't be checked"));
             assert_eq!(snapshot(&root), before);
-            cleanup_nest(root);
         }
     }
 
@@ -5888,7 +5797,6 @@ mod safety_tests {
             assert!(reason.contains("couldn't be checked"), "{reason}");
             assert!(reason.contains("connection"), "says why: {reason}");
             assert_eq!(snapshot(&root), before);
-            cleanup(root);
         }
     }
 }
@@ -5897,6 +5805,7 @@ mod safety_tests {
 mod tests {
     use super::*;
     use crate::core::vfs::Location;
+    use crate::test_dir::TestDir;
     use std::os::unix::ffi::OsStrExt;
     use std::path::PathBuf;
 
@@ -6013,15 +5922,6 @@ mod tests {
         }
     }
 
-    /// A test folder that goes away also when its test fails.
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// Runs `kind` on `source` into `into`, answering "Keep both".
     async fn keep_both(kind: OpKind, source: &Path, into: &Path) -> Vec<OpEvent> {
         let request = OpRequest::new(
@@ -6066,15 +5966,15 @@ mod tests {
         ];
         for kind in [OpKind::Copy, OpKind::Move] {
             for [name, first, second] in cases {
-                let src = Scratch(tempdir());
-                let dst = Scratch(tempdir());
+                let src = tempdir();
+                let dst = tempdir();
                 let file = std::ffi::OsStr::from_bytes(name);
-                let source = src.0.join(file);
-                std::fs::write(dst.0.join(file), b"already there").unwrap();
+                let source = src.join(file);
+                std::fs::write(dst.join(file), b"already there").unwrap();
 
                 for contents in [b"one", b"two"] {
                     std::fs::write(&source, contents).unwrap();
-                    let events = keep_both(kind, &source, &dst.0).await;
+                    let events = keep_both(kind, &source, &dst).await;
                     assert!(
                         matches!(events.last(), Some(OpEvent::Finished { errors, .. }) if errors.is_empty())
                     );
@@ -6087,7 +5987,7 @@ mod tests {
                     (second.to_vec(), b"two".to_vec()),
                 ];
                 expected.sort();
-                assert_eq!(files_by_name_bytes(&dst.0), expected, "{kind:?}");
+                assert_eq!(files_by_name_bytes(&dst), expected, "{kind:?}");
             }
         }
     }
@@ -6099,26 +5999,23 @@ mod tests {
         use std::os::unix::ffi::OsStrExt;
         for odd_byte in [b'x', 0xFF] {
             for kind in [OpKind::Copy, OpKind::Move] {
-                let src = Scratch(tempdir());
-                let dst = Scratch(tempdir());
+                let src = tempdir();
+                let dst = tempdir();
                 let mut name = vec![b'n'; 250];
                 name[0] = odd_byte;
                 let file = std::ffi::OsStr::from_bytes(&name);
-                std::fs::write(src.0.join(file), b"new").unwrap();
-                std::fs::write(dst.0.join(file), b"already there").unwrap();
+                std::fs::write(src.join(file), b"new").unwrap();
+                std::fs::write(dst.join(file), b"already there").unwrap();
 
-                let events = keep_both(kind, &src.0.join(file), &dst.0).await;
+                let events = keep_both(kind, &src.join(file), &dst).await;
 
                 assert!(
                     matches!(events.last(), Some(OpEvent::Finished { errors, .. }) if errors.len() == 1),
                     "{kind:?}"
                 );
+                assert_eq!(files_by_name_bytes(&src), [(name.clone(), b"new".to_vec())]);
                 assert_eq!(
-                    files_by_name_bytes(&src.0),
-                    [(name.clone(), b"new".to_vec())]
-                );
-                assert_eq!(
-                    files_by_name_bytes(&dst.0),
+                    files_by_name_bytes(&dst),
                     [(name.clone(), b"already there".to_vec())]
                 );
             }
@@ -6142,25 +6039,8 @@ mod tests {
     /// directory and delete or overwrite each other's files (issue #106).
     /// `create_dir` (not `create_dir_all`) also refuses a name that somehow
     /// exists already instead of silently sharing it.
-    fn tempdir() -> PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let mut dir = std::env::temp_dir();
-        let unique = format!(
-            "skidbladnir-ops-test-{}-{}-{n}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        dir.push(unique);
-        std::fs::create_dir(&dir).unwrap();
-        dir
-    }
-
-    fn cleanup(dir: PathBuf) {
-        let _ = std::fs::remove_dir_all(dir);
+    fn tempdir() -> TestDir {
+        TestDir::new("ops")
     }
 
     /// Drains `stream` to completion, auto-answering every `Conflict` with
@@ -6231,9 +6111,6 @@ mod tests {
         );
         // The source tree is untouched — this was a copy, not a move.
         assert!(src_root.join("a.txt").exists());
-
-        cleanup(src_root);
-        cleanup(dst_root);
     }
 
     #[tokio::test]
@@ -6264,9 +6141,6 @@ mod tests {
 
         let copied = dst_root.join(raw_name);
         assert_eq!(std::fs::read(&copied).unwrap(), b"x");
-
-        cleanup(src_root);
-        cleanup(dst_root);
     }
 
     #[tokio::test]
@@ -6297,8 +6171,6 @@ mod tests {
 
         assert!(!root.join("from/f.txt").exists());
         assert_eq!(std::fs::read(root.join("to/f.txt")).unwrap(), b"data");
-
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -6329,9 +6201,6 @@ mod tests {
 
         assert!(!src_root.join("dir").exists());
         assert_eq!(std::fs::read(dst_root.join("dir/f.txt")).unwrap(), b"data");
-
-        cleanup(src_root);
-        cleanup(dst_root);
     }
 
     #[tokio::test]
@@ -6362,9 +6231,6 @@ mod tests {
             matches!(events.last(), Some(OpEvent::Finished { errors, .. }) if errors.is_empty())
         );
         assert_eq!(std::fs::read(dst_root.join("f.txt")).unwrap(), b"new");
-
-        cleanup(src_root);
-        cleanup(dst_root);
     }
 
     #[tokio::test]
@@ -6394,9 +6260,6 @@ mod tests {
             matches!(events.last(), Some(OpEvent::Finished { errors, .. }) if errors.is_empty())
         );
         assert_eq!(std::fs::read(dst_root.join("f.txt")).unwrap(), b"old");
-
-        cleanup(src_root);
-        cleanup(dst_root);
     }
 
     #[tokio::test]
@@ -6430,9 +6293,6 @@ mod tests {
             std::fs::read(dst_root.join("f (copy).txt")).unwrap(),
             b"new"
         );
-
-        cleanup(src_root);
-        cleanup(dst_root);
     }
 
     #[tokio::test]
@@ -6473,9 +6333,6 @@ mod tests {
         );
         assert_eq!(std::fs::read(dst_root.join("a.txt")).unwrap(), b"a-new");
         assert_eq!(std::fs::read(dst_root.join("b.txt")).unwrap(), b"b-new");
-
-        cleanup(src_root);
-        cleanup(dst_root);
     }
 
     #[tokio::test]
@@ -6506,8 +6363,6 @@ mod tests {
             assert_eq!(errors[0].0, gone);
             assert_eq!(std::fs::read(src_root.join("a.txt")).unwrap(), b"new");
             assert_eq!(std::fs::read(dst_root.join("a.txt")).unwrap(), b"old");
-            cleanup(src_root);
-            cleanup(dst_root);
         }
     }
 
@@ -6564,9 +6419,6 @@ mod tests {
             std::fs::read(src_root.join("big.bin")).unwrap().len(),
             payload.len()
         );
-
-        cleanup(src_root);
-        cleanup(dst_root);
     }
 
     // ── a failed destination write is a failed copy, with no partial file ─
@@ -6598,7 +6450,6 @@ mod tests {
         )
         .await;
         assert!(result.is_err(), "ENOSPC must not look like success");
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -6626,7 +6477,6 @@ mod tests {
         .await;
         assert!(matches!(err, VfsError::Other { .. }));
         assert!(!dest_path.exists(), "the partial file is removed");
-        cleanup(dir);
     }
 
     // ── Trash and delete ────────────────────────────────────────────────
@@ -6988,7 +6838,6 @@ mod tests {
             b"keep",
             "the link's target must be untouched"
         );
-        cleanup(root);
     }
 
     #[tokio::test]
@@ -7097,13 +6946,13 @@ mod tests {
         let events = collect(run(&request)).await;
         assert!(errors_of(&events).is_empty());
         assert!(!root.join("t").exists());
-        cleanup(root);
     }
 
     #[tokio::test]
     async fn trash_moves_each_source_and_announces_it_for_undo() {
         let root = tempdir();
-        let trash_root = tempdir().join("Trash");
+        let trash_parent = tempdir();
+        let trash_root = trash_parent.join("Trash");
         std::fs::write(root.join("a.txt"), b"a").unwrap();
         std::fs::create_dir(root.join("d")).unwrap();
         std::fs::write(root.join("d/inner"), b"i").unwrap();
@@ -7138,9 +6987,6 @@ mod tests {
             assert_eq!(trash::restore(id).unwrap(), original.path);
         }
         assert_eq!(std::fs::read(root.join("d/inner")).unwrap(), b"i");
-
-        cleanup(root);
-        cleanup(trash_root.parent().unwrap().to_path_buf());
     }
 
     #[tokio::test]
@@ -7163,7 +7009,6 @@ mod tests {
         let request = delete_request(vec![Location::local(root.join("f"))]);
         let events = collect(run(&request)).await;
         assert!(!events.iter().any(|e| matches!(e, OpEvent::Trashed { .. })));
-        cleanup(root);
     }
 
     // ── Descent safety, hostile names, bounds, cancel ───────────────────
@@ -7417,6 +7262,5 @@ mod tests {
 
         assert_eq!(errors_of(&events).len(), 1);
         assert_eq!(std::fs::read(root.join("keep.txt")).unwrap(), b"keep");
-        cleanup(root);
     }
 }

@@ -1232,6 +1232,7 @@ mod tests {
     }
 
     use super::*;
+    use crate::test_dir::TestDir;
     use std::os::unix::ffi::OsStrExt;
 
     fn backend() -> LocalBackend {
@@ -1263,8 +1264,6 @@ mod tests {
         let file = entries.iter().find(|e| e.name == "a.txt").unwrap();
         assert_eq!(file.kind, EntryKind::File);
         assert_eq!(file.size, 2);
-
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1276,8 +1275,6 @@ mod tests {
         let entries = backend().list(&Location::local(&dir)).await.unwrap();
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name.as_bytes(), raw_name.as_bytes());
-
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1302,7 +1299,6 @@ mod tests {
         let result = backend().list(&Location::local(&locked)).await;
 
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
-        cleanup(dir);
 
         assert!(matches!(result, Err(VfsError::PermissionDenied { .. })));
     }
@@ -1318,8 +1314,6 @@ mod tests {
         assert!(link.is_symlink);
         // Never resolved to `Directory`, even though the target is one.
         assert_eq!(link.kind, EntryKind::Other);
-
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1378,8 +1372,6 @@ mod tests {
             next_event(&mut stream).await,
             DirEvent::Created(OsString::from("new.txt"))
         );
-
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1394,8 +1386,6 @@ mod tests {
             next_event(&mut stream).await,
             DirEvent::Removed(OsString::from("gone.txt"))
         );
-
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1413,8 +1403,6 @@ mod tests {
                 to: OsString::from("new.txt"),
             }
         );
-
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1436,9 +1424,6 @@ mod tests {
             .expect("timed out waiting for the pairing window to close")
             .expect("watch stream ended unexpectedly");
         assert_eq!(event, DirEvent::Removed(OsString::from("leaving.txt")));
-
-        cleanup(dir);
-        cleanup(outside);
     }
 
     /// Waits for watch tasks to end. The limit is only a safety net, so that
@@ -1465,7 +1450,6 @@ mod tests {
         ended(tasks).await;
 
         assert_eq!(probe::instances_watching(&dir), 0);
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1480,8 +1464,6 @@ mod tests {
         ended(vec![task]).await;
 
         assert_eq!(probe::instances_watching(&dir), 0);
-        cleanup(dir);
-        cleanup(outside);
     }
 
     #[tokio::test]
@@ -1489,7 +1471,7 @@ mod tests {
         let dir = tempdir();
         let (mut stream, task) = spawn_watch(&Location::local(&dir)).unwrap();
 
-        std::fs::remove_dir(&dir).unwrap();
+        std::fs::remove_dir(&*dir).unwrap();
 
         let next = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
         assert_eq!(next.expect("the stream did not end"), None);
@@ -1543,8 +1525,6 @@ mod tests {
 
         backend().remove(&renamed).await.unwrap();
         assert!(!dir.join("renamed").exists());
-
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1562,7 +1542,6 @@ mod tests {
         }
 
         assert_eq!(collected, payload);
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1591,8 +1570,6 @@ mod tests {
             tokio::time::sleep(std::time::Duration::from_millis(5)).await;
         }
         assert_eq!(contents, vec![1, 2, 3, 4, 5]);
-
-        cleanup(dir);
     }
 
     // ── symlink / set_permissions / statfs ───────────────────────────────
@@ -1618,7 +1595,6 @@ mod tests {
             .unwrap();
         let stored = std::fs::read_link(&link).unwrap();
         assert_eq!(stored.as_os_str().as_bytes(), target.as_os_str().as_bytes());
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1633,7 +1609,6 @@ mod tests {
             std::fs::read_link(&link).unwrap(),
             Path::new("../sibling/x")
         );
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1673,7 +1648,6 @@ mod tests {
             assert!(matches!(answer, Err(VfsError::PermissionDenied { .. })));
         }
         std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(0o700)).unwrap();
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1690,7 +1664,6 @@ mod tests {
             .unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o600);
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1703,7 +1676,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, VfsError::AlreadyExists { .. }), "{err:?}");
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1739,7 +1711,6 @@ mod tests {
             .unwrap();
         let mode = std::fs::metadata(&file).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o600);
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1750,7 +1721,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, VfsError::NotFound { .. }), "{err:?}");
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1760,7 +1730,6 @@ mod tests {
         assert!(stats.total > 0);
         assert!(stats.free <= stats.total);
         assert!(stats.available <= stats.free);
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1771,7 +1740,6 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, VfsError::NotFound { .. }), "{err:?}");
-        cleanup(dir);
     }
 
     // ── tiny temp-dir helpers (no `tempfile` dependency for this alone) ──
@@ -1779,25 +1747,8 @@ mod tests {
     /// A fresh, empty directory for one test. The per-process counter keeps
     /// two parallel tests that read the same nanosecond from sharing a
     /// directory (the cause of issue #106; see `core::fs::ops`'s helper).
-    fn tempdir() -> std::path::PathBuf {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let mut dir = std::env::temp_dir();
-        let unique = format!(
-            "skidbladnir-test-{}-{}-{n}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        dir.push(unique);
-        std::fs::create_dir(&dir).unwrap();
-        dir
-    }
-
-    fn cleanup(dir: std::path::PathBuf) {
-        let _ = std::fs::remove_dir_all(dir);
+    fn tempdir() -> TestDir {
+        TestDir::new("local")
     }
 
     use std::os::unix::fs::PermissionsExt;
@@ -1919,7 +1870,6 @@ mod tests {
         let result = backend().write_with(&Location::local(&path), options).await;
         assert!(matches!(result, Err(VfsError::AlreadyExists { .. })));
         assert_eq!(std::fs::read(&path).unwrap(), b"precious");
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1947,7 +1897,6 @@ mod tests {
                 .is_err()
         );
         assert!(!dir.join("nowhere").exists());
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1968,7 +1917,6 @@ mod tests {
         sink.close().await.unwrap();
         // No polling: `close` resolved, so the bytes are there.
         assert_eq!(std::fs::read(&path).unwrap(), vec![1, 2, 3, 4]);
-        cleanup(dir);
     }
 
     // ── rename_noreplace ─────────────────────────────────────────────────
@@ -2012,7 +1960,6 @@ mod tests {
             assert_eq!(std::fs::read(&from).unwrap(), b"the source", "{how}");
             let after = std::fs::symlink_metadata(&to).unwrap().ino();
             assert_eq!(before, after, "{how}: the target is the same entry");
-            cleanup(dir);
         }
         let dir = tempdir();
         let (from, to) = (dir.join("source"), dir.join("target"));
@@ -2031,7 +1978,6 @@ mod tests {
             rename(&from, &from.parent().unwrap().join("free")),
             Err(VfsError::NotFound { .. })
         ));
-        cleanup(dir);
     }
 
     #[test]
@@ -2060,7 +2006,6 @@ mod tests {
         );
         assert!(result.is_err());
         assert!(dir.join("a").exists() && !dir.join("b").exists());
-        cleanup(dir);
     }
 
     #[test]
@@ -2078,8 +2023,7 @@ mod tests {
         ));
         assert_eq!(std::fs::read(dir.join("A")).unwrap(), b"contents");
         assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"other");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
-        cleanup(dir);
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 2);
     }
 
     #[test]
@@ -2096,8 +2040,7 @@ mod tests {
         rename_noreplace_or_respell(&at("a"), &at("A"), taken, |_, _| true).unwrap();
         assert!(!dir.join("a").exists());
         assert_eq!(std::fs::read(dir.join("A")).unwrap(), b"contents");
-        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
-        cleanup(dir);
+        assert_eq!(std::fs::read_dir(&*dir).unwrap().count(), 1);
     }
 
     #[test]
@@ -2124,7 +2067,6 @@ mod tests {
             &dir.join("A"),
             unreadable
         ));
-        cleanup(dir);
     }
 
     #[test]
@@ -2184,7 +2126,7 @@ mod tests {
         std::fs::write(&other, b"a").unwrap();
         std::fs::hard_link(&file, dir.join("hard")).unwrap();
         std::os::unix::fs::symlink(&file, dir.join("soft")).unwrap();
-        std::os::unix::fs::symlink(&dir, dir.join("via")).unwrap();
+        std::os::unix::fs::symlink(&*dir, dir.join("via")).unwrap();
         let at = |name: &str| Location::local(dir.join(name));
         let b = backend();
         assert_eq!(b.same_file(&at("file"), &at("file")).await, Ok(true));
@@ -2200,7 +2142,6 @@ mod tests {
         // A symlink loop can't be examined: an error, not a guess.
         std::os::unix::fs::symlink(dir.join("loop"), dir.join("loop")).unwrap();
         assert!(b.same_file(&at("file"), &at("loop")).await.is_err());
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -2222,7 +2163,6 @@ mod tests {
             b.identity(&at("gone")).await,
             Err(VfsError::NotFound { .. })
         ));
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -2257,14 +2197,13 @@ mod tests {
         }
         assert_eq!(b.is_inside(&at("foo"), &at("missing")).await, Ok(false));
         let real = b.real_path(&at("alias/sub/deep")).await.unwrap();
-        let expected = std::fs::canonicalize(&dir).unwrap().join("foo/sub/deep");
+        let expected = std::fs::canonicalize(&*dir).unwrap().join("foo/sub/deep");
         assert_eq!(real, Location::local(expected));
         for nowhere in ["missing", "loop"] {
             assert!(b.real_path(&at(nowhere)).await.is_err(), "{nowhere}");
         }
         assert!(b.is_inside(&at("loop"), &at("foo")).await.is_err());
         assert!(b.is_inside(&at("foo"), &at("loop")).await.is_err());
-        cleanup(dir);
     }
 
     #[test]
@@ -2289,7 +2228,6 @@ mod tests {
         assert_eq!(ask((1, 7)), Ok(true));
         // The same inode number on another disk is another folder.
         assert_eq!(ask((2, 7)), Ok(false));
-        cleanup(dir);
     }
 
     /// The same with the system's own answer: the top folders of virtual

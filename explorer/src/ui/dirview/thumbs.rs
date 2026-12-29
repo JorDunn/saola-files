@@ -172,8 +172,7 @@ mod tests {
         use crate::core::thumbs::{FileStamp, Registry, ThumbRequest, ThumbSize, Thumbnail};
         use std::sync::Arc;
 
-        let dir = std::env::temp_dir().join(format!("skidbladnir-drawn-{}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
+        let dir = crate::test_dir::TestDir::new("drawn");
         let path = dir.join("a.png");
         image::RgbaImage::new(2, 2).save(&path).unwrap();
         let metadata = std::fs::metadata(&path).unwrap();
@@ -194,7 +193,6 @@ mod tests {
             request,
         )
         .await;
-        let _ = std::fs::remove_dir_all(&dir);
         let Thumbnail::Ready(handle) = made else {
             panic!("expected a picture, got {made:?}");
         };

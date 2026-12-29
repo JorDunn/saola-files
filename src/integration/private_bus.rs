@@ -1,23 +1,23 @@
 //! A private D-Bus for tests, shared by this module's and the app's
 //! (`app::service`), which includes this file by path.
 
-use std::path::PathBuf;
+use crate::test_dir::TestDir;
 
 /// A `dbus-daemon` of the test's own, never the session bus. It offers
 /// no services to start, so a name without an owner is an error.
 pub(crate) struct PrivateBus {
     daemon: std::process::Child,
     address: String,
-    dir: PathBuf,
+    // Dropped, and so removed, after `drop` has stopped the daemon.
+    _dir: TestDir,
 }
 
 impl PrivateBus {
-    /// `test` names the scratch directory. `None` where `dbus-daemon`
-    /// is not installed.
-    pub(crate) fn start(test: &str) -> Option<Self> {
+    /// `None` where `dbus-daemon` is not installed.
+    pub(crate) fn start() -> Option<Self> {
         use std::io::BufRead;
-        let dir = std::env::temp_dir().join(format!("skid-{test}-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        // A short tag: a socket's path may be only 108 bytes long.
+        let dir = TestDir::new("bus");
         let config = dir.join("bus.conf");
         let text = format!(
             "<busconfig><type>session</type><listen>unix:dir={}</listen>\
@@ -32,7 +32,6 @@ impl PrivateBus {
             .arg(format!("--config-file={}", config.display()))
             .stdout(std::process::Stdio::piped())
             .spawn()
-            .inspect_err(|_| drop(std::fs::remove_dir_all(&dir)))
             .ok()?;
         let mut address = String::new();
         let stdout = daemon.stdout.take().expect("stdout is piped");
@@ -42,7 +41,7 @@ impl PrivateBus {
         Some(PrivateBus {
             daemon,
             address: address.trim().to_owned(),
-            dir,
+            _dir: dir,
         })
     }
 
@@ -55,6 +54,5 @@ impl Drop for PrivateBus {
     fn drop(&mut self) {
         let _ = self.daemon.kill();
         let _ = self.daemon.wait();
-        let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

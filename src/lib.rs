@@ -24,6 +24,9 @@ pub mod config;
 pub mod core;
 pub mod integration;
 pub mod keymap;
+#[cfg(test)]
+#[path = "../explorer/src/test_dir.rs"]
+mod test_dir;
 pub mod ui;
 
 pub use skidbladnir_explorer::{i18n, icons, modules, msg, tr, tr_static};

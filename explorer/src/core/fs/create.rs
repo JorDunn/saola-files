@@ -125,6 +125,7 @@ mod tests {
     use super::*;
     use crate::core::vfs::{Caps, DirEvent, ReadStream, WriteSink};
     use crate::modules::local::LocalBackend;
+    use crate::test_dir::TestDir;
     use futures::Sink;
     use futures::stream::{BoxStream, StreamExt};
     use std::path::PathBuf;
@@ -133,17 +134,8 @@ mod tests {
     use std::task::{Context, Poll};
     use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-    fn tempdir(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "skidbladnir-create-{label}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&dir).unwrap();
-        dir
+    fn tempdir(label: &str) -> TestDir {
+        TestDir::new(label)
     }
 
     fn names(names: &[&str]) -> Vec<OsString> {
@@ -182,7 +174,6 @@ mod tests {
             }
             assert!(!root.join("nowhere").exists());
             assert!(!root.join("unused").exists());
-            let _ = std::fs::remove_dir_all(root);
         }
     }
 
@@ -204,7 +195,6 @@ mod tests {
         assert!(matches!(result, Err(VfsError::AlreadyExists { .. })));
         assert!(!root.join(format!("n{MAX_ATTEMPTS}")).exists());
         assert_eq!(std::fs::read(root.join("n0")).unwrap(), b"precious");
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -217,7 +207,6 @@ mod tests {
             assert_eq!(name, "a");
             assert!(matches!(result, Err(VfsError::NotFound { .. })));
         }
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// What happens to the new file while closing it fails.
