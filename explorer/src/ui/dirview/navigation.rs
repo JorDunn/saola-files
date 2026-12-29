@@ -292,6 +292,13 @@ impl DirectoryView {
     /// already did that) — unlike `navigate`, which is the "went somewhere
     /// new" path and always clears `forward`.
     pub(super) fn enter(&mut self, target: Location) -> Task<Message> {
+        let expire = self.forget_folder(target);
+        Task::batch([expire, self.load()])
+    }
+
+    /// The part of [`Self::enter`] that lets go of the folder left, without
+    /// reading the next one. The task is the old rows' time limit.
+    pub(super) fn forget_folder(&mut self, target: Location) -> Task<Message> {
         // Back and forward don't ask for the top.
         self.start_at_top = false;
         let expire = self.set_rows_aside();
@@ -306,7 +313,7 @@ impl DirectoryView {
         self.open_with_open = false;
         self.rename = None;
         self.pending_rename = false;
-        Task::batch([expire, self.load()])
+        expire
     }
 
     fn scroll_to_top(&mut self) -> Task<Message> {
@@ -328,6 +335,7 @@ impl DirectoryView {
     /// Fetch `self.location`'s listing.
     pub(super) fn load(&mut self) -> Task<Message> {
         self.loading = true;
+        self.unmounted = false;
         self.listed = false;
         let number = self.number_listing();
         let location_for_task = self.location.clone();
