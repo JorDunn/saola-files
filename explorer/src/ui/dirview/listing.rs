@@ -41,6 +41,7 @@ impl DirectoryView {
         // -click must not pair with a fresh click on whatever entry now
         // occupies that index (see `last_click`'s doc comment).
         self.last_click = None;
+        self.rows_revision = self.rows_revision.wrapping_add(1);
         // The rows on screen are about to change: the status bar's
         // selection totals count only visible rows (see `summary.rs`).
         self.summary.mark_visible_changed();
