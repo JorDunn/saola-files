@@ -1141,11 +1141,13 @@ mod tests {
             "D-Bus signal and property names",
             &[
                 "CryptoBackingDevice",
+                "GetManagedObjects",
                 "HintIgnore",
                 "IdLabel",
                 "Drive",
                 "Removable",
                 "MountPoints",
+                "NameOwnerChanged",
             ],
         ),
         (

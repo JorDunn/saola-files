@@ -35,13 +35,21 @@
 //! *response to a bus signal*, nothing here ticks.
 //!
 //! No UDisks on the bus, and nothing currently mounted, both look the same
-//! to the consumer: no drives. The first also leaves one line in the log, as
-//! does a feed that fails later, which sends an empty list first so that no
-//! drive stays listed that could never be taken away again. There is no
-//! separate "absent" signal — the sidebar's mounts section simply doesn't
-//! render
-//! (CLAUDE.md's degrade-to-nothing rule), the same contract
-//! `Backend::watch`'s `None` return gives the directory view.
+//! to the consumer: no drives, and the sidebar's mounts section simply
+//! doesn't render (CLAUDE.md's degrade-to-nothing rule).
+//!
+//! # When something fails
+//!
+//! - No bus, or no disk service at the first reading: the feed ends, with one
+//!   line for the log.
+//! - The service stops: its drives leave the list. The bus says when it is
+//!   back (`NameOwnerChanged`), and the list is read again. Only the first
+//!   reading may start the service: a later one must not bring back a service
+//!   that somebody stopped.
+//! - Another error reply to a later reading: the list stays as it was, one
+//!   line is logged, and the next signal asks again.
+//! - The bus connection is lost: the feed ends, after sending an empty list
+//!   so that no drive stays listed that could never be taken away again.
 
 use std::collections::HashMap;
 use std::ffi::OsString;
@@ -53,10 +61,11 @@ use futures::SinkExt;
 use futures::channel::mpsc;
 use futures::future::{self, Either, FutureExt};
 use futures::stream::{self, BoxStream, StreamExt};
-use zbus::fdo::{ManagedObjects, ObjectManagerProxy};
+use zbus::fdo::ManagedObjects;
 use zbus::names::OwnedInterfaceName;
+use zbus::proxy::MethodFlags;
 use zbus::zvariant::{Array, ObjectPath, OwnedValue, Value};
-use zbus::{Connection, MatchRule, MessageStream};
+use zbus::{Connection, MatchRule, MessageStream, Proxy};
 
 /// UDisks2's D-Bus service name — a **system** service, like UPower and
 /// BlueZ.
@@ -65,6 +74,10 @@ const UDISKS_SERVICE: &str = "org.freedesktop.UDisks2";
 /// Where the service keeps its object manager; every object of its own is
 /// below it. It answers nowhere else, `/` included.
 const UDISKS_PATH: &str = "/org/freedesktop/UDisks2";
+
+/// The bus itself, which says who owns a service name.
+const BUS_SERVICE: &str = "org.freedesktop.DBus";
+const BUS_PATH: &str = "/org/freedesktop/DBus";
 
 const FILESYSTEM_INTERFACE: &str = "org.freedesktop.UDisks2.Filesystem";
 const BLOCK_INTERFACE: &str = "org.freedesktop.UDisks2.Block";
@@ -160,24 +173,28 @@ impl MountsSource for FakeMountsSource {
 /// is over, logging the one line that says why.
 async fn watch_udisks(mut sender: mpsc::Sender<Vec<Mount>>) {
     // System bus: udisksd (like UPower and BlueZ) is a system service.
-    if let Some(err) = feed(Connection::system().await, &mut sender).await {
+    let connection = Connection::system().await;
+    let log = |err: &zbus::Error| eprintln!("skidbladnir: could not list the drives: {err}");
+    if let Some(err) = feed(connection, &mut sender, log).await {
         eprintln!("skidbladnir: the list of drives has stopped: {err}");
     }
 }
 
 /// The feed on an already-opened bus connection, so that a test can point it
 /// at a private bus. Returns why the feed is over, for the log, or `None`
-/// when nothing went wrong (the consumer went away).
+/// when nothing went wrong (the consumer went away). `log` is told about a
+/// failure the feed lives through.
 ///
 /// Returning drops `sender`, which ends the stream [`UdisksMounts::watch`]
 /// returned.
 async fn feed(
     connection: zbus::Result<Connection>,
     sender: &mut mpsc::Sender<Vec<Mount>>,
+    log: impl Fn(&zbus::Error) + Send,
 ) -> Option<zbus::Error> {
     let mut last_sent = Vec::new();
     let result = match connection {
-        Ok(connection) => run(&connection, sender, &mut last_sent).await,
+        Ok(connection) => run(&connection, sender, &mut last_sent, log).await,
         Err(err) => Err(err),
     };
     let err = result.err()?;
@@ -189,36 +206,60 @@ async fn feed(
 }
 
 /// Reads the drives and sends a snapshot each time they change, until the
-/// consumer goes away (`Ok`) or the bus or the service fails (`Err`).
-/// `last_sent` is left holding what the consumer was told last.
+/// consumer goes away (`Ok`) or the feed cannot go on (`Err`, see the module
+/// docs). `last_sent` is left holding what the consumer was told last.
 async fn run(
     connection: &Connection,
     sender: &mut mpsc::Sender<Vec<Mount>>,
     last_sent: &mut Vec<Mount>,
+    log: impl Fn(&zbus::Error) + Send,
 ) -> zbus::Result<()> {
-    // One rule for everything the service says: `InterfacesAdded` and
-    // `InterfacesRemoved` (a device plugged in or pulled out) and
-    // `PropertiesChanged` (a filesystem mounted or unmounted, a label
-    // changed). Which one it was does not matter, since the whole tree is
-    // read again anyway.
+    // A plain proxy, not `fdo::ObjectManagerProxy`: that one cannot send a
+    // call with flags. Building it says nothing on the bus.
+    let object_manager: Proxy = Proxy::new(
+        connection,
+        UDISKS_SERVICE,
+        UDISKS_PATH,
+        "org.freedesktop.DBus.ObjectManager",
+    )
+    .await?;
+
+    // Both rules are in place before the first read: a change made between
+    // the two would otherwise be lost until the next one.
     //
-    // Subscribed before the first read: a change made between the two would
-    // otherwise be lost until the next one.
-    let rule = MatchRule::builder()
+    // The service getting or losing its owner (stopped, started, restarted).
+    // `arg(0, ..)` leaves out every other name on the bus.
+    let owner = MatchRule::builder()
+        .msg_type(zbus::message::Type::Signal)
+        .sender(BUS_SERVICE)?
+        .path(BUS_PATH)?
+        .interface(BUS_SERVICE)?
+        .member("NameOwnerChanged")?
+        .arg(0, UDISKS_SERVICE)?
+        .build();
+    let owner =
+        MessageStream::for_match_rule(owner, connection, Some(SIGNAL_QUEUE_CAPACITY)).await?;
+    // Everything the service says: `InterfacesAdded` and `InterfacesRemoved`
+    // (a device plugged in or pulled out) and `PropertiesChanged` (a
+    // filesystem mounted or unmounted, a label changed). Which one it was
+    // does not matter, since the whole tree is read again anyway.
+    //
+    // This rule comes last: it is the busy one, and nothing would empty its
+    // queue while another subscription waited for the bus's answer.
+    let own = MatchRule::builder()
         .msg_type(zbus::message::Type::Signal)
         .sender(UDISKS_SERVICE)?
         .path_namespace(UDISKS_PATH)?
         .build();
-    let mut signals =
-        MessageStream::for_match_rule(rule, connection, Some(SIGNAL_QUEUE_CAPACITY)).await?;
-
-    let object_manager = ObjectManagerProxy::builder(connection)
-        .destination(UDISKS_SERVICE)?
-        .path(UDISKS_PATH)?
-        .build()
-        .await?;
+    let own = MessageStream::for_match_rule(own, connection, Some(SIGNAL_QUEUE_CAPACITY)).await?;
+    // One stream of both, each item marked with whether it is about the owner.
+    let mut signals = stream::select(
+        owner.map(|signal| (true, signal)),
+        own.map(|signal| (false, signal)),
+    );
 
     let mut first = true;
+    let mut failing = false;
     loop {
         // Teaching note (why the signals are read *while* the reply is
         // awaited): the connection has a single task reading its socket, and
@@ -228,47 +269,95 @@ async fn run(
         // finishes first; `read.as_mut()` lends the pinned call to it, so
         // the same call goes on after a signal.
         let mut changed = false;
-        let objects = {
-            let mut read = pin!(object_manager.get_managed_objects());
+        let mut owner_changed = false;
+        let reply = {
+            let flags = if first {
+                Default::default()
+            } else {
+                MethodFlags::NoAutoStart.into()
+            };
+            let mut read = pin!(object_manager.call_with_flags::<_, _, ManagedObjects>(
+                "GetManagedObjects",
+                flags,
+                &(),
+            ));
             loop {
                 match future::select(read.as_mut(), signals.next()).await {
-                    Either::Left((reply, _)) => break reply?,
+                    Either::Left((reply, _)) => break reply,
                     Either::Right((signal, _)) => {
-                        received(signal)?;
+                        owner_changed |= received(signal)?;
                         changed = true;
                     }
                 }
             }
         };
 
+        // The list to show now, if the reply says anything about it.
+        let current = match reply {
+            // `None` is only for a call that asked for no reply.
+            Ok(objects) => {
+                failing = false;
+                objects.map(|objects| snapshot(&objects))
+            }
+            // An error reply, from the service or from the bus about it.
+            // Anything else means the connection itself is broken.
+            Err(err @ zbus::Error::MethodError(..)) if !first => {
+                if !failing {
+                    log(&err);
+                    failing = true;
+                }
+                // The signals that came with a failure are no reason to ask
+                // again: a service that signals and fails would be asked
+                // round and round. A new owner is one.
+                changed = owner_changed;
+                is_gone(&err).then(Vec::new)
+            }
+            Err(err) => return Err(err),
+        };
+
         // Plenty of signals change nothing in this list (the progress of a
         // job, say), so only a different list is sent.
-        let current = snapshot(&objects);
-        if first || *last_sent != current {
+        if let Some(current) = current
+            && (first || *last_sent != current)
+        {
             if sender.send(current.clone()).await.is_err() {
                 return Ok(());
             }
             *last_sent = current;
-            first = false;
         }
+        first = false;
 
-        // A signal that came during the read may be newer than the reply, so
-        // read again at once; otherwise wait for one.
-        if !changed {
-            received(signals.next().await)?;
-        }
         // One read answers all the signals that are already waiting.
         while let Some(signal) = signals.next().now_or_never() {
-            received(signal)?;
+            let about_owner = received(signal)?;
+            // After a failure, as above, only a new owner counts.
+            changed |= about_owner || !failing;
+        }
+        // A signal that came since the read began may be newer than the
+        // reply, so read again at once; otherwise wait for one.
+        if !changed {
+            received(signals.next().await)?;
         }
     }
 }
 
-/// One item of the signal stream: an error, or the end of the stream, means
-/// the bus connection is gone.
-fn received(signal: Option<zbus::Result<zbus::Message>>) -> zbus::Result<()> {
+/// Whether an error reply says that nobody owns the service's name.
+fn is_gone(err: &zbus::Error) -> bool {
+    matches!(
+        err,
+        zbus::Error::MethodError(name, ..) if matches!(
+            name.as_str(),
+            "org.freedesktop.DBus.Error.ServiceUnknown"
+                | "org.freedesktop.DBus.Error.NameHasNoOwner"
+        )
+    )
+}
+
+/// One item of the signal stream → whether it is about the service's owner.
+/// An error, or the end of the stream, means the bus connection is gone.
+fn received(signal: Option<(bool, zbus::Result<zbus::Message>)>) -> zbus::Result<bool> {
     match signal {
-        Some(signal) => signal.map(|_| ()),
+        Some((about_owner, signal)) => signal.map(|_| about_owner),
         None => Err(std::io::Error::from(std::io::ErrorKind::BrokenPipe).into()),
     }
 }
@@ -447,6 +536,8 @@ fn path_from_bytes(value: &Value) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
     use zbus::zvariant::{OwnedObjectPath, Value};
@@ -702,49 +793,50 @@ mod tests {
     /// system or session bus of whoever runs the tests.
     struct PrivateBus {
         daemon: std::process::Child,
-        folder: PathBuf,
+        /// Holds the configuration; removed when the bus is dropped.
+        folder: TestDir,
         address: String,
     }
 
     impl PrivateBus {
         fn start() -> Self {
             use std::io::BufRead;
-            use std::sync::atomic::{AtomicUsize, Ordering};
 
-            static STARTED: AtomicUsize = AtomicUsize::new(0);
-            let folder = std::env::temp_dir().join(format!(
-                "skid-bus-{}-{}",
-                std::process::id(),
-                STARTED.fetch_add(1, Ordering::Relaxed)
-            ));
-            std::fs::create_dir_all(&folder).expect("a folder for the bus");
+            let folder = TestDir::new("bus");
+            // An abstract socket, named after the folder, which is new. A
+            // socket file in that folder would not do: its path must fit in
+            // about a hundred bytes, whatever `TMPDIR` is.
+            let name = folder.file_name().unwrap_or_default().to_string_lossy();
             let config = folder.join("bus.conf");
             std::fs::write(
                 &config,
                 format!(
-                    "<busconfig><type>session</type><listen>unix:dir={}</listen>\
+                    "<busconfig><type>session</type><listen>unix:abstract={name}</listen>\
                      <auth>EXTERNAL</auth><policy context=\"default\">\
                      <allow send_destination=\"*\" eavesdrop=\"true\"/>\
-                     <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>",
-                    folder.display()
+                     <allow eavesdrop=\"true\"/><allow own=\"*\"/></policy></busconfig>"
                 ),
             )
             .expect("a bus configuration");
-            let mut daemon = std::process::Command::new("dbus-daemon")
+            let daemon = std::process::Command::new("dbus-daemon")
                 .arg(format!("--config-file={}", config.display()))
                 .args(["--nofork", "--print-address"])
                 .stdout(std::process::Stdio::piped())
                 .spawn()
                 .expect("dbus-daemon is installed");
-            let mut address = String::new();
-            std::io::BufReader::new(daemon.stdout.take().expect("a piped stdout"))
-                .read_line(&mut address)
-                .expect("the bus says its address");
-            PrivateBus {
+            // Built before anything else can fail, so that the daemon is
+            // stopped even then.
+            let mut bus = PrivateBus {
                 daemon,
                 folder,
-                address: address.trim().to_owned(),
-            }
+                address: String::new(),
+            };
+            let mut address = String::new();
+            std::io::BufReader::new(bus.daemon.stdout.take().expect("a piped stdout"))
+                .read_line(&mut address)
+                .expect("the bus says its address");
+            bus.address = address.trim().to_owned();
+            bus
         }
 
         async fn connect(&self) -> Connection {
@@ -760,7 +852,6 @@ mod tests {
         fn drop(&mut self) {
             let _ = self.daemon.kill();
             let _ = self.daemon.wait();
-            let _ = std::fs::remove_dir_all(&self.folder);
         }
     }
 
@@ -774,6 +865,12 @@ mod tests {
         mounted_during_first_read: Arc<Mutex<Option<&'static str>>>,
         /// Signals sent ahead of every reply.
         signals_per_read: usize,
+        /// Readings are answered with an error while this is set, each after
+        /// a signal of its own.
+        failing: Arc<AtomicBool>,
+        reads: Arc<AtomicUsize>,
+        /// Whether each reading allowed the bus to start the service.
+        may_start: Arc<Mutex<Vec<bool>>>,
     }
 
     #[zbus::interface(name = "org.freedesktop.DBus.ObjectManager")]
@@ -781,7 +878,18 @@ mod tests {
         async fn get_managed_objects(
             &self,
             #[zbus(connection)] connection: &Connection,
+            #[zbus(header)] header: zbus::message::Header<'_>,
         ) -> zbus::fdo::Result<ManagedObjects> {
+            self.reads.fetch_add(1, Ordering::SeqCst);
+            let no_start = zbus::message::Flags::NoAutoStart;
+            self.may_start
+                .lock()
+                .expect("the fake's flags")
+                .push(!header.primary().flags().contains(no_start));
+            if self.failing.load(Ordering::SeqCst) {
+                properties_changed(connection).await?;
+                return Err(zbus::fdo::Error::Failed("not now".to_owned()));
+            }
             let reply = self
                 .mounted
                 .lock()
@@ -842,6 +950,9 @@ mod tests {
             .expect("the fake disk service")
     }
 
+    /// What a feed wrote to the log before it ended.
+    type Log = Arc<Mutex<Vec<String>>>;
+
     /// The feed on the private bus, and the error it ends with.
     async fn start_feed(
         bus: &PrivateBus,
@@ -849,9 +960,22 @@ mod tests {
         mpsc::Receiver<Vec<Mount>>,
         tokio::task::JoinHandle<Option<zbus::Error>>,
     ) {
+        start_logged_feed(bus, Log::default()).await
+    }
+
+    async fn start_logged_feed(
+        bus: &PrivateBus,
+        log: Log,
+    ) -> (
+        mpsc::Receiver<Vec<Mount>>,
+        tokio::task::JoinHandle<Option<zbus::Error>>,
+    ) {
         let connection = bus.connect().await;
         let (mut sender, receiver) = mpsc::channel(MOUNTS_CHANNEL_CAPACITY);
-        let task = tokio::spawn(async move { feed(Ok(connection), &mut sender).await });
+        let task = tokio::spawn(async move {
+            let log = move |err: &zbus::Error| log.lock().unwrap().push(err.to_string());
+            feed(Ok(connection), &mut sender, log).await
+        });
         (receiver, task)
     }
 
@@ -946,6 +1070,110 @@ mod tests {
         assert_eq!(next_points(&mut receiver).await, Some(vec![]));
         assert_eq!(next_points(&mut receiver).await, None);
         assert!(task.await.unwrap().is_some());
+    }
+
+    /// Waits until the fake has been asked `count` times, then a little
+    /// longer, and says how often it was asked in all.
+    async fn reads_after(fake: &FakeUdisks, count: usize) -> usize {
+        for _ in 0..1000 {
+            if fake.reads.load(Ordering::SeqCst) >= count {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        fake.reads.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn drives_leave_with_a_stopped_service_and_return_with_it() {
+        let bus = PrivateBus::start();
+        let fake = FakeUdisks::default();
+        fake.mounted.lock().unwrap().push("/run/media/u/STICK");
+        let service = serve(&bus, fake.clone()).await;
+        let log = Log::default();
+        let (mut receiver, _task) = start_logged_feed(&bus, log.clone()).await;
+        assert!(next_points(&mut receiver).await.is_some());
+
+        service
+            .release_name("org.freedesktop.UDisks2")
+            .await
+            .unwrap();
+        assert_eq!(next_points(&mut receiver).await, Some(vec![]));
+
+        // Back with another drive, and without a signal of its own about it.
+        *fake.mounted.lock().unwrap() = vec!["/run/media/u/OTHER"];
+        service
+            .request_name("org.freedesktop.UDisks2")
+            .await
+            .unwrap();
+        assert_eq!(
+            next_points(&mut receiver).await,
+            Some(vec!["/run/media/u/OTHER".to_owned()])
+        );
+        assert_eq!(log.lock().unwrap().len(), 1);
+    }
+
+    /// A signal left over from a service that has been stopped must not have
+    /// the bus start it again.
+    #[tokio::test]
+    async fn only_the_first_reading_may_start_the_service() {
+        let bus = PrivateBus::start();
+        let fake = FakeUdisks::default();
+        let service = serve(&bus, fake.clone()).await;
+        let (mut receiver, _task) = start_feed(&bus).await;
+        assert!(next_points(&mut receiver).await.is_some());
+
+        properties_changed(&service).await.unwrap();
+        assert_eq!(reads_after(&fake, 2).await, 2);
+        assert_eq!(*fake.may_start.lock().unwrap(), vec![true, false]);
+    }
+
+    #[tokio::test]
+    async fn an_error_reply_to_a_later_reading_does_not_end_the_feed() {
+        let bus = PrivateBus::start();
+        let fake = FakeUdisks::default();
+        fake.mounted.lock().unwrap().push("/run/media/u/STICK");
+        let service = serve(&bus, fake.clone()).await;
+        let log = Log::default();
+        let (mut receiver, _task) = start_logged_feed(&bus, log.clone()).await;
+        assert!(next_points(&mut receiver).await.is_some());
+
+        fake.failing.store(true, Ordering::SeqCst);
+        fake.mounted.lock().unwrap().push("/run/media/u/TWO");
+        properties_changed(&service).await.unwrap();
+        // Asked once more and no more, though the failing service signals
+        // during the reading: it is not asked round and round.
+        assert_eq!(reads_after(&fake, 2).await, 2);
+        properties_changed(&service).await.unwrap();
+        assert_eq!(reads_after(&fake, 3).await, 3);
+        assert_eq!(log.lock().unwrap().len(), 1, "one line for the failure");
+
+        // The list was left as it was, and the next signal brings it up to
+        // date.
+        fake.failing.store(false, Ordering::SeqCst);
+        properties_changed(&service).await.unwrap();
+        assert_eq!(
+            next_points(&mut receiver).await,
+            Some(vec![
+                "/run/media/u/STICK".to_owned(),
+                "/run/media/u/TWO".to_owned()
+            ])
+        );
+    }
+
+    #[test]
+    fn a_failing_test_leaves_no_bus_behind() {
+        let mut left = None;
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let bus = PrivateBus::start();
+            left = Some((bus.daemon.id(), bus.folder.to_path_buf()));
+            panic!("the test fails");
+        }));
+        assert!(result.is_err());
+        let (daemon, folder) = left.expect("a bus was started");
+        assert!(!folder.exists());
+        assert!(!PathBuf::from(format!("/proc/{daemon}")).exists());
     }
 
     // ── Which mounted filesystems are listed ─────────────────────────────
