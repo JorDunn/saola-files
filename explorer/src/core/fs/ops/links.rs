@@ -855,7 +855,8 @@ struct RealPaths {
     /// A place whose backend has to know real paths. Another backend that
     /// doesn't can't lead through the link either.
     must_know: Location,
-    seen: Vec<(Location, Location)>,
+    /// The real path of each folder looked up, by how it was spelled.
+    seen: HashMap<Location, Location>,
 }
 
 impl RealPaths {
@@ -863,7 +864,7 @@ impl RealPaths {
         RealPaths {
             resolve,
             must_know,
-            seen: Vec::new(),
+            seen: HashMap::new(),
         }
     }
 
@@ -877,7 +878,7 @@ impl RealPaths {
     }
 
     async fn folder(&mut self, at: &Location) -> Result<Location, VfsError> {
-        if let Some((_, real)) = self.seen.iter().find(|(seen, _)| seen == at) {
+        if let Some(real) = self.seen.get(at) {
             return Ok(real.clone());
         }
         let backend = (self.resolve)(at).ok_or_else(|| no_backend(at))?;
@@ -896,7 +897,7 @@ impl RealPaths {
             }
             above = folder.parent();
         }
-        self.seen.push((at.clone(), real.clone()));
+        self.seen.insert(at.clone(), real.clone());
         Ok(real)
     }
 }

@@ -419,10 +419,15 @@ impl UndoStack {
         if made_again.is_empty() {
             return;
         }
+        // A map, because a large Move has many folders and many items, and
+        // this runs on the thread that draws the window.
+        let mut now_of = HashMap::with_capacity(made_again.len());
+        for (was, now) in made_again {
+            now_of.entry(*was).or_insert(*now);
+        }
         for (_, step) in &mut self.steps {
             for known in step.known.values_mut() {
-                let is_it = |(was, _): &&(FileId, FileId)| known.id == Some(*was);
-                if let Some((_, now)) = made_again.iter().find(is_it) {
+                if let Some(now) = known.id.and_then(|was| now_of.get(&was)) {
                     known.id = Some(*now);
                 }
             }
@@ -600,6 +605,8 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
     let (mut back, mut left) = (0, 0);
     let mut unsettled = Vec::new();
     let mut made = Vec::new();
+    // Where the Move put things, to be asked for each folder it made.
+    let held: HashSet<&Location> = record.held_at().collect();
     // Folders that could not be made again or put back. Nothing goes to their
     // names: a link may be there now, and lead anywhere.
     let mut missing: HashSet<Location> = HashSet::new();
@@ -614,7 +621,7 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
         let done = if is_lost {
             None
         } else {
-            Some(undo_move_step(&step, record, known, &mut made).await)
+            Some(undo_move_step(&step, record, &held, known, &mut made).await)
         };
         let is_done = matches!(done, Some(Ok(())));
         if let UndoMoveStep::PutBack { .. } = &step {
@@ -644,8 +651,11 @@ async fn undo_move(record: &MoveRecord, known: &HashMap<Location, Known>) -> App
         .filter_map(|(folder, now)| Some((folder.id?, now?)))
         .collect();
     let failed = failed.map(|mut first| {
+        // Appended to the one string: a new one for each would copy all the
+        // earlier lines again.
         for log in also_failed {
-            first.log = format!("{}; {log}", first.log);
+            first.log.push_str("; ");
+            first.log.push_str(&log);
         }
         match left {
             0 | 1 => first,
@@ -735,6 +745,7 @@ fn is_in_any(at: &Location, folders: &HashSet<Location>) -> bool {
 async fn undo_move_step(
     step: &UndoMoveStep,
     record: &MoveRecord,
+    held: &HashSet<&Location>,
     known: &HashMap<Location, Known>,
     made: &mut Vec<(RemovedFolder, Option<FileId>)>,
 ) -> Result<(), UndoError> {
@@ -752,7 +763,7 @@ async fn undo_move_step(
             rename_back(to, from, known).await
         }
         UndoMoveStep::RemoveFolder(folder) => {
-            let opened = open_made_parent(record, folder, known).await;
+            let opened = open_made_parent(held, folder, known).await;
             let removed = remove_made_folder(folder, known).await;
             if removed.is_err()
                 && let Some((parent, mode)) = opened
@@ -769,12 +780,12 @@ async fn undo_move_step(
 /// it is still the one the Move made. Returns it with that mode, to be given
 /// back if the removal fails.
 async fn open_made_parent(
-    record: &MoveRecord,
+    held: &HashSet<&Location>,
     folder: &Location,
     known: &HashMap<Location, Known>,
 ) -> Option<(Location, u32)> {
     let parent = folder.parent()?;
-    if !record.held_at().any(|made| *made == parent) {
+    if !held.contains(&parent) {
         return None;
     }
     let backend = resolve(&parent).ok()?;

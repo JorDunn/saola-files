@@ -32,7 +32,7 @@
 //! a button could take back only the rest. Ctrl+Z does that, and says what
 //! stayed.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::time::SystemTime;
 
 use crate::core::vfs::{FileId, Location};
@@ -89,9 +89,10 @@ pub struct MoveRecord {
     taken: usize,
     /// `taken` when the last picked item ended.
     taken_before: usize,
-    /// Folders whose paths went through a link, `(real, as spelled)`. The
-    /// steps have the real ones; other undo entries may have the others.
-    aliases: Vec<(Location, Location)>,
+    /// Folders whose paths went through a link: the other spellings of each,
+    /// by its real path. The steps have the real ones; other undo entries may
+    /// have the others.
+    aliases: HashMap<Location, Vec<Location>>,
     /// Whether a picked item was inside another one.
     nested: bool,
     /// Whether all the steps have real paths, that go through no link.
@@ -153,7 +154,8 @@ impl MoveRecord {
         };
         let mut names = vec![asked.clone()];
         // Through a link, the steps have the folder's real path instead.
-        let real = self.aliases.iter().filter(|(_, spelled)| spelled == asked);
+        let real = self.aliases.iter();
+        let real = real.filter(|(_, spellings)| spellings.contains(asked));
         names.extend(real.map(|(real, _)| real.clone()));
         let others: Vec<_> = names.iter().flat_map(|at| self.other_names(at)).collect();
         names.extend(others);
@@ -226,26 +228,41 @@ impl MoveRecord {
 
     /// Remembers that the folder `real` was called `spelled`.
     pub fn add_alias(&mut self, real: Location, spelled: Location) {
-        let alias = (real, spelled);
-        if alias.0 != alias.1 && !self.aliases.contains(&alias) {
-            self.aliases.push(alias);
+        if real == spelled {
+            return;
+        }
+        // One real folder has few spellings, but a Move can have many folders.
+        let spellings = self.aliases.entry(real).or_default();
+        if !spellings.contains(&spelled) {
+            spellings.push(spelled);
         }
     }
 
     /// The other paths that `at` had when this Move began.
     pub fn other_names(&self, at: &Location) -> Vec<Location> {
-        let is_there = |real: &Location| real.scheme == at.scheme && real.authority == at.authority;
-        self.aliases
-            .iter()
-            .filter(|(real, _)| is_there(real))
-            .filter_map(|(real, spelled)| {
-                let rest = at.path.strip_prefix(&real.path).ok()?;
-                Some(match rest.as_os_str().is_empty() {
-                    true => spelled.clone(),
-                    false => spelled.join(rest),
-                })
-            })
-            .collect()
+        let mut names = Vec::new();
+        if self.aliases.is_empty() {
+            return names;
+        }
+        // Looked up for `at` and each folder it is in, not by going through
+        // all the aliases: this is asked for every item of a Move.
+        let mut above = Some(at.clone());
+        while let Some(real) = above {
+            if let Some(spellings) = self.aliases.get(&real)
+                && let Ok(rest) = at.path.strip_prefix(&real.path)
+            {
+                names.extend(
+                    spellings
+                        .iter()
+                        .map(|spelled| match rest.as_os_str().is_empty() {
+                            true => spelled.clone(),
+                            false => spelled.join(rest),
+                        }),
+                );
+            }
+            above = real.parent();
+        }
+        names
     }
 
     /// Changes how the paths of the steps are spelled.
