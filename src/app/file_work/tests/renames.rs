@@ -4,6 +4,7 @@
 use std::ffi::OsString;
 
 use iced::keyboard;
+use skidbladnir::tr;
 use skidbladnir::ui::explorer;
 
 use super::*;
@@ -465,6 +466,34 @@ async fn typing_goes_on_when_the_renamed_row_moves_out_of_view() {
         let field = iced::widget::Id::new(dirview::RENAME_INPUT_ID);
         assert_eq!(screen.focused_field(), Some(field), "{when}: after");
         assert!(screen.find("b399").is_some(), "{when}: the end of the list");
+    }
+}
+
+/// Rename on a server, open the field again, and click Undo in the notice.
+#[tokio::test]
+async fn typing_goes_on_after_undo_is_clicked_on_a_server() {
+    for (layout, row) in [("list", 2), ("grid", 2), ("list", 0)] {
+        let when = format!("{layout}, row {row}");
+        let contents = format!("view = \"{layout}\"");
+        let mut bench = Bench::with_config(Ending::Success, &contents);
+        let work = RENAME(&mut bench);
+        finish(&mut bench, work).await;
+        let _ = bench.view(dirview::Message::RenameCancelled);
+        let _ = bench.view(dirview::Message::RowClicked(row));
+        let _ = bench.view(dirview::Message::Action(Action::Rename));
+        type_name(&mut bench, "later");
+        let mut screen = screen(&mut bench, (1100.0, 720.0));
+        screen.run(iced::widget::operation::focus(dirview::RENAME_INPUT_ID));
+        let field = screen.focused_field();
+        assert!(field.is_some(), "{when}: before");
+
+        screen.click(&tr!("undo-button"));
+        assert!(screen.app.undo_toast.is_none(), "{when}: the click landed");
+        assert_eq!(screen.focused_field(), field, "{when}: after");
+        screen.type_text("2");
+        let view = screen.app.focused_view().expect("a view");
+        let typed = view.rename_state().map(|state| state.buffer.clone());
+        assert_eq!(typed.as_deref(), Some("later2"), "{when}");
     }
 }
 

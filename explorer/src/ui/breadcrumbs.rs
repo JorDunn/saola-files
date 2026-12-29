@@ -26,6 +26,7 @@ use crate::tr_static;
 use crate::ui::dirview::{self, DirectoryView};
 use crate::ui::display_name;
 use crate::ui::fitted_line::natural_width;
+use crate::ui::held_field::HeldField;
 
 /// Widget id for the path/URI editor. `ui::dirview`'s `Action::EditPath`
 /// handler focuses and select-alls this exact id when Ctrl+L (or the
@@ -39,21 +40,21 @@ pub const PATH_INPUT_ID: &str = "skidbladnir-breadcrumb-path-input";
 /// is `Some`) the editable field it swaps for.
 pub fn view<'a>(t: &'a Theme, state: &'a DirectoryView) -> Element<'a, dirview::Message> {
     match state.path_edit() {
-        Some(buffer) => editor(t, buffer),
+        Some(buffer) => editor(t, buffer, state.field_keeps_focus()),
         None => pills(t, state.location()),
     }
 }
 
-fn editor<'a>(t: &'a Theme, buffer: &'a str) -> Element<'a, dirview::Message> {
-    text_input(tr_static!("breadcrumb-path-placeholder"), buffer)
+fn editor<'a>(t: &'a Theme, buffer: &'a str, keeps: bool) -> Element<'a, dirview::Message> {
+    let field = text_input(tr_static!("breadcrumb-path-placeholder"), buffer)
         .id(PATH_INPUT_ID)
         .on_input(dirview::Message::PathInputChanged)
         .on_submit(dirview::Message::PathSubmitted)
         .style(style::text_input::rest(t, Chrome::Window))
         .font(convert::mono_font(t))
         .size(t.typography.roles.secondary.size)
-        .width(Fill)
-        .into()
+        .width(Fill);
+    HeldField::new(field, buffer, keeps).into()
 }
 
 /// `name`, shortened in the middle if it is wider than `room`.

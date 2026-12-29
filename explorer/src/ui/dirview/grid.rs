@@ -42,6 +42,7 @@ use super::note::NoteBeside;
 use super::rename::{RENAME_INPUT_ID, holding_presses};
 use super::rows::drawn_rows;
 use super::{DirectoryView, Message, row_icon, thumbnail_for};
+use crate::ui::held_field::HeldField;
 
 /// The width `columns_for_width` assumes before the listing has
 /// reported its size — the grid's analogue of `INITIAL_ROWS` below, and used
@@ -424,6 +425,7 @@ fn renaming_tile<'a>(
         .font(convert::ui_font(t))
         .size(t.typography.roles.secondary.size);
 
+    let field = HeldField::new(field, &rename.buffer, state.field_keeps_focus()).in_listing();
     let field = holding_presses(field, rename.sent.is_some());
 
     let content = column![

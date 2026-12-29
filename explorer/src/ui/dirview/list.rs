@@ -35,6 +35,7 @@ use super::note::NoteBeside;
 use super::rename::{RENAME_INPUT_ID, holding_presses};
 use super::rows::drawn_rows;
 use super::{DirectoryView, Message, row_icon, thumbnail_for};
+use crate::ui::held_field::HeldField;
 
 /// Extra rows rendered above/below the on-screen slice so a fast scroll
 /// flick doesn't show a blank frame before the next `Scrolled` message
@@ -587,6 +588,7 @@ fn renaming_row<'a>(
         .size(t.typography.roles.body.size)
         .width(Fill);
 
+    let field = HeldField::new(field, &rename.buffer, state.field_keeps_focus()).in_listing();
     let field = holding_presses(field, rename.sent.is_some());
 
     let name_row = row![icon, field]
