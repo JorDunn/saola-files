@@ -865,6 +865,26 @@ mod tests {
         }
     }
 
+    /// A busy folder cuts the reports into batches anywhere (#287).
+    #[test]
+    fn an_own_rename_report_cut_into_two_batches_leaves_the_menu_open() {
+        let events = [
+            // About a file that had the name before this rename.
+            DirEvent::Removed("z".into()),
+            DirEvent::Changed("b".into()),
+            renamed("a", "z"),
+            DirEvent::Created("q".into()),
+        ];
+        for split in 1..events.len() {
+            let mut view = renamed_here();
+            menu_on(&mut view, "z");
+            let (first, second) = events.split_at(split);
+            watch_all(&mut view, first.to_vec());
+            watch_all(&mut view, second.to_vec());
+            assert_menu_works(&mut view, "z", &format!("cut at {split}"));
+        }
+    }
+
     // ── a menu that closes behind a dialog ──────────────────────────────
 
     #[test]
