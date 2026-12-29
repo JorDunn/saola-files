@@ -73,7 +73,7 @@ use crate::core::fs::trash::{self, DiskTrash, TrashId, TrashedItem, Undeleted, W
 use crate::core::udisks::Mount;
 use crate::core::vfs::{Location, VfsError};
 use crate::ui::dirview::debounced;
-use crate::ui::display_name::{self, readable};
+use crate::ui::display_name::{self, readable, readable_words};
 use crate::ui::fitted_line::FittedLine;
 use crate::ui::fitted_sentence::{Cut, FittedSentence};
 use crate::{tr, tr_static};
@@ -202,10 +202,11 @@ const PATIENCE: Duration = Duration::from_secs(3);
 /// of them still fits beside its buttons.
 const DISK_NAME_UNITS: usize = 24;
 
-/// A disk's name as the question before emptying and the notes show it.
+/// A disk's name as the question before emptying and the notes show it. A
+/// long one is cut between whole characters, as a file's name is.
 /// Whoever formats a disk chooses its label.
 fn disk_name(name: &OsStr) -> String {
-    midgard::overflow::truncate(&readable(name), DISK_NAME_UNITS)
+    display_name::elide_end(&readable(name), DISK_NAME_UNITS)
 }
 
 #[derive(Debug, Clone)]
@@ -612,7 +613,8 @@ impl TrashView {
                     }
                     Err(err) => {
                         self.home_items.clear();
-                        self.error = Some(err.to_string());
+                        // A server words it: cleaned like a name before it is shown.
+                        self.error = Some(readable_words(&err.to_string()));
                     }
                 }
                 self.merge();
@@ -653,7 +655,11 @@ impl TrashView {
                 });
                 disk.items = found.items;
                 disk.partly = found.partly;
-                disk.problems = found.problems.iter().map(VfsError::to_string).collect();
+                disk.problems = found
+                    .problems
+                    .iter()
+                    .map(|problem| readable_words(&problem.to_string()))
+                    .collect();
                 disk.watch = found.watch;
                 self.merge();
                 // Something changed while it was being read. What was found is
@@ -1802,6 +1808,78 @@ mod tests {
         view.note_trashed(&found.items[0].id);
         let noted = view.disks.iter().find(|disk| disk.topdir == topdir);
         assert_eq!(noted.map(|disk| disk.name.as_str()), Some("d\u{fffd}e"));
+    }
+
+    #[test]
+    fn a_long_disk_name_is_cut_between_whole_characters() {
+        // A joined emoji and a letter with an accent of its own, wherever
+        // in the name the cut falls.
+        for part in [
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "e\u{301}\u{302}",
+        ] {
+            for before in 0..40 {
+                let label = format!("{}{part}{}", "a".repeat(before), "b".repeat(39 - before));
+                let shown = disk_name(OsStr::new(&label));
+                assert!(shown.contains('\u{2026}'), "{shown:?} is not cut");
+                let pieces = |c: char| shown.matches(c).count();
+                let whole = shown.matches(part).count();
+                for c in part.chars().filter(|c| *c != '\u{200d}') {
+                    assert_eq!(pieces(c), whole, "{before}: {shown:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reason_in_a_note_cannot_disguise_it() {
+        let (mut view, _root, usb, _) = with_disks("reason");
+        let (usb_disk, nas) = (mount(&usb, "USB"), _root.join("nas"));
+        let _ = view.set_disks(&[usb_disk, mount(&nas, "NAS")], true);
+        // The home trash's note shows only above a list with something in it.
+        answer(&mut view, &nas, Ok(items_on(&nas, &["y"])));
+        let hostile = || VfsError::Other {
+            message: "no\u{202e}gpj\nhere".to_owned(),
+        };
+        answer(&mut view, &usb, Err(hostile()));
+        let _ = view.update(Message::Loaded(Err(hostile())));
+        let notes = view.notes();
+        assert_eq!(notes.len(), 2);
+        for note in notes {
+            assert!(note.contains("no\u{fffd}gpj\u{fffd}here"), "{note:?}");
+        }
+    }
+
+    /// The question as drawn, names and all, beside its buttons. At widths
+    /// where it can be read: narrower ones are a matter of the layout (#278).
+    #[test]
+    fn the_empty_question_shows_unusual_disk_names_in_a_narrow_window() {
+        let (mut view, _root, usb, nas) = with_disks("narrow-question");
+        let flag = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+        let mounts = [mount(&usb, flag), mount(&nas, "a\u{202e}b\nc")];
+        let found = [items_on(&usb, &["x"]), items_on(&nas, &["y"])];
+        let _ = view.set_disks(&mounts, true);
+        for (disk, found) in [&usb, &nas].into_iter().zip(found) {
+            answer(&mut view, disk, Ok(found));
+        }
+        let _ = view.update(Message::EmptyRequested);
+        let question = view.empty_question(&str::to_owned);
+        for name in [flag, "a\u{fffd}b\u{fffd}c"] {
+            assert!(question.contains(&format!("“{name}”")), "{question:?}");
+        }
+        let theme = Theme::classic(midgard::theme::Mode::Light);
+        for width in [600.0, 700.0, 900.0] {
+            let size = iced::Size::new(width, 400.0);
+            let mut ui =
+                iced_test::Simulator::with_size(iced::Settings::default(), size, view.view(&theme));
+            let words = ui.find(question.as_str()).expect("the question, whole");
+            let cancel = ui.find(tr!("action-cancel").as_str()).expect("Cancel");
+            let (words, cancel) = (words.bounds(), cancel.bounds());
+            assert!(words.width > 200.0, "{width}: {words:?}");
+            assert!(words.x >= 0.0 && words.y >= 0.0, "{width}: {words:?}");
+            assert!(words.x + words.width <= cancel.x, "{width}: {words:?}");
+            assert!(words.y + words.height <= size.height, "{width}: {words:?}");
+        }
     }
 
     /// The "really empty the trash?" strip replaces the toolbar above the

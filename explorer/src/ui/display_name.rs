@@ -228,6 +228,26 @@ pub fn shorten_until(name: &str, fits: impl Fn(&str) -> bool) -> Option<String> 
     best
 }
 
+/// [`overflow::truncate`], which cuts from the end, but never inside a
+/// grapheme: what would be split goes whole.
+pub fn elide_end(text: &str, max_units: usize) -> String {
+    let cut = overflow::truncate(text, max_units);
+    if cut == text {
+        return cut;
+    }
+    // The characters `truncate` kept, without its "…".
+    let kept = cut.chars().count().saturating_sub(1);
+    let mut used = 0;
+    let head: String = text
+        .graphemes(true)
+        .take_while(|g| {
+            used += g.chars().count();
+            used <= kept
+        })
+        .collect();
+    format!("{head}…")
+}
+
 /// Shortens `text` to at most `max_units` width units (see
 /// `midgard::overflow`), cutting from the middle, so both the start of a
 /// name and its extension can still be read. The cuts fall between graphemes
