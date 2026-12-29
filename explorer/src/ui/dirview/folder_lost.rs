@@ -40,7 +40,7 @@ impl DirectoryView {
             .rename
             .as_ref()
             .filter(|state| state.sent.is_none() && !state.is_untouched())
-            .map(|state| (state.original.clone(), state.buffer.clone()));
+            .map(|state| (state.original.clone(), state.typed_text()));
         // A reading that was asked for before may show the old folder.
         self.ignore_readings(self.readings);
         // A path that is being typed is not about this folder.

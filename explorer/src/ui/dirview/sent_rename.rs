@@ -425,7 +425,7 @@ impl DirectoryView {
         }
         if state.sent.is_none() && state.is_untouched() {
             // Opened again on the same item: it starts from the new name.
-            state.buffer = new.to_string_lossy().into_owned();
+            state.show_name(new);
         }
         state.original = new.clone();
         // iced keeps the focus by place in the list, so a row that moves

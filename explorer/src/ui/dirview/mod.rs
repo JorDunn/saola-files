@@ -78,6 +78,7 @@ mod rows;
 mod selection;
 mod sent_rename;
 mod show;
+mod stand_ins;
 pub mod summary;
 #[cfg(test)]
 mod test_support;
@@ -196,6 +197,8 @@ pub enum Message {
     // ── Stage 8: rename / new folder / new file ─────────────────────────
     /// The inline rename field's `on_input`, while `self.rename` is `Some`.
     RenameChanged(String),
+    /// Something was pasted into the rename field; the text is all of it.
+    RenamePasted(String),
     /// Enter: commit the inline rename.
     RenameSubmitted,
     /// Escape: abandon the inline rename without touching the backend.
@@ -866,7 +869,8 @@ impl DirectoryView {
             Message::Menu(inner) => self.on_menu(inner),
 
             // ── Stage 8: rename / new folder / new file ─────────────────
-            Message::RenameChanged(value) => self.on_rename_changed(value),
+            Message::RenameChanged(value) => self.on_rename_changed(value, false),
+            Message::RenamePasted(value) => self.on_rename_changed(value, true),
             Message::RenameSubmitted => self.on_rename_submitted(),
             Message::RenameCancelled => self.on_rename_cancelled(),
             Message::RenameResult(sent, result) => self.on_rename_result(sent, result),

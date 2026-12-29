@@ -156,7 +156,7 @@ impl DirectoryView {
             }
             // Text the person has typed stays.
             if state.is_untouched() {
-                state.buffer = to.to_string_lossy().into_owned();
+                state.show_name(to);
             }
             state.original = to.clone();
             state.unsure = false;

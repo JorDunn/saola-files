@@ -40,6 +40,10 @@ dirview-column-modified = Date modified
 dirview-rename-placeholder = Name
 dirview-rename-invalid = Enter a valid name
 dirview-rename-taken = That name is taken
+dirview-rename-hidden = Each “�” is a character that can’t be seen, kept unless you delete it. One you type or paste is saved as it is.
+dirview-rename-inexact-hidden = Each “�” is an unseen character or an unreadable byte. If you change the name, unseen ones are kept unless deleted, and the rest are saved as “�”.
+dirview-rename-plain-sign = “�” is saved as that sign, not as an unseen character.
+dirview-rename-unknown-mark = It can’t be told which “�” stands for an unseen character. Delete them, or press Escape and start again.
 dirview-rename-inexact = This name can’t be shown exactly. If you change it, its unusual characters will be replaced by “�”.
 
 # The names a new folder / file is created with, before the user renames it.
