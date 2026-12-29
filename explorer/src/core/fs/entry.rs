@@ -3,9 +3,9 @@
 //! silently resolves a symlink into whatever it points at.
 //!
 //! Names stay `OsString` end-to-end: SFTP names arrive as bytes too, and
-//! Linux paths are not necessarily valid UTF-8. `to_string_lossy` (via
-//! [`FileEntry::display_name`]) happens only where a row is *drawn* — see
-//! CLAUDE.md's OsString discipline.
+//! Linux paths are not necessarily valid UTF-8. They become text only where
+//! a row is *drawn* (`ui::display_name::readable`) — see CLAUDE.md's OsString
+//! discipline.
 
 use std::borrow::Cow;
 use std::ffi::OsString;
@@ -57,9 +57,9 @@ pub struct FileEntry {
 }
 
 impl FileEntry {
-    /// Lossy display form of `name` — the one sanctioned `to_string_lossy`
-    /// call site in the row-rendering path; every other consumer keeps the
-    /// `OsString` untouched.
+    /// `name` as text, with U+FFFD where it isn't valid UTF-8. A view does
+    /// not draw this: it draws `ui::display_name::readable`, which also marks
+    /// what could mislead.
     pub fn display_name(&self) -> Cow<'_, str> {
         self.name.to_string_lossy()
     }

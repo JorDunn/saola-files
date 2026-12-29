@@ -33,6 +33,8 @@ mod navigation;
 #[cfg(test)]
 mod pointer_tests;
 mod properties;
+#[cfg(test)]
+mod readable_names_tests;
 mod remote_open;
 mod reread;
 mod service;
