@@ -682,11 +682,11 @@ async fn an_upload_of_a_folder_that_cannot_be_entered_says_so() {
     mode(0o755);
 
     if !root {
-        let message = tr!("items-left-out-move");
-        assert_eq!(
-            errors,
-            [(Location::local(&shut), VfsError::Other { message })]
-        );
+        // This server also says it set the folder's mode and did not, which
+        // leaves the copy open to others: that is told too.
+        let told = [tr!("items-left-out-move"), tr!("move-left-open", count = 1)];
+        let told = told.map(|message| (Location::local(&shut), VfsError::Other { message }));
+        assert_eq!(errors, told);
         assert!(shut.join("x").exists());
         assert!(server.now().contains_key(&b"/out/shut"[..]));
     }

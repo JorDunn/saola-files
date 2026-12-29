@@ -46,12 +46,12 @@ pub(super) fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
-fn mode(path: &Path) -> u32 {
+pub(super) fn mode(path: &Path) -> u32 {
     std::fs::symlink_metadata(path).unwrap().mode() & 0o7777
 }
 
 /// The umask of this process, which tests never change.
-fn umask() -> u32 {
+pub(super) fn umask() -> u32 {
     let status = std::fs::read_to_string("/proc/self/status").unwrap();
     let line = status.lines().find_map(|line| line.strip_prefix("Umask:"));
     u32::from_str_radix(line.unwrap().trim(), 8).unwrap()
@@ -342,8 +342,22 @@ pub(super) struct Dest {
     pub(super) open_folders: bool,
     /// Like a server that ignores the mode a file is to be created with.
     pub(super) open_files: bool,
-    /// Changes a mode as soon as a file was opened for writing.
-    pub(super) meanwhile: Option<(PathBuf, u32)>,
+    /// Changes modes as soon as a file was opened for writing.
+    pub(super) meanwhile: Vec<(PathBuf, u32)>,
+    /// The name of the one file whose opening does that, and
+    /// [`Self::replaces`]; any if `None`.
+    pub(super) meanwhile_at: Option<&'static str>,
+    /// A folder that is moved aside, and one with this mode put at its name,
+    /// as soon as a file was opened for writing.
+    pub(super) replaces: Option<(PathBuf, u32)>,
+    /// A folder that is moved aside when [`Self::meanwhile`] would act.
+    pub(super) takes_away: Option<PathBuf>,
+    /// Changes a mode right before the file of this name is removed.
+    pub(super) removing: Option<(&'static str, PathBuf, u32)>,
+    /// Like a server that says it set a mode and did not.
+    pub(super) ignores_modes: bool,
+    /// The rename that would put a finished temporary file in place fails.
+    pub(super) fails_placing: bool,
     /// Each file opened for writing: its mode and its folder's, then.
     pub(super) seen: Arc<Mutex<Vec<(PathBuf, u32, u32)>>>,
     /// Like a disk or server that refuses to set a time.
@@ -378,7 +392,7 @@ impl Backend for Dest {
         "file"
     }
     fn caps(&self) -> Caps {
-        match self.refuses {
+        match self.refuses || self.ignores_modes {
             true => LocalBackend::new().caps() - Caps::LOCAL_PATH,
             false => LocalBackend::new().caps(),
         }
@@ -427,8 +441,24 @@ impl Backend for Dest {
         {
             cancel.store(true, Ordering::Relaxed);
         }
-        if let Some((path, mode)) = &self.meanwhile {
-            chmod(path, *mode);
+        if self
+            .meanwhile_at
+            .is_none_or(|name| l.path.file_name() == Some(name.as_ref()))
+        {
+            for (path, mode) in &self.meanwhile {
+                chmod(path, *mode);
+            }
+            if let Some(path) = &self.takes_away {
+                let _ = std::fs::rename(path, path.with_extension("aside"));
+            }
+            if let Some((path, mode)) = &self.replaces {
+                let aside = path.with_extension("aside");
+                if !aside.exists() {
+                    std::fs::rename(path, aside).unwrap();
+                    std::fs::create_dir(path).unwrap();
+                    chmod(path, *mode);
+                }
+            }
         }
         if let Some((path, time)) = &self.grows {
             let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
@@ -468,6 +498,13 @@ impl Backend for Dest {
     }
     // Within one folder a rename works: that is how a link is replaced.
     async fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        let is_temporary = from
+            .path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().starts_with(PARTIAL_PREFIX));
+        if self.fails_placing && is_temporary {
+            return Err(denied(from));
+        }
         if from.path.parent() == to.path.parent() || self.loses_renames {
             LocalBackend::new().rename(from, to).await?;
             return match self.loses_renames {
@@ -494,6 +531,11 @@ impl Backend for Dest {
         LocalBackend::new().read_link(l).await
     }
     async fn remove(&self, l: &Location) -> Result<(), VfsError> {
+        if let Some((name, path, mode)) = &self.removing
+            && l.path.file_name() == Some(name.as_ref())
+        {
+            chmod(path, *mode);
+        }
         LocalBackend::new().remove(l).await
     }
     async fn set_times(
@@ -515,12 +557,18 @@ impl Backend for Dest {
         }
     }
     async fn set_permissions(&self, l: &Location, mode: u32) -> Result<(), VfsError> {
+        if self.ignores_modes {
+            return Ok(());
+        }
         match self.no_permissions || self.refuses {
             true => Err(denied(l)),
             false => LocalBackend::new().set_permissions(l, mode).await,
         }
     }
     async fn set_permissions_nofollow(&self, l: &Location, mode: u32) -> Result<(), VfsError> {
+        if self.ignores_modes {
+            return Ok(());
+        }
         match self.no_permissions || self.refuses {
             true => Err(denied(l)),
             false => LocalBackend::new().set_permissions_nofollow(l, mode).await,
@@ -713,7 +761,7 @@ async fn undoing_a_move_of_folders_to_another_disk_gives_them_their_modes_again(
 }
 
 /// The names in `folder`.
-fn names(folder: &Path) -> Vec<String> {
+pub(super) fn names(folder: &Path) -> Vec<String> {
     let mut names: Vec<_> = std::fs::read_dir(folder)
         .unwrap()
         .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
@@ -774,7 +822,7 @@ async fn folders_that_replaced_a_link_get_their_modes_in_its_place() {
     assert_eq!(mode(&dst.at("d/ro")), 0o555 & !umask());
 }
 
-fn said(errors: &[(Location, VfsError)]) -> String {
+pub(super) fn said(errors: &[(Location, VfsError)]) -> String {
     let said: Vec<_> = errors.iter().map(|(_, err)| err.to_string()).collect();
     said.join("; ")
 }
@@ -859,7 +907,7 @@ async fn a_file_made_private_during_the_move_keeps_its_original() {
     let (src, dst) = (Scratch::new(), Scratch::new());
     let file = src.file("f", 0o644);
     let disk = Dest {
-        meanwhile: Some((file.clone(), 0o600)),
+        meanwhile: vec![(file.clone(), 0o600)],
         ..Dest::default()
     };
 
@@ -876,7 +924,7 @@ async fn a_folder_made_private_during_the_move_arrives_private() {
     let folder = src.dir("d", 0o755);
     src.file("d/f", 0o644);
     let disk = Dest {
-        meanwhile: Some((folder.clone(), 0o700)),
+        meanwhile: vec![(folder.clone(), 0o700)],
         ..Dest::default()
     };
 

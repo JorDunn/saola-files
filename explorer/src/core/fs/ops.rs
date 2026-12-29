@@ -75,6 +75,15 @@
 //! the way that is swapped for a link and back again within that time is not
 //! seen.
 //!
+//! **What is made private stays.** An original that lost access for group or
+//! others after it was copied is not removed, and its copy is closed as far
+//! (`ExecContext::close_copy`; not a folder that was merged into, and not
+//! where modes can't be set, which the notice says). That holds for a folder
+//! and all that is still in it, which is looked at before anything is removed
+//! from it (`ExecContext::made_private_around`). On a disk it is looked at
+//! again for each item; on a server only that once. A folder above the picked
+//! items is not looked at.
+//!
 //! **Removing from open folders.** Which folder each picked item is in is noted
 //! before a delete, a Move or a move to the trash changes anything, and the one
 //! of the current item is held open ([`chain`]). A delete and the removal of a
@@ -173,7 +182,7 @@ use futures::channel::mpsc;
 use futures::sink::SinkExt;
 use futures::stream::{BoxStream, StreamExt};
 
-use self::modes::{NewMode, UnsetModes, is_more_open, new_mode};
+use self::modes::{NewMode, Unset, UnsetModes, is_more_open, narrowed, new_mode, set_mode};
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::fs::move_record::{MoveRecord, MoveStep, RemovedFolder};
 use crate::core::fs::trash::{self, TrashId};
@@ -1477,15 +1486,50 @@ struct Written {
     replaced: bool,
 }
 
+/// Why a Move keeps an original that it has copied.
+enum Kept {
+    /// Access for group or others was taken from it since the copy was made.
+    /// What tells of this depends on whether the copy could be closed too
+    /// ([`ExecContext::kept_error`]).
+    MadePrivate,
+    Other(VfsError),
+}
+
+impl From<VfsError> for Kept {
+    fn from(err: VfsError) -> Self {
+        Kept::Other(err)
+    }
+}
+
+/// A folder that a Move made, or merged into, for one it is moving.
+struct FolderCopy {
+    at: Location,
+    /// Whether this operation made it, and may therefore change its mode.
+    made: bool,
+}
+
+/// A folder of the source that was copied, while the originals are removed.
+struct MovedFolder {
+    /// [`Moved::copied_mode`].
+    copied_mode: u32,
+    copy: Location,
+    made: bool,
+    /// Whether it has been looked at since the copy.
+    seen: bool,
+}
+
 /// Something a Move has copied and still has to remove.
 struct Moved {
     source: Location,
     /// A file as it was before it was copied; `None` for a folder.
     before: Option<Seen>,
     /// Why it is not to be removed, if that was plain right after the copy.
-    stays: Option<VfsError>,
-    /// For a folder: the mode its copy was made from.
+    stays: Option<Kept>,
+    /// For a folder: the mode its copy was made from. For one that was
+    /// merged into, the mode the original had then.
     copied_mode: Option<u32>,
+    /// For a folder: where its contents went.
+    folder: Option<FolderCopy>,
     /// What to write down once it is removed.
     step: Option<MoveStep>,
     /// For a file: its copy, which gets its time after this is dealt with.
@@ -1602,11 +1646,16 @@ impl ExecContext {
                         id,
                     })
                 });
+                let folder = FolderCopy {
+                    at: done.landed_at().clone(),
+                    made: done.made,
+                };
                 self.moved.push(Moved {
                     source: done.source,
                     before: None,
                     stays: None,
-                    copied_mode: done.made.then_some(done.before.mode).flatten(),
+                    copied_mode: done.before.mode,
+                    folder: Some(folder),
                     step: Some(step),
                     dating: None,
                 });
@@ -1621,14 +1670,16 @@ impl ExecContext {
     /// that is being built to replace a link, only when that is in place
     /// ([`Self::deferred_modes`]).
     async fn finish_folder(&mut self, folder: &mut OpenFolder) {
-        // As it is now: it may have been made more private during the walk.
+        // Looked at again: it may have been made more private during the
+        // walk. This look only takes access away ([`narrowed`]): what is at
+        // the path may be another folder by now.
         if folder.made
             && let Some(backend) = (self.resolve)(&folder.source)
             && let Ok(now) = backend.metadata(&folder.source).await
             && is_real_directory(&now)
-            && now.mode.is_some()
+            && let (Some(first), Some(now)) = (folder.before.mode, now.mode)
         {
-            folder.before.mode = now.mode;
+            folder.before.mode = Some(narrowed(first, now));
         }
         let dest = folder.landed_at().clone();
         // Those that were waiting for this folder to take a link's place.
@@ -1724,7 +1775,7 @@ impl ExecContext {
         source: &Location,
         before: Option<Seen>,
         copied_mode: Option<u32>,
-    ) -> Result<(), VfsError> {
+    ) -> Result<(), Kept> {
         let backend = (self.resolve)(source).ok_or_else(|| no_backend(source))?;
         let (parent, name) = parent_and_name(source)?;
         if self.holders.current().is_none() {
@@ -1739,7 +1790,149 @@ impl ExecContext {
         let now = chain.metadata(backend.as_ref(), &name).await?;
         compare(before.as_ref(), id, &now)?;
         check_not_made_private(copied_mode, &now)?;
-        chain.remove(backend.as_ref(), &name).await
+        Ok(chain.remove(backend.as_ref(), &name).await?)
+    }
+
+    /// The folder `source` as it is now. The first look goes through the
+    /// folder held open, which also reaches paths too long to name.
+    async fn folder_now(&mut self, source: &Location) -> Result<FileEntry, VfsError> {
+        let backend = (self.resolve)(source).ok_or_else(|| no_backend(source))?;
+        let (parent, name) = parent_and_name(source)?;
+        if self.holders.current().is_none() {
+            self.hold_folder_of(source).await?;
+        }
+        let chain = self.holders.current().ok_or_else(folder_moved)?;
+        chain.go_to(&parent).await?;
+        chain.metadata(backend.as_ref(), &name).await
+    }
+
+    /// Whether a folder that the Move copied, and that `source` is in, has
+    /// been made more private since, so that `source` stays. The folder is
+    /// told of when that is first seen, and put into `held`.
+    ///
+    /// Each folder is looked at before anything is removed from it. On a disk
+    /// it is looked at again for every item, which costs little there; on a
+    /// server it would cost a round trip for each.
+    async fn made_private_around(
+        &mut self,
+        source: &Location,
+        folders: &mut HashMap<Location, MovedFolder>,
+        held: &mut HashSet<Location>,
+    ) -> bool {
+        let mut around: Vec<Location> = Vec::new();
+        let mut next = source.parent();
+        while let Some(at) = next {
+            next = at.parent();
+            if folders.contains_key(&at) {
+                around.push(at);
+            }
+        }
+        // Outermost first: it covers all that is in it.
+        for at in around.into_iter().rev() {
+            if held.contains(&at) {
+                return true;
+            }
+            let Some(folder) = folders.get_mut(&at) else {
+                continue;
+            };
+            let (copied, seen) = (folder.copied_mode, folder.seen);
+            folder.seen = true;
+            let now = if seen {
+                // What fails here is left to the removal to report.
+                match (self.resolve)(&at) {
+                    Some(backend) if backend.caps().contains(Caps::LOCAL_PATH) => {
+                        backend.metadata(&at).await.ok()
+                    }
+                    _ => None,
+                }
+            } else {
+                match self.folder_now(&at).await {
+                    Ok(now) => Some(now),
+                    // Not knowing, it keeps what is in it.
+                    Err(err) => {
+                        self.errors.push((at.clone(), err));
+                        held.insert(at);
+                        return true;
+                    }
+                }
+            };
+            let Some(now) = now.filter(is_real_directory) else {
+                continue;
+            };
+            if check_not_made_private(Some(copied), &now).is_ok() {
+                continue;
+            }
+            let Some(folder) = folders.get(&at) else {
+                continue;
+            };
+            let (copy, made) = (folder.copy.clone(), folder.made);
+            let err = self
+                .kept_error(Kept::MadePrivate, &at, Some(&copy), made)
+                .await;
+            self.errors.push((at.clone(), err));
+            held.insert(at);
+            return true;
+        }
+        false
+    }
+
+    /// Takes from the copy at `copy` the access for group and others that the
+    /// original `source` no longer gives, where `may_change` it. `true` if the
+    /// copy is known to give no more than the original does now.
+    async fn close_copy(&self, source: &Location, copy: &Location, may_change: bool) -> bool {
+        let Some(backend) = (self.resolve)(source) else {
+            return false;
+        };
+        let Ok(now) = backend.metadata(source).await else {
+            return false;
+        };
+        let Some(now) = now.mode else {
+            return false;
+        };
+        let dest = self.dest_backend.as_ref();
+        let mode_there = async || match dest.metadata(copy).await {
+            Ok(there) if !there.is_symlink => there.mode,
+            _ => None,
+        };
+        let Some(there) = mode_there().await else {
+            return false;
+        };
+        if !is_more_open(there, now) {
+            return true;
+        }
+        if may_change {
+            let closed = there & 0o7777 & (!0o077 | now);
+            if let Err(Unset { err, .. }) = set_mode(dest, copy, closed).await {
+                eprintln!("skidbladnir: couldn't set the permissions of {copy}: {err}");
+            }
+        }
+        mode_there()
+            .await
+            .is_some_and(|there| !is_more_open(there, now))
+    }
+
+    /// What tells of an original that stays, after closing its copy as far
+    /// as the original was closed.
+    async fn kept_error(
+        &self,
+        kept: Kept,
+        source: &Location,
+        copy: Option<&Location>,
+        may_change: bool,
+    ) -> VfsError {
+        let closed = match copy {
+            Some(copy) => self.close_copy(source, copy, may_change).await,
+            None => false,
+        };
+        match kept {
+            Kept::Other(err) => err,
+            Kept::MadePrivate => VfsError::Other {
+                message: match closed {
+                    true => crate::tr!("move-made-private"),
+                    false => crate::tr!("move-made-private-open"),
+                },
+            },
+        }
     }
 
     /// Whether the walk is inside a folder that wasn't read completely.
@@ -1801,6 +1994,21 @@ impl ExecContext {
             return;
         }
         let total = moved.len();
+        let mut folders: HashMap<Location, MovedFolder> = moved
+            .iter()
+            .filter_map(|moved| {
+                let folder = moved.folder.as_ref()?;
+                let looked = MovedFolder {
+                    copied_mode: moved.copied_mode?,
+                    copy: folder.at.clone(),
+                    made: folder.made,
+                    seen: false,
+                };
+                Some((moved.source.clone(), looked))
+            })
+            .collect();
+        // Those that stay with all that is left in them.
+        let mut held = HashSet::new();
         // Given when every original has been looked at.
         let mut datings = Vec::new();
         for (done, moved) in moved.into_iter().enumerate() {
@@ -1809,9 +2017,16 @@ impl ExecContext {
                 before,
                 stays,
                 copied_mode,
+                folder,
                 step,
                 dating,
             } = moved;
+            // Where the copy is, and whether its mode may be changed.
+            let copy = match (folder, &dating) {
+                (Some(folder), _) => Some((folder.at, folder.made)),
+                (None, Some(dating)) => Some((dating.at.clone(), true)),
+                (None, None) => None,
+            };
             datings.extend(dating);
             let more = self.more_sources;
             try_send_event(&mut self.tx, OpEvent::Removing { done, total, more });
@@ -1819,13 +2034,36 @@ impl ExecContext {
                 kept.extend(source.parent());
                 continue;
             }
+            if self
+                .made_private_around(&source, &mut folders, &mut held)
+                .await
+            {
+                // That folder was told of. Only another reason adds to it.
+                if let Some(Kept::Other(err)) = stays {
+                    self.errors.push((source.clone(), err));
+                }
+                kept.extend(source.parent());
+                continue;
+            }
             let removed = match stays {
-                Some(err) => Err(err),
+                Some(why) => Err(why),
                 None => self.remove_original(&source, before, copied_mode).await,
             };
             match removed {
                 Ok(()) => step.into_iter().for_each(|step| self.record.push(step)),
-                Err(err) => self.errors.push((source, err)),
+                Err(why) => {
+                    let (copy, may_change) = match &copy {
+                        Some((copy, may_change)) => (Some(copy), *may_change),
+                        None => (None, false),
+                    };
+                    // What was made private stays on purpose, and so does
+                    // the folder around it, without a second word.
+                    if matches!(why, Kept::MadePrivate) {
+                        kept.extend(source.parent());
+                    }
+                    let err = self.kept_error(why, &source, copy, may_change).await;
+                    self.errors.push((source, err));
+                }
             }
         }
         for dating in datings {
@@ -2582,17 +2820,26 @@ impl ExecContext {
                     .await
                     .is_ok();
             if !apart {
-                by_path = Err(VfsError::Other {
+                by_path = Err(Kept::Other(VfsError::Other {
                     message: crate::tr!("move-file-maybe-same"),
-                });
+                }));
             }
+        }
+        let copy = dating.as_ref().map(|dating| dating.at.clone());
+        // Closed as soon as it is seen: a Cancel may end the Move before the
+        // originals are looked at again.
+        if by_path.is_err()
+            && let Some(copy) = &copy
+        {
+            self.close_copy(&source, copy, true).await;
         }
         if self.in_partly_read() {
             // The original stays anyway, but a copy that is older than it
             // has to be said: not where the copy is about to be given up.
             if self.open.iter().all(|folder| folder.swap.is_none())
-                && let Err(err) = by_path
+                && let Err(why) = by_path
             {
+                let err = self.kept_error(why, &source, copy.as_ref(), true).await;
                 self.errors.push((source, err));
             }
             if let Some(dating) = dating {
@@ -2606,6 +2853,7 @@ impl ExecContext {
                 before,
                 stays: by_path.err(),
                 copied_mode: None,
+                folder: None,
                 step,
                 dating,
             });
@@ -2620,11 +2868,14 @@ impl ExecContext {
         }
         let removed = match by_path {
             Ok(()) => self.remove_original(&source, before, None).await,
-            Err(err) => Err(err),
+            Err(why) => Err(why),
         };
         match removed {
             Ok(()) => step.into_iter().for_each(|step| self.record.push(step)),
-            Err(err) => self.errors.push((source, err)),
+            Err(why) => {
+                let err = self.kept_error(why, &source, copy.as_ref(), true).await;
+                self.errors.push((source, err));
+            }
         }
         if let Some(dating) = dating {
             dating.give(self.dest_backend.as_ref()).await;
@@ -2718,7 +2969,7 @@ async fn check_unchanged(
     backend: &dyn Backend,
     source: &Location,
     before: Option<&Seen>,
-) -> Result<(), VfsError> {
+) -> Result<(), Kept> {
     let id = match before {
         Some(_) => backend.identity(source).await.ok().flatten(),
         None => None,
@@ -2731,7 +2982,7 @@ async fn check_unchanged(
 /// `before`) a folder that something else has taken the place of. A file is
 /// told apart by kind, size, modification time and, where the backend has one,
 /// identity.
-fn compare(before: Option<&Seen>, id: Option<FileId>, now: &FileEntry) -> Result<(), VfsError> {
+fn compare(before: Option<&Seen>, id: Option<FileId>, now: &FileEntry) -> Result<(), Kept> {
     let changed = match before {
         Some(Seen { entry, id: then }) => {
             let same = id == *then
@@ -2745,19 +2996,16 @@ fn compare(before: Option<&Seen>, id: Option<FileId>, now: &FileEntry) -> Result
         None => (!is_real_directory(now)).then(|| crate::tr!("move-source-changed")),
     };
     match changed {
-        Some(message) => Err(VfsError::Other { message }),
+        Some(message) => Err(Kept::Other(VfsError::Other { message })),
         None => Ok(()),
     }
 }
 
 /// Fails if access for group or others was taken from the original `now` since
-/// its copy was made with the mode `copied`: the copy would still allow it, so
-/// the original stays.
-fn check_not_made_private(copied: Option<u32>, now: &FileEntry) -> Result<(), VfsError> {
+/// its copy was made with the mode `copied`: the original stays then.
+fn check_not_made_private(copied: Option<u32>, now: &FileEntry) -> Result<(), Kept> {
     match (copied, now.mode) {
-        (Some(copied), Some(mode)) if is_more_open(copied, mode) => Err(VfsError::Other {
-            message: crate::tr!("move-made-private"),
-        }),
+        (Some(copied), Some(mode)) if is_more_open(copied, mode) => Err(Kept::MadePrivate),
         _ => Ok(()),
     }
 }
@@ -3178,11 +3426,17 @@ async fn replace_file(
     if let CopyOutcome::Cancelled(_) = streamed {
         return Ok(streamed);
     }
+    let told = transfer.unset_modes.count();
     transfer
         .unset_modes
         .set(dest_backend, source, &temp, transfer.mode)
         .await;
-    place_over(dest_backend, &temp, dest).await
+    let placed = place_over(dest_backend, &temp, dest).await;
+    // The new file is not there, so nothing is to be said of its mode.
+    if placed.is_err() {
+        transfer.unset_modes.forget_since(told);
+    }
+    placed
 }
 
 /// Overwrite with a link, as safely as [`replace_file`]: makes the link to
@@ -3551,6 +3805,8 @@ mod date_tests;
 pub(in crate::core::fs) mod depth_tests;
 #[cfg(test)]
 mod mode_tests;
+#[cfg(test)]
+mod private_tests;
 #[cfg(test)]
 mod undo_tests;
 
