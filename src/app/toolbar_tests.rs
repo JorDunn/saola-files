@@ -3,7 +3,8 @@
 
 use std::path::PathBuf;
 
-use iced::Rectangle;
+use iced::{Event, Point, Rectangle, mouse, touch};
+use midgard::theme::PADDINGS;
 
 use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
 use skidbladnir::core::vfs::Location;
@@ -47,13 +48,6 @@ fn screen(
     place: Place,
     width: f32,
 ) -> Screen {
-    let contents = format!("view = \"{view}\"\nsurface = \"{surface}\"\n");
-    let mut app = App::new(
-        config::Config::parse(&contents).expect("valid TOML"),
-        cli::Cli::default(),
-        core::state::Store::default(),
-    )
-    .0;
     let location = match place {
         Place::Folder => {
             let folder = root.join(name);
@@ -66,6 +60,18 @@ fn screen(
             path: PathBuf::from("/srv").join(name),
         },
     };
+    screen_at(location, view, surface, width)
+}
+
+/// A window `width` wide on `location`.
+fn screen_at(location: Location, view: &str, surface: &str, width: f32) -> Screen {
+    let contents = format!("view = \"{view}\"\nsurface = \"{surface}\"\n");
+    let mut app = App::new(
+        config::Config::parse(&contents).expect("valid TOML"),
+        cli::Cli::default(),
+        core::state::Store::default(),
+    )
+    .0;
     let id = app.focused;
     let _ = app.update(directory_message((
         id,
@@ -386,4 +392,186 @@ fn the_path_editor_has_room_at_every_width() {
         assert!(field.width >= least, "{when}: {field:?}");
         assert!(field.x + field.width <= width, "{when}: {field:?}");
     });
+}
+
+/// A folder deep enough that its path is wider than its place in every window.
+const DEEP: &str = "projects-of-the-department/quarterly-reports/meeting-notes/photos";
+
+/// A window on a path too wide for its place.
+fn overflowing(root: &TestDir, view: &str, surface: &str, place: Place, width: f32) -> Screen {
+    let location = match place {
+        Place::Folder => {
+            let folder = root.join(DEEP);
+            std::fs::create_dir_all(&folder).expect("a folder");
+            Location::local(folder)
+        }
+        Place::Server => Location {
+            scheme: "sftp".to_owned(),
+            authority: Some("someone@files.a-long-server-name.example.org:2222".to_owned()),
+            path: PathBuf::from("/srv").join(DEEP),
+        },
+    };
+    screen_at(location, view, surface, width)
+}
+
+/// The box of the crumb that says `name`, as far as it is seen.
+fn pill(screen: &mut Screen, name: &str) -> Rectangle {
+    let [top, side] = PADDINGS.breadcrumb;
+    let text = screen.find(name).expect("the crumb");
+    Rectangle {
+        x: text.x - side,
+        y: text.y - top,
+        width: text.width + 2.0 * side,
+        height: text.height + 2.0 * top,
+    }
+}
+
+/// The colours of `area`, each once.
+fn colours(screen: &mut Screen, area: Rectangle) -> Vec<Vec<u8>> {
+    let mut colours: Vec<Vec<u8>> = screen
+        .pixels(area)
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|pixel| pixel.to_vec())
+        .collect();
+    colours.sort();
+    colours.dedup();
+    colours
+}
+
+/// Between the foot of the crumbs and the foot of their line.
+fn under_the_crumbs(screen: &mut Screen, name: &str) -> Rectangle {
+    let pill = pill(screen, name);
+    let line = screen.app.theme.sizes.hit_target_bar;
+    let foot = pill.y + pill.height;
+    Rectangle {
+        y: foot.ceil(),
+        height: (line - pill.height) / 2.0 - 1.0,
+        ..pill
+    }
+}
+
+#[test]
+fn the_scroll_bar_of_the_path_covers_no_name() {
+    for width in WIDTHS {
+        for (view, surface) in [("list", "paper"), ("grid", "ink")] {
+            for place in [Place::Folder, Place::Server] {
+                let when = format!("{width} {view} {surface} {place:?}");
+                let root = TestDir::new("toolbar");
+                let mut screen = overflowing(&root, view, surface, place, width);
+                let pill = pill(&mut screen, "photos");
+                // The pill's padding under its name, clear of the corners.
+                let foot = Rectangle {
+                    x: pill.x + PADDINGS.breadcrumb[1],
+                    y: (pill.y + pill.height - PADDINGS.breadcrumb[0]).ceil(),
+                    width: pill.width - 2.0 * PADDINGS.breadcrumb[1],
+                    height: PADDINGS.breadcrumb[0] - 1.0,
+                };
+                let found = colours(&mut screen, foot);
+                assert_eq!(found.len(), 1, "{when}: {found:?} under the name");
+                // And it is the colour of the pill above the name.
+                let head = Rectangle {
+                    y: (pill.y + 1.0).ceil(),
+                    ..foot
+                };
+                assert_eq!(colours(&mut screen, head), found, "{when}");
+                // There is more of the path, and it shows.
+                let under = under_the_crumbs(&mut screen, "photos");
+                let under = colours(&mut screen, under);
+                assert!(under.len() > 1, "{when}: no sign of more, {under:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_path_that_fits_has_no_scroll_bar() {
+    let location = Location {
+        scheme: "sftp".to_owned(),
+        authority: Some("host".to_owned()),
+        path: PathBuf::from("/srv"),
+    };
+    let mut screen = screen_at(location, "list", "paper", 1100.0);
+    assert!(front_is_seen(&mut screen), "the path fits");
+    let under = under_the_crumbs(&mut screen, "srv");
+    assert_eq!(colours(&mut screen, under).len(), 1);
+}
+
+/// The front of the path, which a long path starts without.
+fn front_is_seen(screen: &mut Screen) -> bool {
+    screen
+        .texts_starting("sftp://")
+        .first()
+        .map(|(_, text)| text.clone())
+        .is_some_and(|text| screen.find(&text).is_some())
+}
+
+#[test]
+fn the_path_scrolls_with_the_wheel_by_touch_and_by_its_bar() {
+    let root = TestDir::new("toolbar");
+    let at_the_end = || {
+        let mut screen = overflowing(&root, "list", "paper", Place::Server, 900.0);
+        assert!(!front_is_seen(&mut screen), "starts at the open folder");
+        let name = pill(&mut screen, "photos");
+        (screen, name)
+    };
+
+    let (mut screen, name) = at_the_end();
+    screen.move_to(name.center());
+    screen.event(Event::Mouse(mouse::Event::WheelScrolled {
+        delta: mouse::ScrollDelta::Pixels { x: 4000.0, y: 0.0 },
+    }));
+    assert!(front_is_seen(&mut screen), "wheel");
+
+    let (mut screen, name) = at_the_end();
+    let (id, from) = (touch::Finger(1), name.center());
+    let to = Point::new(from.x + 4000.0, from.y);
+    screen.touch(touch::Event::FingerPressed { id, position: from });
+    screen.touch(touch::Event::FingerMoved { id, position: to });
+    screen.touch(touch::Event::FingerLifted { id, position: to });
+    assert!(front_is_seen(&mut screen), "touch");
+
+    // The bar is at the foot of the line, under the names.
+    let (mut screen, name) = at_the_end();
+    let line = screen.app.theme.sizes.hit_target_bar;
+    let foot = name.y + (line + name.height) / 2.0;
+    screen.move_to(Point::new(name.center().x, foot - 3.0));
+    screen.event(Event::Mouse(mouse::Event::ButtonPressed(
+        mouse::Button::Left,
+    )));
+    screen.move_to(Point::new(0.0, foot - 3.0));
+    screen.event(Event::Mouse(mouse::Event::ButtonReleased(
+        mouse::Button::Left,
+    )));
+    assert!(front_is_seen(&mut screen), "the bar");
+}
+
+#[test]
+fn the_scroll_bar_stays_inside_the_toolbar_s_corners() {
+    for width in [420.0, 560.0] {
+        for place in [Place::Folder, Place::Server] {
+            let root = TestDir::new("toolbar");
+            let mut screen = overflowing(&root, "list", "paper", place, width);
+            let sizes = screen.app.theme.sizes;
+            let radius = screen.app.theme.geometry.radius.inset;
+            // The sidebar's, the path's and the listing's.
+            let trail = screen.scroll_bounds()[1];
+            let panel = screen
+                .containers()
+                .into_iter()
+                .filter(|b| {
+                    b.x > sizes.window_sidebar
+                        && b.height >= 2.0 * sizes.hit_target_bar
+                        && trail.is_within(b)
+                })
+                .min_by(|a, b| a.height.total_cmp(&b.height))
+                .expect("the toolbar");
+            // The bar is at the foot of the panel.
+            assert!(
+                trail.x - panel.x >= radius - sizes.gap_tight - 0.5,
+                "{width} {place:?}: {trail:?} in {panel:?}"
+            );
+        }
+    }
 }

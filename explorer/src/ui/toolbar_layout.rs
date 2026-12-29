@@ -37,6 +37,8 @@ pub struct Metrics {
     pub line: f32,
     /// Height of the toolbar while it is one line.
     pub height: f32,
+    /// How much further in the path starts on a line of its own.
+    pub path_indent: f32,
 }
 
 /// The children of the toolbar, each group in display order.
@@ -182,8 +184,18 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Toolbar<'_, Messa
                 .filter(|&&i| i != PATH)
                 .filter_map(|&i| self.widths.get(i))
                 .sum();
-            let path_width = (room - others - gap * line.len().saturating_sub(1) as f32).max(0.0);
-            let mut left = inset;
+            // On a line of its own the path reaches the toolbar's foot, where
+            // its scroll bar would stick out of the rounded corner: it starts
+            // further in, under the back arrow. A toolbar so narrow that its
+            // side inset gave way has no room for that.
+            let indent = if !one_line && inset >= m.tight_gap && line.contains(&PATH) {
+                m.path_indent
+            } else {
+                0.0
+            };
+            let path_width =
+                (room - indent - others - gap * line.len().saturating_sub(1) as f32).max(0.0);
+            let mut left = inset + indent;
             for &index in line {
                 let (Some(child), Some(tree), Some(node), Some(&own)) = (
                     self.children.get_mut(index),
@@ -345,6 +357,7 @@ mod tests {
         path_min: 200.0,
         line: 40.0,
         height: 46.0,
+        path_indent: 12.0,
     };
 
     /// Three arrows, the path, the switcher, the toggle and the menu button.

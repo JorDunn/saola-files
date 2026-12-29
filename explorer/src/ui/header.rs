@@ -68,6 +68,7 @@ fn metrics(t: &Theme) -> Metrics {
         path_min: t.sizes.window_sidebar,
         line: t.sizes.hit_target_bar,
         height: t.sizes.window_header,
+        path_indent: PADDINGS.icon_button[1],
     }
 }
 
