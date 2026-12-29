@@ -67,6 +67,14 @@ impl DirectoryView {
                 )
             }
             Err(err) => {
+                // The folder's watch gives way to the mount listener. Only
+                // on the first failure: the listener reads again as soon as
+                // it listens, and another new one each time would never end.
+                if self.error.is_none() {
+                    self.watch_dropped();
+                } else {
+                    self.reports_lost();
+                }
                 self.entries.clear();
                 self.recompute_visible();
                 self.error = Some(err);

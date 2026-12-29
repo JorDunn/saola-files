@@ -1494,6 +1494,7 @@ mod tests {
             bulk_rename: None,
             trashed: Some(id),
             renamed: Vec::new(),
+            steps: Vec::new(),
         };
         let task = bench.app.update(Message::UndoFinished(
             core::failure::Incident::mint(),

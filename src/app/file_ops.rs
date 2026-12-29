@@ -521,6 +521,7 @@ impl App {
             bulk_rename,
             trashed,
             renamed: _,
+            steps,
             log,
         } = applied;
         // Before the trash is read again: its disk may be known by this only.
@@ -568,7 +569,7 @@ impl App {
             self.push_undo_step(step);
         }
         let renamed = match bulk_rename {
-            Some(dir) => self.bulk_rename_ended(dir),
+            Some(dir) => self.bulk_rename_ended(dir, steps),
             None => Task::none(),
         };
         Task::batch([renamed, self.reload_shown_trash()])

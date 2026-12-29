@@ -70,7 +70,7 @@ use midgard::{Chrome, ColorExt, Theme, convert, style};
 use crate::action::Action;
 use crate::core::apps::{AppsDb, DesktopEntry};
 use crate::core::fs::entry::{EntryKind, FileEntry};
-use crate::core::mime::MimeDb;
+use crate::core::mime::{MimeDb, needs_sniff};
 use crate::core::vfs::{Caps, Location};
 use crate::options::MenuAction;
 use crate::{msg, tr_static};
@@ -94,7 +94,12 @@ pub fn overlay<'a>(
 ) -> Element<'a, Message> {
     let layers = state.menu_anchor_rect(&t.sizes).and_then(|anchor| {
         let popover = open_popover(t, state, mime_db, apps_db, clipboard_has_contents)?;
-        Some(popover_layers(t, popover, Some(anchor)))
+        // The list of "Open with" is placed for itself, not where the menu was.
+        // Its note that no application is known keeps no place: it has no row
+        // to move, and a list that takes its place needs room of its own.
+        let list = state.open_with_open();
+        let keep = (!list || state.menu_lists_apps()).then_some(list);
+        Some(popover_layers(t, popover, Some((anchor, keep))))
     });
     layers::over(content, layers.into_iter().flatten())
 }
@@ -150,7 +155,7 @@ fn open_popover<'a>(
 fn popover_layers<'a>(
     t: &'a Theme,
     popover: Element<'a, Message>,
-    anchor: Option<Rectangle>,
+    anchor: Option<(Rectangle, Option<bool>)>,
 ) -> [Element<'a, Message>; 2] {
     // The scrim closes on a right press as well: a right-click outside the
     // menu dismisses it rather than falling through to the list behind.
@@ -166,7 +171,13 @@ fn popover_layers<'a>(
         .on_right_press(swallow);
     let placed: Element<'a, Message> = match anchor {
         // Beside the click/row; flips at the edges (`ui::anchored`).
-        Some(rect) => Anchored::new(popover, rect, t.sizes.gap_tight).into(),
+        Some((rect, keep)) => {
+            let popover = Anchored::new(popover, rect, t.sizes.gap_tight);
+            match keep {
+                Some(list) => popover.keep_place(list).into(),
+                None => popover.into(),
+            }
+        }
         None => container(popover)
             .width(Fill)
             .height(Fill)
@@ -298,31 +309,42 @@ fn context_menu<'a>(
     }));
 
     if selected > 0 && !state.actions().is_empty() {
-        let applicable = state.menu_actions(|entries| {
-            let scheme = &state.location().scheme;
-            let mimetypes: Vec<String> = entries
-                .iter()
-                .map(|entry| entry_mimetype(state.location(), entry, mime_db))
-                .collect();
-            let applies = |action: &MenuAction| {
-                mimetypes
+        let scheme = &state.location().scheme;
+        let rows = state.menu_actions(
+            mime_db.revision(),
+            |entry| type_can_change(entry, mime_db),
+            |entries| {
+                let mimetypes: Vec<String> = entries
                     .iter()
-                    .all(|mime| action_applies(action, mime, scheme))
-            };
-            let actions = state.actions().iter().enumerate();
-            actions
-                .filter(|(_, action)| applies(action))
-                .map(|(index, _)| index)
-                .collect()
-        });
-        for index in applicable {
+                    .map(|entry| entry_mimetype(state.location(), entry, mime_db))
+                    .collect();
+                let applies = |action: &MenuAction| {
+                    mimetypes
+                        .iter()
+                        .all(|mime| action_applies(action, mime, scheme))
+                };
+                let actions = state.actions().iter().enumerate();
+                actions
+                    .filter(|(_, action)| applies(action))
+                    .map(|(index, _)| index)
+                    .collect()
+            },
+        );
+        for (index, applies) in rows {
             if let Some(action) = state.actions().get(index) {
-                items.push(menu_row(
-                    t,
-                    Icon::ChevronRight,
-                    &action.name,
-                    Message::Menu(menu::Message::CustomActionRequested(index)),
-                ));
+                let press = Message::Menu(menu::Message::CustomActionRequested(index));
+                items.push(if applies {
+                    menu_row(t, Icon::ChevronRight, &action.name, press)
+                } else {
+                    saola_widget::menu_row(
+                        t,
+                        Chrome::Window,
+                        Some(Icon::ChevronRight),
+                        &action.name,
+                        disabled_tint(t),
+                        None,
+                    )
+                });
             }
         }
     }
@@ -379,20 +401,37 @@ fn open_with_popover<'a>(
     let mimetype = entry_mimetype(state.location(), first, mime_db);
     let candidates = apps_db.candidates_for(&mimetype);
     let default_id = apps_db.default_for(&mimetype).map(|entry| entry.id.clone());
+    let now: Vec<&str> = candidates.iter().map(|entry| entry.id.as_str()).collect();
+    let rows = state.menu_apps(&now);
 
-    if candidates.is_empty() {
+    if rows.is_empty() {
         return popover_container(t, empty_note(t, tr_static!("menu-no-known-app")));
     }
 
-    let items: Vec<Element<'a, Message>> = candidates
-        .into_iter()
+    let items: Vec<Element<'a, Message>> = rows
+        .iter()
+        .filter_map(|id| apps_db.entry(id))
         .map(|entry| {
+            let applies = now.contains(&entry.id.as_str());
             let is_default = default_id.as_deref() == Some(entry.id.as_str());
-            open_with_row(t, entry, is_default)
+            open_with_row(t, entry, applies && is_default, applies)
         })
         .collect();
 
-    popover_container(t, column(items).width(t.sizes.menu_width))
+    // Scrolls only in a window too short for all of it.
+    let rows = scrollable(column(items).width(t.sizes.menu_width))
+        .style(style::scrollable::rest(t, Chrome::Window))
+        .width(Shrink);
+    popover_container(t, rows)
+}
+
+/// Whether `entry` can turn out to be another type under the same name.
+fn type_can_change(entry: &FileEntry, mime_db: &MimeDb) -> bool {
+    entry.kind != EntryKind::Directory && needs_sniff(&mime_db.guess(&entry.name, None))
+}
+
+fn disabled_tint(t: &Theme) -> iced::Color {
+    saola_widget::role(t, Chrome::Window, Emphasis::Disabled)
 }
 
 fn entry_mimetype(dir: &Location, entry: &FileEntry, mime_db: &MimeDb) -> String {
@@ -424,8 +463,11 @@ fn open_with_row<'a>(
     t: &'a Theme,
     entry: &'a DesktopEntry,
     is_default: bool,
+    applies: bool,
 ) -> Element<'a, Message> {
-    let (glyph, tint) = if is_default {
+    let (glyph, tint) = if !applies {
+        (Icon::ExternalLink, disabled_tint(t))
+    } else if is_default {
         (
             Icon::Check,
             t.ground(Chrome::Window).interaction.accent_text.into_iced(),
@@ -436,17 +478,10 @@ fn open_with_row<'a>(
             saola_widget::role(t, Chrome::Window, Emphasis::Quiet),
         )
     };
-    let press = Message::Menu(menu::Message::OpenWithChosen(entry.id.clone()));
+    let press = applies.then(|| Message::Menu(menu::Message::OpenWithChosen(entry.id.clone())));
     let shown = display_name::readable(OsStr::new(&entry.name));
     if shown == entry.name {
-        return saola_widget::menu_row(
-            t,
-            Chrome::Window,
-            Some(glyph),
-            &entry.name,
-            tint,
-            Some(press),
-        );
+        return saola_widget::menu_row(t, Chrome::Window, Some(glyph), &entry.name, tint, press);
     }
     marked_menu_row(t, glyph, shown, tint, press)
 }
@@ -460,8 +495,9 @@ fn marked_menu_row<'a>(
     glyph: Icon,
     label: String,
     tint: iced::Color,
-    on_press: Message,
+    on_press: Option<Message>,
 ) -> Element<'a, Message> {
+    let enabled = on_press.is_some();
     let content = row![
         icon::icon(t, glyph, t.sizes.icon_menu, tint),
         text(label)
@@ -471,10 +507,10 @@ fn marked_menu_row<'a>(
     .spacing(t.sizes.pill_gap)
     .align_y(iced::Center);
     button(content)
-        .style(style::button::menu_row(t, Chrome::Window, true))
+        .style(style::button::menu_row(t, Chrome::Window, enabled))
         .width(Fill)
         .padding(PADDINGS.strip)
-        .on_press(on_press)
+        .on_press_maybe(on_press)
         .into()
 }
 
