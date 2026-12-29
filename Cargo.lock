@@ -2589,8 +2589,8 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "libmidgard"
-version = "2.6.0"
-source = "git+https://github.com/MidgardDesktop/libmidgard?tag=libmidgard-v2.6.0#159fa8019f1fbb9523c76ddb3649b962dc1f5941"
+version = "2.7.1"
+source = "git+https://github.com/MidgardDesktop/libmidgard?tag=libmidgard-v2.7.1#e815273d305c629afc24e3f58e2622e4dd806c7d"
 dependencies = [
  "iced",
  "midgard-theme",
@@ -2790,8 +2790,8 @@ dependencies = [
 
 [[package]]
 name = "midgard-theme"
-version = "2.6.0"
-source = "git+https://github.com/MidgardDesktop/libmidgard?tag=libmidgard-v2.6.0#159fa8019f1fbb9523c76ddb3649b962dc1f5941"
+version = "2.7.1"
+source = "git+https://github.com/MidgardDesktop/libmidgard?tag=libmidgard-v2.7.1#e815273d305c629afc24e3f58e2622e4dd806c7d"
 dependencies = [
  "serde",
  "thiserror 2.0.20",

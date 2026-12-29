@@ -127,7 +127,7 @@ documented exception).
 
 ## Design language (binding)
 
-The source of truth is the [Midgard style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.6.0/design/MIDGARD-STYLE-GUIDE.md), at the tag the app
+The source of truth is the [Midgard style guide](https://github.com/MidgardDesktop/libmidgard/blob/libmidgard-v2.7.1/design/MIDGARD-STYLE-GUIDE.md), at the tag the app
 pins. It wins over any implementation. Move the link when you move the pin.
 
 - `libmidgard` (imported as `midgard`) is a git dependency **pinned to a
