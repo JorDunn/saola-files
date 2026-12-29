@@ -42,7 +42,7 @@ use super::note::NoteBeside;
 use super::rename::{RENAME_INPUT_ID, holding_presses};
 use super::rows::drawn_rows;
 use super::{DirectoryView, Message, row_icon, thumbnail_for};
-use crate::ui::held_field::HeldField;
+use crate::ui::held_field::{HeldField, ListingPresses};
 
 /// The width `columns_for_width` assumes before the listing has
 /// reported its size — the grid's analogue of `INITIAL_ROWS` below, and used
@@ -259,7 +259,8 @@ pub(super) fn view<'a>(
         })
         .width(Fill);
 
-        let body = scrollable(body_column)
+        let left = state.rename_state().map(|_| Message::RenameLeft(true));
+        let body = scrollable(ListingPresses::new(body_column, RENAME_INPUT_ID, left))
             .id(state.scroll_id.clone())
             .on_scroll(Message::Scrolled)
             .style(style::scrollable::rest(t, Chrome::Window))
@@ -425,7 +426,8 @@ fn renaming_tile<'a>(
         .font(convert::ui_font(t))
         .size(t.typography.roles.secondary.size);
 
-    let field = HeldField::new(field, &rename.buffer, state.field_keeps_focus()).in_listing();
+    let field = HeldField::new(field, &rename.buffer, state.field_keeps_focus())
+        .on_press(rename.left.then_some(Message::RenameLeft(false)));
     let field = holding_presses(field, rename.sent.is_some());
 
     let content = column![

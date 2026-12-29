@@ -11,8 +11,10 @@
 //! the field.
 //!
 //! A press on the files or between them is the one that does take the
-//! keyboard away from a name field: the person turned to the listing
-//! ([`HeldField::in_listing`]).
+//! keyboard away from a name field: the person turned to the listing. That
+//! has to outlast the widget, which is made anew when its row scrolls back or
+//! the view changes, so it is the view that remembers it. [`ListingPresses`]
+//! and [`HeldField::on_press`] tell it.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer;
@@ -43,25 +45,24 @@ pub(crate) struct HeldField<'a, M> {
     /// Whether the keys are the field's: no menu or dialog is in front of
     /// it, and it takes text.
     keeps: bool,
-    /// Whether the field is a row or tile of the listing.
-    in_listing: bool,
+    /// Sent when the field itself is pressed.
+    on_press: Option<M>,
 }
 
-impl<'a, M: 'a> HeldField<'a, M> {
+impl<'a, M: Clone + 'a> HeldField<'a, M> {
     /// `field` has to be a `text_input` showing `text`.
     pub(crate) fn new(field: impl Into<Element<'a, M>>, text: &str, keeps: bool) -> Self {
         HeldField {
             field: field.into(),
             value: Value::new(text),
             keeps,
-            in_listing: false,
+            on_press: None,
         }
     }
 
-    /// For a field inside the listing's scrollable: a press elsewhere in
-    /// what that shows leaves the field without the keys.
-    pub(crate) fn in_listing(mut self) -> Self {
-        self.in_listing = true;
+    /// `message`, if any, is sent when the field itself is pressed.
+    pub(crate) fn on_press(mut self, message: Option<M>) -> Self {
+        self.on_press = message;
         self
     }
 
@@ -74,7 +75,7 @@ impl<'a, M: 'a> HeldField<'a, M> {
     }
 }
 
-impl<M> Widget<M, iced::Theme, iced::Renderer> for HeldField<'_, M> {
+impl<M: Clone> Widget<M, iced::Theme, iced::Renderer> for HeldField<'_, M> {
     fn tag(&self) -> tree::Tag {
         tree::Tag::of::<State>()
     }
@@ -151,13 +152,14 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for HeldField<'_, M> {
             Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
             | Event::Touch(touch::Event::FingerPressed { .. }) => {
                 state.pressed = true;
-                // A scrollable hides the pointer from what it holds while it
-                // is outside, and `viewport` is the part it shows.
-                let listing = self.in_listing && cursor.is_over(*viewport);
-                if after.is_some() || listing {
-                    // Pressed in the field, which puts the cursor itself, or
-                    // in the listing.
+                if after.is_some() {
+                    // Pressed in the field, which puts the cursor itself.
                     state.taken = None;
+                    if cursor.is_over(layout.bounds())
+                        && let Some(message) = &self.on_press
+                    {
+                        shell.publish(message.clone());
+                    }
                 } else if before.is_some() {
                     state.taken = before;
                 }
@@ -248,8 +250,183 @@ impl<M> Widget<M, iced::Theme, iced::Renderer> for HeldField<'_, M> {
     }
 }
 
-impl<'a, M: 'a> From<HeldField<'a, M>> for Element<'a, M> {
+impl<'a, M: Clone + 'a> From<HeldField<'a, M>> for Element<'a, M> {
     fn from(held: HeldField<'a, M>) -> Self {
         Element::new(held)
+    }
+}
+
+/// Finds where the widget with this id is.
+struct BoundsOf(widget::Id, Option<Rectangle>);
+
+impl widget::Operation for BoundsOf {
+    fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn widget::Operation)) {
+        operate(self);
+    }
+
+    fn focusable(
+        &mut self,
+        id: Option<&widget::Id>,
+        bounds: Rectangle,
+        _: &mut dyn widget::operation::Focusable,
+    ) {
+        if id == Some(&self.0) {
+            self.1 = Some(bounds);
+        }
+    }
+}
+
+/// Is the listing's rows, and says when the listing is pressed beside the
+/// field with the id `beside`: on a row, a tile, or between and below them.
+/// It goes inside the scrollable, which keeps a press on its bar to itself.
+pub(crate) struct ListingPresses<'a, M> {
+    content: Element<'a, M>,
+    beside: &'static str,
+    on_press: Option<M>,
+}
+
+impl<'a, M: Clone + 'a> ListingPresses<'a, M> {
+    /// `on_press` is `None` while nobody has to hear of it. The widget is
+    /// there all the same, so that the rows keep their state.
+    pub(crate) fn new(
+        content: impl Into<Element<'a, M>>,
+        beside: &'static str,
+        on_press: Option<M>,
+    ) -> Self {
+        ListingPresses {
+            content: content.into(),
+            beside,
+            on_press,
+        }
+    }
+}
+
+impl<M: Clone> Widget<M, iced::Theme, iced::Renderer> for ListingPresses<'_, M> {
+    fn tag(&self) -> tree::Tag {
+        self.content.as_widget().tag()
+    }
+
+    fn state(&self) -> tree::State {
+        self.content.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.content.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.content.as_widget().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.content.as_widget().size()
+    }
+
+    fn size_hint(&self) -> Size<Length> {
+        self.content.as_widget().size_hint()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        self.content.as_widget_mut().layout(tree, renderer, limits)
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn widget::Operation,
+    ) {
+        self.content
+            .as_widget_mut()
+            .operate(tree, layout, renderer, operation);
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, M>,
+        viewport: &Rectangle,
+    ) {
+        let pressed = matches!(
+            event,
+            Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left))
+                | Event::Touch(touch::Event::FingerPressed { .. })
+        );
+        // The scrollable hides the pointer from what it holds while it is
+        // outside, and `viewport` is the part it shows.
+        if pressed
+            && cursor.is_over(*viewport)
+            && let Some(message) = &self.on_press
+        {
+            // Not drawn, the field is nowhere, and every press is beside it.
+            let mut field = BoundsOf(widget::Id::new(self.beside), None);
+            self.content
+                .as_widget_mut()
+                .operate(tree, layout, renderer, &mut field);
+            if !field.1.is_some_and(|bounds| cursor.is_over(bounds)) {
+                shell.publish(message.clone());
+            }
+        }
+        self.content.as_widget_mut().update(
+            tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+        );
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        self.content
+            .as_widget()
+            .draw(tree, renderer, theme, style, layout, cursor, viewport);
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        self.content
+            .as_widget()
+            .mouse_interaction(tree, layout, cursor, viewport, renderer)
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, M, iced::Theme, iced::Renderer>> {
+        self.content
+            .as_widget_mut()
+            .overlay(tree, layout, renderer, viewport, translation)
+    }
+}
+
+impl<'a, M: Clone + 'a> From<ListingPresses<'a, M>> for Element<'a, M> {
+    fn from(listing: ListingPresses<'a, M>) -> Self {
+        Element::new(listing)
     }
 }

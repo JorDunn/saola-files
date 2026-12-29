@@ -242,6 +242,10 @@ pub enum Message {
     /// Read these files of the folder again, and ask for thumbnails from
     /// what is read.
     ReadDetails(Vec<OsString>),
+    /// The person left the open name field by a press in the listing, or
+    /// (`false`) took it up again by one in the field. A left field stays
+    /// without the keys, however often its widget is made anew.
+    RenameLeft(bool),
     /// The listing's scrolling area changed size. Needed besides
     /// `Scrolled`, which says nothing when everything fits.
     ListingResized(Size),
@@ -908,6 +912,7 @@ impl DirectoryView {
                 self.details.want(names);
                 (self.read_details(), None)
             }
+            Message::RenameLeft(left) => (self.on_rename_left(left), None),
             Message::OldRowsExpired(since) => {
                 self.on_old_rows_expired(since);
                 (Task::none(), None)

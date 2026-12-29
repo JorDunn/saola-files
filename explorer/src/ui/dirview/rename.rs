@@ -92,6 +92,9 @@ pub struct RenameState {
     /// A key that has to wait for that rename was pressed, so the status bar
     /// says why nothing happens.
     pub(super) blocked: bool,
+    /// The person left the field by a press in the listing
+    /// ([`Message::RenameLeft`]): nothing gives it the focus by itself.
+    pub(super) left: bool,
     /// A running rename of this field's item, set when the rows no longer
     /// show which file has the old name. A field without it, opened on that
     /// name later, is about another file.
@@ -110,6 +113,7 @@ impl RenameState {
             error: None,
             sent: None,
             blocked: false,
+            left: false,
             follows: None,
             unsure: false,
         }
@@ -204,6 +208,18 @@ impl DirectoryView {
         // It has the focus.
         self.refocus_on_scroll = false;
         (Task::none(), None)
+    }
+
+    /// `update`'s `Message::RenameLeft` arm.
+    pub(super) fn on_rename_left(&mut self, left: bool) -> Task<Message> {
+        if let Some(state) = self.rename.as_mut() {
+            state.left = left;
+            if left {
+                // A scroll still to be reported was for a field in use.
+                self.refocus_on_scroll = false;
+            }
+        }
+        Task::none()
     }
 
     /// `update`'s `Message::RenameCancelled` arm, moved here verbatim.
