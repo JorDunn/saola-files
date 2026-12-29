@@ -72,7 +72,8 @@ fn edges_unlike(screen: &mut Screen, surface: Rectangle, fill: Color) -> Vec<Str
 }
 
 /// The card of a menu or a dialog: the smallest box holding `inner` that is
-/// wider than the `width` of what a card holds.
+/// wider than the `width` of what a card holds. `inner` is taller than a row
+/// of the listing, so that no row passes for the card.
 fn card_around(screen: &mut Screen, inner: Rectangle, width: f32) -> Rectangle {
     screen
         .containers()
@@ -80,6 +81,27 @@ fn card_around(screen: &mut Screen, inner: Rectangle, width: f32) -> Rectangle {
         .filter(|b| b.width > width && inner.is_within(b))
         .min_by(|a, b| (a.width * a.height).total_cmp(&(b.width * b.height)))
         .expect("a card")
+}
+
+/// Fills the listing with selected rows, so that what lies behind a menu or a
+/// dialog is nothing like its fill, on paper or ink.
+fn cover_in_selection(screen: &mut Screen) {
+    let entries = ('a'..='p').map(|c| FileEntry {
+        name: format!("{c}.txt").into(),
+        kind: EntryKind::File,
+        size: 1,
+        modified: None,
+        is_symlink: false,
+        mode: None,
+    });
+    let id = screen.app.focused;
+    let dir = Location::parse("sftp://nobody@nowhere.invalid/srv");
+    for message in [
+        dirview::Message::TargetResolved(dir, None, Ok(entries.collect())),
+        dirview::Message::Action(Action::SelectAll),
+    ] {
+        screen.update(directory_message((id, message)));
+    }
 }
 
 /// The software renderer draws a transparent border over the fill and so
@@ -105,10 +127,13 @@ fn window_menu_and_dialog_are_filled_to_their_edges() {
             wrong.push(format!("{surface} window: {edge}"));
         }
 
+        cover_in_selection(&mut screen);
         let row = screen.find("b.txt").expect("a row");
         screen.move_to(row.center());
         screen.click_here(mouse::Button::Right);
-        let item = screen.find("Rename…").expect("the menu");
+        let first = screen.find("Copy").expect("the menu");
+        let last = screen.find("Properties").expect("the menu");
+        let item = first.union(&last);
         let menu = card_around(&mut screen, item, t.sizes.menu_width);
         // The pointer off the menu: a row under it would be lit.
         screen.leave();
@@ -117,12 +142,12 @@ fn window_menu_and_dialog_are_filled_to_their_edges() {
         }
 
         let mut screen = open().expect("the adapter is still there");
-        let row = screen.find("a.txt").expect("a row");
-        screen.move_to(row.center());
-        screen.click_here(mouse::Button::Left);
+        cover_in_selection(&mut screen);
         screen.press(Named::Delete, Modifiers::empty());
+        let title = screen.find_starting("Delete ").expect("the dialog");
         let button = screen.find("Delete permanently").expect("the dialog");
-        let dialog = card_around(&mut screen, button, t.sizes.dialog_width);
+        let words = title.union(&button);
+        let dialog = card_around(&mut screen, words, t.sizes.dialog_width);
         screen.leave();
         for edge in edges_unlike(&mut screen, dialog, raised) {
             wrong.push(format!("{surface} dialog: {edge}"));
