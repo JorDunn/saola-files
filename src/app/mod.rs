@@ -47,6 +47,8 @@ mod subscription;
 #[cfg(test)]
 mod test_support;
 mod thumbs;
+#[cfg(test)]
+mod toolbar_tests;
 mod trash_watch;
 #[cfg(test)]
 mod undo_told_tests;
