@@ -246,7 +246,9 @@ pub fn shorten_until(name: &str, fits: impl Fn(&str) -> bool) -> Option<String> 
 /// grapheme: what would be split goes whole.
 pub fn elide_end(text: &str, max_units: usize) -> String {
     let cut = overflow::truncate(text, max_units);
-    if cut == text {
+    // In ASCII every character is a whole one, but for the pair "\r\n". Most
+    // names are ASCII, and this is called for every row of a listing.
+    if cut == text || (text.is_ascii() && !text.contains('\r')) {
         return cut;
     }
     // The characters `truncate` kept, without its "…".
@@ -418,6 +420,21 @@ mod tests {
                     assert_eq!(end.len() % piece.len(), 0, "{units}: {cut:?}");
                     assert_eq!(end, piece.repeat(end.len() / piece.len()));
                 }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cut_from_the_end_leaves_no_part_of_a_character() {
+        let family = "👩\u{200D}👩\u{200D}👧";
+        // "\r\n" is the one whole character that is two ASCII ones.
+        for piece in ["a", "\r\n", "e\u{301}", family, "🇸🇪", "क\u{94D}षि"] {
+            let text = piece.repeat(12);
+            for units in 1..80 {
+                let cut = elide_end(&text, units);
+                let head = cut.strip_suffix('…').unwrap_or(&cut);
+                let whole = piece.repeat(head.len() / piece.len());
+                assert_eq!(head, whole, "{units}: {cut:?}");
             }
         }
     }
