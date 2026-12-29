@@ -1681,7 +1681,7 @@ mod tests {
     #[tokio::test]
     async fn a_private_folder_is_made_for_its_owner_only_through_a_shared_backend_too() {
         use std::os::unix::fs::PermissionsExt;
-        let dir = tempdir();
+        let dir = TestDir::new("local-private-folder");
         let shared: std::sync::Arc<dyn Backend> = std::sync::Arc::new(backend());
         let folder = dir.join("closed");
         Backend::mkdir_private(&shared, &Location::local(&folder))
@@ -1689,7 +1689,6 @@ mod tests {
             .unwrap();
         let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
         assert_eq!(mode & 0o077, 0);
-        cleanup(dir);
     }
 
     #[tokio::test]

@@ -2387,7 +2387,7 @@ mod tests {
         let Some((server, mut child)) = local_server().await else {
             return;
         };
-        let root = std::env::temp_dir().join(format!("skidbladnir-sftp-{}", std::process::id()));
+        let root = crate::test_dir::TestDir::new("sftp-modes");
         let at = |path: &str| root.join(path);
         let chmod = |path: &str, mode| {
             std::fs::set_permissions(at(path), std::fs::Permissions::from_mode(mode)).unwrap();
@@ -2436,6 +2436,5 @@ mod tests {
         assert_eq!(mode("back/tree/script"), 0o750);
         let _ = child.kill();
         let _ = child.wait();
-        let _ = std::fs::remove_dir_all(root);
     }
 }

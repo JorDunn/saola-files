@@ -13,21 +13,14 @@ use crate::core::fs::entry::FileEntry;
 use crate::core::fs::undo::{UndoEntry, UndoStack, apply_step, identify};
 use crate::core::vfs::{DirEvent, ReadStream, WriteSink};
 use crate::modules::local::LocalBackend;
+use crate::test_dir::TestDir;
 
-/// A fresh folder, removed with everything in it, whatever its modes.
-struct Scratch(PathBuf);
+/// A [`TestDir`] to put files and folders with chosen modes in.
+struct Scratch(TestDir);
 
 impl Scratch {
-    fn under(base: &Path) -> Option<Self> {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = base.join(format!("skidbladnir-modes-{}-{n}", std::process::id()));
-        std::fs::create_dir(&dir).ok()?;
-        Some(Scratch(dir))
-    }
-
     fn new() -> Self {
-        Scratch::under(&std::env::temp_dir()).expect("a scratch folder")
+        Scratch(TestDir::new("modes"))
     }
 
     fn at(&self, path: &str) -> PathBuf {
@@ -46,22 +39,6 @@ impl Scratch {
         std::fs::write(&file, path).unwrap();
         chmod(&file, mode);
         file
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let mut folders = vec![self.0.clone()];
-        while let Some(folder) = folders.pop() {
-            let open = std::fs::Permissions::from_mode(0o700);
-            let _ = std::fs::set_permissions(&folder, open);
-            for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
-                if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
-                    folders.push(entry.path());
-                }
-            }
-        }
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -128,15 +105,11 @@ async fn finish(
 /// filesystem. `None` where the machine has no second one.
 fn two_disks() -> Option<(Scratch, Scratch)> {
     let here = Scratch::new();
-    let away = Scratch::under(Path::new("/dev/shm"));
-    let device = |dir: &Path| std::fs::metadata(dir).unwrap().dev();
-    match away {
-        Some(away) if device(&away.0) != device(&here.0) => Some((here, away)),
-        _ => {
-            eprintln!("skipped: no second filesystem at /dev/shm");
-            None
-        }
+    let away = TestDir::on_another_disk(&here.0, "modes-away");
+    if away.is_none() {
+        eprintln!("skipped: no second filesystem at /dev/shm");
     }
+    Some((here, Scratch(away?)))
 }
 
 #[tokio::test]
