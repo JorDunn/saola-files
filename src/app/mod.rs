@@ -17,6 +17,8 @@
 mod bulk_rename;
 mod confirm_delete;
 mod connect;
+#[cfg(test)]
+mod connect_focus_tests;
 mod dbus;
 #[cfg(test)]
 mod empty_question_tests;
@@ -222,7 +224,8 @@ pub(crate) enum Message {
 /// Where a raw key event should go; see [`App::keyboard_target`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum KeyboardTarget {
-    /// A dialog that Esc cancels. It takes no other key.
+    /// A dialog that Esc cancels. It takes no other key, except that the
+    /// connect dialog takes Tab.
     Dialog(Dialog),
     /// The focused `DirectoryView` (which still guards its own popovers).
     FocusedView,
@@ -249,6 +252,8 @@ pub(crate) enum KeyRoute {
     ConfirmDelete(ui::dialogs::confirm_delete::Message),
     /// A bare Esc that dismisses the newest error notice.
     DismissNotice,
+    /// Tab or Shift+Tab in the connect dialog.
+    ConnectFocus(ui::focus_cycle::Step),
     /// Nobody wants it.
     Drop,
 }
@@ -747,6 +752,9 @@ impl App {
                     Task::none()
                 }
                 KeyRoute::CloseDialog(dialog) => self.close_dialog(dialog),
+                KeyRoute::ConnectFocus(step) => {
+                    ui::focus_cycle::step(ui::dialogs::connect::CARD_ID, step)
+                }
                 KeyRoute::Drop => Task::none(),
             },
             Message::OpEvent(event) => {
@@ -931,8 +939,9 @@ impl App {
     ///   (`ui::dialogs::confirm_delete::key_message`), the view hears only
     ///   that a modifier changed, and the rest is dropped.
     /// - A dialog that can be cancelled (properties, connect, bulk rename) is
-    ///   on top: only a bare Esc, which cancels it. A conflict has to
-    ///   be answered, so it gets nothing. Nothing reaches behind a modal.
+    ///   on top: only a bare Esc, which cancels it, and for connect Tab and
+    ///   Shift+Tab, which move the focus inside it. A conflict has to be
+    ///   answered, so it gets nothing. Nothing reaches behind a modal.
     /// - The Trash view is up: only a bare Esc, and only to dismiss the
     ///   notice (`KeyboardTarget::NoticeOnly`). Every other key is dropped.
     /// - Otherwise the focused view gets the key, except a bare Esc while a
@@ -957,6 +966,9 @@ impl App {
             // what was under the thing it just closed.
             _ if escape && is_repeat(event) => KeyRoute::Drop,
             KeyboardTarget::Dialog(dialog) if escape => KeyRoute::CloseDialog(dialog),
+            KeyboardTarget::Dialog(Dialog::Connect) => {
+                ui::focus_cycle::tab_step(event).map_or(KeyRoute::Drop, KeyRoute::ConnectFocus)
+            }
             KeyboardTarget::Dialog(_) => KeyRoute::Drop,
             KeyboardTarget::NoticeOnly if escape => failures::escape_route(event),
             KeyboardTarget::NoticeOnly => KeyRoute::Drop,

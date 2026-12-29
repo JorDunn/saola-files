@@ -582,14 +582,6 @@ impl Screen {
         }
     }
 
-    /// Gives the first field of an open dialog the keyboard focus, as two
-    /// presses of Tab would: the window header's close button is the first
-    /// stop.
-    pub(super) fn focus_first_field(&mut self) {
-        self.run(iced::widget::operation::focus_next());
-        self.run(iced::widget::operation::focus_next());
-    }
-
     /// Where the focused text field is, in layout coordinates.
     pub(super) fn focused_field_bounds(&mut self) -> Option<Rectangle> {
         struct Focused(Option<Rectangle>);

@@ -24,6 +24,7 @@
 
 use std::ffi::OsStr;
 
+use iced::keyboard::key::Named;
 use iced::widget::text::Wrapping;
 use iced::widget::{Space, button, column, container, row, scrollable, text, text_input};
 use iced::{Center, Element, Fill, Length, Subscription};
@@ -41,6 +42,11 @@ use crate::{tr, tr_static};
 /// distinction `ui::dialogs::properties::LABEL_COLUMN` draws for its own
 /// local layout constant).
 const SERVER_LIST_HEIGHT: f32 = 160.0;
+
+/// The dialog's card, which Tab stays inside (`ui::focus_cycle`). Every
+/// control in it takes the focus in the order it is drawn, and the first is
+/// where the focus starts: the field, or "Don't Trust" for a host key.
+pub const CARD_ID: &str = "connect-dialog";
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -194,9 +200,11 @@ pub fn view<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message> {
     let content = scrollable(container(content).padding(t.sizes.popover_padding))
         .style(style::scrollable::rest(t, Chrome::Window))
         .height(Length::Shrink);
+    let content = widget::keep_focus_in_view(content);
 
     // Same card `ui::dialogs::conflict::view`/`properties::view` use.
     container(content)
+        .id(CARD_ID)
         .style(style::dialog::surface(t, Chrome::Window))
         .into()
 }
@@ -293,6 +301,7 @@ fn entering_body<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message>
     .style(style::button::emphasis(t, Chrome::Window, true))
     .padding(PADDINGS.dialog_button)
     .on_press(Message::ConnectRequested);
+    let connect_button = stop(t, connect_button, Message::ConnectRequested);
 
     let footer = widget::footer_strip(
         t,
@@ -330,13 +339,26 @@ fn server_row<'a>(t: &'a Theme, server: &'a SavedServer) -> Element<'a, Message>
     .align_y(Center)
     .height(Fill);
 
-    button(content)
+    let picked = Message::ServerPicked(server.uri.clone());
+    let row = button(content)
         .style(style::button::list_row(t, Chrome::Window, false, false))
         .width(Fill)
         .height(t.sizes.list_row)
         .padding([0.0, t.sizes.pill_gap])
-        .on_press(Message::ServerPicked(server.uri.clone()))
-        .into()
+        .on_press(picked.clone());
+    stop(t, row, picked)
+}
+
+/// A button as a stop of the Tab key, pressed by Enter or Space, with the
+/// theme's focus ring.
+fn stop<'a>(
+    t: &'a Theme,
+    button: impl Into<Element<'a, Message>>,
+    on_press: Message,
+) -> Element<'a, Message> {
+    widget::focus_stop(t, Chrome::Window, button, move |key| {
+        matches!(key, Named::Enter | Named::Space).then(|| on_press.clone())
+    })
 }
 
 /// A one-line icon + message body, optionally followed by a footer row —
@@ -401,6 +423,7 @@ fn host_key_body<'a>(t: &'a Theme, prompt: &'a HostKeyPrompt) -> Element<'a, Mes
     .style(style::button::emphasis(t, Chrome::Window, true))
     .padding(PADDINGS.dialog_button)
     .on_press(Message::HostKeyDecided(true));
+    let trust = stop(t, trust, Message::HostKeyDecided(true));
 
     let footer = widget::footer_strip(
         t,
@@ -470,6 +493,7 @@ fn auth_body<'a>(t: &'a Theme, stage: &'a AuthStage, input: &'a str) -> Element<
     .style(style::button::emphasis(t, Chrome::Window, true))
     .padding(PADDINGS.dialog_button)
     .on_press(Message::AuthSubmitted);
+    let submit = stop(t, submit, Message::AuthSubmitted);
 
     // "Skip this key" only makes sense for a key passphrase (there's a
     // next candidate — another default key file, or password auth — to
@@ -513,13 +537,13 @@ fn cancel_labeled_button<'a>(
     label: &'a str,
     on_press: Message,
 ) -> Element<'a, Message> {
-    button(
+    let button = button(
         text(label)
             .size(t.typography.roles.body.size)
             .font(convert::ui_font(t)),
     )
     .style(style::button::rest(t, Chrome::Window))
     .padding(PADDINGS.dialog_button)
-    .on_press(on_press)
-    .into()
+    .on_press(on_press.clone());
+    stop(t, button, on_press)
 }
