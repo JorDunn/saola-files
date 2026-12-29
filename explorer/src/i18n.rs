@@ -1140,7 +1140,7 @@ mod tests {
             "src/core/udisks.rs",
             "D-Bus signal and property names",
             &[
-                "PropertiesChanged",
+                "CryptoBackingDevice",
                 "HintIgnore",
                 "IdLabel",
                 "Drive",
