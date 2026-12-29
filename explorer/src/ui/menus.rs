@@ -57,9 +57,12 @@
 //! always renders: a precise "grow from the trigger" placement would need
 //! the trigger's on-screen rect, which iced's plain `view()` cannot learn.
 
-use iced::widget::{Space, column, container, mouse_area, text};
+use std::ffi::OsStr;
+
+use iced::widget::{Space, button, column, container, mouse_area, row, text};
 use iced::{Element, Fill, Rectangle};
-use midgard::icon::Icon;
+use midgard::icon::{self, Icon};
+use midgard::theme::PADDINGS;
 use midgard::widget::{self as saola_widget, Emphasis};
 use midgard::{Chrome, ColorExt, Theme, convert, style};
 
@@ -72,6 +75,7 @@ use crate::{msg, tr_static};
 
 use super::anchored::Anchored;
 use super::dirview::{DirectoryView, Message, menu};
+use super::display_name;
 use super::layers;
 
 /// Stacks whichever popover is open, if any, over `content` (the ordinary
@@ -348,16 +352,44 @@ fn open_with_row<'a>(
             saola_widget::role(t, Chrome::Window, Emphasis::Quiet),
         )
     };
-    saola_widget::menu_row(
-        t,
-        Chrome::Window,
-        Some(glyph),
-        &entry.name,
-        tint,
-        Some(Message::Menu(menu::Message::OpenWithChosen(
-            entry.id.clone(),
-        ))),
-    )
+    let press = Message::Menu(menu::Message::OpenWithChosen(entry.id.clone()));
+    let shown = display_name::readable(OsStr::new(&entry.name));
+    if shown == entry.name {
+        return saola_widget::menu_row(
+            t,
+            Chrome::Window,
+            Some(glyph),
+            &entry.name,
+            tint,
+            Some(press),
+        );
+    }
+    marked_menu_row(t, glyph, shown, tint, press)
+}
+
+/// `midgard::widget::menu_row` for a label that is not the app's own string:
+/// theirs only borrows its label.
+fn marked_menu_row<'a>(
+    t: &'a Theme,
+    glyph: Icon,
+    label: String,
+    tint: iced::Color,
+    on_press: Message,
+) -> Element<'a, Message> {
+    let content = row![
+        icon::icon(t, glyph, t.sizes.icon_menu, tint),
+        text(label)
+            .font(convert::ui_font(t))
+            .size(t.typography.roles.body.size),
+    ]
+    .spacing(t.sizes.pill_gap)
+    .align_y(iced::Center);
+    button(content)
+        .style(style::button::menu_row(t, Chrome::Window, true))
+        .width(Fill)
+        .padding(PADDINGS.strip)
+        .on_press(on_press)
+        .into()
 }
 
 fn empty_note<'a>(t: &'a Theme, message: &'a str) -> Element<'a, Message> {

@@ -93,6 +93,7 @@ use midgard::{Chrome, ColorExt, Theme, convert, style};
 
 use crate::core::failure::{self, Failure, Incident, Operation, Summary};
 use crate::tr;
+use crate::ui::display_name;
 use crate::ui::fitted_sentence::FittedSentence;
 use crate::ui::fresh_pointer::FreshPointer;
 
@@ -646,7 +647,7 @@ fn notice_view<'a>(
                 .details
                 .iter()
                 .map(|line| {
-                    text(line.as_str())
+                    text(display_name::readable_words(line))
                         .size(font_size)
                         .font(convert::mono_font(t))
                         // Names have no spaces and break anywhere; the

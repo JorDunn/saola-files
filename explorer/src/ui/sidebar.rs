@@ -25,6 +25,8 @@
 //!   nothing rule, exercised here exactly the way a backend without
 //!   `Caps::WATCH` degrades the header's refresh affordance.
 
+use std::ffi::OsStr;
+
 use iced::widget::{button, column, container, row, scrollable, text};
 use iced::{Center, Element, Fill, Subscription};
 use midgard::icon::{self, Icon};
@@ -190,7 +192,7 @@ fn place_row<'a>(t: &'a Theme, place: &'a Place, selected: bool) -> Element<'a, 
     row_button(
         t,
         crate::icons::for_place(place.kind),
-        label(t, &place.label),
+        label(t, display_name::readable(OsStr::new(&place.label))),
         selected,
         Message::PlaceClicked(place.location.clone()),
     )
@@ -228,7 +230,7 @@ fn mount_row<'a>(t: &'a Theme, mount: &'a Mount, selected: bool) -> Element<'a, 
 }
 
 /// A row's words as they are.
-fn label<'a>(t: &'a Theme, words: &'a str) -> Element<'a, Message> {
+fn label<'a>(t: &'a Theme, words: impl text::IntoFragment<'a>) -> Element<'a, Message> {
     text(words)
         .size(t.typography.roles.body.size)
         .font(convert::ui_font(t))

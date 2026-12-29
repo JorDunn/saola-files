@@ -18,6 +18,7 @@ use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
 use crate::core::fs::ops::{OpEvent, OpKind, OpRequest};
 use crate::tr;
+use crate::ui::display_name::readable;
 
 #[derive(Debug, Clone, Copy)]
 pub enum Message {
@@ -120,7 +121,7 @@ fn label(progress: &Progress) -> String {
     let name = progress
         .current_name
         .as_deref()
-        .map(|n| n.to_string_lossy().into_owned())
+        .map(readable)
         .unwrap_or_default();
     let (done, total) = (progress.files_done, progress.files_total);
     // One whole message per verb and per with/without-name case, not a verb
@@ -229,6 +230,17 @@ pub fn view<'a>(t: &'a Theme, progress: &'a Progress) -> Element<'a, Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_strip_marks_the_name_it_is_working_on() {
+        let mut progress = Progress::started(OpKind::Copy, 1, 1);
+        progress.current_name = Some("a\u{202E}b\nc".into());
+        let name = "a\u{FFFD}b\u{FFFD}c";
+        assert_eq!(
+            label(&progress),
+            tr!("progress-copying-named", name = name, done = 0, total = 1)
+        );
+    }
 
     #[test]
     fn percent_is_zero_at_the_start() {

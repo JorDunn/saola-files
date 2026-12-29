@@ -36,6 +36,7 @@ use crate::core::fs::entry::FileEntry;
 use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::tr_static;
+use crate::ui::display_name;
 
 use super::note::NoteBeside;
 use super::rename::RENAME_INPUT_ID;
@@ -175,7 +176,7 @@ pub(super) fn view<'a>(
     thumb_cache: &'a ThumbCache,
 ) -> Element<'a, Message> {
     if let Some(err) = &state.error {
-        return empty_state_owned(t, err.to_string());
+        return empty_state_owned(t, display_name::readable_words(&err.to_string()));
     }
     let drawn = state.drawn();
     if drawn.entries.is_empty() {
@@ -344,7 +345,7 @@ fn tile<'a>(
     let max_units =
         midgard::overflow::unit_budget(t.sizes.grid_tile, t.typography.roles.secondary.size);
     let name = text(midgard::overflow::truncate(
-        &entry.display_name(),
+        &display_name::readable(&entry.name),
         max_units,
     ))
     .size(t.typography.roles.secondary.size)
