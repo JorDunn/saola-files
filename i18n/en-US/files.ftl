@@ -193,6 +193,9 @@ op-stopped = the operation stopped unexpectedly, so check whether it was done
 # A file in a folder being moved to another disk (src/core/fs/ops.rs).
 move-source-changed = it was changed while it was being moved, so the original was kept
 move-file-changed = it changed while it was being moved, so the original was kept and the copy is older than it
+# A Move that replaced a file on a server, or with one from a server, and can't
+# tell whether that file was the original under another name.
+move-file-maybe-same = it may be the same file as the one it replaced, so the original was kept
 # A folder pasted into itself or into a folder inside it (src/core/fs/ops.rs).
 copy-into-itself = a folder can't be copied into itself
 move-into-itself = a folder can't be moved into itself
