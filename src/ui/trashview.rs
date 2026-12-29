@@ -744,10 +744,9 @@ impl TrashView {
                     move |result| Message::RestoreResult(incident, name.clone(), result),
                 )
             }
-            Message::RestoreResult(_incident, _name, result) => {
-                if let Err(err) = &result {
-                    eprintln!("skidbladnir: couldn't restore from trash: {err}");
-                }
+            // A failure is in the log already, with its path
+            // (`trash::restore_or_explain`).
+            Message::RestoreResult(_incident, _name, _result) => {
                 // Reload either way: success removes the restored row,
                 // failure just re-confirms it's still there — there's no
                 // per-item error slot this stage (see the module doc

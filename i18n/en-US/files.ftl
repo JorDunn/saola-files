@@ -338,12 +338,13 @@ undo-bulk-rename =
     }
 undo-bulk-rename-skipped =
     { $count ->
-        [one] “{ $name }” has changed since it was renamed, so it was left as it is
-       *[other] { $count } items have changed since they were renamed, so they were left as they are (starting with “{ $name }”)
+        [one] “{ $name }” has changed since it was renamed, or its disk was mounted again, so it was left as it is
+       *[other] { $count } items have changed since they were renamed, or their disk was mounted again, so they were left as they are (starting with “{ $name }”)
     }
 
 undo-folder-gone = the folder “{ $name }” isn't there any more
-undo-item-replaced = “{ $name }” has been replaced since then, so it was left alone
+# A disk that was mounted again can't be told apart from a replaced item.
+undo-item-replaced = “{ $name }” has been replaced since then, or its disk was mounted again, so it was left alone
 undo-item-unsure = “{ $name }” may be a different item by now, so it was left alone
 # What an undo of a move leaves where it is.
 undo-move-copied =

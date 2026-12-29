@@ -380,7 +380,7 @@ pub struct FsStats {
 /// Tells one file, folder or symlink from another, from
 /// [`Backend::identity`]: a rename on the same filesystem keeps it, and
 /// whatever takes the name later has a different one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct FileId {
     pub device: u64,
     pub inode: u64,
