@@ -71,6 +71,8 @@ type SniffVerdict = (SystemTime, String);
 struct SniffCache {
     dirs: HashMap<Location, HashMap<OsString, SniffVerdict>>,
     len: usize,
+    /// Goes up with every verdict recorded.
+    revision: u64,
 }
 
 impl SniffCache {
@@ -90,6 +92,7 @@ impl SniffCache {
         if names.insert(name.to_owned(), (modified, mime)).is_none() {
             self.len += 1;
         }
+        self.revision = self.revision.wrapping_add(1);
     }
 }
 
@@ -159,6 +162,12 @@ impl MimeDb {
                     .map(str::to_owned)
             })
             .unwrap_or(by_name)
+    }
+
+    /// Changes whenever [`Self::guess_entry`] may answer differently for a
+    /// file it was asked about before, with the same modification time.
+    pub fn revision(&self) -> u64 {
+        self.sniffed.borrow().revision
     }
 
     /// Whether this file still wants a content sniff: its name gives no

@@ -187,6 +187,9 @@ impl DirectoryView {
             }
             self.own_creates.reports_lost();
             self.sent_renames.reports_lost();
+            self.batches
+                .values_mut()
+                .for_each(|batch| batch.reports_lost());
             self.details.forget_removed();
             return self.load();
         }
@@ -223,6 +226,19 @@ impl DirectoryView {
                         continue;
                     }
                 }
+                // A step of a bulk rename, reported after its listing: the
+                // rows have shown it already, and picks on its names stand.
+                if self.batch_step_reported(from, to)
+                    && !self.is_unsure(from)
+                    && !self.is_unsure(to)
+                {
+                    for name in [from, to] {
+                        self.details.void(name);
+                        to_fetch.insert(name.clone());
+                    }
+                    self.details.present(to);
+                    continue;
+                }
                 // Not the view's own, so another file may have the name now.
                 self.note_name_taken(to);
                 // Possibly a step of a bulk rename, or older than one: it says
@@ -237,6 +253,9 @@ impl DirectoryView {
                     self.details.present(to);
                     continue;
                 }
+            }
+            if let DirEvent::Created(name) | DirEvent::Removed(name) = &event {
+                self.batch_step_broken(name);
             }
             if let DirEvent::Created(name) = &event
                 && !self.own_creates.reported(name)

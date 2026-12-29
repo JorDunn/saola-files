@@ -793,6 +793,10 @@ pub struct ApplyReport {
     /// The rollback step that could not be undone, if any. The rollback
     /// stops there (see [`apply`]), so there is at most one.
     pub stuck: Vec<StepFailure>,
+    /// Every rename that was made, as `(from, to)` names in the order they
+    /// were made, temporary names and rollback included. A watched folder
+    /// reports exactly these.
+    pub steps: Vec<(OsString, OsString)>,
 }
 
 /// Renames `step.from` to `step.to` in `dir`, refusing to land on a name
@@ -895,10 +899,12 @@ pub async fn apply(
     };
 
     let mut done = 0;
+    let mut made = Vec::new();
     let mut failure = None;
     for step in &steps {
         match rename_step(backend, dir, step).await {
             Ok(()) => {
+                made.push((step.from.clone(), step.to.clone()));
                 set_current(&mut current, step.item, &step.to);
                 done += 1;
             }
@@ -919,7 +925,10 @@ pub async fn apply(
                 to: step.from.clone(),
             };
             match rename_step(backend, dir, &back).await {
-                Ok(()) => set_current(&mut current, back.item, &back.to),
+                Ok(()) => {
+                    set_current(&mut current, back.item, &back.to);
+                    made.push((back.from, back.to));
+                }
                 Err(error) => {
                     stuck.push(failure_for(moves, step, error));
                     break;
@@ -949,6 +958,7 @@ pub async fn apply(
         parked,
         failure,
         stuck,
+        steps: made,
     }
 }
 
@@ -1021,6 +1031,8 @@ pub struct UndoOutcome {
     pub renamed: Vec<(OsString, OsString)>,
     /// `(current name, original name)` for the items skipped up front.
     pub skipped: Vec<(OsString, OsString)>,
+    /// The renames made, see [`ApplyReport::steps`].
+    pub steps: Vec<(OsString, OsString)>,
 }
 
 /// Undoes a bulk rename: re-plans against the folder as it is now
@@ -1045,6 +1057,7 @@ pub async fn undo(
                 remaining: moves.to_vec(),
                 renamed: Vec::new(),
                 skipped: Vec::new(),
+                steps: Vec::new(),
             };
         }
     };
@@ -1131,6 +1144,7 @@ pub async fn undo(
         remaining,
         renamed,
         skipped,
+        steps: report.steps,
     }
 }
 
@@ -1861,6 +1875,9 @@ mod tests {
         moved.sort();
         // (current, original): the item now called "a" was "b", and back.
         assert_eq!(moved, pairs(&[("a", "b"), ("b", "a")]));
+        let tmp = ".midgard-files-tmp-1";
+        let made = pairs(&[("a", tmp), ("b", "a"), (tmp, "b")]);
+        assert_eq!(report.steps, made);
     }
 
     #[tokio::test]
@@ -1919,6 +1936,10 @@ mod tests {
         assert_eq!(backend.names(), set(&["a", "b"]));
         assert!(report.moved.is_empty());
         assert!(report.stuck.is_empty());
+        // The rollback's renames are reported by a watcher too.
+        let tmp = ".midgard-files-tmp-1";
+        let made = pairs(&[("a", tmp), ("b", "a"), ("a", "b"), (tmp, "a")]);
+        assert_eq!(report.steps, made);
     }
 
     /// Every original content must still exist somewhere in the folder.

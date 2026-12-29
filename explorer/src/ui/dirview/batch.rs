@@ -14,12 +14,18 @@
 //! report that old can be about a name that another file has now. So a
 //! report that involves a name of a batch never renames a row: the view
 //! looks at both names and picks neither.
+//!
+//! The view's own steps are told from another program's changes by the list
+//! of them that comes with the end of a batch. Each is expected once, in the
+//! order they were made. One that is expected and comes after the listing
+//! has landed takes no pick away, so an open menu stays. Nothing is expected
+//! unless the folder was shown and watched from the start of the batch on.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 
 use super::DirectoryView;
-use crate::core::vfs::Location;
+use crate::core::vfs::{Caps, Location};
 
 type Pair = (OsString, OsString);
 
@@ -34,6 +40,14 @@ pub(super) struct Batch {
     /// The number of the first listing asked for after the last batch ended,
     /// until that listing lands.
     landing: Option<u64>,
+    /// The watcher has reported this folder to the view since the running
+    /// batch started, and has lost nothing.
+    watched: bool,
+    /// Reports of the running batch's names, in the order they came. Which
+    /// of them are its own steps is only known when it ends.
+    seen: Vec<Pair>,
+    /// Steps of ended batches whose reports are still to come.
+    awaited: VecDeque<Pair>,
 }
 
 impl Batch {
@@ -41,12 +55,33 @@ impl Batch {
     pub(super) fn is_active(&self) -> bool {
         self.running || self.landing.is_some()
     }
+
+    /// The watcher was off or lost reports: what has not come may never
+    /// come, and a later report like it is another program's.
+    pub(super) fn reports_lost(&mut self) {
+        self.watched = false;
+        self.seen.clear();
+        self.awaited.clear();
+    }
+}
+
+/// Takes `report` off `steps`, together with the steps before it: reports
+/// come in order, so theirs are not coming any more.
+fn take_step(steps: &mut VecDeque<Pair>, report: &Pair) -> bool {
+    let at = steps.iter().position(|step| step == report);
+    if let Some(at) = at {
+        steps.drain(..=at);
+    }
+    at.is_some()
 }
 
 impl DirectoryView {
     /// `Message::BulkRenameStarted`: a batch of renames in `dir` begins.
     pub(super) fn on_bulk_rename_started(&mut self, dir: Location, moves: Vec<Pair>) {
+        let watched = dir == self.location && self.caps().contains(Caps::WATCH);
         let batch = self.batches.entry(dir).or_default();
+        batch.watched = watched;
+        batch.seen.clear();
         batch.running = true;
         batch.landing = None;
         for (from, to) in moves {
@@ -61,9 +96,17 @@ impl DirectoryView {
     }
 
     /// `Message::BulkRenameEnded`: it is over.
-    pub(super) fn on_bulk_rename_ended(&mut self, dir: Location) {
+    pub(super) fn on_bulk_rename_ended(&mut self, dir: Location, steps: Vec<Pair>) {
         let batch = self.batches.entry(dir).or_default();
         batch.running = false;
+        let seen = std::mem::take(&mut batch.seen);
+        if std::mem::take(&mut batch.watched) {
+            let mut left = VecDeque::from(steps);
+            for report in &seen {
+                take_step(&mut left, report);
+            }
+            batch.awaited.append(&mut left);
+        }
         // The listing that is asked for next.
         batch.landing = Some(self.readings.wrapping_add(1));
     }
@@ -144,6 +187,38 @@ impl DirectoryView {
         self.batches
             .get(&self.location)
             .is_some_and(|batch| batch.names.contains(from) || batch.names.contains(to))
+    }
+
+    /// The watcher reports a rename of `from` to `to`. Whether that is a
+    /// step of a batch which has ended, awaited until now.
+    pub(super) fn batch_step_reported(&mut self, from: &OsStr, to: &OsStr) -> bool {
+        let involved = self.involves_a_batch(from, to);
+        let Some(batch) = self.batches.get_mut(&self.location) else {
+            return false;
+        };
+        if !involved {
+            return false;
+        }
+        let report = (from.to_owned(), to.to_owned());
+        if take_step(&mut batch.awaited, &report) {
+            return true;
+        }
+        if batch.watched {
+            batch.seen.push(report);
+        }
+        false
+    }
+
+    /// The watcher reports that `name` was removed or made. A rename can be
+    /// reported as those two, so no step with the name is awaited any more.
+    pub(super) fn batch_step_broken(&mut self, name: &OsStr) {
+        if let Some(batch) = self.batches.get_mut(&self.location)
+            && batch.names.contains(name)
+        {
+            batch
+                .awaited
+                .retain(|(from, to)| from != name && to != name);
+        }
     }
 
     /// Takes the selection, cursor and anchor off `names`.
@@ -370,7 +445,8 @@ mod tests {
         }
 
         fn end(&mut self) {
-            self.screen.send(Message::BulkRenameEnded(home()));
+            self.screen
+                .send(Message::BulkRenameEnded(home(), Vec::new()));
         }
 
         fn ask(&mut self) -> Listing {
@@ -996,7 +1072,7 @@ mod tests {
             }
             self.undo = running.back;
             self.names.clear();
-            self.tell(Message::BulkRenameEnded(home()));
+            self.tell(Message::BulkRenameEnded(home(), Vec::new()));
             let World { people, disk, .. } = self;
             for person in people.iter_mut().filter(|p| p.screen.is_home()) {
                 let listing = person.screen.ask(disk);

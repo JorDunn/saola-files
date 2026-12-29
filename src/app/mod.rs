@@ -1209,6 +1209,7 @@ mod tests {
             bulk_rename: None,
             trashed: None,
             renamed: Vec::new(),
+            steps: Vec::new(),
         };
         let _ = app.handle_undo_finished(incident, applied);
         assert_eq!(
@@ -1229,6 +1230,7 @@ mod tests {
             bulk_rename: None,
             trashed: None,
             renamed: Vec::new(),
+            steps: Vec::new(),
         };
         let _ = app.handle_undo_finished(core::failure::Incident::mint(), applied);
         assert_eq!(
@@ -2017,6 +2019,7 @@ mod tests {
             bulk_rename: None,
             trashed: None,
             renamed: Vec::new(),
+            steps: Vec::new(),
         };
         let _ = app.handle_undo_finished(incident(), applied(undo::Undone::Reverted));
         assert!(!app.error_notice.is_showing());
@@ -2052,6 +2055,7 @@ mod tests {
                 bulk_rename: None,
                 trashed: None,
                 renamed: Vec::new(),
+                steps: Vec::new(),
             },
         );
         assert!(app.error_notice.is_showing());

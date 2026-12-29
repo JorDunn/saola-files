@@ -11,6 +11,12 @@
 //! coming and going, the same rows listed again, a new sort order, a file
 //! that grows.
 //!
+//! The type of an item can change while the popover stays: a late look at its
+//! content, or a rewrite in place. The host's rows and the Open-with list
+//! follow it. No row ever takes another's place, as a click may be on its
+//! way: a row that no longer applies is kept, switched off, and a new one is
+//! added at the end. `ui::anchored` keeps the popover where it opened.
+//!
 //! Another file under an item's name looks the same in the rows, so the
 //! watcher's reports of a name being taken close the popover too. The view's
 //! own rename, New File and New Folder are reported the same way, sometimes
@@ -22,9 +28,10 @@
 //! ([`DirectoryView::menu_is_outdated`]), so what was opened for is
 //! remembered until the next popover opens.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
-use std::sync::OnceLock;
+use std::time::SystemTime;
 
 use iced::Task;
 
@@ -49,10 +56,28 @@ pub(super) struct MenuItems {
     /// The selection and rows revisions the items were last found unchanged
     /// at. While both stand, there is nothing to look at again.
     seen: (u64, u64),
-    /// Which of the host's menu rows apply to the items, found the first
-    /// time the menu is drawn. A `OnceLock` can be filled from `view`,
-    /// which only has `&self`.
-    actions: OnceLock<Vec<usize>>,
+    /// The host's menu rows, found when the menu is first drawn. In a
+    /// `RefCell` because `view` fills it and only has `&self`.
+    actions: RefCell<Option<ActionRows>>,
+    /// The applications the Open-with list has shown, by desktop-id and in
+    /// the order of its rows.
+    apps: RefCell<Vec<String>>,
+}
+
+/// The host's rows of one menu, and what is needed to bring them up to date.
+struct ActionRows {
+    /// Indexes into the host's actions, in the order of the rows.
+    shown: Vec<usize>,
+    /// Which of those apply now.
+    fit: HashSet<usize>,
+    /// Which apply to all the items whose type cannot change; `None` when
+    /// there is no such item.
+    fixed: Option<HashSet<usize>>,
+    /// The items whose type can change, with the modification time each had
+    /// when last looked at.
+    open: HashMap<OsString, Option<SystemTime>>,
+    /// The rows and type revisions last looked at.
+    seen: (u64, u64),
 }
 
 /// New File and New Folder, as far as the watcher still has to report them.
@@ -127,7 +152,8 @@ impl DirectoryView {
             items,
             replaced: false,
             seen: self.menu_stamp(),
-            actions: OnceLock::new(),
+            actions: RefCell::new(None),
+            apps: RefCell::default(),
         });
     }
 
@@ -207,17 +233,83 @@ impl DirectoryView {
             .map_or_else(|| self.selected_entries().len(), |menu| menu.items.len())
     }
 
-    /// The host's menu rows that apply to the items, by index. `find` is
-    /// given the items once for each menu that is opened.
+    /// The host's menu rows for the items, in the order they are drawn: each
+    /// action's index, and whether it applies now. `fits` names the actions
+    /// that apply to all of the entries it is given. `can_change` says
+    /// whether an item's type can change under an unchanged name, and
+    /// `types` changes whenever such a type may have.
     pub(crate) fn menu_actions(
         &self,
-        find: impl FnOnce(&[&FileEntry]) -> Vec<usize>,
-    ) -> Vec<usize> {
-        let find = || find(&self.selected_entries());
-        match &self.menu_items {
-            Some(menu) => menu.actions.get_or_init(find).clone(),
-            None => find(),
+        types: u64,
+        can_change: impl Fn(&FileEntry) -> bool,
+        fits: impl Fn(&[&FileEntry]) -> Vec<usize>,
+    ) -> Vec<(usize, bool)> {
+        let Some(menu) = &self.menu_items else {
+            let found = fits(&self.selected_entries());
+            return found.into_iter().map(|index| (index, true)).collect();
+        };
+        // Nothing borrows it twice; if something ever does, no rows are
+        // better than a panic.
+        let Ok(mut cache) = menu.actions.try_borrow_mut() else {
+            return Vec::new();
+        };
+        let seen = (self.rows_revision, types);
+        let rows = match cache.as_mut() {
+            Some(rows) => {
+                // Only the items that can change their type are looked at
+                // again, and only when they or the known types have.
+                if rows.seen != seen && !rows.open.is_empty() {
+                    let open: Vec<&FileEntry> = self
+                        .selected_rows()
+                        .filter(|entry| rows.open.contains_key(&entry.name))
+                        .collect();
+                    let touched = rows.seen.1 != types
+                        || open
+                            .iter()
+                            .any(|entry| rows.open.get(&entry.name) != Some(&entry.modified));
+                    if touched {
+                        rows.look(&open, &fits);
+                    }
+                }
+                rows.seen = seen;
+                rows
+            }
+            None => {
+                let (open, fixed): (Vec<&FileEntry>, Vec<&FileEntry>) = self
+                    .selected_entries()
+                    .into_iter()
+                    .partition(|entry| can_change(entry));
+                let fixed = (!fixed.is_empty()).then(|| fits(&fixed).into_iter().collect());
+                let mut rows = ActionRows {
+                    shown: Vec::new(),
+                    fit: HashSet::new(),
+                    fixed,
+                    open: HashMap::new(),
+                    seen,
+                };
+                rows.look(&open, &fits);
+                cache.insert(rows)
+            }
+        };
+        rows.shown
+            .iter()
+            .map(|index| (*index, rows.fit.contains(index)))
+            .collect()
+    }
+
+    /// The rows of the Open-with list, by desktop-id: the applications it has
+    /// shown before, in their places, then the new ones of `now`.
+    pub(crate) fn menu_apps(&self, now: &[&str]) -> Vec<String> {
+        let listed = || now.iter().map(|id| (*id).to_owned()).collect();
+        let Some(Ok(mut shown)) = self.menu_items.as_ref().map(|m| m.apps.try_borrow_mut()) else {
+            return listed();
+        };
+        for id in now {
+            if !shown.iter().any(|known| known == id) {
+                shown.push((*id).to_owned());
+            }
         }
+        shown.clone()
     }
 
     /// The rows every action on the selection works on.
@@ -226,6 +318,38 @@ impl DirectoryView {
             .iter()
             .inspect(|_| super::watch::visited(1))
             .filter(|entry| self.selection.is_selected(&entry.name))
+    }
+}
+
+impl ActionRows {
+    /// Works out which actions apply, `open` being the items whose type can
+    /// change. A row for an action that did not apply before goes last.
+    fn look(&mut self, open: &[&FileEntry], fits: impl Fn(&[&FileEntry]) -> Vec<usize>) {
+        self.open = open
+            .iter()
+            .map(|entry| (entry.name.clone(), entry.modified))
+            .collect();
+        let fit: Vec<usize> = match &self.fixed {
+            _ if !open.is_empty() => {
+                let mut fit = fits(open);
+                if let Some(fixed) = &self.fixed {
+                    fit.retain(|index| fixed.contains(index));
+                }
+                fit
+            }
+            Some(fixed) => {
+                let mut fit: Vec<usize> = fixed.iter().copied().collect();
+                fit.sort_unstable();
+                fit
+            }
+            None => Vec::new(),
+        };
+        for index in &fit {
+            if !self.shown.contains(index) {
+                self.shown.push(*index);
+            }
+        }
+        self.fit = fit.into_iter().collect();
     }
 }
 
@@ -605,7 +729,7 @@ mod tests {
         let mut view = listed_view(rows());
         let _ = view.update(Message::Context(context::Message::RowPressed(2)));
         swap_starts(&mut view);
-        let _ = view.update(Message::BulkRenameEnded(here()));
+        let _ = view.update(Message::BulkRenameEnded(here(), Vec::new()));
         assert!(view.menu_open(), "`c` keeps its name");
     }
 
@@ -617,7 +741,7 @@ mod tests {
             let mut view = listed_view(rows());
             swap_starts(&mut view);
             if ended {
-                let _ = view.update(Message::BulkRenameEnded(here()));
+                let _ = view.update(Message::BulkRenameEnded(here(), Vec::new()));
             }
             let _ = view.update(Message::Context(context::Message::RowPressed(0)));
             assert_eq!(view.selected_count(), 0, "ended: {ended}");
@@ -1043,5 +1167,414 @@ mod tests {
         let _ = view.update(Message::Menu(menu::Message::Swallow));
         watch(&mut view, DirEvent::Removed("f0007".into()));
         assert!(!view.menu_open());
+    }
+
+    // ── the reports of the view's own bulk renames (#284) ───────────────
+
+    fn pairs(of: &[(&str, &str)]) -> Vec<(OsString, OsString)> {
+        of.iter().map(|(a, b)| (a.into(), b.into())).collect()
+    }
+
+    fn files(names: &[&str]) -> Vec<FileEntry> {
+        names.iter().map(|name| file(name)).collect()
+    }
+
+    fn start(view: &mut DirectoryView, moves: &[(&str, &str)]) {
+        let _ = view.update(Message::BulkRenameStarted(here(), pairs(moves)));
+    }
+
+    /// The batch ends, having made `steps`, and the folder is listed.
+    fn end(view: &mut DirectoryView, steps: &[(&str, &str)], then: &[&str]) {
+        let _ = view.update(Message::BulkRenameEnded(here(), pairs(steps)));
+        let _ = view.update(Message::Action(Action::Refresh));
+        let number = std::sync::Arc::new(view.readings);
+        let _ = view.update(Message::Read(number, here(), Ok(files(then))));
+    }
+
+    fn reports(steps: &[(&str, &str)]) -> Vec<DirEvent> {
+        steps.iter().map(|(a, b)| renamed(a, b)).collect()
+    }
+
+    /// One batch of renames, what it did and what the folder then holds.
+    struct Batched {
+        case: &'static str,
+        before: &'static [&'static str],
+        moves: &'static [(&'static str, &'static str)],
+        steps: &'static [(&'static str, &'static str)],
+        after: &'static [&'static str],
+    }
+
+    const SWAP: Batched = Batched {
+        case: "swap",
+        before: &["a", "b", "c"],
+        moves: &[("a", "b"), ("b", "a")],
+        steps: &[("a", ".t"), ("b", "a"), (".t", "b")],
+        after: &["a", "b", "c"],
+    };
+
+    const CHAIN: Batched = Batched {
+        case: "chain",
+        before: &["a", "b", "c"],
+        moves: &[("a", "b"), ("b", "d")],
+        steps: &[("b", "d"), ("a", "b")],
+        after: &["b", "c", "d"],
+    };
+
+    /// `batch` run in a new view, with no report delivered yet.
+    fn ran(mode: View, batch: &Batched) -> DirectoryView {
+        let mut view = listed_view(files(batch.before));
+        view.view_mode = mode;
+        start(&mut view, batch.moves);
+        end(&mut view, batch.steps, batch.after);
+        view
+    }
+
+    /// The ways to cut `events` into the batches they arrive in: all at
+    /// once, one by one, and in two parts.
+    fn cuts(events: &[DirEvent]) -> Vec<Vec<Vec<DirEvent>>> {
+        let mut cuts = vec![
+            vec![events.to_vec()],
+            events.iter().map(|event| vec![event.clone()]).collect(),
+        ];
+        for at in 1..events.len() {
+            let (first, second) = events.split_at(at);
+            cuts.push(vec![first.to_vec(), second.to_vec()]);
+        }
+        cuts
+    }
+
+    /// The reverse of `batch`, as its undo does it.
+    fn undone(steps: &[(&'static str, &'static str)]) -> Vec<(&'static str, &'static str)> {
+        steps.iter().rev().map(|(a, b)| (*b, *a)).collect()
+    }
+
+    #[test]
+    fn late_reports_of_a_bulk_rename_leave_the_menu_open() {
+        for mode in [View::List, View::Grid] {
+            for batch in [&SWAP, &CHAIN] {
+                for name in batch.after {
+                    for cut in cuts(&reports(batch.steps)) {
+                        let mut view = ran(mode, batch);
+                        menu_on(&mut view, name);
+                        for events in cut.clone() {
+                            watch_all(&mut view, events);
+                        }
+                        let case = format!("{}, {name}, {mode:?}, {cut:?}", batch.case);
+                        assert_menu_works(&mut view, name, &case);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Some reports come while the batch runs, the others late.
+    #[test]
+    fn reports_that_come_during_the_batch_are_not_awaited_again() {
+        let events = reports(SWAP.steps);
+        for early in 0..=events.len() {
+            let mut view = listed_view(files(SWAP.before));
+            start(&mut view, SWAP.moves);
+            watch_all(&mut view, events[..early].to_vec());
+            end(&mut view, SWAP.steps, SWAP.after);
+            menu_on(&mut view, "a");
+            watch_all(&mut view, events[early..].to_vec());
+            assert_menu_works(&mut view, "a", &format!("{early} early"));
+            // Every report has come now: another is someone else's.
+            for event in events.clone() {
+                menu_on(&mut view, "a");
+                watch_all(&mut view, vec![event.clone()]);
+                // Only the last step leaves the name `a` alone.
+                let other_name = event == renamed(".t", "b");
+                assert_eq!(view.menu_open(), other_name, "{early} early, {event:?}");
+                let _ = view.update(Message::Menu(menu::Message::Close));
+            }
+        }
+    }
+
+    #[test]
+    fn late_reports_of_an_undone_bulk_rename_leave_the_menu_open() {
+        for batch in [&SWAP, &CHAIN] {
+            let back = undone(batch.steps);
+            let back_moves = undone(batch.moves);
+            // The rename's own reports: not one, or all of them, before the
+            // undo starts.
+            for first in [0, batch.steps.len()] {
+                for name in batch.before {
+                    let mut view = ran(View::List, batch);
+                    watch_all(&mut view, reports(&batch.steps[..first]));
+                    start(&mut view, &back_moves);
+                    end(&mut view, &back, batch.before);
+                    menu_on(&mut view, name);
+                    watch_all(&mut view, reports(&batch.steps[first..]));
+                    watch_all(&mut view, reports(&back));
+                    let case = format!("{}, {name}, {first} first", batch.case);
+                    assert_menu_works(&mut view, name, &case);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn late_reports_leave_a_menu_on_several_items_open() {
+        let moves = [("a", "z")];
+        for mode in [View::List, View::Grid] {
+            let mut view = listed_view(files(&["a", "b", "c"]));
+            view.view_mode = mode;
+            start(&mut view, &moves);
+            end(&mut view, &moves, &["b", "c", "z"]);
+            let _ = view.update(Message::Action(Action::SelectAll));
+            menu_on(&mut view, "z");
+            watch_all(&mut view, reports(&moves));
+            assert!(view.menu_open(), "{mode:?}");
+            let (_, event) = view.update(Message::Menu(menu::Message::DeleteRequested));
+            let Some(Event::DeleteRequested(targets, _)) = event else {
+                panic!("{event:?}");
+            };
+            assert_eq!(targets, ["b", "c", "z"].map(|name| here().join(name)));
+        }
+    }
+
+    /// Another program changes the files during the rename or around its
+    /// reports.
+    #[test]
+    fn a_replacement_around_the_reports_of_a_batch_closes_the_menu() {
+        let own = || reports(SWAP.steps);
+        let with = |more: Vec<DirEvent>| [own(), more].concat();
+        let cases: [(&str, Vec<DirEvent>); 6] = [
+            ("renamed onto it", with(vec![renamed("c", "a")])),
+            (
+                "moved in over it",
+                with(vec![DirEvent::Created("a".into())]),
+            ),
+            ("a step made twice", with(vec![renamed("b", "a")])),
+            ("swapped by another", with(reports(SWAP.steps))),
+            ("removed", with(vec![DirEvent::Removed("a".into())])),
+            (
+                "a step reported as two halves, then made by another",
+                vec![
+                    renamed("a", ".t"),
+                    DirEvent::Removed("b".into()),
+                    DirEvent::Created("c".into()),
+                    renamed(".t", "b"),
+                    renamed("b", "a"),
+                ],
+            ),
+        ];
+        for (case, events) in cases {
+            for cut in cuts(&events) {
+                let mut view = ran(View::List, &SWAP);
+                menu_on(&mut view, "a");
+                for events in cut.clone() {
+                    watch_all(&mut view, events);
+                }
+                assert!(!view.menu_open(), "{case}, {cut:?}");
+            }
+        }
+    }
+
+    /// What has not come may never come, so nothing is awaited.
+    #[test]
+    fn no_report_of_a_batch_is_awaited_after_reports_are_lost_or_unwatched() {
+        type Gap = fn(&mut DirectoryView);
+        let gaps: [(&str, Gap); 2] = [
+            ("reports lost", |view| watch(view, DirEvent::Overflow)),
+            ("the folder was left", |view| {
+                show(view, Location::local("/other"), "a");
+                let _ = view.update(Message::TargetResolved(here(), None, Ok(files(SWAP.after))));
+            }),
+        ];
+        for (case, gap) in gaps {
+            for during in [false, true] {
+                let mut view = listed_view(files(SWAP.before));
+                start(&mut view, SWAP.moves);
+                if during {
+                    gap(&mut view);
+                }
+                end(&mut view, SWAP.steps, SWAP.after);
+                if !during {
+                    gap(&mut view);
+                    // The listing that follows lost reports.
+                    let _ = view.update(Message::Action(Action::Refresh));
+                    let number = std::sync::Arc::new(view.readings);
+                    let listing = Ok(files(SWAP.after));
+                    let _ = view.update(Message::Read(number, here(), listing));
+                }
+                menu_on(&mut view, "a");
+                watch_all(&mut view, vec![renamed("b", "a")]);
+                assert!(!view.menu_open(), "{case}, during: {during}");
+            }
+        }
+    }
+
+    /// A server sends no reports: the menu opened on the new listing stays
+    /// over the next one.
+    #[cfg(feature = "sftp")]
+    #[test]
+    fn a_menu_on_a_server_stays_open_after_a_bulk_rename() {
+        let server = Location::parse("sftp://host/dir");
+        let listed = |view: &mut DirectoryView, names: &[&str]| {
+            let _ = view.update(Message::Listed(server.clone(), Ok(files(names))));
+        };
+        let mut view = DirectoryView::new(server.clone(), &config());
+        listed(&mut view, SWAP.before);
+        let moves = pairs(SWAP.moves);
+        let _ = view.update(Message::BulkRenameStarted(server.clone(), moves));
+        let _ = view.update(Message::BulkRenameEnded(server.clone(), pairs(SWAP.steps)));
+        let _ = view.update(Message::Action(Action::Refresh));
+        let number = std::sync::Arc::new(view.readings);
+        let _ = view.update(Message::Read(number, server.clone(), Ok(files(SWAP.after))));
+        menu_on(&mut view, "a");
+        let _ = view.update(Message::Action(Action::Refresh));
+        let number = std::sync::Arc::new(view.readings);
+        let _ = view.update(Message::Read(number, server.clone(), Ok(files(SWAP.after))));
+        assert!(view.menu_open());
+    }
+
+    // ── a menu whose item changes its type (#284) ───────────────────────
+
+    const PNG: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+
+    fn at(seconds: u64) -> std::time::SystemTime {
+        std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(seconds)
+    }
+
+    fn picture(seconds: u64) -> FileEntry {
+        FileEntry {
+            modified: Some(at(seconds)),
+            ..file("picture")
+        }
+    }
+
+    fn typed_action(name: &str, mimetype: &str) -> MenuAction {
+        MenuAction {
+            name: name.to_owned(),
+            token: format!("{name} %F"),
+            mimetypes: vec![mimetype.to_owned()],
+            schemes: Vec::new(),
+        }
+    }
+
+    fn app(id: &str, mimetype: &str) -> String {
+        let name = id.trim_end_matches(".desktop");
+        format!(
+            "[Desktop Entry]\nType=Application\nName={name}\nExec={name} %f\nMimeType={mimetype};\n"
+        )
+    }
+
+    struct TypedMenu {
+        view: DirectoryView,
+        mime: MimeDb,
+        apps: AppsDb,
+    }
+
+    impl TypedMenu {
+        fn on(entries: Vec<FileEntry>) -> TypedMenu {
+            let data = crate::test_dir::TestDir::new("menu-types");
+            std::fs::create_dir(data.join("applications")).unwrap();
+            for (id, mimetype) in [
+                ("Reader.desktop", "application/octet-stream"),
+                ("Viewer.desktop", "image/png"),
+            ] {
+                let path = data.join("applications").join(id);
+                std::fs::write(path, app(id, mimetype)).unwrap();
+            }
+            let apps = AppsDb::build(&[], &[data.to_path_buf()]);
+            // Listed without times, or thumbnails would be asked for.
+            let bare = entries.iter().map(|entry| FileEntry {
+                modified: None,
+                ..entry.clone()
+            });
+            let mut view = listed_view(bare.collect());
+            view.entries = entries;
+            view.actions = vec![
+                typed_action("Unknown-action", "application/octet-stream"),
+                typed_action("Image-action", "image/png"),
+            ];
+            let _ = view.update(Message::Action(Action::SelectAll));
+            let _ = view.update(Message::Context(context::Message::RowPressed(0)));
+            assert!(view.menu_open());
+            TypedMenu {
+                view,
+                mime: MimeDb::new(),
+                apps,
+            }
+        }
+
+        fn sniffed(&mut self, seconds: u64, bytes: &[u8]) {
+            let dir = here();
+            self.mime
+                .record_sniff(&dir, OsStr::new("picture"), at(seconds), bytes);
+        }
+
+        /// Where the row `label` is drawn, and whether a click on it does
+        /// something.
+        fn row(&self, label: &str) -> Option<(f32, bool)> {
+            let theme = Theme::classic(midgard::theme::Mode::Light);
+            let thumbs = ThumbCache::new(1);
+            let padding = iced::Padding::ZERO;
+            let drawn = self
+                .view
+                .view(&theme, &self.mime, &thumbs, &self.apps, false, padding);
+            let size = iced::Size::new(900.0, 900.0);
+            let mut ui = iced_test::Simulator::with_size(iced::Settings::default(), size, drawn);
+            let found = ui.click(label).ok()?;
+            let y = iced_test::selector::Bounded::bounds(&found).y;
+            let chosen = ui.into_messages().any(|message| {
+                matches!(
+                    message,
+                    Message::Menu(
+                        menu::Message::CustomActionRequested(_) | menu::Message::OpenWithChosen(_)
+                    )
+                )
+            });
+            Some((y, chosen))
+        }
+    }
+
+    #[test]
+    fn an_open_menu_offers_the_actions_of_the_type_its_item_has_now() {
+        let mut menu = TypedMenu::on(vec![picture(1)]);
+        let (unknown_at, works) = menu.row("Unknown-action").expect("offered");
+        assert!(works);
+        assert_eq!(menu.row("Image-action"), None);
+
+        // A late look at the content.
+        menu.sniffed(1, PNG);
+        let (image_at, works) = menu.row("Image-action").expect("the new type's");
+        assert!(works);
+        // The old row keeps its place, so a click aimed at it meets no other.
+        assert_eq!(menu.row("Unknown-action"), Some((unknown_at, false)));
+        assert!(image_at > unknown_at);
+
+        // Rewritten in place: nothing is known of the new content yet.
+        let new = vec![("picture".into(), Some(picture(2)))];
+        let _ = menu.view.update(Message::WatchRefreshed(here(), new));
+        assert!(menu.view.menu_open());
+        assert_eq!(menu.row("Unknown-action"), Some((unknown_at, true)));
+        assert_eq!(menu.row("Image-action"), Some((image_at, false)));
+    }
+
+    #[test]
+    fn an_action_stays_off_while_another_item_does_not_fit_it() {
+        let mut menu = TypedMenu::on(vec![picture(1), file("notes.txt")]);
+        assert_eq!(menu.row("Image-action"), None);
+        menu.sniffed(1, PNG);
+        assert_eq!(menu.row("Image-action"), None);
+        assert_eq!(menu.row("Unknown-action"), None);
+    }
+
+    #[test]
+    fn an_open_with_list_offers_the_apps_of_the_type_its_item_has_now() {
+        let mut menu = TypedMenu::on(vec![picture(1)]);
+        let _ = menu
+            .view
+            .update(Message::Menu(menu::Message::OpenWithRequested));
+        let (reader_at, works) = menu.row("Reader").expect("offered");
+        assert!(works);
+        menu.sniffed(1, PNG);
+        let (viewer_at, works) = menu.row("Viewer").expect("the new type's");
+        assert!(works);
+        assert!(viewer_at > reader_at);
+        assert_eq!(menu.row("Reader"), Some((reader_at, false)));
     }
 }

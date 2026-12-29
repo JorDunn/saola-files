@@ -217,8 +217,9 @@ pub enum Message {
     /// they join what is selected (`show.rs`).
     AlsoShow(Vec<OsString>),
     /// A bulk rename, or its undo, ended in this folder. Sent to every view,
-    /// ahead of the listing that follows; see `batch.rs`.
-    BulkRenameEnded(Location),
+    /// ahead of the listing that follows, with the renames that were made as
+    /// `(from, to)` names in their order; see `batch.rs`.
+    BulkRenameEnded(Location, Vec<(OsString, OsString)>),
     /// A bulk rename, or its undo, of these `(from, to)` items in this
     /// folder is starting. Sent to every view.
     BulkRenameStarted(Location, Vec<(OsString, OsString)>),
@@ -875,8 +876,8 @@ impl DirectoryView {
             }
             // --- features (alphabetical) ---
             Message::AlsoShow(names) => (Task::none(), self.on_also_show(names)),
-            Message::BulkRenameEnded(dir) => {
-                self.on_bulk_rename_ended(dir);
+            Message::BulkRenameEnded(dir, steps) => {
+                self.on_bulk_rename_ended(dir, steps);
                 (Task::none(), None)
             }
             Message::BulkRenameStarted(dir, moves) => {

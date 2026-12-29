@@ -287,16 +287,10 @@ impl DirectoryView {
     /// selected directory descends into it; anything else (files, or a
     /// mixed/multi selection) activates the whole set.
     pub(super) fn activate_selection(&self) -> Option<Event> {
-        // `Selection` is name-keyed, so resolving it back to `FileEntry`s
-        // means a lookup per selected name (typically a handful of rows,
-        // never the full directory) rather than a `visible`-order scan.
         let entries: Vec<&FileEntry> = if self.selection.is_empty() {
             self.cursor_entry().into_iter().collect()
         } else {
-            self.selection
-                .selected_names()
-                .filter_map(|name| self.entries.iter().find(|entry| &entry.name == name))
-                .collect()
+            self.selected_entries()
         };
 
         let (first, rest) = entries.split_first()?;
@@ -487,5 +481,39 @@ mod tests {
             Some(Event::PropertiesRequested(items)) => assert_eq!(items.len(), 1),
             other => panic!("expected PropertiesRequested, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn open_looks_at_each_row_once_and_keeps_the_order_of_the_listing() {
+        use super::super::watch::ROWS_VISITED;
+        let names: Vec<String> = (0..300).map(|i| format!("f{:03}", 299 - i)).collect();
+        let mut view = listed_view(names.iter().map(|name| file(name)).collect());
+        let _ = view.apply_action_for_test(Action::SelectAll);
+
+        ROWS_VISITED.with(|count| count.set(0));
+        let event = view.activate_selection();
+        assert_eq!(ROWS_VISITED.with(|count| count.get()), names.len());
+
+        let Some(Event::Activated(locations)) = event else {
+            panic!("expected Activated, got {event:?}");
+        };
+        let listed: Vec<_> = names
+            .iter()
+            .map(|name| view.location().join(name))
+            .collect();
+        assert_eq!(locations, listed);
+    }
+
+    #[test]
+    fn selected_entries_are_in_the_order_of_the_listing() {
+        let names = ["m", "c", "x", "a", "q", "b", "z", "d"];
+        let mut view = listed_view(names.into_iter().map(file).collect());
+        let _ = view.apply_action_for_test(Action::SelectAll);
+        let selected: Vec<_> = view
+            .selected_entries()
+            .iter()
+            .map(|entry| entry.name.clone())
+            .collect();
+        assert_eq!(selected, names);
     }
 }

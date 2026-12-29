@@ -14,7 +14,8 @@
 //!    that fails in the batch is one notice.
 //! 3. [`App::handle_bulk_rename_done`] reports failures, pushes ONE
 //!    `UndoEntry::BulkRename` for whatever changed, tells every view that
-//!    the batch is over (`BulkRenameEnded`) and has those on the folder list
+//!    the batch is over and which renames it made (`BulkRenameEnded`), and
+//!    has those on the folder list
 //!    it again. Views on a backend without `Caps::WATCH` also follow the
 //!    renames at once (`reread.rs`).
 //!
@@ -189,15 +190,20 @@ impl App {
         // Re-list every view of this folder: names changed, and a backend
         // without `Caps::WATCH` won't say so itself. (Local watching also
         // reports it, but its watch may be off; a second look is harmless.)
-        let ended = self.bulk_rename_ended(dir);
+        let ended = self.bulk_rename_ended(dir, report.steps);
         Task::batch([ended, identify])
     }
 
     /// A bulk rename or its undo is over: tells every view, then lists the
-    /// folder again where it is shown.
-    pub(super) fn bulk_rename_ended(&mut self, dir: Location) -> Task<Message> {
+    /// folder again where it is shown. `steps` are the renames it made, so
+    /// that the views know which of the watcher's reports are its own.
+    pub(super) fn bulk_rename_ended(
+        &mut self,
+        dir: Location,
+        steps: Vec<(OsString, OsString)>,
+    ) -> Task<Message> {
         self.unfinished_batch = None;
-        let ended = ui::dirview::Message::BulkRenameEnded(dir.clone());
+        let ended = ui::dirview::Message::BulkRenameEnded(dir.clone(), steps);
         let ended = self.tell_all_views(ended);
         let listed = self.tell_views_of(&dir, ui::dirview::Message::Action(Action::Refresh));
         Task::batch([ended, listed])
@@ -212,7 +218,8 @@ impl App {
             return Task::none();
         }
         match self.unfinished_batch.take() {
-            Some(dir) => self.bulk_rename_ended(dir),
+            // What it did is not known, so no report of it is expected.
+            Some(dir) => self.bulk_rename_ended(dir, Vec::new()),
             None => Task::none(),
         }
     }
@@ -521,6 +528,7 @@ mod tests {
             partly: false,
             made_again: Vec::new(),
             renamed: Vec::new(),
+            steps: Vec::new(),
         };
         let incident = batch.app.new_incident();
         let _ = batch
