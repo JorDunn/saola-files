@@ -150,6 +150,8 @@ confirm-delete-body-short = This cannot be undone.
 confirm-delete-too-small = The window is too small to ask this.
 confirm-delete-button = Delete permanently
 confirm-delete-files-changed = files changed in the meantime; try again
+folder-lost-reason = the folder was moved, removed or replaced
+folder-lost-rename = the folder was moved, removed or replaced, so the new name “{ $name }” was not used
 
 ## Copy and move progress
 

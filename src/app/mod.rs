@@ -24,6 +24,7 @@ mod escape;
 mod failures;
 mod file_ops;
 mod file_work;
+mod folder_lost;
 mod folders;
 #[cfg(test)]
 mod link_conflict_tests;

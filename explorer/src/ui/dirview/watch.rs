@@ -17,6 +17,7 @@
 //! `apply_watch_events` and the `Message::WatchRefreshed` arm.
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::time::Duration;
 
 use iced::Subscription;
@@ -28,6 +29,7 @@ use iced::Task;
 use tokio::time::Instant;
 
 use crate::core::fs::entry::FileEntry;
+use crate::core::mounts;
 use crate::core::vfs::{DirEvent, Location};
 
 use super::{DirectoryView, Event, Message};
@@ -65,11 +67,24 @@ const MAX_BATCH: usize = 256;
 /// navigates somewhere else (see `Subscription::run_with`'s docs). This
 /// wrapper exists only so `DirectoryView::subscription` doesn't have to
 /// name `build`'s function-pointer type itself.
-pub fn subscription(location: &Location) -> Subscription<Message> {
-    Subscription::run_with(location.clone(), build)
+///
+/// `watch` is in the identity so that a watch that ended can be replaced, and
+/// `waiting` so that a view whose folder could not be read listens to the
+/// mount table instead.
+pub fn subscription(location: &Location, watch: u64, waiting: bool) -> Subscription<Message> {
+    Subscription::run_with((location.clone(), watch, waiting), build)
 }
 
-fn build(location: &Location) -> BoxStream<'static, Message> {
+fn build((location, watch, waiting): &(Location, u64, bool)) -> BoxStream<'static, Message> {
+    let (location, watch) = (location.clone(), *watch);
+    if *waiting {
+        // Its first message comes once it listens, so nothing mounted
+        // between the failed reading and now is missed.
+        return mounts::watch(PathBuf::from(mounts::TABLE))
+            .map(move |()| Message::MountsChanged(location.clone()))
+            .boxed();
+    }
+    let location = &location;
     let Some(backend) = crate::modules::resolve(location) else {
         return stream::empty().boxed();
     };
@@ -77,9 +92,18 @@ fn build(location: &Location) -> BoxStream<'static, Message> {
         return stream::empty().boxed();
     };
     let location = location.clone();
+    let lost = Message::WatchLost(location.clone(), watch);
     debounced(events)
         .map(move |events| Message::WatchedIn(location.clone(), events))
+        // Reached only if the watch ends by itself: a view that leaves the
+        // folder drops the whole stream.
+        .chain(stream::once(std::future::ready(lost)))
         .boxed()
+}
+
+#[cfg(test)]
+pub(super) fn build_for_test(location: &Location, watch: u64) -> BoxStream<'static, Message> {
+    build(&(location.clone(), watch, false))
 }
 
 /// Groups a raw `DirEvent` stream into `Vec<DirEvent>` batches. A batch ends
@@ -98,7 +122,7 @@ pub fn debounced(
 }
 
 /// Collects the next batch. `None` ends the subscription: the source ended
-/// (the view navigated away, or the watched directory vanished).
+/// (the watched folder is no longer at its place, see `Backend::watch`).
 async fn step(
     mut events: BoxStream<'static, DirEvent>,
 ) -> Option<(Vec<DirEvent>, BoxStream<'static, DirEvent>)> {
@@ -567,7 +591,7 @@ mod tests {
         };
         // No panic, no runtime needed — `build` degrades synchronously
         // before ever touching a stream.
-        let _ = build(&location);
+        let _ = build(&(location, 0, false));
     }
 
     // ── Stage 5: watch events ────────────────────────────────────────────

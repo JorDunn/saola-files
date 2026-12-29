@@ -57,6 +57,7 @@ mod bulk_rename;
 pub mod context;
 mod cursor;
 mod details;
+mod folder_lost;
 mod grid;
 mod keys;
 mod left_out;
@@ -245,6 +246,8 @@ pub enum Message {
     /// The listing's scrolling area was built, so it starts unscrolled:
     /// first draw, a view-mode switch, or a return from another screen.
     ListingShown(Size),
+    /// The mount table changed while the folder could not be read.
+    MountsChanged(Location),
     /// The rows of the folder left at this time have been on screen long
     /// enough; see `old_rows.rs`.
     OldRowsExpired(std::time::Instant),
@@ -252,6 +255,9 @@ pub enum Message {
     /// is about. A batch can still be queued when the view leaves, and must
     /// not touch the same names in the next folder.
     WatchedIn(Location, Vec<DirEvent>),
+    /// The watch with this number ended by itself: the folder it watched is
+    /// no longer what is at this location (`folder_lost.rs`).
+    WatchLost(Location, u64),
 }
 
 /// What the owner (the app, via `ui::explorer`) decides to act on. The
@@ -354,6 +360,11 @@ pub enum Event {
     /// for this view's own directory. Carries only the location; `App`
     /// fetches its metadata through the backend.
     FolderPropertiesRequested(Location),
+    /// What is at this location is no longer the folder the view showed: it
+    /// is gone, or another one is there. The view has let go of all it held
+    /// about the old one; the owner does the same with what it holds. With a
+    /// name that was being typed and not yet sent: `(old name, typed)`.
+    FolderLost(Location, Option<(OsString, String)>),
     /// A changed, valid name was submitted in the inline rename field. The
     /// owner starts the rename with [`DirectoryView::submit_rename`], or
     /// refuses while other file work runs and leaves the field open.
@@ -542,6 +553,8 @@ pub struct DirectoryView {
     /// The rows are from a reading that a newer one had already passed,
     /// applied while a rename ran.
     older_rows: bool,
+    /// Which watch of the folder is running: a new number starts a new one.
+    watches: u64,
     /// How many listings have landed, and how many had when the last file
     /// work started.
     landed: u64,
@@ -626,6 +639,7 @@ impl DirectoryView {
             details: details::DetailsReads::default(),
             oldest_wanted: 0,
             older_rows: false,
+            watches: 0,
             landed: 0,
             landed_before_work: 0,
             prune_next: false,
@@ -712,7 +726,10 @@ impl DirectoryView {
     /// that can't watch (`Caps::WATCH` unset) just never produces a
     /// `Message::Watch` off of it.
     pub fn subscription(&self) -> Subscription<Message> {
-        watch::subscription(&self.location)
+        // A folder that could not be read has nothing to watch, but a disk
+        // that is mounted there can change that.
+        let waiting = self.error.is_some() && self.caps().contains(Caps::WATCH | Caps::LOCAL_PATH);
+        watch::subscription(&self.location, self.watches, waiting)
     }
 
     /// Whether the context menu is open — `ui::menus::overlay` reads this.
@@ -870,6 +887,7 @@ impl DirectoryView {
             }
             Message::ListingResized(size) => self.on_listing_resized(size),
             Message::ListingShown(size) => self.on_listing_shown(size),
+            Message::MountsChanged(location) => (self.on_mounts_changed(location), None),
             Message::Read(number, location, result) => self.on_read(number, location, result),
             Message::ReadDetails(names) => {
                 self.details.want(names);
@@ -885,6 +903,7 @@ impl DirectoryView {
                 }
                 self.dispatch(Message::Watch(events))
             }
+            Message::WatchLost(location, watch) => self.on_watch_lost(location, watch),
         }
     }
 

@@ -31,6 +31,14 @@
 //! programs share), lasts as long as the returned stream: dropping the stream
 //! ends it, also when nothing ever changes in the folder.
 //!
+//! **The folder going away.** The stream also ends by itself when what is at
+//! the watched path is no longer the folder that was there: it was deleted,
+//! renamed or replaced, a folder above it was, its disk was unmounted, or
+//! something was mounted over it. The folder's own watch is silent about most
+//! of that (all of it while another program holds the folder), so the folders
+//! above are watched as well, and the mount table (`core::mounts`). Whether it
+//! is still the same folder is told by its device and file numbers.
+//!
 //! Two inotify gotchas this stage handles explicitly (verified against the
 //! `inotify` crate's own docs, see `EventMask`):
 //! - **Renames split across two raw events** (`IN_MOVED_FROM`/
@@ -56,7 +64,7 @@ use std::future::Future;
 use std::io;
 use std::ops::ControlFlow;
 use std::os::unix::fs::PermissionsExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -66,12 +74,13 @@ use futures::SinkExt;
 use futures::channel::{mpsc, oneshot};
 use futures::future;
 use futures::sink::Sink;
-use futures::stream::{BoxStream, StreamExt};
-use inotify::{EventMask, EventStream, Inotify, WatchMask};
+use futures::stream::{self, BoxStream, StreamExt};
+use inotify::{Event, EventMask, EventStream, Inotify, WatchDescriptor, WatchMask, Watches};
 use tokio::task::JoinHandle;
 use tokio::time::Instant as TokioInstant;
 
 use crate::core::fs::entry::{EntryKind, FileEntry};
+use crate::core::mounts;
 use crate::core::vfs::{
     Backend, Caps, DirEvent, FileId, Folder, FsStats, LinkTarget, Location, ReadStream, VfsError,
     WriteOptions, WriteSink,
@@ -82,6 +91,11 @@ pub(crate) mod folder;
 mod probe;
 
 use folder::LocalFolder;
+
+/// How long after the watched folder changed its place the watch ends. Long
+/// enough for a program that replaces a folder in two steps to be done, so
+/// that the folder is not read in between and reported as gone.
+const SETTLE: Duration = Duration::from_millis(100);
 
 /// Bytes read/written per chunk on `read`/`write` — big enough that a
 /// multi-gigabyte file doesn't produce an absurd number of channel sends,
@@ -1053,10 +1067,19 @@ fn spawn_watch(location: &Location) -> Option<(BoxStream<'static, DirEvent>, Joi
         | WatchMask::CLOSE_WRITE
         | WatchMask::DELETE_SELF
         | WatchMask::MOVE_SELF;
-    if let Err(err) = inotify.watches().add(&location.path, mask) {
-        eprintln!("skidbladnir: could not watch {location}: {err}");
-        return None;
-    }
+    let watch = match inotify.watches().add(&location.path, mask) {
+        Ok(watch) => watch,
+        Err(err) => {
+            eprintln!("skidbladnir: could not watch {location}: {err}");
+            return None;
+        }
+    };
+    let place = Place {
+        parent: watch_above(&mut inotify.watches(), &location.path),
+        folder: watch,
+        id: identity_of(&location.path),
+        path: location.path.clone(),
+    };
 
     let stream = match inotify.into_event_stream(vec![0u8; WATCH_BUFFER_BYTES]) {
         Ok(stream) => stream,
@@ -1080,7 +1103,7 @@ fn spawn_watch(location: &Location) -> Option<(BoxStream<'static, DirEvent>, Joi
         // `select` returns as soon as either side is done and drops the
         // other. Dropping the watcher drops the `EventStream` it owns, which
         // closes the inotify instance.
-        future::select(pin!(process_watch_stream(stream, tx)), dropped).await;
+        future::select(pin!(process_watch_stream(stream, place, tx)), dropped).await;
     });
     // A `move` closure takes what it names into itself, so naming `alive` is
     // enough to give it the same lifetime as the stream.
@@ -1092,11 +1115,86 @@ fn spawn_watch(location: &Location) -> Option<(BoxStream<'static, DirEvent>, Joi
     Some((events.boxed(), task))
 }
 
+/// Where a watched folder was when its watch began.
+struct Place {
+    path: PathBuf,
+    /// Its device and file numbers.
+    id: Option<(u64, u64)>,
+    /// The watch of the folder itself.
+    folder: WatchDescriptor,
+    /// The watch of the folder that holds it, if that can be read.
+    parent: Option<WatchDescriptor>,
+}
+
+impl Place {
+    /// Whether an event of a folder above says that the watched one may
+    /// have gone from its path.
+    fn may_have_moved(&self, event: &Event<OsString>) -> bool {
+        event.mask.contains(EventMask::MOVE_SELF)
+            || (self.parent.as_ref() == Some(&event.wd)
+                && event.name.as_deref() == self.path.file_name())
+    }
+
+    /// Whether another folder, or none, is at the path now.
+    async fn is_gone(&self) -> bool {
+        let path = self.path.clone();
+        let now = tokio::task::spawn_blocking(move || identity_of(&path)).await;
+        now.ok().flatten() != self.id
+    }
+}
+
+fn identity_of(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = fs::metadata(path).ok()?;
+    Some((metadata.dev(), metadata.ino()))
+}
+
+/// Watches the folders above `path` for being renamed, and the one that holds
+/// it also for what happens to `path`'s own name. Returns that last watch. A
+/// folder that can't be read can't be watched, and is left out.
+///
+/// An inotify watch doesn't keep a disk busy, so an unmount goes as before.
+fn watch_above(watches: &mut Watches, path: &Path) -> Option<WatchDescriptor> {
+    let mut parent = None;
+    for (above, folder) in path.ancestors().skip(1).enumerate() {
+        // `MASK_ADD`: the same folder can turn up twice (bind mounts), and
+        // the second watch must not take from the first.
+        let mut mask = WatchMask::MOVE_SELF | WatchMask::MASK_ADD;
+        if above == 0 {
+            mask |= WatchMask::DELETE | WatchMask::MOVED_FROM | WatchMask::MOVED_TO;
+        }
+        let watch = watches.add(folder, mask);
+        if above == 0 {
+            parent = watch.ok();
+        }
+    }
+    parent
+}
+
+/// What the watch task waits for.
+enum Input {
+    Kernel(io::Result<Event<OsString>>),
+    /// The mount table changed.
+    Mounts,
+    /// The inotify stream ended.
+    Closed,
+}
+
 /// Translate one directory's raw inotify events into [`DirEvent`]s and
 /// `try_send` them into `tx` — the async task [`LocalBackend::watch`]
 /// spawns. See the module docs for the rename-pairing and queue-overflow
 /// gotchas this implements.
-async fn process_watch_stream(mut events: EventStream<Vec<u8>>, mut tx: mpsc::Sender<DirEvent>) {
+async fn process_watch_stream(
+    events: EventStream<Vec<u8>>,
+    place: Place,
+    mut tx: mpsc::Sender<DirEvent>,
+) {
+    let kernel = events
+        .map(Input::Kernel)
+        .chain(stream::once(future::ready(Input::Closed)));
+    let mounts = mounts::watch(PathBuf::from(mounts::TABLE)).map(|()| Input::Mounts);
+    let mut inputs = stream::select(kernel, mounts);
+
     // `MOVED_FROM` names waiting for a same-`cookie` `MOVED_TO`, each with
     // the absolute instant it should be given up on and re-emitted as a
     // plain `Removed` instead (see `RENAME_PAIR_WINDOW`'s docs). Keyed by
@@ -1116,8 +1214,8 @@ async fn process_watch_stream(mut events: EventStream<Vec<u8>>, mut tx: mpsc::Se
         let next_deadline = pending_moves.values().map(|&(_, at)| at).min();
 
         let next = match next_deadline {
-            None => events.next().await,
-            Some(deadline) => match tokio::time::timeout_at(deadline, events.next()).await {
+            None => inputs.next().await,
+            Some(deadline) => match tokio::time::timeout_at(deadline, inputs.next()).await {
                 Ok(next) => next,
                 Err(_elapsed) => {
                     // At least one pending `MOVED_FROM`'s window closed
@@ -1142,10 +1240,20 @@ async fn process_watch_stream(mut events: EventStream<Vec<u8>>, mut tx: mpsc::Se
             },
         };
 
-        let Some(result) = next else {
+        let result = match next {
+            Some(Input::Kernel(result)) => result,
+            // A change of the mount table: most have nothing to do with this
+            // folder.
+            Some(Input::Mounts) => {
+                if place.is_gone().await {
+                    tokio::time::sleep(SETTLE).await;
+                    break;
+                }
+                continue;
+            }
             // The underlying fd closed (the watch was torn down, or the
             // `Inotify` instance was dropped) — nothing more will arrive.
-            break;
+            Some(Input::Closed) | None => break,
         };
 
         let event = match result {
@@ -1156,6 +1264,15 @@ async fn process_watch_stream(mut events: EventStream<Vec<u8>>, mut tx: mpsc::Se
             }
         };
 
+        // From a watch above the folder. (An overflow has no watch.)
+        if event.wd != place.folder && !event.mask.contains(EventMask::Q_OVERFLOW) {
+            if place.may_have_moved(&event) && place.is_gone().await {
+                tokio::time::sleep(SETTLE).await;
+                break;
+            }
+            continue;
+        }
+
         let dir_event = if event.mask.contains(EventMask::Q_OVERFLOW) {
             // The kernel dropped events we can't identify — any rename
             // we're mid-pairing on is now unrecoverable too.
@@ -1164,9 +1281,16 @@ async fn process_watch_stream(mut events: EventStream<Vec<u8>>, mut tx: mpsc::Se
         } else if event.mask.contains(EventMask::IGNORED) {
             // The watch itself is gone (directory deleted, filesystem
             // unmounted) — no further events will arrive for it.
+            tokio::time::sleep(SETTLE).await;
             break;
+        } else if event.mask.contains(EventMask::MOVE_SELF) {
+            if place.is_gone().await {
+                tokio::time::sleep(SETTLE).await;
+                break;
+            }
+            continue;
         } else {
-            // Events on the watched directory itself (self-moved, attrib
+            // Events on the watched directory itself (attrib
             // change on the dir) carry no `name` and aren't a row in this
             // directory's listing — nothing for the view to apply.
             let Some(name) = event.name else {
@@ -1509,6 +1633,123 @@ mod tests {
         let next = tokio::time::timeout(Duration::from_secs(10), stream.next()).await;
         assert_eq!(next.expect("the stream did not end"), None);
         ended(vec![task]).await;
+    }
+
+    // ── the watched folder goes away (#292) ─────────────────────────────
+
+    /// Waits for the stream to end, passing over what it reports on the way.
+    async fn assert_ends(mut stream: BoxStream<'static, DirEvent>) {
+        let drained = async { while stream.next().await.is_some() {} };
+        tokio::time::timeout(Duration::from_secs(5), drained)
+            .await
+            .expect("the watch of a folder that is gone went on");
+    }
+
+    /// `p/f` under `root`, and its watch.
+    fn watched(root: &Path) -> (std::path::PathBuf, BoxStream<'static, DirEvent>) {
+        let folder = root.join("p/f");
+        std::fs::create_dir_all(&folder).unwrap();
+        let stream = backend().watch(&Location::local(&folder)).unwrap();
+        (folder, stream)
+    }
+
+    #[tokio::test]
+    async fn the_watch_ends_when_the_folder_or_a_folder_above_it_is_renamed() {
+        for (from, to) in [("p/f", "p/g"), ("p", "q"), ("", "../moved")] {
+            let outer = tempdir();
+            let root = outer.join("root");
+            let (_, stream) = watched(&root);
+            std::fs::rename(root.join(from), root.join(to)).unwrap();
+            assert_ends(stream).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn the_watch_ends_when_another_folder_takes_the_name() {
+        let root = tempdir();
+        let (folder, stream) = watched(&root);
+        std::fs::rename(&folder, root.join("old")).unwrap();
+        std::fs::create_dir(&folder).unwrap();
+        assert_ends(stream).await;
+    }
+
+    /// A folder that something still has open (a shell, another program)
+    /// sends nothing about its own removal.
+    #[tokio::test]
+    async fn the_watch_ends_when_a_folder_held_open_is_deleted() {
+        let root = tempdir();
+        let (folder, stream) = watched(&root);
+        let held = std::fs::File::open(&folder).unwrap();
+        std::fs::remove_dir(&folder).unwrap();
+        assert_ends(stream).await;
+        drop(held);
+    }
+
+    #[tokio::test]
+    async fn the_watch_goes_on_while_the_folder_is_the_same() {
+        let root = tempdir();
+        let (folder, mut stream) = watched(&root);
+        // Changes beside it, and beside its parents.
+        std::fs::create_dir(root.join("p/other")).unwrap();
+        std::fs::rename(root.join("p/other"), root.join("p/moved")).unwrap();
+        std::fs::remove_dir(root.join("p/moved")).unwrap();
+        // Longer than a watch that ends would take.
+        tokio::time::sleep(SETTLE * 3).await;
+
+        std::fs::write(folder.join("new"), b"x").unwrap();
+        assert_eq!(
+            next_event(&mut stream).await,
+            DirEvent::Created("new".into())
+        );
+    }
+
+    /// Needs a private user and mount namespace, where mounting is allowed:
+    ///
+    /// ```text
+    /// unshare -Urm cargo test --all-features -p skidbladnir --lib mounts_end -- --ignored
+    /// ```
+    #[tokio::test]
+    #[ignore = "needs a private mount namespace"]
+    async fn mounts_end_the_watch_and_do_not_keep_a_disk_busy() {
+        let run = |program: &str, args: &[&std::ffi::OsStr]| {
+            let done = std::process::Command::new(program).args(args).status();
+            done.is_ok_and(|status| status.success())
+        };
+        let mount = |at: &Path| {
+            run(
+                "mount",
+                &["-t".as_ref(), "tmpfs".as_ref(), "t".as_ref(), at.as_ref()],
+            )
+        };
+        let root = tempdir();
+        let at = root.join("disk");
+        std::fs::create_dir(&at).unwrap();
+        let watch = |folder: &Path| backend().watch(&Location::local(folder)).unwrap();
+
+        // An ordinary unmount works with the folder watched.
+        assert!(mount(&at), "run this inside `unshare -Urm`");
+        std::fs::create_dir(at.join("f")).unwrap();
+        let stream = watch(&at.join("f"));
+        assert!(run("umount", &[at.as_os_str()]), "the watch keeps it busy");
+        assert_ends(stream).await;
+
+        // A lazy one, with the folder held, sends nothing but the table.
+        assert!(mount(&at));
+        std::fs::create_dir(at.join("f")).unwrap();
+        let held = std::fs::File::open(at.join("f")).unwrap();
+        let stream = watch(&at.join("f"));
+        assert!(run("umount", &["-l".as_ref(), at.as_os_str()]));
+        assert_ends(stream).await;
+        drop(held);
+
+        // And so does a mount over the folder, or over one above it.
+        for over in [at.join("f"), at.clone()] {
+            std::fs::create_dir_all(at.join("f")).unwrap();
+            let stream = watch(&at.join("f"));
+            assert!(mount(&over));
+            assert_ends(stream).await;
+            assert!(run("umount", &[over.as_os_str()]));
+        }
     }
 
     #[test]

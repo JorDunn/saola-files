@@ -764,6 +764,10 @@ pub trait Backend: Send + Sync {
     /// refresh-on-navigate + F5. Synchronous: a backend either already has
     /// a watch mechanism wired up (an open inotify handle, a live SFTP
     /// session) or it doesn't; there's nothing to `.await` to find out.
+    ///
+    /// The stream ends by itself when the folder it watches is no longer
+    /// what is at `location`: gone, moved away, or covered or replaced by
+    /// another. The view then reads the location again.
     fn watch(&self, location: &Location) -> Option<BoxStream<'static, DirEvent>>;
 }
 
