@@ -676,6 +676,12 @@ pub trait Backend: Send + Sync {
         Ok(None)
     }
 
+    /// Sets the times of a file or folder that the caller made; a `None` time
+    /// is left as it is, as far as the backend can. Refused, and nothing
+    /// changed, if `location` is a link now. A time is kept as exactly as the
+    /// place allows, and one it can't hold at all is not an error.
+    ///
+    /// Local can't be led through a link; SFTP looks first and then sets.
     async fn set_times(
         &self,
         location: &Location,
