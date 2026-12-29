@@ -1064,6 +1064,11 @@ mod tests {
             &["(os error {errno})", "(os error "],
         ),
         (
+            "src/core/fs/ops/modes.rs",
+            "a /proc field name",
+            &["Umask:"],
+        ),
+        (
             "src/core/fs/trash.rs",
             "the .trashinfo format, /proc and trash directory names",
             &[

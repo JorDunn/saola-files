@@ -75,6 +75,7 @@ use crate::core::fs::bulk_rename;
 use crate::core::fs::create::NewKind;
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::move_record::{MoveRecord, RemovedFolder, UndoMoveStep};
+use crate::core::fs::ops::modes::set_mode;
 use crate::core::fs::trash::{self, TrashId};
 use crate::core::fs::undo_told::Told;
 use crate::core::vfs::{Backend, Caps, FileId, Location, VfsError};
@@ -750,7 +751,33 @@ async fn undo_move_step(
             check_leads_there(record, from).await?;
             rename_back(to, from, known).await
         }
-        UndoMoveStep::RemoveFolder(folder) => remove_made_folder(folder, known).await,
+        UndoMoveStep::RemoveFolder(folder) => {
+            open_made_parent(record, folder).await;
+            remove_made_folder(folder, known).await
+        }
+    }
+}
+
+/// Lets the owner take the folder `folder` out of the folder around it, if
+/// the Move made that one too and gave it a mode without write permission. It
+/// is removed next, or stays closed to others.
+async fn open_made_parent(record: &MoveRecord, folder: &Location) {
+    let Some(parent) = folder.parent() else {
+        return;
+    };
+    if !record.held_at().any(|made| *made == parent) {
+        return;
+    }
+    let Ok(backend) = resolve(&parent) else {
+        return;
+    };
+    if let Ok(entry) = backend.metadata(&parent).await
+        && let Some(mode) = entry.mode
+        && mode & 0o200 == 0
+        && let Err(err) = set_mode(backend.as_ref(), &parent, mode | 0o700).await
+    {
+        // The removal fails next, and says so.
+        eprintln!("skidbladnir: couldn't open {parent} for the undo: {err}");
     }
 }
 
@@ -799,9 +826,10 @@ fn first_name<'a>(mut items: impl Iterator<Item = &'a Location>) -> String {
 /// `Ok(false)` if there is a folder there again already, which is then left
 /// as it is.
 ///
-/// Its permissions come before anything is put into it, so a private folder
-/// is never open to others with something in it. Until [`finish_folder`] its
-/// owner can always write to it.
+/// It is made closed to others and gets its permissions before anything is put
+/// into it, so a private folder is never open to others with something in it.
+/// Until [`finish_folder`] its owner can always write to it. One whose mode
+/// wasn't known stays closed.
 async fn make_folder_again(folder: &RemovedFolder) -> Result<bool, UndoError> {
     let backend = resolve(&folder.at)?;
     match backend.metadata(&folder.at).await {
@@ -814,10 +842,9 @@ async fn make_folder_again(folder: &RemovedFolder) -> Result<bool, UndoError> {
         Err(err) => return Err(naming_only_the_file(err)),
     }
     let words = naming_only_the_file;
-    backend.mkdir(&folder.at).await.map_err(words)?;
+    backend.mkdir_private(&folder.at).await.map_err(words)?;
     if let Some(mode) = folder.mode
-        && backend.caps().contains(Caps::SET_PERMISSIONS)
-        && let Err(err) = backend.set_permissions(&folder.at, mode | 0o700).await
+        && let Err(err) = set_mode(backend.as_ref(), &folder.at, mode | 0o700).await
     {
         let mut why = words(err).at(&folder.at);
         // Still empty, and `remove` takes only an empty folder.
@@ -848,8 +875,8 @@ async fn finish_folder(folder: &RemovedFolder) -> Result<(), UndoError> {
         );
     }
     match folder.mode {
-        Some(mode) if mode & 0o700 != 0o700 && backend.caps().contains(Caps::SET_PERMISSIONS) => {
-            let done = backend.set_permissions(&folder.at, mode).await;
+        Some(mode) if mode & 0o700 != 0o700 => {
+            let done = set_mode(backend.as_ref(), &folder.at, mode).await;
             done.map_err(naming_only_the_file)
         }
         _ => Ok(()),

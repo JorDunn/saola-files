@@ -193,6 +193,14 @@ copy-link-missing = the link was reported as made, but it isn't there
 # The same, when it is there for all we know but can't be looked at; `$name` is
 # the link that was made.
 copy-link-unchecked = the link “{ $name }” was made, but it couldn't be checked afterwards ({ $reason })
+# The items were copied or moved, but the place refused to set their
+# permissions. One message for the whole operation, about the first of them;
+# `$count` is how many there are.
+copy-mode-not-set =
+    { $count ->
+        [one] it is there, but its permissions couldn't be set, so it may be open to you only
+       *[other] it is there, but the permissions of { $count } items couldn't be set, so they may be open to you only
+    }
 # A folder meets a link of the same name (src/core/fs/ops/links.rs). The link
 # appeared just now, so nobody was asked:
 link-in-the-way = a link named “{ $name }” has appeared there; paste again to choose what to do with it

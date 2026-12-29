@@ -92,6 +92,11 @@ enum SwapFailed {
 }
 
 impl OpenFolder {
+    /// Where the folder is once it is filled and in place.
+    pub(super) fn landed_at(&self) -> &Location {
+        self.swap.as_ref().map_or(&self.dest, |swap| &swap.link)
+    }
+
     /// The step for a folder that has taken the place of a link.
     pub(super) fn replaced_link(&self) -> Option<MoveStep> {
         self.swap.as_ref().map(|swap| MoveStep::Replaced {
@@ -236,6 +241,7 @@ impl ExecContext {
             children: children.into_iter(),
             swap: None,
             partly_read,
+            mode: None,
         });
         if partly_read {
             self.fail_partly_read(source);
@@ -293,7 +299,7 @@ impl ExecContext {
         }
         for _ in 0..TEMP_NAME_ATTEMPTS {
             let temp = parent.join(temp_name(PARTIAL_PREFIX));
-            match self.dest_backend.mkdir(&temp).await {
+            match self.dest_backend.mkdir_private(&temp).await {
                 Ok(()) => {}
                 Err(VfsError::AlreadyExists { .. }) => continue,
                 Err(err) => {
@@ -303,6 +309,7 @@ impl ExecContext {
                 }
             }
             let unread = source.clone();
+            let mode = new_mode(before.mode, self.is_move, self.umask);
             self.open.push(OpenFolder {
                 source,
                 dest: temp,
@@ -316,6 +323,7 @@ impl ExecContext {
                     recorded_before: self.record.step_count(),
                 }),
                 partly_read,
+                mode,
             });
             // After `errors_before`, so that the unfinished copy never takes
             // the link's place.
