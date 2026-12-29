@@ -1363,6 +1363,9 @@ mod tests {
         assert!(screen.find_starting(question).is_some());
 
         let button = screen.text_bounds("Empty Trash").expect("the button");
+        // Where the toolbar's button was: it is pressed only by a pointer
+        // that has been elsewhere since.
+        screen.leave();
         screen.move_to(button.center());
         let pressed = screen.messages_of_a_click();
         assert_eq!(pressed.len(), 1);

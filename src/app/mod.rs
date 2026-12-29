@@ -18,6 +18,8 @@ mod bulk_rename;
 mod confirm_delete;
 mod connect;
 mod dbus;
+#[cfg(test)]
+mod empty_question_tests;
 mod escape;
 mod failures;
 mod file_ops;
