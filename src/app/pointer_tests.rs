@@ -412,10 +412,6 @@ fn a_press_beside_a_field_keeps_what_was_typed() {
     for modal in [Modal::Connect, Modal::BulkRename] {
         let mut screen = screen();
         open(&mut screen, modal);
-        // Only Bulk rename focuses its field itself; else do what Tab would.
-        if modal == Modal::Connect {
-            screen.focus_first_field();
-        }
         screen.type_text("typed");
         screen.resize(1400.0, 800.0);
         // What was typed, as the dialog has it: the address, or the new
@@ -461,6 +457,9 @@ fn a_press_over_a_dialog_leaves_a_field_behind_focused() {
         screen.resize(1400.0, 800.0);
         let field = screen.focused_field().expect("the path editor");
         open(&mut screen, modal);
+        // Connect focuses its address field: give the field behind the focus
+        // again, so that it is the shield that is looked at.
+        screen.run(iced::widget::operation::focus(field.clone()));
         // Over the listing, outside every card.
         let point = Point::new(1350.0, 700.0);
         screen.move_to(point);

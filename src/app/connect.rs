@@ -12,8 +12,9 @@ use core::remote;
 use core::vfs::{Backend, Location, SSH_PORT, VfsError, split_authority};
 use skidbladnir::{config, core, modules, tr, ui};
 use ui::display_name::{elide_middle, readable};
+use ui::focus_cycle;
 
-use super::{App, Message, directory_task};
+use super::{App, Dialog, KeyboardTarget, Message, directory_task};
 
 /// Why a connect dialog is open, and so what happens when the attempt ends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -110,8 +111,53 @@ impl App {
         if auto_start {
             self.start_connect(uri)
         } else {
-            Task::none()
+            self.focus_connect_dialog()
         }
+    }
+
+    /// Puts the keyboard where the dialog's current phase starts: its first
+    /// control, or nowhere while it is only waiting, and after a failure, so
+    /// that one more Enter can't close the reason unread. Asked for at every
+    /// change of phase, or a control of the next phase could inherit the focus of one
+    /// drawn in the same place. Not while another dialog is drawn above.
+    fn focus_connect_dialog(&self) -> Task<Message> {
+        if !self.connect_dialog_is_on_top() {
+            return Task::none();
+        }
+        let failed = self.pending_connect.as_ref().is_some_and(|pending| {
+            matches!(
+                pending.connect.phase,
+                ui::dialogs::connect::Phase::Failed(_)
+            )
+        });
+        if failed {
+            focus_cycle::release()
+        } else {
+            focus_cycle::step(ui::dialogs::connect::CARD_ID, focus_cycle::Step::First)
+        }
+    }
+
+    /// The dialog took the focus from a name or path being typed behind it:
+    /// once it is cancelled, typing goes on there.
+    fn focus_field_behind(&self) -> Task<Message> {
+        if self.keyboard_target() != KeyboardTarget::FocusedView {
+            return Task::none();
+        }
+        let Some(view) = ui::explorer::find(&self.views, self.focused) else {
+            return Task::none();
+        };
+        let field = if view.rename_state().is_some() {
+            ui::dirview::RENAME_INPUT_ID
+        } else if view.path_edit().is_some() {
+            ui::breadcrumbs::PATH_INPUT_ID
+        } else {
+            return Task::none();
+        };
+        iced::widget::operation::focus(field)
+    }
+
+    fn connect_dialog_is_on_top(&self) -> bool {
+        self.keyboard_target() == KeyboardTarget::Dialog(Dialog::Connect)
     }
 
     /// Opens an address from the command line or D-Bus. Anyone can send
@@ -254,7 +300,7 @@ impl App {
         };
         if location.is_local() {
             pending.connect.phase = ui::dialogs::connect::Phase::Failed(tr!("connect-enter-uri"));
-            return Task::none();
+            return self.focus_connect_dialog();
         }
 
         // `location` has no password left in it; show that, not what was
@@ -273,7 +319,7 @@ impl App {
         let id = self.connect_ids.alloc();
         pending.connect.phase = ui::dialogs::connect::Phase::Connecting;
         pending.request = Some(remote::ConnectRequest::new(id, location));
-        Task::none()
+        self.focus_connect_dialog()
     }
 
     /// Closes the connect dialog, if one is open — cancels any in-flight
@@ -306,12 +352,29 @@ impl App {
         message: ui::dialogs::connect::Message,
     ) -> Task<Message> {
         use ui::dialogs::connect::{Message as ConnectMessage, Phase};
+        // `ui::layers::modal` already keeps key presses from a dialog that has
+        // another drawn over it. This is a second line: only the text of a
+        // field is taken from a covered one.
+        let typed = matches!(
+            message,
+            ConnectMessage::UriChanged(_) | ConnectMessage::AuthInputChanged(_)
+        );
+        if !typed && !self.connect_dialog_is_on_top() {
+            return Task::none();
+        }
         match message {
-            ConnectMessage::UriChanged(uri) | ConnectMessage::ServerPicked(uri) => {
+            ConnectMessage::UriChanged(uri) => {
                 if let Some(pending) = self.pending_connect.as_mut() {
                     pending.connect.uri = uri;
                 }
                 Task::none()
+            }
+            ConnectMessage::ServerPicked(uri) => {
+                if let Some(pending) = self.pending_connect.as_mut() {
+                    pending.connect.uri = uri;
+                }
+                // Back to the field, to edit the address or send it.
+                self.focus_connect_dialog()
             }
             ConnectMessage::ConnectRequested => {
                 let uri = self
@@ -319,6 +382,9 @@ impl App {
                     .as_ref()
                     .map(|pending| pending.connect.uri.clone())
                     .unwrap_or_default();
+                if is_unfinished(&uri) {
+                    return Task::none();
+                }
                 self.start_connect(uri)
             }
             ConnectMessage::CancelRequested => {
@@ -330,7 +396,7 @@ impl App {
                 if let Some(location) = abandoned {
                     self.report_address(&location, tr!("address-connect-cancelled").into());
                 }
-                Task::none()
+                self.focus_field_behind()
             }
             ConnectMessage::HostKeyDecided(trust) => {
                 if let Some(pending) = self.pending_connect.as_mut()
@@ -339,7 +405,7 @@ impl App {
                     let _ = reply.try_send(trust);
                     pending.connect.phase = Phase::Connecting;
                 }
-                Task::none()
+                self.focus_connect_dialog()
             }
             ConnectMessage::AuthInputChanged(input) => {
                 if let Some(pending) = self.pending_connect.as_mut()
@@ -352,6 +418,10 @@ impl App {
             ConnectMessage::AuthSubmitted => {
                 if let Some(pending) = self.pending_connect.as_mut() {
                     let answer = match &pending.connect.phase {
+                        // Nothing typed is no answer. A server would count it
+                        // as a failed sign-in, and a key would be passed over,
+                        // which is what "Skip this key" is for.
+                        Phase::Auth(_, buffer) if buffer.is_empty() => return Task::none(),
                         Phase::Auth(_, buffer) => Some(buffer.clone()),
                         _ => None,
                     };
@@ -360,7 +430,7 @@ impl App {
                         pending.connect.phase = Phase::Connecting;
                     }
                 }
-                Task::none()
+                self.focus_connect_dialog()
             }
             ConnectMessage::AuthSkipped => {
                 if let Some(pending) = self.pending_connect.as_mut()
@@ -369,8 +439,11 @@ impl App {
                     let _ = reply.try_send(None);
                     pending.connect.phase = Phase::Connecting;
                 }
-                Task::none()
+                self.focus_connect_dialog()
             }
+            // Back to "Don't Trust". A click on "Trust" still trusts: its
+            // answer is sent when the button is let go.
+            ConnectMessage::PressedAtHostKey => self.focus_connect_dialog(),
         }
     }
 
@@ -397,12 +470,12 @@ impl App {
             remote::ConnectEvent::HostKeyPrompt { prompt, reply } => {
                 pending.host_key_reply = Some(reply);
                 pending.connect.phase = ui::dialogs::connect::Phase::HostKey(prompt);
-                Task::none()
+                self.focus_connect_dialog()
             }
             remote::ConnectEvent::AuthPrompt { stage, reply } => {
                 pending.auth_reply = Some(reply);
                 pending.connect.phase = ui::dialogs::connect::Phase::Auth(stage, String::new());
-                Task::none()
+                self.focus_connect_dialog()
             }
             remote::ConnectEvent::Connected => {
                 // Registration into the pool already happened inside
@@ -423,6 +496,7 @@ impl App {
                 if arrival == Arrival::Dialog {
                     pending.request = None;
                     pending.connect.phase = ui::dialogs::connect::Phase::Failed(err.to_string());
+                    self.focus_connect_dialog()
                 } else {
                     // Reported where it outlives the dialog, which closes
                     // so the next address is not turned away.
@@ -433,11 +507,21 @@ impl App {
                         err => Cause::from(err),
                     };
                     self.report_address(&location, cause);
+                    Task::none()
                 }
-                Task::none()
             }
         }
     }
+}
+
+/// Nothing, or a scheme with no server after it yet.
+fn is_unfinished(uri: &str) -> bool {
+    let location = Location::parse(uri);
+    let host = location
+        .authority
+        .as_deref()
+        .map_or("", |authority| split_authority(authority).1);
+    uri.trim().is_empty() || (!location.is_local() && host.is_empty())
 }
 
 /// The longest host name DNS allows.
