@@ -167,6 +167,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::SystemTime;
 
 use futures::channel::mpsc;
 use futures::sink::SinkExt;
@@ -183,6 +184,7 @@ mod chain;
 mod links;
 pub(in crate::core::fs) mod modes;
 mod picked;
+mod times;
 
 use chain::{Chain, Holders, folder_moved};
 pub use links::{LinkChoice, LinkConflict, LinkDecision, MergeOffer};
@@ -1443,6 +1445,13 @@ struct OpenFolder {
     made: bool,
 }
 
+/// What the copy of a file takes from its original besides the contents.
+struct Original {
+    /// `None` where it can't be told.
+    mode: Option<NewMode>,
+    modified: Option<SystemTime>,
+}
+
 /// What a file was when a Move read it.
 struct Seen {
     entry: FileEntry,
@@ -1618,6 +1627,12 @@ impl ExecContext {
             if let Ok(rest) = waiting.dest.path.strip_prefix(&folder.dest.path) {
                 waiting.dest = dest.join(rest);
             }
+        }
+        // Now: nothing more is put into it. A mode set later, and a rename of
+        // a folder around it, leave the time as it is.
+        if folder.made {
+            let backend = self.dest_backend.as_ref();
+            times::set_modified(backend, &dest, folder.before.modified).await;
         }
         if folder.made
             && let Some(mode) = new_mode(folder.before.mode, self.is_move, self.umask)
@@ -2083,7 +2098,7 @@ impl ExecContext {
             let outcome = match &link {
                 Some(link) => self.make_link(&link.path, &dest, size).await,
                 None => match self.look_before_reading(source_backend, &source).await {
-                    Ok(mode) => {
+                    Ok(Original { mode, modified }) => {
                         copy_bytes(
                             source_backend,
                             self.dest_backend.as_ref(),
@@ -2095,6 +2110,7 @@ impl ExecContext {
                                 bytes_done: &mut self.bytes_done,
                                 tx: &mut self.tx,
                                 mode,
+                                modified,
                                 unset_modes: &mut self.unset_modes,
                             },
                         )
@@ -2160,6 +2176,11 @@ impl ExecContext {
                 // file's place in one rename, keeping its own permissions
                 // and times. That rename replaces `dest` or changes nothing.
                 if self.may_rename() {
+                    // Looked at now: a rename that happened but says it failed
+                    // leaves nothing at `source`, and size and time may be all
+                    // that could tell.
+                    let incoming = source_backend.metadata(&source).await;
+                    let modified = incoming.ok().and_then(|entry| entry.modified);
                     match self.dest_backend.rename(&source, &dest).await {
                         Ok(()) => {
                             self.picked.arrive(&dest);
@@ -2190,13 +2211,17 @@ impl ExecContext {
                         // permissions, so `dest` is replaced as asked, the
                         // source stays and the failed removal is reported.
                         Err(err) => {
-                            self.arrive_if_changed(&dest, Some(&was)).await;
+                            let was =
+                                (!times::looks_the_same(&was, size, modified)).then_some(&was);
+                            self.arrive_if_changed(&dest, was).await;
                             self.errors.push((source, err));
                             return;
                         }
                     }
                 }
                 self.landing = Some(replaced);
+                // What is written looks like what it replaces.
+                let mut alike = false;
                 let outcome = match &link {
                     Some(LinkTarget { path: target, .. }) => {
                         let placed =
@@ -2208,7 +2233,8 @@ impl ExecContext {
                         placed
                     }
                     None => match self.look_before_reading(source_backend, &source).await {
-                        Ok(mode) => {
+                        Ok(Original { mode, modified }) => {
+                            alike = times::looks_the_same(&was, size, modified);
                             // A Copy onto a file leaves that file's mode, as
                             // `cp` does; a Move brings its own, as a rename
                             // does. Set-ID bits are dropped: the kernel clears
@@ -2235,6 +2261,7 @@ impl ExecContext {
                                     bytes_done: &mut self.bytes_done,
                                     tx: &mut self.tx,
                                     mode,
+                                    modified,
                                     unset_modes: &mut self.unset_modes,
                                 },
                             )
@@ -2243,7 +2270,8 @@ impl ExecContext {
                         Err(err) => Err(err),
                     },
                 };
-                self.note_written(&dest, Some(&was), &outcome).await;
+                self.note_written(&dest, (!alike).then_some(&was), &outcome)
+                    .await;
                 self.finish_file(source_backend, source, outcome, true)
                     .await;
             }
@@ -2276,7 +2304,7 @@ impl ExecContext {
                 let outcome = match &link {
                     Some(link) => self.make_link(&link.path, &target, size).await,
                     None => match self.look_before_reading(source_backend, &source).await {
-                        Ok(mode) => {
+                        Ok(Original { mode, modified }) => {
                             copy_bytes(
                                 source_backend,
                                 self.dest_backend.as_ref(),
@@ -2288,6 +2316,7 @@ impl ExecContext {
                                     bytes_done: &mut self.bytes_done,
                                     tx: &mut self.tx,
                                     mode,
+                                    modified,
                                     unset_modes: &mut self.unset_modes,
                                 },
                             )
@@ -2306,8 +2335,8 @@ impl ExecContext {
     }
 
     /// Looks at `source` right before the file is read: it may have waited
-    /// for an answer since it was first looked at. Returns the mode that the
-    /// copy gets, `None` where that can't be told.
+    /// for an answer since it was first looked at. Returns the mode and the
+    /// time that the copy gets.
     ///
     /// For a Move this is also the look that the removal is checked against,
     /// so that what changed by then is in the copy. (A link copied as a link
@@ -2316,24 +2345,31 @@ impl ExecContext {
         &mut self,
         backend: &dyn Backend,
         source: &Location,
-    ) -> Result<Option<NewMode>, VfsError> {
+    ) -> Result<Original, VfsError> {
         let entry = match backend.metadata(source).await {
             Ok(entry) => Some(entry),
             Err(err) if self.is_move => return Err(err),
             // The read says what is wrong.
             Err(_) => None,
         };
-        let mode = match &entry {
-            Some(entry) if entry.is_symlink => mode_behind_link(backend, source).await,
-            Some(entry) => entry.mode,
-            None => None,
+        // A link to a file is copied as that file.
+        let (mode, modified) = match &entry {
+            Some(entry) if entry.is_symlink => match behind_link(backend, source).await {
+                Some(file) => (file.mode, file.modified),
+                None => (None, None),
+            },
+            Some(entry) => (entry.mode, entry.modified),
+            None => (None, None),
         };
         if self.is_move
             && let Some(entry) = entry
         {
             self.before = Some(Seen::new(backend, source, entry).await);
         }
-        Ok(new_mode(mode, self.is_move, self.umask))
+        Ok(Original {
+            mode: new_mode(mode, self.is_move, self.umask),
+            modified,
+        })
     }
 
     /// Creates a link to `target` at `dest`, which must be free: anything
@@ -2670,9 +2706,9 @@ fn identity_unknown(err: &VfsError) -> VfsError {
 
 /// The mode of the file that the link `source` is copied as. The link's own
 /// says nothing.
-async fn mode_behind_link(backend: &dyn Backend, source: &Location) -> Option<u32> {
+async fn behind_link(backend: &dyn Backend, source: &Location) -> Option<FileEntry> {
     let real = backend.real_path(source).await.ok()?;
-    backend.metadata(&real).await.ok()?.mode
+    backend.metadata(&real).await.ok()
 }
 
 /// The link to make as a copy of the symlink `source`, or `None` to copy what
@@ -2835,6 +2871,8 @@ struct Transfer<'a> {
     /// The mode the new file gets when it is complete; `None` leaves it as
     /// it was created, for its owner only.
     mode: Option<NewMode>,
+    /// The time the new file gets when it is complete ([`times`]).
+    modified: Option<SystemTime>,
     unset_modes: &'a mut UnsetModes,
 }
 
@@ -2858,6 +2896,7 @@ async fn copy_bytes(
             .unset_modes
             .set(dest_backend, source, dest, transfer.mode)
             .await;
+        times::set_modified(dest_backend, dest, transfer.modified).await;
     }
     Ok(outcome)
 }
@@ -3062,6 +3101,7 @@ async fn replace_file(
         .unset_modes
         .set(dest_backend, source, &temp, transfer.mode)
         .await;
+    times::set_modified(dest_backend, &temp, transfer.modified).await;
     place_over(dest_backend, &temp, dest).await
 }
 
@@ -3425,6 +3465,8 @@ fn try_send_event(tx: &mut mpsc::Sender<OpEvent>, event: OpEvent) {
 mod cancel_tests;
 #[cfg(test)]
 mod changed_tests;
+#[cfg(test)]
+mod date_tests;
 #[cfg(test)]
 pub(in crate::core::fs) mod depth_tests;
 #[cfg(test)]
@@ -4448,6 +4490,7 @@ mod safety_tests {
                 bytes_done: &mut bytes_done,
                 tx: &mut tx,
                 mode: None,
+                modified: None,
                 unset_modes: &mut UnsetModes::default(),
             },
         )
@@ -6523,6 +6566,7 @@ mod tests {
                 bytes_done: &mut bytes_done,
                 tx: &mut tx,
                 mode: None,
+                modified: None,
                 unset_modes: &mut UnsetModes::default(),
             },
         )

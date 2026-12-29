@@ -435,11 +435,13 @@ impl Backend for SftpBackend {
         modified: Option<SystemTime>,
     ) -> Result<(), VfsError> {
         let path = wire_path(location)?;
-        let attrs = FileAttributes {
-            atime: accessed.and_then(system_time_to_u32),
-            mtime: modified.and_then(system_time_to_u32),
-            ..FileAttributes::default()
+        let Some(attrs) = times_attrs(accessed, modified, SystemTime::now()) else {
+            return Ok(());
         };
+        // The request follows a link; the look is a step of its own.
+        if self.metadata(location).await?.is_symlink {
+            return Err(VfsError::link_at_name(location));
+        }
         self.sftp
             .set_metadata(path, attrs)
             .await
@@ -634,6 +636,23 @@ fn unsupported(operation: &str) -> VfsError {
     VfsError::Unsupported {
         operation: operation.to_owned(),
     }
+}
+
+/// A setstat that changes the times. Version 3 has whole seconds from 1970 to
+/// 2106, and sends both times or neither: one left out would arrive as 1970.
+/// So without an access time `now` is sent, and `None` (nothing to send) when
+/// there is no modification time it can hold.
+fn times_attrs(
+    accessed: Option<SystemTime>,
+    modified: Option<SystemTime>,
+    now: SystemTime,
+) -> Option<FileAttributes> {
+    let mtime = system_time_to_u32(modified?)?;
+    Some(FileAttributes {
+        atime: system_time_to_u32(accessed.unwrap_or(now)),
+        mtime: Some(mtime),
+        ..FileAttributes::default()
+    })
 }
 
 /// A setstat that changes only the permission bits (`0o7777`).
@@ -2547,5 +2566,114 @@ mod tests {
         assert!(said.contains("original was kept"), "{said}");
         let _ = child.kill();
         let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn moves_to_and_from_a_server_keep_the_times_to_the_second() {
+        let Some((server, mut child)) = local_server(&[]).await else {
+            return;
+        };
+        let root = private_tree(0o755);
+        std::fs::create_dir(root.join("back")).unwrap();
+        // The folder last: filling it changes its time.
+        for path in ["here/tree/private", "here/tree"] {
+            date(&root.join(path), then());
+        }
+        let steps = [
+            (
+                Location::local(root.join("here/tree")),
+                on_server(root.join("there")),
+            ),
+            (
+                on_server(root.join("there/tree")),
+                Location::local(root.join("back")),
+            ),
+        ];
+        let whole = std::time::UNIX_EPOCH + std::time::Duration::from_secs(981_000_000);
+        for (source, dest) in steps {
+            let errors = run_between(&server, source, dest).await;
+            assert!(errors.is_empty(), "{errors:?}");
+        }
+        for path in ["back/tree", "back/tree/private"] {
+            let made = std::fs::metadata(root.join(path)).unwrap();
+            assert_eq!(made.modified().unwrap(), whole, "{path}");
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn a_server_that_sets_no_times_fails_no_copy() {
+        let refused = ["-P", "setstat,fsetstat"];
+        let Some((server, mut child)) = local_server(&refused).await else {
+            return;
+        };
+        let root = private_tree(0o755);
+        let file = root.join("here/tree/private");
+        // Nothing for others to open, so that the refused mode says nothing.
+        let dest = on_server(root.join("there/private"));
+        date(&file, then());
+        let errors = run_between(
+            &server,
+            Location::local(&file),
+            on_server(root.join("there")),
+        )
+        .await;
+        assert!(server.metadata(&dest).await.is_ok(), "{errors:?}");
+        assert!(
+            errors
+                .iter()
+                .all(|(_, err)| err.to_string().contains("permissions")),
+            "{errors:?}"
+        );
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn a_time_is_never_set_through_a_link_on_a_server() {
+        let Some((server, mut child)) = local_server(&[]).await else {
+            return;
+        };
+        let root = private_tree(0o755);
+        let file = root.join("here/tree/private");
+        date(&file, then());
+        std::os::unix::fs::symlink(&file, root.join("link")).unwrap();
+        let link = on_server(root.join("link"));
+
+        let set = server
+            .set_times(&link, None, Some(std::time::UNIX_EPOCH))
+            .await;
+
+        assert!(set.is_err());
+        let kept = std::fs::metadata(&file).unwrap().modified().unwrap();
+        assert_eq!(kept, then());
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// A moment long ago, with a part of a second.
+    fn then() -> std::time::SystemTime {
+        std::time::UNIX_EPOCH + std::time::Duration::new(981_000_000, 123_456_789)
+    }
+
+    fn date(path: &Path, time: std::time::SystemTime) {
+        let item = std::fs::File::open(path).unwrap();
+        item.set_modified(time).unwrap();
+    }
+
+    #[test]
+    fn a_time_goes_to_a_server_with_an_access_time() {
+        let now = UNIX_EPOCH + Duration::from_secs(9);
+        let at = |secs| Some(UNIX_EPOCH + Duration::from_secs(secs));
+        let sent = |accessed, modified| {
+            times_attrs(accessed, modified, now).map(|attrs| (attrs.atime, attrs.mtime))
+        };
+        // Both go or neither does: a missing one would be sent as 1970.
+        assert_eq!(sent(None, at(5)), Some((Some(9), Some(5))));
+        assert_eq!(sent(at(3), at(5)), Some((Some(3), Some(5))));
+        assert_eq!(sent(None, None), None);
+        assert_eq!(sent(None, Some(UNIX_EPOCH - Duration::from_secs(1))), None);
+        assert_eq!(times_attrs(None, at(5), now).and_then(|a| a.size), None);
     }
 }
