@@ -108,8 +108,11 @@ impl DirectoryView {
             Message::FolderPropertiesRequested => self.on_menu_folder_properties_requested(),
             Message::Swallow => (Task::none(), None),
             Message::ToolbarAction(action) => {
-                self.menu_open = false;
-                self.apply_action(action)
+                // Closed as by Escape, so that an open field has the keys
+                // again: the row stands in for a button, not for leaving it.
+                let refocus = self.close_popover();
+                let (task, event) = self.apply_action(action);
+                (Task::batch([refocus, task]), event)
             }
         }
     }

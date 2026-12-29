@@ -7,6 +7,7 @@ use iced::Rectangle;
 
 use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
 use skidbladnir::core::vfs::Location;
+use skidbladnir::keymap::Action as Key;
 use skidbladnir::ui::fitted_line::natural_width;
 use skidbladnir::ui::{breadcrumbs, dirview};
 use skidbladnir::{cli, config, core, tr};
@@ -17,11 +18,12 @@ use crate::test_dir::TestDir;
 use super::test_support::Screen;
 use super::{App, MIN_WINDOW_SIZE, directory_message};
 
-const WIDTHS: [f32; 8] = [
+const WIDTHS: [f32; 9] = [
     MIN_WINDOW_SIZE.width,
     420.0,
     560.0,
     610.0,
+    620.0,
     640.0,
     700.0,
     900.0,
@@ -102,7 +104,8 @@ fn each(mut check: impl FnMut(&mut Screen, f32, Place, &str)) {
 /// of the sidebar, under the title bar and above the listing.
 fn glyphs(screen: &mut Screen, height: f32) -> Vec<Rectangle> {
     let sizes = screen.app.theme.sizes;
-    let listing = screen.scroll_bounds()[2];
+    // The last scrollable: the path field takes the place of the crumbs' one.
+    let listing = *screen.scroll_bounds().last().expect("the listing");
     screen
         .containers()
         .into_iter()
@@ -161,8 +164,10 @@ fn the_name_of_the_open_folder_is_seen_at_every_width() {
     });
 }
 
-/// The narrowest window whose toolbar has the view switcher, the hidden
-/// files toggle and (on a server) refresh: below it the menu offers them.
+/// Whether the toolbar of a window `width` wide has the view switcher, the
+/// hidden files toggle and (on a server) refresh, or the menu offers them.
+/// The limits are about 587 px (631 on a server, with its one button more);
+/// of the widths tried here, 610 and 640 are the first above them.
 fn has_controls(width: f32, place: Place) -> bool {
     match place {
         Place::Folder => width >= 610.0,
@@ -280,6 +285,32 @@ fn a_row_for_a_missing_button_does_what_the_button_does() {
 }
 
 #[test]
+fn a_field_has_the_focus_back_after_a_missing_button_was_chosen() {
+    for (action, field) in [
+        (Key::EditPath, breadcrumbs::PATH_INPUT_ID),
+        (Key::Rename, dirview::RENAME_INPUT_ID),
+    ] {
+        let root = TestDir::new("toolbar");
+        let mut screen = screen(&root, NAME, "list", "paper", Place::Folder, 420.0);
+        let id = screen.app.focused;
+        for message in [
+            dirview::Message::RowClicked(0),
+            dirview::Message::Action(action),
+        ] {
+            screen.update(directory_message((id, message)));
+            screen.resize(420.0, 720.0);
+        }
+        assert_eq!(screen.focused_field(), Some(field.into()), "{action:?}");
+
+        open_menu(&mut screen);
+        screen.click(&tr!("menu-show-hidden"));
+        screen.resize(420.0, 720.0);
+        assert!(view_of(&screen).show_hidden(), "{action:?}");
+        assert_eq!(screen.focused_field(), Some(field.into()), "{action:?}");
+    }
+}
+
+#[test]
 fn a_short_narrow_window_keeps_the_toolbar_to_two_lines_and_a_whole_menu() {
     for width in [MIN_WINDOW_SIZE.width, 420.0] {
         for place in [Place::Folder, Place::Server] {
@@ -341,7 +372,7 @@ fn the_path_editor_has_room_at_every_width() {
         let id = screen.app.focused;
         screen.update(directory_message((
             id,
-            dirview::Message::Action(skidbladnir::keymap::Action::EditPath),
+            dirview::Message::Action(Key::EditPath),
         )));
         screen.resize(width, 720.0);
         let field = screen

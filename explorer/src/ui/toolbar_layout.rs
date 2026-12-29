@@ -18,10 +18,11 @@
 //! but not laid out, drawn or told of events.
 
 use iced::advanced::layout::{self, Layout};
+use iced::advanced::overlay;
 use iced::advanced::renderer;
 use iced::advanced::widget::{self, Tree, Widget};
 use iced::advanced::{Clipboard, Shell};
-use iced::{Element, Event, Length, Point, Rectangle, Size, mouse};
+use iced::{Element, Event, Length, Point, Rectangle, Size, Vector, mouse};
 
 /// The theme's measures the arrangement goes by.
 #[derive(Debug, Clone, Copy)]
@@ -302,6 +303,29 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for Toolbar<'_, Messa
                 .as_widget()
                 .draw(tree, renderer, theme, style, layout, cursor, viewport);
         }
+    }
+
+    fn overlay<'b>(
+        &'b mut self,
+        tree: &'b mut Tree,
+        layout: Layout<'b>,
+        renderer: &iced::Renderer,
+        viewport: &Rectangle,
+        translation: Vector,
+    ) -> Option<overlay::Element<'b, Message, iced::Theme, iced::Renderer>> {
+        let overlays: Vec<_> = self
+            .children
+            .iter_mut()
+            .zip(&mut tree.children)
+            .zip(layout.children())
+            .filter(|(_, layout)| placed(*layout))
+            .filter_map(|((child, tree), layout)| {
+                child
+                    .as_widget_mut()
+                    .overlay(tree, layout, renderer, viewport, translation)
+            })
+            .collect();
+        (!overlays.is_empty()).then(|| overlay::Group::with_children(overlays).overlay())
     }
 }
 
