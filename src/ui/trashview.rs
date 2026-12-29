@@ -53,6 +53,10 @@
 //! `files` and `info` folder that exists is watched, and a change reads that
 //! one trash again. A trash that appears while the view is open, made by
 //! another program, has no folder to watch yet and shows at the next read.
+//!
+//! A disk that is unmounted or mounted is told by the mount table
+//! (`core::mounts`), and read again. That covers a mount made by hand, and a
+//! disk that the disk service never reported.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -70,6 +74,7 @@ use crate::core::failure::{Incident, Operation};
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::format::format_record_date;
 use crate::core::fs::trash::{self, DiskTrash, TrashId, TrashedItem, Undeleted, WatchedFolder};
+use crate::core::mounts::{self, Mounts};
 use crate::core::udisks::Mount;
 use crate::core::vfs::{Location, VfsError};
 use crate::ui::dirview::debounced;
@@ -227,6 +232,8 @@ pub enum Message {
     /// Something changed in the trash of the disk with this top folder, or in
     /// the home trash (`None`).
     Changed(Option<PathBuf>),
+    /// The mount table changed.
+    MountsChanged,
     /// [`PATIENCE`] is over for the disks read since; the number is that of
     /// the read that started the wait.
     PatienceOver(u64),
@@ -329,6 +336,10 @@ pub struct TrashView {
     /// for every change.
     home_again: bool,
     disks: Vec<Disk>,
+    /// Where the mount table is read from.
+    mount_table: PathBuf,
+    /// The mount table as last read.
+    mounts: Mounts,
     /// Counts the reads of disks.
     reads: u64,
     /// Everything shown: `home_items`, then each disk's.
@@ -361,6 +372,8 @@ impl TrashView {
             home_reads: 0,
             home_again: false,
             disks: Vec::new(),
+            mount_table: PathBuf::from(mounts::TABLE),
+            mounts: Mounts::default(),
             reads: 0,
             items: Vec::new(),
             asked: Vec::new(),
@@ -375,6 +388,14 @@ impl TrashView {
     /// The same view on another home trash, for tests.
     pub fn with_home_trash(mut self, dir: PathBuf) -> Self {
         self.home = Some(dir);
+        self
+    }
+
+    /// The same view on another mount table, for tests.
+    #[cfg(test)]
+    fn with_mount_table(mut self, table: PathBuf) -> Self {
+        self.mounts = Mounts::read(&table);
+        self.mount_table = table;
         self
     }
 
@@ -477,6 +498,9 @@ impl TrashView {
     /// Every disk is read by itself (see the module docs).
     pub fn load(&mut self) -> Task<Message> {
         self.error = None;
+        // From before the disks are read, so that no change after that is
+        // missed.
+        self.mounts = Mounts::read(&self.mount_table);
         let home = self.read_home();
         let disks = self.read_disks(|_| true);
         Task::batch([home, disks])
@@ -511,6 +535,12 @@ impl TrashView {
                 .into_iter()
                 .map(|watched| Subscription::run_with(watched, watch)),
         )
+    }
+
+    /// Reports disks that are mounted and unmounted. The owner runs this only
+    /// while the view is on screen, as [`Self::subscription`].
+    pub fn mounts_subscription(&self) -> Subscription<Message> {
+        Subscription::run_with(self.mount_table.clone(), watch_mounts)
     }
 
     /// Every folder to watch, with the top folder of its disk.
@@ -605,6 +635,23 @@ impl TrashView {
         )
     }
 
+    /// Reads the trash of each disk whose mount is not what it was: it has
+    /// gone, or it is there again.
+    fn mounts_changed(&mut self) -> Task<Message> {
+        let now = Mounts::read(&self.mount_table);
+        let before = std::mem::replace(&mut self.mounts, now);
+        let mut changed = Vec::new();
+        for disk in &mut self.disks {
+            if before.holding(&disk.topdir) != self.mounts.holding(&disk.topdir) {
+                // Its watches ended with the old mount, even if the folders
+                // look the same now: without this they are not set up again.
+                disk.watch.clear();
+                changed.push(disk.topdir.clone());
+            }
+        }
+        self.read_disks(|disk| changed.contains(&disk.topdir))
+    }
+
     pub fn update(&mut self, message: Message) -> Task<Message> {
         match message {
             Message::Loaded(result) => {
@@ -673,6 +720,7 @@ impl TrashView {
                 }
                 Task::none()
             }
+            Message::MountsChanged => self.mounts_changed(),
             Message::PatienceOver(read) => {
                 for disk in &mut self.disks {
                     if disk.reading.is_some_and(|started| started <= read) {
@@ -935,6 +983,16 @@ fn watch(watched: &Watched) -> BoxStream<'static, Message> {
             Ok(None) | Err(_) => stream::empty().boxed(),
         })
         .map(move |()| Message::Changed(topdir.clone()))
+        .boxed()
+}
+
+/// [`Message::MountsChanged`] for every change of the mount table at `table`
+/// (a plain function, as [`watch`] is).
+// `run_with` passes a reference to exactly the type it was given.
+#[allow(clippy::ptr_arg)]
+fn watch_mounts(table: &PathBuf) -> BoxStream<'static, Message> {
+    mounts::watch(table.clone())
+        .map(|()| Message::MountsChanged)
         .boxed()
 }
 
@@ -2078,6 +2136,199 @@ mod tests {
         run(&mut view, task).await;
         assert_eq!(view.watched().len(), 2);
         assert_ne!(view.watched(), watched);
+    }
+
+    // ── a disk that is unmounted and mounted again ──────────────────────
+
+    /// The disk at `usb`, played by folders: nothing is mounted. The mount
+    /// table is a file of the test's own.
+    struct Stick {
+        usb: PathBuf,
+        /// Where the disk's content is while it is not mounted.
+        away: PathBuf,
+        table: PathBuf,
+    }
+
+    impl Stick {
+        const SYSTEM: &str = "25 1 8:2 / / rw shared:1 - ext4 /dev/sda2 rw\n";
+
+        fn new(root: &Path, usb: &Path) -> Self {
+            let stick = Stick {
+                usb: usb.to_path_buf(),
+                away: root.join("away"),
+                table: root.join("mountinfo"),
+            };
+            stick.say_mounted(true);
+            stick
+        }
+
+        fn say_mounted(&self, mounted: bool) {
+            let mut table = Self::SYSTEM.to_owned();
+            if mounted {
+                let at = self.usb.display();
+                table += &format!("90 25 8:17 / {at} rw shared:2 - ext4 /dev/sdb1 rw\n");
+            }
+            std::fs::write(&self.table, table).unwrap();
+        }
+
+        /// The folder of the mount point as root makes it.
+        fn closed_folder(&self) {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::create_dir(&self.usb).unwrap();
+            let closed = std::fs::Permissions::from_mode(0o000);
+            std::fs::set_permissions(&self.usb, closed).unwrap();
+        }
+
+        /// The disk goes; its folder is still there.
+        fn take_disk_off(&self) {
+            std::fs::rename(&self.usb, &self.away).unwrap();
+            self.closed_folder();
+            self.say_mounted(false);
+        }
+
+        fn remove_folder(&self) {
+            std::fs::remove_dir(&self.usb).unwrap();
+        }
+
+        /// The disk appears over its folder.
+        fn put_disk_on(&self) {
+            self.remove_folder();
+            std::fs::rename(&self.away, &self.usb).unwrap();
+            self.say_mounted(true);
+        }
+    }
+
+    /// Answers every read of a disk that is running, from the real folders.
+    fn answer_reads(view: &mut TrashView) {
+        while let Some(disk) = view.disks.iter().find(|disk| disk.reading.is_some()) {
+            let topdir = disk.topdir.clone();
+            answer(view, &topdir, trash::list_disk(&topdir));
+        }
+    }
+
+    /// A view showing item "a" of the stick, which only this window's own
+    /// delete told it about: no disk service.
+    fn with_stick(name: &str) -> (TrashView, crate::test_dir::TestDir, Stick) {
+        let (view, root, usb, _) = with_disks(name);
+        let stick = Stick::new(&root, &usb);
+        let mut view = view.with_mount_table(stick.table.clone());
+        let found = items_on(&usb, &["a"]);
+        view.note_trashed(&found.items[0].id);
+        let _ = view.load();
+        let _ = view.update(Message::Loaded(Ok(Vec::new())));
+        answer_reads(&mut view);
+        assert_eq!(names(&view.items), ["a"]);
+        (view, root, stick)
+    }
+
+    fn send(view: &mut TrashView, message: Message) {
+        let _ = view.update(message);
+        answer_reads(view);
+    }
+
+    fn assert_away(view: &TrashView) {
+        assert!(view.items.is_empty(), "{:?}", names(&view.items));
+        assert_eq!(view.notes(), Vec::<String>::new());
+    }
+
+    /// The end of the watches and the change of the mount table can come in
+    /// either order, and while the folder is there or after it has gone.
+    #[test]
+    fn a_disk_that_is_unmounted_and_mounted_again_is_listed_again() {
+        for order in ["watch, table", "table, watch"] {
+            for folder_lingers in [true, false] {
+                let case = format!("{order}, lingers: {folder_lingers}");
+                let (mut view, _root, stick) = with_stick("remount");
+                stick.take_disk_off();
+                if !folder_lingers {
+                    stick.remove_folder();
+                }
+                let watch = Message::Changed(Some(stick.usb.clone()));
+                let mut events = [watch, Message::MountsChanged];
+                if order == "table, watch" {
+                    events.reverse();
+                }
+                for event in events {
+                    send(&mut view, event);
+                }
+                assert_away(&view);
+                assert_eq!(view.watched(), Vec::new(), "{case}");
+                if folder_lingers {
+                    stick.remove_folder();
+                }
+
+                // Mounted again: the folder first, the disk over it.
+                stick.closed_folder();
+                send(&mut view, Message::MountsChanged);
+                assert_away(&view);
+                stick.put_disk_on();
+                send(&mut view, Message::MountsChanged);
+                assert_eq!(names(&view.items), ["a"], "{case}");
+                assert_eq!(view.watched().len(), 2, "{case}");
+                assert_eq!(view.notes(), Vec::<String>::new(), "{case}");
+            }
+        }
+    }
+
+    /// A read that started before the disk went, or while its folder was
+    /// closed, can answer at any time after.
+    #[test]
+    fn a_read_from_before_the_disk_went_does_not_bring_back_what_it_found() {
+        let (mut view, _root, stick) = with_stick("late");
+        let found = trash::list_disk(&stick.usb);
+        let _ = view.update(Message::Changed(Some(stick.usb.clone())));
+        stick.take_disk_off();
+        let _ = view.update(Message::MountsChanged);
+        answer(&mut view, &stick.usb, found);
+        answer_reads(&mut view);
+        assert_away(&view);
+        stick.put_disk_on();
+    }
+
+    /// Opened again after the disk was taken off and before it is back.
+    #[test]
+    fn opening_the_trash_while_the_disk_is_away_says_nothing() {
+        let (mut view, _root, stick) = with_stick("opened");
+        stick.take_disk_off();
+        let _ = view.load();
+        let _ = view.update(Message::Loaded(Ok(Vec::new())));
+        answer_reads(&mut view);
+        assert_away(&view);
+        stick.put_disk_on();
+        send(&mut view, Message::MountsChanged);
+        assert_eq!(names(&view.items), ["a"]);
+    }
+
+    /// With the disk service too: it may report nothing when a disk goes and
+    /// comes back quickly.
+    #[test]
+    fn a_disk_of_the_disk_service_is_read_again_when_its_mount_changes() {
+        let (mut view, _root, stick) = with_stick("service");
+        let _ = view.set_disks(&[mount(&stick.usb, "USB")], true);
+        answer_reads(&mut view);
+        assert_eq!(
+            view.update(Message::MountsChanged).units(),
+            0,
+            "nothing of its mount changed"
+        );
+        stick.take_disk_off();
+        send(&mut view, Message::MountsChanged);
+        assert_away(&view);
+        stick.put_disk_on();
+        send(&mut view, Message::MountsChanged);
+        assert_eq!(names(&view.items), ["a"]);
+    }
+
+    #[test]
+    fn a_disk_that_comes_back_while_emptying_is_asked_adds_nothing_to_it() {
+        let (mut view, _root, stick) = with_stick("asked");
+        stick.take_disk_off();
+        send(&mut view, Message::MountsChanged);
+        let _ = view.update(Message::EmptyRequested);
+        stick.put_disk_on();
+        send(&mut view, Message::MountsChanged);
+        assert_eq!(names(&view.items), ["a"]);
+        assert!(view.asked.is_empty());
     }
 
     #[test]

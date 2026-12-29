@@ -1464,6 +1464,16 @@ mod tests {
         assert_eq!(ended.units(), 0, "nor read at the end of work");
     }
 
+    #[tokio::test]
+    async fn the_mount_table_is_watched_only_while_the_trash_is_on_screen() {
+        use iced::advanced::subscription::into_recipes;
+        let mut bench = showing_the_trash().await;
+        let watches = |bench: &Bench| into_recipes(bench.app.trash_mounts_subscription()).len();
+        assert_eq!(watches(&bench), 1);
+        let _ = bench.event(Event::OpenDirectory(bench.dir.clone()));
+        assert_eq!(watches(&bench), 0);
+    }
+
     /// Nothing but the undo itself tells the Trash view about this disk.
     #[tokio::test]
     async fn what_an_undo_moves_to_the_trash_of_an_unreported_disk_is_listed() {
