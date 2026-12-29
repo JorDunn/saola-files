@@ -230,7 +230,7 @@ fn every_toolbar_button_is_whole_and_apart() {
 }
 
 /// Clicks the menu button: the rightmost button of the toolbar's first line.
-fn open_menu(screen: &mut Screen) -> Rectangle {
+pub(super) fn open_menu(screen: &mut Screen) -> Rectangle {
     let height = screen.app.theme.sizes.hit_target_bar;
     let button = glyphs(screen, height)
         .into_iter()

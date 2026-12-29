@@ -22,6 +22,8 @@ mod dbus;
 mod empty_question_tests;
 mod escape;
 mod failures;
+#[cfg(test)]
+mod field_focus_tests;
 mod file_ops;
 mod file_work;
 mod folder_lost;
@@ -699,6 +701,12 @@ impl App {
         // for and whether or not the new folder has anything to thumbnail.
         self.forget_left_folder();
         self.forget_idle_holds();
+        // A dialog may have opened or closed: an open name or path field
+        // takes the keyboard back only when nothing is in front of it.
+        let covered = self.keyboard_target() != KeyboardTarget::FocusedView;
+        for (_, view) in &mut self.views {
+            view.set_covered(covered);
+        }
         match self.report_unshown() {
             Some(scroll) => Task::batch([task, scroll]),
             None => task,

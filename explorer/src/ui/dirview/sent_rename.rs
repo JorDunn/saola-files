@@ -468,7 +468,17 @@ impl DirectoryView {
 
     /// Whether what is typed goes to the open rename field.
     pub(super) fn field_has_keyboard(&self) -> bool {
-        self.rename.is_some() && !self.covered && !self.menu_open && !self.open_with_open
+        self.rename.is_some() && !self.field_is_left() && self.nothing_in_front()
+    }
+
+    /// Whether no dialog and no menu is in front of the view.
+    pub(super) fn nothing_in_front(&self) -> bool {
+        !self.covered && !self.menu_open && !self.open_with_open
+    }
+
+    /// Whether the person has left the open name field for the listing.
+    pub(super) fn field_is_left(&self) -> bool {
+        self.rename.as_ref().is_some_and(|state| state.left)
     }
 
     /// The list has scrolled. If that was to show the open rename field, it

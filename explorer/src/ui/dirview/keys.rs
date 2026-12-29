@@ -37,9 +37,25 @@ impl DirectoryView {
         self.menu_open || self.open_with_open || self.rename.is_some() || self.path_edit.is_some()
     }
 
+    /// Whether the keyboard is the open rename field's or path editor's, so
+    /// that it keeps the focus
+    /// ([`HeldField`](crate::ui::held_field::HeldField)). A sent rename takes
+    /// no text, and its keys go to the list.
+    pub(crate) fn field_keeps_focus(&self) -> bool {
+        let sent = self
+            .rename
+            .as_ref()
+            .is_some_and(|state| state.sent.is_some());
+        !sent && !self.field_is_left() && self.nothing_in_front()
+    }
+
     /// Gives an open rename field or path editor the focus back, with the
     /// cursor after what was typed. Opening a menu over it took the focus.
+    /// Not a name field the person has left.
     pub(super) fn refocus_field(&self) -> Task<Message> {
+        if self.field_is_left() {
+            return Task::none();
+        }
         let id = if self.rename.is_some() {
             super::rename::RENAME_INPUT_ID
         } else if self.path_edit.is_some() {

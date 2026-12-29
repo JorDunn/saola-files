@@ -24,7 +24,7 @@
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
 
-use iced::widget::{TextInput, mouse_area};
+use iced::widget::mouse_area;
 use iced::{Element, Task};
 
 use crate::core::failure::{Failure, Incident, Operation};
@@ -53,7 +53,7 @@ pub const RENAME_INPUT_ID: &str = "skidbladnir-rename-input";
 /// other buttons through to the listing, which would open its own menu. The
 /// wrapper is always there, so that the field keeps its state.
 pub(super) fn holding_presses<'a>(
-    field: TextInput<'a, Message>,
+    field: impl Into<Element<'a, Message>>,
     sent: bool,
 ) -> Element<'a, Message> {
     let area = mouse_area(field);
@@ -92,6 +92,9 @@ pub struct RenameState {
     /// A key that has to wait for that rename was pressed, so the status bar
     /// says why nothing happens.
     pub(super) blocked: bool,
+    /// The person left the field by a press in the listing
+    /// ([`Message::RenameLeft`]): nothing gives it the focus by itself.
+    pub(super) left: bool,
     /// A running rename of this field's item, set when the rows no longer
     /// show which file has the old name. A field without it, opened on that
     /// name later, is about another file.
@@ -110,6 +113,7 @@ impl RenameState {
             error: None,
             sent: None,
             blocked: false,
+            left: false,
             follows: None,
             unsure: false,
         }
@@ -206,6 +210,18 @@ impl DirectoryView {
         (Task::none(), None)
     }
 
+    /// `update`'s `Message::RenameLeft` arm.
+    pub(super) fn on_rename_left(&mut self, left: bool) -> Task<Message> {
+        if let Some(state) = self.rename.as_mut() {
+            state.left = left;
+            if left {
+                // A scroll still to be reported was for a field in use.
+                self.refocus_on_scroll = false;
+            }
+        }
+        Task::none()
+    }
+
     /// `update`'s `Message::RenameCancelled` arm, moved here verbatim.
     pub(super) fn on_rename_cancelled(&mut self) -> (Task<Message>, Option<Event>) {
         self.rename = None;
@@ -254,7 +270,13 @@ impl DirectoryView {
     /// clobbering the in-flight one). Returns the focus/select-all task the
     /// same way `Action::EditPath` does for the breadcrumb editor.
     pub(super) fn start_rename_named(&mut self, name: OsString) -> Task<Message> {
-        if self.rename.is_some() {
+        // A path that has been typed is not thrown away for a name field:
+        // the path editor stays, with the keys.
+        let typed_path = self
+            .path_edit
+            .as_ref()
+            .is_some_and(|typed| *typed != self.location.to_string());
+        if self.rename.is_some() || typed_path {
             return Task::none();
         }
         let unsure = self.is_unsure(&name);
