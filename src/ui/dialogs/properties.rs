@@ -25,6 +25,8 @@
 //! a later stage only has to touch this row's rendering, not invent the
 //! plumbing to reach it.
 
+use std::ffi::OsStr;
+
 use iced::widget::{Space, button, column, container, row, text};
 use iced::{Center, Element, Fill, Length, Subscription};
 use midgard::theme::PADDINGS;
@@ -35,6 +37,7 @@ use crate::core::fs::format::{format_system_time, human_size};
 use crate::core::fs::size::{self, SizeEvent, SizeRequest};
 use crate::core::mime::MimeDb;
 use crate::core::vfs::{Caps, Location};
+use crate::ui::display_name::readable;
 use crate::{tr, tr_static};
 
 /// The label column's fixed width — layout-specific to this dialog's own
@@ -137,7 +140,7 @@ pub fn view<'a>(
     properties: &'a Properties,
 ) -> Element<'a, Message> {
     let title_text = match properties.items.as_slice() {
-        [(_, entry)] => entry.display_name().into_owned(),
+        [(_, entry)] => readable(&entry.name),
         items => tr!("properties-items-selected", count = items.len()),
     };
     let title = text(title_text)
@@ -150,7 +153,7 @@ pub fn view<'a>(
         rows.push(info_row(
             t,
             tr_static!("properties-location"),
-            parent.to_string(),
+            readable(OsStr::new(&parent.to_string())),
             false,
         ));
     }

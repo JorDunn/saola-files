@@ -33,7 +33,7 @@ use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
 use crate::config::SavedServer;
 use crate::core::remote::{AuthStage, ConnectEvent, ConnectRequest, HostKeyPrompt};
-use crate::ui::display_name::readable;
+use crate::ui::display_name::{readable, readable_words};
 use crate::{tr, tr_static};
 
 /// The saved-servers list's fixed height — layout-specific to this
@@ -316,10 +316,10 @@ fn server_row<'a>(t: &'a Theme, server: &'a SavedServer) -> Element<'a, Message>
             t.ground(Chrome::Window).text.primary.into_iced()
         ),
         column![
-            text(&server.name)
+            text(readable_words(&server.name))
                 .size(t.typography.roles.body.size)
                 .font(convert::ui_font(t)),
-            text(&server.uri)
+            text(readable_words(&server.uri))
                 .size(t.typography.roles.secondary.size)
                 .font(convert::mono_font(t))
                 .color(t.ground(Chrome::Window).text.secondary.into_iced()),
@@ -355,7 +355,7 @@ fn status_body<'a>(
             t.sizes.icon_row,
             t.ground(Chrome::Window).text.primary.into_iced()
         ),
-        text(message)
+        text(readable_words(message))
             .size(t.typography.roles.body.size)
             .font(convert::ui_font_regular(t))
             .color(t.ground(Chrome::Window).text.primary.into_iced()),
@@ -428,7 +428,7 @@ fn auth_body<'a>(t: &'a Theme, stage: &'a AuthStage, input: &'a str) -> Element<
         AuthStage::KeyPassphrase { key_path } => (
             tr!(
                 "connect-passphrase-for",
-                path = key_path.display().to_string()
+                path = readable(key_path.as_os_str())
             ),
             tr_static!("connect-passphrase-placeholder"),
         ),

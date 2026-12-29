@@ -1,4 +1,4 @@
-//! File names made safe to read inside a sentence.
+//! File names made safe to read, in a row of the list as in a sentence.
 //!
 //! A name can hold any character but `/` and NUL, including ones that change
 //! how the text *around* them is drawn: a newline breaks the sentence in
@@ -47,11 +47,25 @@ const fn tag_flag([a, b, c]: [char; 3]) -> [char; 7] {
 /// [`MAX_MARKS`] on one letter, which would be drawn over the text around.
 pub fn readable(name: &OsStr) -> String {
     let name = name.to_string_lossy();
+    // Nearly every name is printable ASCII with no space at either end, which
+    // none of the rules below touches. This is for the rows of a listing,
+    // whose names are looked at again for every frame.
+    if is_plain(&name) {
+        return name.into_owned();
+    }
     let out = cleaned(&name);
     if !out.chars().any(is_visible) {
         return name.chars().map(|_| REPLACEMENT).collect();
     }
     mark_blank_ends(&limit_marks(&out))
+}
+
+/// Whether no rule of [`readable`] can change `name`.
+fn is_plain(name: &str) -> bool {
+    !name.is_empty()
+        && name.bytes().all(|b| matches!(b, b' '..=b'~'))
+        && !name.starts_with(' ')
+        && !name.ends_with(' ')
 }
 
 /// [`readable`] for a whole sentence, such as a reason a server words. The
@@ -472,6 +486,25 @@ mod tests {
         );
         assert_eq!(shorten_until("abcdefgh.exe", |t| t.len() < 4), None);
         assert_eq!(shorten_until("a", |_| false), None);
+    }
+
+    /// The quick way out takes no name that the full rules would change.
+    #[test]
+    fn the_quick_way_out_agrees_with_the_full_rules() {
+        let full = |name: &str| mark_blank_ends(&limit_marks(&cleaned(name)));
+        for c in (0..=0x7f_u8).map(char::from) {
+            for name in [
+                format!("{c}"),
+                format!("{c}a"),
+                format!("a{c}"),
+                format!("a{c}a"),
+            ] {
+                if is_plain(&name) {
+                    assert_eq!(full(&name), name, "{name:?}");
+                    assert!(name.chars().any(is_visible), "{name:?}");
+                }
+            }
+        }
     }
 
     #[test]
