@@ -380,6 +380,27 @@ impl Backend for SftpBackend {
         }
     }
 
+    /// russh-sftp's `create_dir` sends no attributes, so the folder is closed
+    /// right after it is made. It is still empty then. A server that refuses
+    /// leaves it with its own default; the files put into it are still asked to
+    /// be created for their owner only.
+    ///
+    /// The set-group-ID bit that a folder gets from the one around it is set
+    /// again with the rest, which would clear it otherwise.
+    async fn mkdir_private(&self, location: &Location) -> Result<(), VfsError> {
+        self.mkdir(location).await?;
+        let made = self
+            .metadata(location)
+            .await
+            .ok()
+            .and_then(|made| made.mode);
+        let mode = 0o700 | (made.unwrap_or(0) & 0o2000);
+        if let Err(err) = self.set_permissions_nofollow(location, mode).await {
+            eprintln!("skidbladnir: couldn't close the new folder {location}: {err}");
+        }
+        Ok(())
+    }
+
     async fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
         rename_remote(&self.sftp, from, to).await
     }
@@ -2336,5 +2357,195 @@ mod tests {
         let bytes = Path::new(std::ffi::OsStr::from_bytes(b"a-\xff"));
         let refused = backend.symlink(bytes, &at("/new")).await.unwrap_err();
         assert_eq!(refused.to_string(), tr!("sftp-name-not-exact"));
+    }
+
+    // ── permissions, against OpenSSH's own `sftp-server` ────────────────
+
+    const SFTP_SERVER: &str = "/usr/lib/ssh/sftp-server";
+
+    /// A backend that talks to a `sftp-server` on this machine, over a socket
+    /// pair in place of SSH. `None` where there is none.
+    async fn local_server(args: &[&str]) -> Option<(SftpBackend, std::process::Child)> {
+        use std::os::fd::OwnedFd;
+        use std::os::unix::net::UnixStream;
+        if !Path::new(SFTP_SERVER).exists() {
+            eprintln!("skipped: no {SFTP_SERVER}");
+            return None;
+        }
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let server = std::process::Command::new(SFTP_SERVER)
+            .args(args)
+            .stdin(OwnedFd::from(theirs.try_clone().unwrap()))
+            .stdout(OwnedFd::from(theirs))
+            .spawn()
+            .unwrap();
+        ours.set_nonblocking(true).unwrap();
+        let ours = tokio::net::UnixStream::from_std(ours).unwrap();
+        let backend = SftpBackend {
+            _session: Arc::new(()),
+            sftp: Arc::new(SftpSession::new(ours).await.unwrap()),
+            statfs: false,
+        };
+        Some((backend, server))
+    }
+
+    #[tokio::test]
+    async fn copies_to_and_from_a_server_keep_the_permissions() {
+        use crate::core::fs::ops::{OpEvent, OpIdSource, OpKind, OpRequest, run_with};
+        use futures::StreamExt;
+        use std::os::unix::fs::PermissionsExt;
+        let Some((server, mut child)) = local_server(&[]).await else {
+            return;
+        };
+        let root = crate::test_dir::TestDir::new("sftp-modes");
+        let at = |path: &str| root.join(path);
+        let chmod = |path: &str, mode| {
+            std::fs::set_permissions(at(path), std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        let mode = |path: &str| std::fs::metadata(at(path)).unwrap().permissions().mode() & 0o7777;
+        for folder in ["here/tree", "there", "back"] {
+            std::fs::create_dir_all(at(folder)).unwrap();
+        }
+        std::fs::write(at("here/tree/private"), "p").unwrap();
+        std::fs::write(at("here/tree/script"), "s").unwrap();
+        chmod("here/tree", 0o700);
+        chmod("here/tree/private", 0o600);
+        chmod("here/tree/script", 0o750);
+        let remote = |path: &str| Location {
+            scheme: SCHEME.to_owned(),
+            authority: Some("host".to_owned()),
+            path: at(path),
+        };
+        let steps = [
+            (Location::local(at("here/tree")), remote("there")),
+            (remote("there/tree"), Location::local(at("back"))),
+        ];
+        for (source, dest) in steps {
+            let request = OpRequest::new(
+                OpIdSource::default().alloc(),
+                OpKind::Move,
+                vec![source],
+                dest,
+            );
+            let server = server.clone();
+            let resolve = move |location: &Location| -> Option<Box<dyn Backend>> {
+                match location.is_local() {
+                    true => Some(Box::new(crate::modules::local::LocalBackend::new())),
+                    false => Some(Box::new(server.clone())),
+                }
+            };
+            let mut events = run_with(&request, resolve);
+            while let Some(event) = events.next().await {
+                if let OpEvent::Finished { errors, .. } = event {
+                    assert!(errors.is_empty(), "{errors:?}");
+                }
+            }
+        }
+        assert_eq!(mode("back/tree"), 0o700);
+        assert_eq!(mode("back/tree/private"), 0o600);
+        assert_eq!(mode("back/tree/script"), 0o750);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    /// Moves or copies `source` into `dest` between this disk and `server`,
+    /// and returns what went wrong.
+    async fn run_between(
+        server: &SftpBackend,
+        source: Location,
+        dest: Location,
+    ) -> Vec<(Location, VfsError)> {
+        use crate::core::fs::ops::{OpEvent, OpIdSource, OpKind, OpRequest, run_with};
+        use futures::StreamExt;
+        let request = OpRequest::new(
+            OpIdSource::default().alloc(),
+            OpKind::Move,
+            vec![source],
+            dest,
+        );
+        let server = server.clone();
+        let resolve = move |location: &Location| -> Option<Box<dyn Backend>> {
+            match location.is_local() {
+                true => Some(Box::new(crate::modules::local::LocalBackend::new())),
+                false => Some(Box::new(server.clone())),
+            }
+        };
+        let mut events = run_with(&request, resolve);
+        while let Some(event) = events.next().await {
+            if let OpEvent::Finished { errors, .. } = event {
+                return errors;
+            }
+        }
+        panic!("the op never finished");
+    }
+
+    /// A folder `here/tree` (700) holding a private file, and `there` to move
+    /// it to, with the mode `there`.
+    fn private_tree(there: u32) -> crate::test_dir::TestDir {
+        use std::os::unix::fs::PermissionsExt;
+        let root = crate::test_dir::TestDir::new("sftp-private");
+        std::fs::create_dir_all(root.join("here/tree")).unwrap();
+        std::fs::create_dir(root.join("there")).unwrap();
+        std::fs::write(root.join("here/tree/private"), "p").unwrap();
+        for (path, mode) in [
+            ("here/tree", 0o700),
+            ("here/tree/private", 0o600),
+            ("there", there),
+        ] {
+            let mode = std::fs::Permissions::from_mode(mode);
+            std::fs::set_permissions(root.join(path), mode).unwrap();
+        }
+        root
+    }
+
+    fn on_server(path: std::path::PathBuf) -> Location {
+        Location {
+            scheme: SCHEME.to_owned(),
+            authority: Some("host".to_owned()),
+            path,
+        }
+    }
+
+    #[tokio::test]
+    async fn a_folder_made_in_a_shared_folder_on_a_server_keeps_its_group_bit() {
+        use std::os::unix::fs::PermissionsExt;
+        let Some((server, mut child)) = local_server(&[]).await else {
+            return;
+        };
+        let root = private_tree(0o2775);
+        let errors = run_between(
+            &server,
+            Location::local(root.join("here/tree")),
+            on_server(root.join("there")),
+        )
+        .await;
+        assert!(errors.is_empty(), "{errors:?}");
+        let made = std::fs::metadata(root.join("there/tree")).unwrap();
+        assert_eq!(made.permissions().mode() & 0o7777, 0o2700);
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[tokio::test]
+    async fn a_move_to_a_server_that_sets_no_modes_keeps_a_private_folder() {
+        let refused = ["-P", "setstat,fsetstat"];
+        let Some((server, mut child)) = local_server(&refused).await else {
+            return;
+        };
+        let root = private_tree(0o755);
+        let errors = run_between(
+            &server,
+            Location::local(root.join("here/tree")),
+            on_server(root.join("there")),
+        )
+        .await;
+        assert!(root.join("here/tree/private").exists(), "{errors:?}");
+        let said = errors
+            .iter()
+            .map(|(_, err)| err.to_string())
+            .collect::<String>();
+        assert!(said.contains("original was kept"), "{said}");
+        let _ = child.kill();
+        let _ = child.wait();
     }
 }

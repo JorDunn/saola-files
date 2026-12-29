@@ -197,6 +197,28 @@ copy-link-missing = the link was reported as made, but it isn't there
 # The same, when it is there for all we know but can't be looked at; `$name` is
 # the link that was made.
 copy-link-unchecked = the link “{ $name }” was made, but it couldn't be checked afterwards ({ $reason })
+# The items were copied or moved, but the place refused to set their
+# permissions. One message for the whole operation, about the first of them;
+# `$count` is how many there are.
+copy-mode-not-set =
+    { $count ->
+        [one] it is there, but its permissions couldn't be set
+       *[other] it is there, but the permissions of { $count } items couldn't be set
+    }
+# The same, when that left the copy open to more people than the original.
+copy-left-open =
+    { $count ->
+        [one] it is there, but its permissions couldn't be set, so others may be able to open it who couldn't open the original
+       *[other] it is there, but the permissions of { $count } items couldn't be set, so others may be able to open them who couldn't open the originals
+    }
+# The same for a move, which then removes none of those originals.
+move-left-open =
+    { $count ->
+        [one] it is at the new place, but its permissions couldn't be set, so others may be able to open it there; the original was kept
+       *[other] it is at the new place, but the permissions of { $count } items couldn't be set, so others may be able to open them there; the originals were kept
+    }
+# The original lost access for group or others after it was copied.
+move-made-private = it was made more private while it was being moved, so the original was kept and the copy is more open than it
 # A folder meets a link of the same name (src/core/fs/ops/links.rs). The link
 # appeared just now, so nobody was asked:
 link-in-the-way = a link named “{ $name }” has appeared there; paste again to choose what to do with it

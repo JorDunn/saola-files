@@ -479,6 +479,37 @@ fn set_permissions_blocking(location: &Location, mode: u32) -> Result<(), VfsErr
         .map_err(|err| io_error(location, err))
 }
 
+fn mkdir_private_blocking(location: &Location) -> Result<(), VfsError> {
+    use std::os::unix::fs::DirBuilderExt;
+    fs::DirBuilder::new()
+        .mode(0o700)
+        .create(&location.path)
+        .map_err(|err| io_error(location, err))
+}
+
+/// chmod of the item that has the name, never of what a link there leads to.
+///
+/// The name is opened once, without following it (`O_PATH | O_NOFOLLOW`
+/// opens a link itself), and what was opened is looked at and changed, so a
+/// link put there meanwhile changes nothing. `chmod` of
+/// `/proc/self/fd/<n>` reaches exactly that open item, which `fchmod` can't
+/// do for one opened with `O_PATH`.
+fn set_permissions_nofollow_blocking(location: &Location, mode: u32) -> Result<(), VfsError> {
+    use rustix::fs::{Mode, OFlags};
+    use std::os::fd::AsRawFd;
+    let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let item = rustix::fs::open(&location.path, flags, Mode::empty())
+        .map_err(|errno| io_error(location, errno.into()))?;
+    let item = fs::File::from(item);
+    let meta = item.metadata().map_err(|err| io_error(location, err))?;
+    if meta.is_symlink() {
+        return Err(VfsError::link_at_name(location));
+    }
+    let opened = format!("/proc/self/fd/{}", item.as_raw_fd());
+    fs::set_permissions(opened, fs::Permissions::from_mode(mode & 0o7777))
+        .map_err(|err| io_error(location, err))
+}
+
 /// `statvfs(2)` via rustix (safe, no libc). Block counts are in units of
 /// the fragment size (`f_frsize`); the multiplications saturate rather
 /// than overflow on a hostile or absurd filesystem.
@@ -937,6 +968,23 @@ impl Backend for LocalBackend {
     async fn set_permissions(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
         let loc = location.clone();
         run_blocking(location, move || set_permissions_blocking(&loc, mode)).await
+    }
+
+    async fn mkdir_private(&self, location: &Location) -> Result<(), VfsError> {
+        let loc = location.clone();
+        run_blocking(location, move || mkdir_private_blocking(&loc)).await
+    }
+
+    async fn set_permissions_nofollow(
+        &self,
+        location: &Location,
+        mode: u32,
+    ) -> Result<(), VfsError> {
+        let loc = location.clone();
+        run_blocking(location, move || {
+            set_permissions_nofollow_blocking(&loc, mode)
+        })
+        .await
     }
 
     async fn statfs(&self, location: &Location) -> Result<FsStats, VfsError> {
@@ -1628,6 +1676,19 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(err, VfsError::AlreadyExists { .. }), "{err:?}");
+    }
+
+    #[tokio::test]
+    async fn a_private_folder_is_made_for_its_owner_only_through_a_shared_backend_too() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TestDir::new("local-private-folder");
+        let shared: std::sync::Arc<dyn Backend> = std::sync::Arc::new(backend());
+        let folder = dir.join("closed");
+        Backend::mkdir_private(&shared, &Location::local(&folder))
+            .await
+            .unwrap();
+        let mode = std::fs::metadata(&folder).unwrap().permissions().mode();
+        assert_eq!(mode & 0o077, 0);
     }
 
     #[tokio::test]
