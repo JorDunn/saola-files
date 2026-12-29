@@ -10,8 +10,12 @@
 
 use std::path::{Component, PathBuf};
 
+use iced::advanced::layout::{self, Layout};
+use iced::advanced::renderer;
+use iced::advanced::widget::{self as advanced_widget, Tree, Widget};
+use iced::advanced::{Clipboard, Shell};
 use iced::widget::{container, responsive, row, text_input};
-use iced::{Center, Element, Fill, Shrink};
+use iced::{Center, Element, Event, Fill, Length, Point, Rectangle, Shrink, Size, mouse};
 use midgard::icon::Icon;
 use midgard::theme::PADDINGS;
 use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
@@ -131,7 +135,12 @@ fn pills<'a>(t: &'a Theme, location: &'a Location) -> Element<'a, dirview::Messa
         if let Some((name, _)) = crumbs.last_mut() {
             *name = fitted(t, name, size.width - 2.0 * PADDINGS.breadcrumb[1]);
         }
-        widget::breadcrumb(t, Chrome::Window, crumbs, Fill)
+        Element::new(RailBelow(widget::breadcrumb(
+            t,
+            Chrome::Window,
+            crumbs,
+            Fill,
+        )))
     })
     .height(Shrink);
 
@@ -151,6 +160,139 @@ fn pills<'a>(t: &'a Theme, location: &'a Location) -> Element<'a, dirview::Messa
         .align_y(Center)
         .width(Fill)
         .into()
+}
+
+/// Keeps the trail's scroll bar under the crumbs.
+///
+/// `widget::breadcrumb` draws its bar over the foot of its own box, which is
+/// as high as the crumbs, so the bar lay over them. This makes that box reach
+/// from the top of the crumbs, centred in the line as they were, down to the
+/// foot of the line: the bar is drawn there, in room the line has anyway.
+///
+/// It only changes the limits and the position; the widget state is the
+/// trail's own.
+struct RailBelow<'a, Message>(Element<'a, Message>);
+
+impl<Message> Widget<Message, iced::Theme, iced::Renderer> for RailBelow<'_, Message> {
+    fn tag(&self) -> advanced_widget::tree::Tag {
+        self.0.as_widget().tag()
+    }
+
+    fn state(&self) -> advanced_widget::tree::State {
+        self.0.as_widget().state()
+    }
+
+    fn children(&self) -> Vec<Tree> {
+        self.0.as_widget().children()
+    }
+
+    fn diff(&self, tree: &mut Tree) {
+        self.0.as_widget().diff(tree);
+    }
+
+    fn size(&self) -> Size<Length> {
+        self.0.as_widget().size()
+    }
+
+    fn layout(
+        &mut self,
+        tree: &mut Tree,
+        renderer: &iced::Renderer,
+        limits: &layout::Limits,
+    ) -> layout::Node {
+        let trail = self.0.as_widget_mut();
+        // First as high as it likes, to learn how high the crumbs are.
+        let natural = trail.layout(tree, renderer, limits);
+        // The toolbar gives the path one line as its most.
+        let line = limits.max().height;
+        let top = if line.is_finite() {
+            ((line - natural.size().height) / 2.0).max(0.0)
+        } else {
+            0.0
+        };
+        if top == 0.0 {
+            return layout::Node::with_children(natural.size(), vec![natural]);
+        }
+        let reach = line - top;
+        let trail = trail
+            .layout(
+                tree,
+                renderer,
+                &layout::Limits::new(
+                    Size::new(limits.min().width, reach),
+                    Size::new(limits.max().width, reach),
+                ),
+            )
+            .move_to(Point::new(0.0, top));
+        layout::Node::with_children(Size::new(trail.size().width, line), vec![trail])
+    }
+
+    fn operate(
+        &mut self,
+        tree: &mut Tree,
+        layout: Layout<'_>,
+        renderer: &iced::Renderer,
+        operation: &mut dyn advanced_widget::Operation,
+    ) {
+        if let Some(layout) = layout.children().next() {
+            self.0
+                .as_widget_mut()
+                .operate(tree, layout, renderer, operation);
+        }
+    }
+
+    fn update(
+        &mut self,
+        tree: &mut Tree,
+        event: &Event,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        renderer: &iced::Renderer,
+        clipboard: &mut dyn Clipboard,
+        shell: &mut Shell<'_, Message>,
+        viewport: &Rectangle,
+    ) {
+        if let Some(layout) = layout.children().next() {
+            self.0.as_widget_mut().update(
+                tree, event, layout, cursor, renderer, clipboard, shell, viewport,
+            );
+        }
+    }
+
+    fn mouse_interaction(
+        &self,
+        tree: &Tree,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+        renderer: &iced::Renderer,
+    ) -> mouse::Interaction {
+        layout
+            .children()
+            .next()
+            .map_or_else(Default::default, |layout| {
+                self.0
+                    .as_widget()
+                    .mouse_interaction(tree, layout, cursor, viewport, renderer)
+            })
+    }
+
+    fn draw(
+        &self,
+        tree: &Tree,
+        renderer: &mut iced::Renderer,
+        theme: &iced::Theme,
+        style: &renderer::Style,
+        layout: Layout<'_>,
+        cursor: mouse::Cursor,
+        viewport: &Rectangle,
+    ) {
+        if let Some(layout) = layout.children().next() {
+            self.0
+                .as_widget()
+                .draw(tree, renderer, theme, style, layout, cursor, viewport);
+        }
+    }
 }
 
 // `pills`/`editor` build `Element`s directly and have no pure logic of
