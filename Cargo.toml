@@ -94,7 +94,11 @@ libmidgard = { git = "https://github.com/MidgardDesktop/libmidgard", tag = "libm
 # rather than relied on.
 # `time` added 2026-12-26: `app::service` gives up waiting for a D-Bus
 # request after a fixed time (`tokio::time::sleep`, one timer, no new crate).
-tokio = { version = "1", features = ["sync", "time"] }
+# `net` added 2026-12-28: `core::mounts` waits for the priority event of
+# `/proc/self/mountinfo` with `AsyncFd`. Alternatives: a thread of its own in
+# `poll(2)` through rustix, which could not be stopped with the subscription;
+# inotify, which does not report a mount.
+tokio = { version = "1", features = ["net", "sync", "time"] }
 
 # `core::udisks` (Stage 7) — UDisks2 mount discovery for the places
 # sidebar, the app's first D-Bus consumer. Surveyed 2026-08-09: `zbus` is

@@ -146,6 +146,7 @@ impl App {
             // --- features (alphabetical) ---
             self.session_subscription(),
             self.trash_subscription(),
+            self.trash_mounts_subscription(),
         ])
     }
 }
