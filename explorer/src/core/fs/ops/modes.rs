@@ -8,11 +8,14 @@
 //!
 //! **Which mode** ([`new_mode`]): a Copy cuts the original's by the umask, as
 //! `cp` does; a Move keeps it. Set-user-ID and set-group-ID are never carried
-//! over, because the new item need not have the same owner and group.
+//! over, because the new item need not have the same owner and group. A folder
+//! is looked at again when it is filled, which only takes access away
+//! ([`narrowed`]).
 //!
 //! **When it can't be set** ([`UnsetModes`]), the person is told. Where that
 //! leaves the new item open to more people than the original was (a server
-//! made it that way), a Move also keeps the original.
+//! made it that way), a Move also keeps the original. A server
+//! that says it set a mode is looked at too, since it may not have.
 
 use std::collections::HashSet;
 
@@ -44,6 +47,14 @@ pub(super) fn new_mode(source: Option<u32>, is_move: bool, umask: u32) -> Option
 /// `then` did not.
 pub(super) fn is_more_open(now: u32, then: u32) -> bool {
     now & 0o077 & !then != 0
+}
+
+/// The mode `first`, seen when a folder was about to be listed, after a
+/// second look showed `now`. Group and others keep only what both allow. The
+/// sticky bit, which limits who may remove, stays if either had it. The rest
+/// is the owner's latest word.
+pub(super) fn narrowed(first: u32, now: u32) -> u32 {
+    (now & (!0o077 | first)) | (first & 0o1000)
 }
 
 /// This process's umask. Read from the kernel's report, because the call that
@@ -92,8 +103,14 @@ pub(in crate::core::fs) async fn set_mode(
     if !backend.caps().contains(Caps::SET_PERMISSIONS) {
         return Ok(());
     }
-    let Err(err) = backend.set_permissions_nofollow(at, mode).await else {
-        return Ok(());
+    let is_disk = backend.caps().contains(Caps::LOCAL_PATH);
+    let refused = match backend.set_permissions_nofollow(at, mode).await {
+        // A server may say yes and not do it, so it is looked at, for one
+        // more round trip per item. A disk without modes says yes too, and
+        // there is nothing to keep there.
+        Ok(()) if is_disk => return Ok(()),
+        Ok(()) => None,
+        Err(err) => Some(err),
     };
     let kept = match backend.metadata(at).await {
         Ok(entry) if !entry.is_symlink => entry.mode.map(|kept| kept & 0o7777),
@@ -102,9 +119,18 @@ pub(in crate::core::fs) async fn set_mode(
     if kept == Some(mode) {
         return Ok(());
     }
-    let is_disk = backend.caps().contains(Caps::LOCAL_PATH);
     let is_open = kept.is_some_and(|kept| kept & 0o077 != 0);
     let is_wider = kept.is_some_and(|kept| is_more_open(kept, mode));
+    let Some(err) = refused else {
+        // Said to be done: only an item left more open tells otherwise.
+        let err = VfsError::Unsupported {
+            operation: "chmod".to_owned(),
+        };
+        return match is_wider {
+            true => Err(Unset { err, kept }),
+            false => Ok(()),
+        };
+    };
     let has_no_modes = matches!(err, VfsError::Unsupported { .. });
     if (is_disk && is_open) || (has_no_modes && !is_wider) {
         return Ok(());
@@ -224,6 +250,15 @@ mod tests {
         assert!(is_more_open(0o755, 0o700));
         assert!(!is_more_open(0o700, 0o500));
         assert!(!is_more_open(0o640, 0o750));
+    }
+
+    #[test]
+    fn a_second_look_only_takes_access_from_group_and_others() {
+        assert_eq!(narrowed(0o700, 0o755), 0o700);
+        assert_eq!(narrowed(0o755, 0o700), 0o700);
+        assert_eq!(narrowed(0o750, 0o705), 0o700);
+        assert_eq!(narrowed(0o1777, 0o755), 0o1755);
+        assert_eq!(narrowed(0o755, 0o2555), 0o2555);
     }
 
     #[test]

@@ -233,8 +233,11 @@ move-left-open =
         [one] it is at the new place, but its permissions couldn't be set, so others may be able to open it there; the original was kept
        *[other] it is at the new place, but the permissions of { $count } items couldn't be set, so others may be able to open them there; the originals were kept
     }
-# The original lost access for group or others after it was copied.
-move-made-private = it was made more private while it was being moved, so the original was kept and the copy is more open than it
+# The original, a file or a folder with what was still in it, lost access for
+# group or others after it was copied. The copy was closed to match.
+move-made-private = it was made more private while it was being moved, so what was still at the old place was left there
+# The same, when the copy couldn't be closed, or it can't be told.
+move-made-private-open = it was made more private while it was being moved, so what was still at the old place was left there; others may be able to open the copy at the new place
 # A folder meets a link of the same name (src/core/fs/ops/links.rs). The link
 # appeared just now, so nobody was asked:
 link-in-the-way = a link named “{ $name }” has appeared there; paste again to choose what to do with it
