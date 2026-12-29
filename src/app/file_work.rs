@@ -695,6 +695,10 @@ mod tests {
                 if running == "an empty trash" && operation == Operation::EmptyTrash {
                     continue;
                 }
+                // So is Enter again in the field of a running rename.
+                if running == "a rename" && asked == "rename" {
+                    continue;
+                }
                 let mut bench = Bench::new(Ending::Success);
                 let _work = start(&mut bench);
                 assert!(bench.app.file_work_busy(), "{running} counts as running");
