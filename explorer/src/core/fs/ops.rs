@@ -172,7 +172,7 @@ use futures::channel::mpsc;
 use futures::sink::SinkExt;
 use futures::stream::{BoxStream, StreamExt};
 
-use self::modes::{UnsetModes, new_mode};
+use self::modes::{NewMode, UnsetModes, is_more_open, new_mode};
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::fs::move_record::{MoveRecord, MoveStep, RemovedFolder};
 use crate::core::fs::trash::{self, TrashId};
@@ -762,6 +762,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         spelled: None,
         umask: modes::umask(),
         unset_modes: UnsetModes::default(),
+        deferred_modes: Vec::new(),
     };
 
     while !ctx.cancelled
@@ -783,7 +784,7 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         .await;
     send_record(&mut ctx.tx, std::mem::take(&mut ctx.record)).await;
     ctx.errors
-        .extend(std::mem::take(&mut ctx.unset_modes).into_error());
+        .extend(std::mem::take(&mut ctx.unset_modes).into_errors(is_move));
 
     if ctx.cancelled && ctx.errors.is_empty() {
         send_event(&mut ctx.tx, OpEvent::Cancelled).await;
@@ -1411,6 +1412,17 @@ struct ExecContext {
     umask: u32,
     /// What could not be given its mode, told once when the operation ends.
     unset_modes: UnsetModes,
+    /// Folders in one that is being built to replace a link. They get their
+    /// modes once it has: until then it may have to be removed again, which
+    /// takes write permission all the way down.
+    deferred_modes: Vec<DeferredMode>,
+}
+
+/// A folder that is filled and still to be given its mode.
+struct DeferredMode {
+    source: Location,
+    dest: Location,
+    mode: NewMode,
 }
 
 /// A folder a copy or move is inside.
@@ -1426,9 +1438,9 @@ struct OpenFolder {
     /// Not everything in `source` could be read, so a Move takes nothing out
     /// of it, or out of the folders inside it.
     partly_read: bool,
-    /// The mode `dest` gets once it is filled: only for a folder that this
-    /// operation made. One that was there keeps its own.
-    mode: Option<u32>,
+    /// Whether this operation made `dest`, which then gets a mode once it is
+    /// filled. One that was there keeps its own.
+    made: bool,
 }
 
 /// What a file was when a Move read it.
@@ -1453,6 +1465,8 @@ struct Moved {
     before: Option<Seen>,
     /// Why it is not to be removed, if that was plain right after the copy.
     stays: Option<VfsError>,
+    /// For a folder: the mode its copy was made from.
+    copied_mode: Option<u32>,
     /// What to write down once it is removed.
     step: Option<MoveStep>,
 }
@@ -1542,11 +1556,13 @@ impl ExecContext {
                 {
                     self.kept.insert(holder.source.clone());
                 }
-            } else if let Some(done) = self.open.pop()
+            } else if let Some(mut done) = self.open.pop()
                 && self.finish_swap(&done).await
-                && self.finish_folder(&done).await
-                && self.is_move
             {
+                self.finish_folder(&mut done).await;
+                if !self.is_move {
+                    continue;
+                }
                 if done.partly_read || self.in_partly_read() {
                     // It stays, and so does the folder around it, without
                     // a word: the reason was given when it was listed.
@@ -1569,6 +1585,7 @@ impl ExecContext {
                     source: done.source,
                     before: None,
                     stays: None,
+                    copied_mode: done.made.then_some(done.before.mode).flatten(),
                     step: Some(step),
                 });
             }
@@ -1578,23 +1595,60 @@ impl ExecContext {
     }
 
     /// Gives a folder that this operation made and has now filled its mode.
-    /// Last, so that one without write permission can be filled, and after it
-    /// has taken a link's place, so that an unfinished one can still be
-    /// removed. Always `true`: the walk goes on.
-    async fn finish_folder(&mut self, folder: &OpenFolder) -> bool {
-        let dest = folder.landed_at();
-        let Some(mut mode) = folder.mode else {
-            return true;
-        };
-        // A folder made in a set-group-ID folder has the bit from there; it
-        // is not the original's to take away.
-        if let Ok(made) = self.dest_backend.metadata(dest).await {
-            mode |= made.mode.unwrap_or(0) & 0o2000;
+    /// Last, so that one without write permission can be filled. In a folder
+    /// that is being built to replace a link, only when that is in place
+    /// ([`Self::deferred_modes`]).
+    async fn finish_folder(&mut self, folder: &mut OpenFolder) {
+        // As it is now: it may have been made more private during the walk.
+        if folder.made
+            && let Some(backend) = (self.resolve)(&folder.source)
+            && let Ok(now) = backend.metadata(&folder.source).await
+            && is_real_directory(&now)
+            && now.mode.is_some()
+        {
+            folder.before.mode = now.mode;
         }
-        self.unset_modes
-            .set(self.dest_backend.as_ref(), &folder.source, dest, Some(mode))
-            .await;
-        true
+        let dest = folder.landed_at().clone();
+        // Those that were waiting for this folder to take a link's place.
+        let mut ready = match &folder.swap {
+            Some(swap) => self.deferred_modes.split_off(swap.deferred_before),
+            None => Vec::new(),
+        };
+        for waiting in &mut ready {
+            if let Ok(rest) = waiting.dest.path.strip_prefix(&folder.dest.path) {
+                waiting.dest = dest.join(rest);
+            }
+        }
+        if folder.made
+            && let Some(mode) = new_mode(folder.before.mode, self.is_move, self.umask)
+        {
+            ready.push(DeferredMode {
+                source: folder.source.clone(),
+                dest,
+                mode,
+            });
+        }
+        if self.open.iter().any(|outer| outer.swap.is_some()) {
+            self.deferred_modes.append(&mut ready);
+            return;
+        }
+        // Innermost first: one without search permission shuts off the rest.
+        for DeferredMode {
+            source,
+            dest,
+            mut mode,
+        } in ready
+        {
+            let backend = self.dest_backend.as_ref();
+            // A folder made in a set-group-ID folder has the bit from there;
+            // it is not the original's to take away.
+            if let Ok(made) = backend.metadata(&dest).await {
+                mode.set |= made.mode.unwrap_or(0) & 0o2000;
+            }
+            self.unset_modes
+                .set(backend, &source, &dest, Some(mode))
+                .await;
+        }
     }
 
     /// Holds the folder that the picked item `source` is in ([`Holders`]).
@@ -1641,6 +1695,7 @@ impl ExecContext {
         &mut self,
         source: &Location,
         before: Option<Seen>,
+        copied_mode: Option<u32>,
     ) -> Result<(), VfsError> {
         let backend = (self.resolve)(source).ok_or_else(|| no_backend(source))?;
         let (parent, name) = parent_and_name(source)?;
@@ -1655,6 +1710,7 @@ impl ExecContext {
         };
         let now = chain.metadata(backend.as_ref(), &name).await?;
         compare(before.as_ref(), id, &now)?;
+        check_not_made_private(copied_mode, &now)?;
         chain.remove(backend.as_ref(), &name).await
     }
 
@@ -1716,17 +1772,18 @@ impl ExecContext {
                 source,
                 before,
                 stays,
+                copied_mode,
                 step,
             } = moved;
             let more = self.more_sources;
             try_send_event(&mut self.tx, OpEvent::Removing { done, total, more });
-            if kept.contains(&source) {
+            if kept.contains(&source) || self.unset_modes.holds_back(&source) {
                 kept.extend(source.parent());
                 continue;
             }
             let removed = match stays {
                 Some(err) => Err(err),
-                None => self.remove_original(&source, before).await,
+                None => self.remove_original(&source, before, copied_mode).await,
             };
             match removed {
                 Ok(()) => step.into_iter().for_each(|step| self.record.push(step)),
@@ -1909,9 +1966,6 @@ impl ExecContext {
         if partly_read {
             self.fail_partly_read(&source);
         }
-        let mode = made
-            .then(|| new_mode(before.mode, self.is_move, self.umask))
-            .flatten();
         self.open.push(OpenFolder {
             source,
             dest: final_dest,
@@ -1919,7 +1973,7 @@ impl ExecContext {
             children: children.into_iter(),
             swap: None,
             partly_read,
-            mode,
+            made,
         });
     }
 
@@ -2164,7 +2218,10 @@ impl ExecContext {
                                 && existing.kind == EntryKind::File
                                 && !existing.is_symlink;
                             let mode = match keeps_old {
-                                true => existing.mode.map(|old| old & 0o777),
+                                true => existing.mode.map(|old| NewMode {
+                                    set: old & 0o777,
+                                    original: mode.map_or(old, |new| new.original),
+                                }),
                                 false => mode,
                             };
                             replace_file(
@@ -2259,7 +2316,7 @@ impl ExecContext {
         &mut self,
         backend: &dyn Backend,
         source: &Location,
-    ) -> Result<Option<u32>, VfsError> {
+    ) -> Result<Option<NewMode>, VfsError> {
         let entry = match backend.metadata(source).await {
             Ok(entry) => Some(entry),
             Err(err) if self.is_move => return Err(err),
@@ -2435,12 +2492,17 @@ impl ExecContext {
                 source,
                 before,
                 stays: by_path.err(),
+                copied_mode: None,
                 step,
             });
             return;
         }
+        // Its copy is open to more people; that is told at the end.
+        if self.unset_modes.holds_back(&source) {
+            return;
+        }
         let removed = match by_path {
-            Ok(()) => self.remove_original(&source, before).await,
+            Ok(()) => self.remove_original(&source, before, None).await,
             Err(err) => Err(err),
         };
         match removed {
@@ -2554,6 +2616,9 @@ fn compare(before: Option<&Seen>, id: Option<FileId>, now: &FileEntry) -> Result
         Some(Seen { entry, id: then }) => {
             let same = id == *then
                 && (now.kind, now.size, now.modified) == (entry.kind, entry.size, entry.modified);
+            if same {
+                check_not_made_private(entry.mode, now)?;
+            }
             (!same).then(|| crate::tr!("move-file-changed"))
         }
         // `remove` takes a file or link as readily as an empty folder.
@@ -2562,6 +2627,18 @@ fn compare(before: Option<&Seen>, id: Option<FileId>, now: &FileEntry) -> Result
     match changed {
         Some(message) => Err(VfsError::Other { message }),
         None => Ok(()),
+    }
+}
+
+/// Fails if access for group or others was taken from the original `now` since
+/// its copy was made with the mode `copied`: the copy would still allow it, so
+/// the original stays.
+fn check_not_made_private(copied: Option<u32>, now: &FileEntry) -> Result<(), VfsError> {
+    match (copied, now.mode) {
+        (Some(copied), Some(mode)) if is_more_open(copied, mode) => Err(VfsError::Other {
+            message: crate::tr!("move-made-private"),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -2757,7 +2834,7 @@ struct Transfer<'a> {
     tx: &'a mut mpsc::Sender<OpEvent>,
     /// The mode the new file gets when it is complete; `None` leaves it as
     /// it was created, for its owner only.
-    mode: Option<u32>,
+    mode: Option<NewMode>,
     unset_modes: &'a mut UnsetModes,
 }
 
@@ -3797,6 +3874,7 @@ mod safety_tests {
             spelled: None,
             umask: 0o022,
             unset_modes: UnsetModes::default(),
+            deferred_modes: Vec::new(),
         };
         (ctx, rx)
     }

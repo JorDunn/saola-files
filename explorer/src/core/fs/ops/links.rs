@@ -77,6 +77,9 @@ pub(super) struct Swap {
     moved_before: usize,
     errors_before: usize,
     recorded_before: usize,
+    /// The same for the modes that wait, and for those that failed.
+    pub(super) deferred_before: usize,
+    pub(super) unset_before: usize,
 }
 
 /// Why a folder didn't get a link's place.
@@ -241,7 +244,7 @@ impl ExecContext {
             children: children.into_iter(),
             swap: None,
             partly_read,
-            mode: None,
+            made: false,
         });
         if partly_read {
             self.fail_partly_read(source);
@@ -309,7 +312,6 @@ impl ExecContext {
                 }
             }
             let unread = source.clone();
-            let mode = new_mode(before.mode, self.is_move, self.umask);
             self.open.push(OpenFolder {
                 source,
                 dest: temp,
@@ -321,9 +323,11 @@ impl ExecContext {
                     moved_before: self.moved.len(),
                     errors_before: self.errors.len(),
                     recorded_before: self.record.step_count(),
+                    deferred_before: self.deferred_modes.len(),
+                    unset_before: self.unset_modes.count(),
                 }),
                 partly_read,
-                mode,
+                made: true,
             });
             // After `errors_before`, so that the unfinished copy never takes
             // the link's place.
@@ -397,6 +401,7 @@ impl ExecContext {
                 Err(SwapFailed::Stranded(err)) => {
                     self.picked.arrive(&swap.link);
                     self.moved.truncate(swap.moved_before);
+                    self.deferred_modes.truncate(swap.deferred_before);
                     self.errors.push((folder.source.clone(), err));
                     return false;
                 }
@@ -423,6 +428,7 @@ impl ExecContext {
             return;
         };
         self.moved.truncate(swap.moved_before);
+        self.deferred_modes.truncate(swap.deferred_before);
         self.record.forget_folders_made_since(swap.recorded_before);
         let (tx, _) = mpsc::channel(1); // nobody needs to hear of this
         let mut removal = RemovalState {
@@ -443,6 +449,10 @@ impl ExecContext {
         match held {
             Ok((mut chain, name)) => remove_tree(&mut removal, backend, &mut chain, name).await,
             Err(err) => removal.fail(folder.dest.clone(), err),
+        }
+        if removal.failure_count() == 0 {
+            // Nothing is left to say a mode of.
+            self.unset_modes.forget_since(swap.unset_before);
         }
         if removal.failure_count() > 0 {
             let message = crate::tr!("cancel-partial-left", name = file_name_of(&folder.dest));

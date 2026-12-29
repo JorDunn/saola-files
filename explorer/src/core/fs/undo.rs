@@ -75,7 +75,7 @@ use crate::core::fs::bulk_rename;
 use crate::core::fs::create::NewKind;
 use crate::core::fs::entry::EntryKind;
 use crate::core::fs::move_record::{MoveRecord, RemovedFolder, UndoMoveStep};
-use crate::core::fs::ops::modes::set_mode;
+use crate::core::fs::ops::modes::{Unset, set_mode};
 use crate::core::fs::trash::{self, TrashId};
 use crate::core::fs::undo_told::Told;
 use crate::core::vfs::{Backend, Caps, FileId, Location, VfsError};
@@ -752,32 +752,53 @@ async fn undo_move_step(
             rename_back(to, from, known).await
         }
         UndoMoveStep::RemoveFolder(folder) => {
-            open_made_parent(record, folder).await;
-            remove_made_folder(folder, known).await
+            let opened = open_made_parent(record, folder, known).await;
+            let removed = remove_made_folder(folder, known).await;
+            if removed.is_err()
+                && let Some((parent, mode)) = opened
+            {
+                shut_again(&parent, mode).await;
+            }
+            removed
         }
     }
 }
 
 /// Lets the owner take the folder `folder` out of the folder around it, if
-/// the Move made that one too and gave it a mode without write permission. It
-/// is removed next, or stays closed to others.
-async fn open_made_parent(record: &MoveRecord, folder: &Location) {
-    let Some(parent) = folder.parent() else {
-        return;
-    };
+/// the Move made that one too and gave it a mode without write permission, and
+/// it is still the one the Move made. Returns it with that mode, to be given
+/// back if the removal fails.
+async fn open_made_parent(
+    record: &MoveRecord,
+    folder: &Location,
+    known: &HashMap<Location, Known>,
+) -> Option<(Location, u32)> {
+    let parent = folder.parent()?;
     if !record.held_at().any(|made| *made == parent) {
-        return;
+        return None;
     }
-    let Ok(backend) = resolve(&parent) else {
-        return;
-    };
-    if let Ok(entry) = backend.metadata(&parent).await
-        && let Some(mode) = entry.mode
-        && mode & 0o200 == 0
-        && let Err(err) = set_mode(backend.as_ref(), &parent, mode | 0o700).await
-    {
+    let backend = resolve(&parent).ok()?;
+    check_same(backend.as_ref(), &parent, &parent, known, Check::Always)
+        .await
+        .ok()?;
+    let mode = backend.metadata(&parent).await.ok()?.mode?;
+    if mode & 0o200 != 0 {
+        return None;
+    }
+    if let Err(Unset { err, .. }) = set_mode(backend.as_ref(), &parent, mode | 0o700).await {
         // The removal fails next, and says so.
         eprintln!("skidbladnir: couldn't open {parent} for the undo: {err}");
+    }
+    Some((parent, mode))
+}
+
+/// Gives a folder that [`open_made_parent`] opened its mode again.
+async fn shut_again(folder: &Location, mode: u32) {
+    let Ok(backend) = resolve(folder) else {
+        return;
+    };
+    if let Err(Unset { err, .. }) = set_mode(backend.as_ref(), folder, mode).await {
+        eprintln!("skidbladnir: couldn't give {folder} its mode again: {err}");
     }
 }
 
@@ -844,7 +865,7 @@ async fn make_folder_again(folder: &RemovedFolder) -> Result<bool, UndoError> {
     let words = naming_only_the_file;
     backend.mkdir_private(&folder.at).await.map_err(words)?;
     if let Some(mode) = folder.mode
-        && let Err(err) = set_mode(backend.as_ref(), &folder.at, mode | 0o700).await
+        && let Err(Unset { err, .. }) = set_mode(backend.as_ref(), &folder.at, mode | 0o700).await
     {
         let mut why = words(err).at(&folder.at);
         // Still empty, and `remove` takes only an empty folder.
@@ -877,7 +898,7 @@ async fn finish_folder(folder: &RemovedFolder) -> Result<(), UndoError> {
     match folder.mode {
         Some(mode) if mode & 0o700 != 0o700 => {
             let done = set_mode(backend.as_ref(), &folder.at, mode).await;
-            done.map_err(naming_only_the_file)
+            done.map_err(|unset| naming_only_the_file(unset.err))
         }
         _ => Ok(()),
     }

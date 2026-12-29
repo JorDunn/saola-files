@@ -332,8 +332,18 @@ struct Dest {
     refuses: bool,
     /// Like a server that reports no modes.
     hides_modes: bool,
+    /// The same for what is under one folder only.
+    hides_modes_in: Option<PathBuf>,
     /// Cancels the operation as soon as a file was opened for writing.
     cancel: Option<Arc<AtomicBool>>,
+    /// The name of the one file whose opening cancels; any if `None`.
+    cancel_at: Option<&'static str>,
+    /// Like a server that leaves new folders open to others.
+    open_folders: bool,
+    /// Like a server that ignores the mode a file is to be created with.
+    open_files: bool,
+    /// Changes a mode as soon as a file was opened for writing.
+    meanwhile: Option<(PathBuf, u32)>,
     /// Each file opened for writing: its mode and its folder's, then.
     seen: Arc<Mutex<Vec<(PathBuf, u32, u32)>>>,
 }
@@ -356,11 +366,14 @@ impl Backend for Dest {
         }
     }
     async fn list(&self, l: &Location) -> Result<Vec<FileEntry>, VfsError> {
-        LocalBackend::new().list(l).await
+        let mut entries = LocalBackend::new().list(l).await?;
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(entries)
     }
     async fn metadata(&self, l: &Location) -> Result<FileEntry, VfsError> {
         let mut entry = LocalBackend::new().metadata(l).await?;
-        if self.hides_modes {
+        let hidden = self.hides_modes_in.as_ref();
+        if self.hides_modes || hidden.is_some_and(|folder| l.path.starts_with(folder)) {
             entry.mode = None;
         }
         Ok(entry)
@@ -376,15 +389,22 @@ impl Backend for Dest {
         l: &Location,
         mut options: WriteOptions,
     ) -> Result<WriteSink, VfsError> {
-        options.owner_only &= !self.no_permissions;
+        options.owner_only &= !(self.no_permissions || self.open_files);
         let sink = LocalBackend::new().write_with(l, options).await?;
         let folder = l.path.parent().map_or(0, mode);
         self.seen
             .lock()
             .unwrap()
             .push((l.path.clone(), mode(&l.path), folder));
-        if let Some(cancel) = &self.cancel {
+        if let Some(cancel) = &self.cancel
+            && self
+                .cancel_at
+                .is_none_or(|name| l.path.file_name() == Some(name.as_ref()))
+        {
             cancel.store(true, Ordering::Relaxed);
+        }
+        if let Some((path, mode)) = &self.meanwhile {
+            chmod(path, *mode);
         }
         Ok(sink)
     }
@@ -401,18 +421,31 @@ impl Backend for Dest {
         LocalBackend::new().mkdir(l).await
     }
     async fn mkdir_private(&self, l: &Location) -> Result<(), VfsError> {
-        match self.no_permissions {
+        match self.no_permissions || self.open_folders {
             true => LocalBackend::new().mkdir(l).await,
             false => LocalBackend::new().mkdir_private(l).await,
         }
     }
-    async fn rename(&self, from: &Location, _: &Location) -> Result<(), VfsError> {
+    // Within one folder a rename works: that is how a link is replaced.
+    async fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        if from.path.parent() == to.path.parent() {
+            return LocalBackend::new().rename(from, to).await;
+        }
         Err(VfsError::CrossDevice {
             message: from.to_string(),
         })
     }
     async fn rename_noreplace(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
+        if from.path.parent() == to.path.parent() {
+            return LocalBackend::new().rename_noreplace(from, to).await;
+        }
         self.rename(from, to).await
+    }
+    async fn symlink(&self, target: &Path, link: &Location) -> Result<(), VfsError> {
+        LocalBackend::new().symlink(target, link).await
+    }
+    async fn read_link(&self, l: &Location) -> Result<LinkTarget, VfsError> {
+        LocalBackend::new().read_link(l).await
     }
     async fn remove(&self, l: &Location) -> Result<(), VfsError> {
         LocalBackend::new().remove(l).await
@@ -466,6 +499,20 @@ async fn paste_on(
     let mut record = None;
     while let Some(event) = rx.next().await {
         match event {
+            OpEvent::LinkConflict { mut reply, .. } => {
+                let decision = LinkDecision {
+                    choice: LinkChoice::Overwrite,
+                    apply_to_all: false,
+                };
+                reply.try_send(decision).unwrap();
+            }
+            OpEvent::Conflict { mut reply, .. } => {
+                let decision = ConflictDecision {
+                    choice: ConflictChoice::Overwrite,
+                    apply_to_all: false,
+                };
+                reply.try_send(decision).unwrap();
+            }
             OpEvent::Moved(moved) => record = Some(moved),
             OpEvent::Finished { errors, .. } => return (errors, record),
             OpEvent::Cancelled => return (Vec::new(), record),
@@ -601,4 +648,260 @@ async fn undoing_a_move_of_folders_to_another_disk_gives_them_their_modes_again(
     assert_eq!(mode(&src.at("a")), 0o755);
     assert_eq!(mode(&src.at("a/b")), 0o700);
     assert!(!dst.at("a").exists());
+}
+
+/// The names in `folder`.
+fn names(folder: &Path) -> Vec<String> {
+    let mut names: Vec<_> = std::fs::read_dir(folder)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    names.sort();
+    names
+}
+
+/// A folder `d` with a read-only folder in it, and a link `d` to replace.
+fn read_only_within() -> (Scratch, Scratch) {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    src.dir("d/ro", 0o755);
+    src.file("d/ro/f", 0o644);
+    chmod(&src.at("d/ro"), 0o555);
+    src.file("d/zz", 0o644);
+    let target = dst.dir("target", 0o755);
+    symlink(&target, dst.at("d")).unwrap();
+    (src, dst)
+}
+
+#[tokio::test]
+async fn a_folder_that_could_not_replace_a_link_is_cleared_away_whole() {
+    let (src, dst) = read_only_within();
+    chmod(&src.at("d/zz"), 0o000);
+    if std::fs::read(src.at("d/zz")).is_ok() {
+        return; // root reads it anyway
+    }
+
+    let errors = paste(OpKind::Copy, &[&src.at("d")], &dst.0, ConflictChoice::Skip).await;
+
+    assert_eq!(names(&dst.0), ["d", "target"], "{errors:?}");
+}
+
+#[tokio::test]
+async fn a_cancelled_replacement_of_a_link_is_cleared_away_whole() {
+    for cancel_at in ["f", "zz"] {
+        let (src, dst) = read_only_within();
+        let disk = Dest {
+            cancel: Some(Arc::default()),
+            cancel_at: Some(cancel_at),
+            ..Dest::default()
+        };
+
+        let (errors, _) = paste_on(disk, OpKind::Copy, &[&src.at("d")], &dst.0).await;
+
+        assert_eq!(names(&dst.0), ["d", "target"], "{cancel_at}: {errors:?}");
+    }
+}
+
+#[tokio::test]
+async fn folders_that_replaced_a_link_get_their_modes_in_its_place() {
+    let (src, dst) = read_only_within();
+
+    let errors = paste(OpKind::Copy, &[&src.at("d")], &dst.0, ConflictChoice::Skip).await;
+
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(mode(&dst.at("d")), 0o755 & !umask());
+    assert_eq!(mode(&dst.at("d/ro")), 0o555 & !umask());
+}
+
+fn said(errors: &[(Location, VfsError)]) -> String {
+    let said: Vec<_> = errors.iter().map(|(_, err)| err.to_string()).collect();
+    said.join("; ")
+}
+
+#[tokio::test]
+async fn a_private_folder_that_stays_open_keeps_its_original() {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    src.dir("private", 0o700);
+    src.file("private/readable", 0o644);
+    src.file("private/secret", 0o600);
+    src.file("open", 0o755);
+    let disk = Dest {
+        refuses: true,
+        open_folders: true,
+        ..Dest::default()
+    };
+
+    let sources = [src.at("private"), src.at("open")];
+    let sources: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+    let (errors, _) = paste_on(disk, OpKind::Move, &sources, &dst.0).await;
+
+    assert_eq!(names(&src.at("private")), ["readable", "secret"]);
+    let said = said(&errors);
+    assert!(said.contains("original was kept"), "{said}");
+    assert!(!said.contains("to you only"), "{said}");
+    assert!(!src.at("open").exists(), "nothing more open than it was");
+}
+
+#[tokio::test]
+async fn a_private_file_that_stays_open_keeps_its_original() {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    src.file("secret", 0o600);
+    dst.file("secret", 0o644);
+    src.file("other", 0o600);
+    let disk = Dest {
+        refuses: true,
+        open_files: true,
+        ..Dest::default()
+    };
+
+    let sources = [src.at("secret"), src.at("other")];
+    let sources: Vec<&Path> = sources.iter().map(PathBuf::as_path).collect();
+    let (errors, record) = paste_on(disk, OpKind::Move, &sources, &dst.0).await;
+
+    assert!(src.at("other").exists());
+    assert!(record.is_none(), "nothing was taken away: {record:?}");
+    let said = said(&errors);
+    assert!(said.contains("originals were kept"), "{said}");
+}
+
+#[tokio::test]
+async fn a_copy_that_stays_open_is_said_to_be() {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    src.file("secret", 0o600);
+    let disk = Dest {
+        refuses: true,
+        open_files: true,
+        ..Dest::default()
+    };
+
+    let (errors, _) = paste_on(disk, OpKind::Copy, &[&src.at("secret")], &dst.0).await;
+
+    let said = said(&errors);
+    assert!(said.contains("others may be able to open it"), "{said}");
+}
+
+#[tokio::test]
+async fn a_folder_made_in_a_shared_folder_keeps_its_group_bit() {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    src.dir("d/inner", 0o755);
+    let shared = dst.dir("shared", 0o2775);
+
+    let errors = paste(OpKind::Copy, &[&src.at("d")], &shared, ConflictChoice::Skip).await;
+
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(mode(&shared.join("d")) & 0o2000, 0o2000);
+    assert_eq!(mode(&shared.join("d/inner")) & 0o2000, 0o2000);
+}
+
+#[tokio::test]
+async fn a_file_made_private_during_the_move_keeps_its_original() {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    let file = src.file("f", 0o644);
+    let disk = Dest {
+        meanwhile: Some((file.clone(), 0o600)),
+        ..Dest::default()
+    };
+
+    let (errors, _) = paste_on(disk, OpKind::Move, &[&file], &dst.0).await;
+
+    assert!(file.exists());
+    let said = said(&errors);
+    assert!(said.contains("more private"), "{said}");
+}
+
+#[tokio::test]
+async fn a_folder_made_private_during_the_move_arrives_private() {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    let folder = src.dir("d", 0o755);
+    src.file("d/f", 0o644);
+    let disk = Dest {
+        meanwhile: Some((folder.clone(), 0o700)),
+        ..Dest::default()
+    };
+
+    let (errors, _) = paste_on(disk, OpKind::Move, &[&folder], &dst.0).await;
+
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(mode(&dst.at("d")), 0o700);
+}
+
+/// A Move of the empty folders `a/b` whose `a` then lost its write bit, and
+/// the undo of it, not yet run.
+async fn moved_into_a_read_only_folder() -> (Scratch, Scratch, UndoStack) {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    src.dir("a/b", 0o755);
+    let (errors, record) = paste_on(Dest::default(), OpKind::Move, &[&src.at("a")], &dst.0).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    chmod(&dst.at("a"), 0o555);
+    let entry = UndoEntry::Move(record.expect("a record"));
+    let mut stack = UndoStack::new();
+    let id = stack.push(entry.clone());
+    stack.record(id, identify(entry).await);
+    (src, dst, stack)
+}
+
+#[tokio::test]
+async fn an_undo_leaves_the_mode_of_a_folder_that_took_the_name() {
+    let (_src, dst, mut stack) = moved_into_a_read_only_folder().await;
+    chmod(&dst.at("a"), 0o755);
+    std::fs::rename(dst.at("a"), dst.at("elsewhere")).unwrap();
+    dst.dir("a/b", 0o755);
+    chmod(&dst.at("a"), 0o555);
+
+    let applied = apply_step(stack.pop_step().unwrap()).await;
+
+    assert!(applied.result.is_err());
+    assert_eq!(mode(&dst.at("a")), 0o555);
+}
+
+#[tokio::test]
+async fn an_undo_that_cannot_remove_a_folder_leaves_the_mode_around_it() {
+    let (_src, dst, mut stack) = moved_into_a_read_only_folder().await;
+    chmod(&dst.at("a"), 0o755);
+    dst.file("a/b/new", 0o644);
+    chmod(&dst.at("a"), 0o555);
+
+    let applied = apply_step(stack.pop_step().unwrap()).await;
+
+    assert!(applied.result.is_err());
+    assert_eq!(mode(&dst.at("a")), 0o555);
+}
+
+#[tokio::test]
+async fn an_overwriting_copy_of_an_unknown_mode_keeps_the_destinations() {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    src.file("f", 0o600);
+    dst.file("f", 0o640);
+    let disk = Dest {
+        hides_modes_in: Some(src.0.to_path_buf()),
+        ..Dest::default()
+    };
+
+    let (errors, _) = paste_on(disk, OpKind::Copy, &[&src.at("f")], &dst.0).await;
+
+    assert!(errors.is_empty(), "{errors:?}");
+    assert_eq!(mode(&dst.at("f")), 0o640);
+}
+
+#[tokio::test]
+async fn a_folder_around_a_file_that_stays_open_stays_without_a_second_word() {
+    let (src, dst) = (Scratch::new(), Scratch::new());
+    src.dir("d", 0o755);
+    src.file("d/secret", 0o600);
+    let disk = Dest {
+        refuses: true,
+        open_files: true,
+        ..Dest::default()
+    };
+
+    let (errors, _) = paste_on(disk, OpKind::Move, &[&src.at("d")], &dst.0).await;
+
+    assert!(src.at("d/secret").exists());
+    // Only what is said of the modes: nothing about a folder that could not
+    // be removed because the file is still in it.
+    assert!(
+        errors
+            .iter()
+            .all(|(_, err)| err.to_string().contains("couldn't be set")),
+        "{errors:?}"
+    );
 }
