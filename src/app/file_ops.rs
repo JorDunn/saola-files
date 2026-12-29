@@ -99,9 +99,7 @@ impl App {
                 // The same entry (and toast) the pre-engine trash path
                 // pushed per item; see `core::fs::undo`.
                 self.trash_view.note_trashed(&id);
-                let undo = self.push_undo(undo::UndoEntry::Trash { id, original });
-                self.distrust_lost_folder();
-                return undo;
+                return self.push_undo(undo::UndoEntry::Trash { id, original });
             }
             ops::OpEvent::Moved(record) => {
                 // Before the last event, however the Move ends: what a

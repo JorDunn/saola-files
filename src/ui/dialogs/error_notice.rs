@@ -71,7 +71,9 @@
 //! add up and some failures of each stay listed. The newest notice is never
 //! joined, so what just failed is always named. That leaves at most
 //! `MAX_NOTICES` notices or, if that is more, one per kind of operation, a
-//! refusal, the caveats and the newest.
+//! refusal, the caveats and the newest. Those of stopped operations come on
+//! top of that, one each: it takes a lost folder to make one. What is not
+//! drawn is counted in the "earlier notices" line.
 //!
 //! # Severity is wording
 //!
@@ -302,9 +304,15 @@ impl Slot {
         if failures.is_empty() {
             return;
         }
-        let mut notice = self
-            .take(incident, operation)
-            .unwrap_or_else(|| Notice::new(incident, operation));
+        let same = self
+            .notices
+            .iter()
+            .position(|notice| notice.incident == incident && notice.operation == operation);
+        let mut notice = match same {
+            // `remove` can't panic: `position` just found the index.
+            Some(index) => self.notices.remove(index),
+            None => Notice::new(incident, operation),
+        };
         notice.add(failures, omitted);
         // An address's server is in the Details card: open it, so which
         // server this is about is on screen without a click.
@@ -318,13 +326,10 @@ impl Slot {
         self.push(notice);
     }
 
-    /// Says that the operation of `incident` was stopped, and why: in its
-    /// notice if one is up, in a new one otherwise. Failures reported for it
-    /// afterwards join this notice.
+    /// Says that the operation of `incident` was stopped, and why. Failures
+    /// reported for it afterwards join this notice.
     pub fn report_stopped(&mut self, incident: Incident, operation: Operation, stopped: Stopped) {
-        let mut notice = self
-            .take(incident, operation)
-            .unwrap_or_else(|| Notice::new(incident, operation));
+        let mut notice = Notice::new(incident, operation);
         notice.stopped = Some(stopped);
         notice.word();
         self.push(notice);
@@ -336,23 +341,6 @@ impl Slot {
         self.notices.retain(|notice| {
             notice.incident != incident || notice.stopped.is_none() || notice.total > 0
         });
-    }
-
-    /// Whether `incident`'s notice of `operation` is still up.
-    pub fn shows(&self, incident: Incident, operation: Operation) -> bool {
-        self.notices
-            .iter()
-            .any(|notice| notice.incident == incident && notice.operation == operation)
-    }
-
-    /// Removes and hands back the notice of `incident` and `operation`.
-    fn take(&mut self, incident: Incident, operation: Operation) -> Option<Notice> {
-        let index = self
-            .notices
-            .iter()
-            .position(|notice| notice.incident == incident && notice.operation == operation)?;
-        // `remove` can't panic: `position` just found the index.
-        Some(self.notices.remove(index))
     }
 
     /// Shows that a request was turned down because something else is

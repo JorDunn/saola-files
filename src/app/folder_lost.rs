@@ -7,12 +7,11 @@
 //! several come at once, and a later refusal would replace a refusal.
 //!
 //! A running operation that is stopped has one notice, under its own
-//! incident, so that the items that then fail join it. It may also have
-//! failed by itself before the loss was known: then the notice it already has
-//! is reworded, if it failed as work on a lost disk does and only just ended.
+//! incident, so that the items that then fail join it. One that ran to its
+//! end before the loss was known was not stopped, and its notice stays as it
+//! is: nothing tells what it failed for from an eject that came after.
 
 use std::ffi::OsString;
-use std::time::{Duration, Instant};
 
 use iced::Task;
 
@@ -26,35 +25,29 @@ use super::failures::op_operation;
 use super::reread::is_within;
 use super::{App, Message};
 
-/// How long after an operation failed the loss of its folder still explains
-/// it. A disk that is pulled out fails the work first, and is unmounted
-/// within a moment. Later, the person may well be ejecting it.
-const LOSS_EXPLAINS_FOR: Duration = Duration::from_secs(10);
-
-/// What is remembered about operations and lost folders.
+/// What is remembered about the running operation and lost folders. Ids are
+/// never reused, so none of it has to be cleared.
 #[derive(Default)]
 pub(super) struct LostOps {
-    /// The last operation stopped for a lost folder, and that folder. Ids are
-    /// never reused, so this need not be cleared.
-    stopped: Option<(OpId, Location)>,
-    /// The last operation that failed by itself in a way a later loss could
-    /// explain.
-    ended: Option<Ended>,
+    /// The last operation the app stopped, and so told about.
+    stopped: Option<OpId>,
+    /// The last operation that a folder it worked in was lost under, and
+    /// those folders: also when the person had cancelled it already.
+    lost: Option<(OpId, Vec<Location>)>,
 }
 
 impl LostOps {
     /// Whether `request` was stopped by the app.
     pub(super) fn stopped(&self, request: &OpRequest) -> bool {
-        self.stopped
-            .as_ref()
-            .is_some_and(|(id, _)| *id == request.id)
+        self.stopped == Some(request.id)
     }
-}
 
-struct Ended {
-    request: OpRequest,
-    incident: Incident,
-    at: Instant,
+    fn lose(&mut self, id: OpId, folder: &Location) {
+        match &mut self.lost {
+            Some((other, folders)) if *other == id => folders.push(folder.clone()),
+            _ => self.lost = Some((id, vec![folder.clone()])),
+        }
+    }
 }
 
 impl App {
@@ -108,7 +101,6 @@ impl App {
         }
 
         self.stop_work_in(&folder);
-        self.explain_failed_work(&folder);
 
         if let Some((old, typed)) = unsent {
             let message = tr!(
@@ -136,67 +128,39 @@ impl App {
         // engine stops instead of acting on an answer.
         self.pending_conflict = None;
         self.pending_link_conflict = None;
+        self.lost_ops.lose(request.id, folder);
         if told {
             return;
         }
         let incident = self.incidents.of(request.id).unwrap_or_else(Incident::mint);
         let operation = op_operation(request.kind);
         let stopped = stopped_by(request, folder);
-        self.lost_ops.stopped = Some((request.id, folder.clone()));
+        self.lost_ops.stopped = Some(request.id);
         self.error_notice
             .report_stopped(incident, operation, stopped);
     }
 
-    /// Rewords the notice of an operation that failed just before the loss of
-    /// `folder` was known.
-    fn explain_failed_work(&mut self, folder: &Location) {
-        let Some(ended) = self
-            .lost_ops
-            .ended
-            .take_if(|ended| works_in(&ended.request, folder))
-        else {
-            return;
-        };
-        let operation = op_operation(ended.request.kind);
-        // A notice that was dismissed does not come back.
-        if ended.at.elapsed() < LOSS_EXPLAINS_FOR
-            && self.error_notice.shows(ended.incident, operation)
-        {
-            let stopped = stopped_by(&ended.request, folder);
-            self.error_notice
-                .report_stopped(ended.incident, operation, stopped);
-        }
-    }
-
     /// The running operation has ended with `errors`, told under `incident`.
     pub(super) fn note_op_end(&mut self, incident: Incident, errors: &[(Location, VfsError)]) {
-        let Some(request) = &self.active_op else {
-            return;
-        };
-        if self.lost_ops.stopped(request) {
-            // The Cancel came too late: all of it was done.
-            if errors.is_empty() {
-                self.error_notice.withdraw_stopped(incident);
-            }
-        } else if !request.cancel_requested()
-            && errors.iter().any(|(_, err)| failure::may_be_lost_disk(err))
+        // The Cancel came too late: all of it was done.
+        if errors.is_empty()
+            && let Some(request) = &self.active_op
+            && self.lost_ops.stopped(request)
         {
-            self.lost_ops.ended = Some(Ended {
-                request: request.clone(),
-                incident,
-                at: Instant::now(),
-            });
+            self.error_notice.withdraw_stopped(incident);
         }
     }
 
-    /// Called when an undo step was just recorded. What a stopped operation
-    /// did is recorded after the folder was doubted, so it is doubted again.
+    /// Called when a Move's undo step was just recorded. It arrives after the
+    /// folder was doubted if the running operation was cancelled for the loss,
+    /// or by the person before it, so it is doubted again. A trashed item
+    /// needs none of this: it is restored by its own id, never over another.
     pub(super) fn distrust_lost_folder(&mut self) {
         if let Some(request) = &self.active_op
-            && let Some((id, folder)) = &self.lost_ops.stopped
+            && let Some((id, folders)) = &self.lost_ops.lost
             && *id == request.id
         {
-            self.undo_stack.distrust(std::slice::from_ref(folder));
+            self.undo_stack.distrust(folders);
         }
     }
 }
@@ -469,13 +433,26 @@ mod tests {
         assert_one_stopped_notice(&app, "The copy stopped");
     }
 
+    /// It ran to its end: nothing stopped it, so its text is not changed.
     #[test]
-    fn a_copy_that_failed_before_the_loss_was_known_gives_one_notice() {
+    fn a_copy_that_failed_before_the_loss_was_known_keeps_its_one_notice() {
         let mut app = app();
         start(&mut app, OpKind::Copy, &source(), &into());
         end(&mut app, two_vanished());
         lose(&mut app, &gone(), None);
-        assert_one_stopped_notice(&app, "The copy stopped");
+        assert_eq!(headlines(&app), ["2 items couldn't be copied"]);
+    }
+
+    /// One source file was gone and all the others arrived; then the disk
+    /// was ejected.
+    #[test]
+    fn a_copy_that_ran_to_its_end_is_not_said_to_have_stopped_by_an_eject() {
+        let mut app = app();
+        start(&mut app, OpKind::Move, &source(), &into());
+        end(&mut app, vec![vanished(source().join("a"))]);
+        let before = headlines(&app);
+        lose(&mut app, &gone(), None);
+        assert_eq!(headlines(&app), before);
     }
 
     #[test]
@@ -497,25 +474,18 @@ mod tests {
 
     #[test]
     fn a_move_says_that_what_was_not_moved_is_still_there() {
-        for engine_first in [false, true] {
-            let mut app = app();
-            start(&mut app, OpKind::Move, &source(), &into());
-            if engine_first {
-                end(&mut app, two_vanished());
-            }
-            lose(&mut app, &gone(), None);
-            if !engine_first {
-                let _ = app.handle_op_event(OpEvent::CancelledWithErrors);
-                end(&mut app, two_vanished());
-            }
-            assert_eq!(
-                headlines(&app),
-                [
-                    "The move stopped because the folder “disk” is gone: it was moved, removed \
-                  or replaced. What had not been moved is still where it was."
-                ]
-            );
-        }
+        let mut app = app();
+        start(&mut app, OpKind::Move, &source(), &into());
+        lose(&mut app, &gone(), None);
+        let _ = app.handle_op_event(OpEvent::CancelledWithErrors);
+        end(&mut app, two_vanished());
+        assert_eq!(
+            headlines(&app),
+            [
+                "The move stopped because the folder “disk” is gone: it was moved, removed \
+              or replaced. What had not been moved is still where it was."
+            ]
+        );
     }
 
     #[test]
@@ -572,33 +542,7 @@ mod tests {
         let shown = headlines(&app);
         assert_eq!(shown.len(), 2, "{shown:?}");
         assert!(shown[0].starts_with("Couldn't move “c”"), "{shown:?}");
-        assert!(shown[1].starts_with("The copy stopped"), "{shown:?}");
-    }
-
-    /// A refusal to write is not how a drive that was pulled out fails, so
-    /// ejecting the disk afterwards changes nothing.
-    #[test]
-    fn failures_of_another_kind_are_not_reworded_by_a_later_loss() {
-        let mut app = app();
-        start(&mut app, OpKind::Copy, &source(), &into());
-        let location = source().join("a");
-        let denied = VfsError::PermissionDenied {
-            location: location.to_string(),
-        };
-        end(&mut app, vec![(location, denied)]);
-        let before = headlines(&app);
-        lose(&mut app, &gone(), None);
-        assert_eq!(headlines(&app), before);
-    }
-
-    #[test]
-    fn a_dismissed_notice_does_not_come_back_with_the_loss() {
-        let mut app = app();
-        start(&mut app, OpKind::Copy, &source(), &into());
-        end(&mut app, two_vanished());
-        app.error_notice.dismiss_newest();
-        lose(&mut app, &gone(), None);
-        assert!(headlines(&app).is_empty(), "{:?}", headlines(&app));
+        assert_eq!(shown[1], "2 items couldn't be copied");
     }
 
     #[test]
@@ -667,35 +611,160 @@ mod tests {
     }
 
     #[test]
-    fn a_copy_from_the_lost_folder_gives_one_notice_in_either_order() {
-        for engine_first in [false, true] {
-            let mut app = app();
-            start(&mut app, OpKind::Copy, &gone().join("a"), &source());
-            let errors = vec![vanished(gone().join("a/1")), vanished(gone().join("a/2"))];
-            if engine_first {
-                end(&mut app, errors.clone());
-            }
-            lose(&mut app, &gone(), None);
-            if !engine_first {
-                let _ = app.handle_op_event(OpEvent::CancelledWithErrors);
-                end(&mut app, errors);
-            }
-            assert_one_stopped_notice(&app, "The copy stopped");
+    fn a_copy_from_the_lost_folder_gives_one_notice() {
+        let mut app = app();
+        start(&mut app, OpKind::Copy, &gone().join("a"), &source());
+        lose(&mut app, &gone(), None);
+        let _ = app.handle_op_event(OpEvent::CancelledWithErrors);
+        end(
+            &mut app,
+            vec![vanished(gone().join("a/1")), vanished(gone().join("a/2"))],
+        );
+        assert_one_stopped_notice(&app, "The copy stopped");
+    }
+
+    fn denied(count: usize) -> Vec<(Location, VfsError)> {
+        (0..count)
+            .map(|i| {
+                let location = source().join(format!("old{i}"));
+                let err = VfsError::PermissionDenied {
+                    location: location.to_string(),
+                };
+                (location, err)
+            })
+            .collect()
+    }
+
+    /// Fails nine items of a copy elsewhere, then has two more notices after
+    /// whatever `between` does, so that there are more than are drawn and the
+    /// oldest ones are counted together.
+    fn crowded(app: &mut App, between: impl FnOnce(&mut App)) {
+        let elsewhere = Location::local("/nonexistent/other");
+        start(app, OpKind::Copy, &source(), &elsewhere);
+        end(app, denied(9));
+        between(app);
+        for _ in 0..2 {
+            start(app, OpKind::Copy, &source(), &elsewhere);
+            end(app, denied(1));
         }
     }
 
-    /// Long after the failures, a loss is the person ejecting the disk.
+    /// A notice counts what it holds, whichever operations that is from.
+    fn counted(app: &App) -> usize {
+        app.error_notice
+            .notices()
+            .map(|notice| notice.total())
+            .sum()
+    }
+
     #[test]
-    fn a_loss_long_after_the_failures_rewords_nothing() {
+    fn many_notices_are_not_reworded_by_a_loss_that_came_after() {
         let mut app = app();
-        start(&mut app, OpKind::Copy, &source(), &into());
-        end(&mut app, two_vanished());
-        let ended = app.lost_ops.ended.as_mut().expect("remembered");
-        ended.at = ended
-            .at
-            .checked_sub(super::LOSS_EXPLAINS_FOR)
-            .expect("the clock has run that long");
+        crowded(&mut app, |app| {
+            start(app, OpKind::Copy, &source(), &into());
+            end(app, two_vanished());
+        });
+        let before = headlines(&app);
         lose(&mut app, &gone(), None);
-        assert_eq!(headlines(&app), ["2 items couldn't be copied"]);
+        assert_eq!(headlines(&app), before);
+        assert_eq!(counted(&app), 13);
+    }
+
+    #[test]
+    fn a_stopped_copy_among_many_notices_holds_only_its_own_failures() {
+        let mut app = app();
+        crowded(&mut app, |app| {
+            start(app, OpKind::Copy, &source(), &into());
+            lose(app, &gone(), None);
+            let _ = app.handle_op_event(OpEvent::CancelledWithErrors);
+            end(app, two_vanished());
+        });
+        let stopped: Vec<_> = app
+            .error_notice
+            .notices()
+            .filter(|notice| notice.summary().headline.starts_with("The copy stopped"))
+            .collect();
+        assert_eq!(stopped.len(), 1, "{:?}", headlines(&app));
+        assert_eq!(stopped[0].total(), 2);
+        assert_eq!(stopped[0].summary().details.len(), 2);
+        assert_eq!(counted(&app), 13);
+    }
+
+    /// Runs the submitted op to its end before the app hears of anything.
+    async fn run_unheard(app: &App) -> Vec<OpEvent> {
+        let request = app.active_op.clone().expect("an op");
+        ops::run(&request).collect().await
+    }
+
+    /// Another disk takes the place of `drive`.
+    fn swap_disk(drive: &std::path::Path) {
+        std::fs::remove_dir_all(drive).unwrap();
+        std::fs::create_dir(drive).unwrap();
+    }
+
+    async fn undo_newest_step(app: &mut App) {
+        let step = app.undo_stack.pop_step().expect("a step to undo");
+        let _ = undo::apply_step_in(step, app.home_trash.as_deref()).await;
+    }
+
+    #[tokio::test]
+    async fn undo_after_the_persons_cancel_and_a_loss_leaves_other_files() {
+        let root = TestDir::new("lost-undo-cancelled");
+        let drive = root.join("drive");
+        std::fs::create_dir(&drive).unwrap();
+        std::fs::write(root.join("a"), b"mine").unwrap();
+        let mut app = app();
+        let folder = Location::local(&drive);
+        start(
+            &mut app,
+            OpKind::Move,
+            &Location::local(root.join("a")),
+            &folder,
+        );
+        let events = run_unheard(&app).await;
+        app.active_op.as_ref().expect("an op").request_cancel();
+        lose(&mut app, &folder, None);
+        for event in events {
+            let _ = app.handle_op_event(event);
+        }
+        swap_disk(&drive);
+        std::fs::write(drive.join("a"), b"theirs").unwrap();
+
+        undo_newest_step(&mut app).await;
+        assert_eq!(std::fs::read(drive.join("a")).unwrap(), b"theirs");
+        assert!(!root.join("a").exists());
+    }
+
+    /// The same for what a stopped move to the trash took away: it is not put
+    /// back over another disk's file of that name.
+    #[tokio::test]
+    async fn a_stopped_move_to_the_trash_is_said_and_never_put_back_over_another_file() {
+        let root = TestDir::new("lost-undo-trash");
+        let drive = root.join("drive");
+        std::fs::create_dir(&drive).unwrap();
+        std::fs::write(drive.join("a"), b"mine").unwrap();
+        let mut app = app();
+        app.home_trash = Some(root.join("trash"));
+        let folder = Location::local(&drive);
+        app.submit_removal(OpKind::Trash, vec![folder.join("a")]);
+        let events = run_unheard(&app).await;
+        lose(&mut app, &folder, None);
+        assert_eq!(
+            headlines(&app),
+            [
+                "Moving to the trash stopped because the folder “drive” is gone: it was \
+              moved, removed or replaced."
+            ]
+        );
+        for event in events {
+            if matches!(event, OpEvent::Trashed { .. }) {
+                let _ = app.handle_op_event(event);
+            }
+        }
+        swap_disk(&drive);
+        std::fs::write(drive.join("a"), b"theirs").unwrap();
+
+        undo_newest_step(&mut app).await;
+        assert_eq!(std::fs::read(drive.join("a")).unwrap(), b"theirs");
     }
 }
