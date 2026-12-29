@@ -30,7 +30,7 @@
 //! `None`).
 
 use iced::widget::{column, row};
-use iced::{Element, Fill};
+use iced::{Element, Fill, Padding};
 use midgard::Theme;
 
 use crate::core::apps::AppsDb;
@@ -164,9 +164,25 @@ pub fn view<'a, M: 'a>(
     // `padding`), so every seam in the window measures the same.
     let gap = theme.sizes.island_gap;
 
+    // A card about a name may cover the toolbar and the sidebar in a window
+    // so low that the listing has no room for it. The toolbar is counted at
+    // its one-line height, the least it has, so the card stays under the
+    // window's title bar.
+    let around = Padding {
+        top: theme.sizes.window_header + gap,
+        left: theme.sizes.window_sidebar + gap,
+        ..Padding::ZERO
+    };
     let directory: Element<'a, dirview::Message> = column![
         header::view(theme, active),
-        active.view(theme, mime_db, thumb_cache, apps_db, clipboard_has_contents)
+        active.view(
+            theme,
+            mime_db,
+            thumb_cache,
+            apps_db,
+            clipboard_has_contents,
+            around
+        )
     ]
     .spacing(gap)
     .width(Fill)

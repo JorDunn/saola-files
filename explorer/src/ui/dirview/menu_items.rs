@@ -961,7 +961,7 @@ mod tests {
         let theme = Theme::classic(midgard::theme::Mode::Light);
         let (mime, apps) = (MimeDb::default(), AppsDb::build(&[], &[]));
         let thumbs = ThumbCache::new(1);
-        drop(view.view(&theme, &mime, &thumbs, &apps, false));
+        drop(view.view(&theme, &mime, &thumbs, &apps, false, iced::Padding::ZERO));
     }
 
     const MANY: usize = 500;
