@@ -1149,8 +1149,12 @@ async fn every_undo_of_several_moves_touches_only_what_its_own_move_did() {
                     continue;
                 }
                 met += usize::from(meddled > 0);
-                let ids: Vec<_> =
-                    std::iter::successors(Some(*id), |id| once.get(id).copied()).collect();
+                // A disk can give a removed folder's inode number to a new
+                // one, and then `once` leads round in a circle. A chain with
+                // no number twice is no longer than this.
+                let ids: Vec<_> = std::iter::successors(Some(*id), |id| once.get(id).copied())
+                    .take(once.len() + 1)
+                    .collect();
                 let was_there = states.iter().any(|(_, places)| {
                     ids.iter()
                         .any(|id| places.get(id).is_some_and(|(at, _)| at == is))
