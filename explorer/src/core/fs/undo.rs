@@ -1261,6 +1261,7 @@ mod tests {
     use crate::core::fs::entry::FileEntry;
     use crate::core::vfs::{DirEvent, ReadStream, WriteSink};
     use crate::modules::local::LocalBackend;
+    use crate::test_dir::TestDir;
     use futures::stream::BoxStream;
     use std::path::PathBuf;
     use std::time::SystemTime;
@@ -1269,28 +1270,9 @@ mod tests {
     // module's own copies (see e.g. `core::fs::ops`'s tests for why each
     // file keeps its own rather than sharing one) ───────────────────────
 
-    fn tempdir() -> PathBuf {
-        // The clock alone can give two tests of one run the same name.
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let mut dir = std::env::temp_dir();
-        let unique = format!(
-            "skidbladnir-undo-test-{}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        dir.push(unique);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn tempdir() -> TestDir {
+        TestDir::new("undo")
     }
-
-    fn cleanup(dir: PathBuf) {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     // ── UndoStack: pure logic, no I/O ───────────────────────────────────
 
     #[test]
@@ -1415,8 +1397,6 @@ mod tests {
         assert!(original.exists(), "back at its original name");
         assert!(!renamed.exists());
         assert_eq!(std::fs::read(&original).unwrap(), b"hello");
-
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1446,9 +1426,6 @@ mod tests {
         assert_eq!(std::fs::read(src_root.join("b.txt")).unwrap(), b"bbb");
         assert!(!dst_root.join("a.txt").exists());
         assert!(!dst_root.join("b.txt").exists());
-
-        cleanup(src_root);
-        cleanup(dst_root);
     }
 
     #[tokio::test]
@@ -1463,13 +1440,13 @@ mod tests {
         apply(entry).await.unwrap();
 
         assert!(!created.exists());
-        cleanup(dir);
     }
 
     #[tokio::test]
     async fn apply_trash_restores_via_the_real_trash_id() {
         let source_dir = tempdir();
-        let home_trash = tempdir().join("Trash");
+        let trash_parent = tempdir();
+        let home_trash = trash_parent.join("Trash");
         let path = source_dir.join("doc.txt");
         std::fs::write(&path, b"contents").unwrap();
 
@@ -1490,9 +1467,6 @@ mod tests {
 
         assert!(path.exists(), "restored to its original location");
         assert_eq!(std::fs::read(&path).unwrap(), b"contents");
-
-        cleanup(source_dir);
-        cleanup(home_trash.parent().unwrap().to_path_buf());
     }
 
     #[tokio::test]
@@ -1523,7 +1497,6 @@ mod tests {
         assert!(!path.exists());
         assert_eq!(apply(new).await, Ok(Undone::Reverted));
         assert_eq!(std::fs::read(&path).unwrap(), b"newer");
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1549,7 +1522,6 @@ mod tests {
         let undone = undo_top(&mut stack, &dir.join("Trash")).await;
         assert_eq!(undone, Ok(Undone::Reverted));
         assert_eq!(std::fs::read(&path).unwrap(), b"contents");
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1562,7 +1534,6 @@ mod tests {
         };
         let result = apply(entry).await;
         assert!(result.is_err());
-        cleanup(dir);
     }
 
     // ── an undo never replaces what took the old name since (#122) ─────
@@ -1587,7 +1558,6 @@ mod tests {
             let error = result.expect_err("the problem is reported");
             assert!(error.contains("already exists"), "{error}");
         }
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1599,7 +1569,6 @@ mod tests {
         let entry = UndoEntry::Move(MoveRecord::of_renames([(here.clone(), here)]));
         assert_eq!(apply(entry).await, Ok(Undone::Reverted));
         assert_eq!(std::fs::read(&file).unwrap(), b"contents");
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1669,7 +1638,6 @@ mod tests {
                 "{what}"
             );
             assert_eq!(entry_at(&path), old, "{what}");
-            cleanup(dir);
         }
     }
 
@@ -1786,7 +1754,6 @@ mod tests {
         let undone = take_back(&without_trash(), &path, &dir).await;
         assert_eq!(undone, Ok(Undone::Reverted));
         assert!(!path.exists());
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1799,7 +1766,6 @@ mod tests {
             let applied = apply_step_in(entry.into(), Some(&dir.join("Trash"))).await;
             let id = applied.trashed.expect("what was moved to the trash");
             assert_eq!(id.files_path(), trashed(&dir).join("New File"));
-            cleanup(dir);
         }
     }
 
@@ -1821,7 +1787,6 @@ mod tests {
         );
         assert_eq!(undone, Ok(Undone::KeptInTrash(name)));
         assert!(!path.exists());
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1847,7 +1812,6 @@ mod tests {
                     .to_owned())
             );
         }
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1875,7 +1839,6 @@ mod tests {
         let undone = take_back(&backend, &path, &dir).await;
         assert_eq!(undone, Err(naming_only_the_file(denied.clone()).said));
         assert!(path.exists());
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -1908,7 +1871,6 @@ mod tests {
                         "“New File” is no longer what was created, so it was left alone".to_owned()
                     )
                 );
-                cleanup(dir);
             }
         }
     }
@@ -1962,7 +1924,7 @@ mod tests {
                     },
                     "move" => UndoEntry::Move(MoveRecord::of_renames([(at(&old), at(&new))])),
                     "bulk" => UndoEntry::BulkRename {
-                        dir: at(&dir),
+                        dir: at(&dir.to_path_buf()),
                         moves: vec![("new".into(), "old".into())],
                     },
                     _ => {
@@ -2002,7 +1964,6 @@ mod tests {
                     assert_eq!(undone, Ok(Undone::Reverted), "{kind}");
                     assert_eq!(inode(&held), None, "{kind}: nothing was undone");
                 }
-                cleanup(dir);
             }
         }
     }
@@ -2053,7 +2014,6 @@ mod tests {
             assert!(!dir.join("a2").exists(), "{kind}");
             let other = if kind == "rename" { "b2" } else { "b" };
             assert_eq!(std::fs::read(dir.join(other)).unwrap(), b"untouched");
-            cleanup(dir);
         }
     }
 
@@ -2082,7 +2042,6 @@ mod tests {
             std::fs::read(trashed(&dir).join("New File")).unwrap(),
             b"precious"
         );
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -2103,16 +2062,16 @@ mod tests {
         // The folder can't be read for a moment: everything is retried.
         use std::os::unix::fs::PermissionsExt;
         let allow = |mode| std::fs::Permissions::from_mode(mode);
-        std::fs::set_permissions(&dir, allow(0o000)).unwrap();
-        if std::fs::read_dir(&dir).is_ok() {
-            return cleanup(dir); // root is not held back by permissions
+        std::fs::set_permissions(&*dir, allow(0o000)).unwrap();
+        if std::fs::read_dir(&*dir).is_ok() {
+            return; // root is not held back by permissions
         }
         let applied = apply_step(step.clone()).await;
         assert!(applied.result.is_err());
         assert_eq!(applied.retry.as_ref(), Some(&step), "nothing is forgotten");
         assert_eq!(applied.bulk_rename, Some(Location::local(&dir)));
         assert_eq!(applied.unsettled, []);
-        std::fs::set_permissions(&dir, allow(0o755)).unwrap();
+        std::fs::set_permissions(&*dir, allow(0o755)).unwrap();
 
         let applied = apply_step(applied.retry.unwrap()).await;
         assert_eq!(std::fs::read(dir.join("a2")).unwrap(), b"other");
@@ -2122,7 +2081,6 @@ mod tests {
         assert_eq!(applied.retry, None);
         let left = ["a2", "a"].map(|name| Location::local(dir.join(name)));
         assert_eq!(applied.unsettled, left, "b was put back");
-        cleanup(dir);
     }
 
     /// The folder of a bulk rename is gone, whatever has its name now: the
@@ -2181,7 +2139,6 @@ mod tests {
                 let trash = dir.join("Trash");
                 assert_eq!(undo_top(&mut stack, &trash).await, Ok(Undone::Reverted));
                 assert_eq!(std::fs::read(dir.join("old")).unwrap(), b"older");
-                cleanup(dir);
             }
         }
     }
@@ -2202,7 +2159,6 @@ mod tests {
         assert!(apply_step(step).await.result.is_err());
         assert!(std::fs::symlink_metadata(&to).unwrap().is_symlink());
         assert!(std::fs::symlink_metadata(&from).is_err());
-        cleanup(dir);
     }
 
     /// `project` was renamed, moved or bulk renamed, and then something in it
@@ -2242,7 +2198,6 @@ mod tests {
                 assert!(dir.join("project/theirs").exists(), "{what}");
                 assert!(!dir.join("p").exists(), "{what}");
                 assert!(undone.unwrap_err().contains("“project” has"), "{what}");
-                cleanup(dir);
             }
         }
     }
@@ -2286,7 +2241,6 @@ mod tests {
         let error = apply(step).await.expect_err("refused");
         assert!(error.contains("“new” has been replaced"), "{error}");
         assert_eq!(std::fs::read(dir.join("project/new")).unwrap(), b"theirs");
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -2307,7 +2261,6 @@ mod tests {
         assert!(applied.result.unwrap_err().contains("already exists"));
         assert_eq!(applied.unsettled, [at("a"), at("a2")]);
         assert_eq!(std::fs::read(dir.join("b")).unwrap(), b"b2");
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -2334,7 +2287,6 @@ mod tests {
         );
         assert!(dir.join("unknown").is_dir());
         assert_eq!(apply(stack.pop_step().unwrap()).await, Ok(Undone::Reverted));
-        cleanup(dir);
     }
 
     /// Undoes the newest step as the app does: what it could not settle is put in
@@ -2424,7 +2376,6 @@ mod tests {
                     assert_eq!(undone, Ok(Undone::Reverted), "{what}");
                     assert!(!new.exists(), "{what}: nothing was undone");
                 }
-                cleanup(dir);
             }
         }
     }
@@ -2508,7 +2459,6 @@ mod tests {
         assert!(undo_top(&mut stack, &trash).await.is_err());
         assert_eq!(undo_top(&mut stack, &trash).await, Ok(Undone::Reverted));
         assert_eq!(std::fs::read(dir.join("project/new")).unwrap(), b"mine");
-        cleanup(dir);
     }
 
     #[test]
@@ -2535,7 +2485,6 @@ mod tests {
             let undone = apply_in(entry, Some(&dir.join("Trash"))).await;
             assert_eq!(undone, Err("“gone” doesn't exist".to_owned()));
         }
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -2557,7 +2506,6 @@ mod tests {
                 "{error}"
             );
         }
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -2583,7 +2531,6 @@ mod tests {
             );
             assert_eq!(std::fs::read(path.join(".hidden")).unwrap(), b"precious");
         }
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -2613,7 +2560,6 @@ mod tests {
                 Err(naming_only_the_file(error).said)
             );
         }
-        cleanup(dir);
     }
 
     #[tokio::test]
@@ -2627,7 +2573,6 @@ mod tests {
             undone.map_err(|why| why.said),
             Err("“New Folder” is no longer what was created, so it was left alone".to_owned())
         );
-        cleanup(dir);
     }
 
     /// New File, the inline rename that follows it, then some writing.
@@ -2654,6 +2599,5 @@ mod tests {
             std::fs::read(trashed(&dir).join("New File")).unwrap(),
             b"precious"
         );
-        cleanup(dir);
     }
 }

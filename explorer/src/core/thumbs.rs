@@ -1125,27 +1125,15 @@ pub async fn thumbnail_for(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use std::ffi::OsString;
 
     fn os(s: &str) -> Option<OsString> {
         Some(OsString::from(s))
     }
 
-    fn tempdir() -> PathBuf {
-        use std::sync::atomic::{AtomicUsize, Ordering};
-        static NEXT: AtomicUsize = AtomicUsize::new(0);
-        let dir = std::env::temp_dir().join(format!(
-            "skidbladnir-thumbs-test-{}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_nanos(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-        // Not `create_dir_all`: two tests must never share a folder.
-        std::fs::create_dir(&dir).unwrap();
-        dir
+    fn tempdir() -> TestDir {
+        TestDir::new("thumbs")
     }
 
     fn at(secs: u64) -> FileStamp {
@@ -1181,10 +1169,6 @@ mod tests {
         }
         date(path, at(secs).modified);
         stamp_of(path)
-    }
-
-    fn cleanup(dir: PathBuf) {
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     fn solid_image(width: u32, height: u32) -> image::RgbaImage {
@@ -1275,15 +1259,12 @@ mod tests {
         // The pixels themselves also round-trip, not just the metadata.
         let decoded = image::open(&path).unwrap().to_rgba8();
         assert_eq!(decoded, image);
-
-        cleanup(dir);
     }
 
     #[test]
     fn read_cache_metadata_is_none_for_a_missing_file() {
         let dir = tempdir();
         assert!(read_cache_metadata(&dir.join("nope.png")).is_none());
-        cleanup(dir);
     }
 
     #[test]
@@ -1294,7 +1275,6 @@ mod tests {
         image.save(&path).unwrap();
 
         assert!(read_cache_metadata(&path).is_none());
-        cleanup(dir);
     }
 
     #[test]
@@ -1319,8 +1299,6 @@ mod tests {
             .filter(|e| e.file_name().to_string_lossy().contains(".tmp-"))
             .collect();
         assert!(leftovers.is_empty());
-
-        cleanup(dir);
     }
 
     // ── generate_blocking: disk-cache hit vs. miss ──────────────────────
@@ -1350,8 +1328,6 @@ mod tests {
         spoil(&source_path);
         let second = generate_blocking(&registry, Some(&cache_root), &request);
         assert!(second.is_ok());
-
-        cleanup(dir);
     }
 
     #[test]
@@ -1380,8 +1356,6 @@ mod tests {
         let cached =
             read_cache_metadata(&cache_path(&cache_root, &uri, ThumbSize::Normal)).unwrap();
         assert!(cached.matches(&uri, stamp_of(&source_path)));
-
-        cleanup(dir);
     }
 
     #[test]
@@ -1398,8 +1372,6 @@ mod tests {
         };
         let registry = Registry::with_defaults();
         assert!(generate_blocking(&registry, Some(&dir), &request).is_err());
-
-        cleanup(dir);
     }
 
     #[test]
@@ -1432,8 +1404,6 @@ mod tests {
         };
         let registry = Registry::with_defaults();
         assert!(generate_blocking(&registry, None, &request).is_ok());
-
-        cleanup(dir);
     }
 
     // ── registry dispatch by mimetype ───────────────────────────────────
@@ -1572,7 +1542,6 @@ mod tests {
 
         spoil(&source);
         assert!(generate_blocking(&registry, Some(&cache_root), &request).is_ok());
-        cleanup(dir);
     }
 
     // ── EXIF orientation ────────────────────────────────────────────────
@@ -1663,7 +1632,6 @@ mod tests {
                 assert_upright(&thumb, expected, &format!("orientation {orientation}"));
             }
         }
-        cleanup(dir);
     }
 
     fn write_webp_with_exif(path: &Path, pixels: &image::RgbImage, exif: Vec<u8>) {
@@ -1697,7 +1665,6 @@ mod tests {
         write_webp_with_exif(&path, &stored_pixels(1, 64, 32), exif);
         let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
         assert_upright(&thumb, (64, 32), "oversized EXIF");
-        cleanup(dir);
     }
 
     #[test]
@@ -1712,7 +1679,6 @@ mod tests {
         assert!(why.contains("limit"), "refused for its size: {why}");
         let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
         assert_upright(&thumb, (64, 32), "huge claim");
-        cleanup(dir);
     }
 
     #[test]
@@ -1735,7 +1701,6 @@ mod tests {
             let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
             assert_upright(&thumb, (64, 32), &path.display().to_string());
         }
-        cleanup(dir);
     }
 
     #[test]
@@ -1766,7 +1731,6 @@ mod tests {
         assert!(webp_orientation(&path).is_err());
         let thumb = ImageThumbnailer.generate(&path, 128).unwrap();
         assert_upright(&thumb, (64, 32), "WebP cut short");
-        cleanup(dir);
     }
 
     #[test]
@@ -1789,7 +1753,6 @@ mod tests {
                 result.map(|thumb| thumb.dimensions())
             );
         }
-        cleanup(dir);
     }
 
     #[test]
@@ -1799,7 +1762,6 @@ mod tests {
         solid_image(16, 8).save(&source).unwrap();
         let out = ImageThumbnailer.generate(&source, 512).unwrap();
         assert_eq!((out.width(), out.height()), (16, 8));
-        cleanup(dir);
     }
 
     #[test]
@@ -1826,7 +1788,6 @@ mod tests {
         // A changed mtime invalidates the marker and the file is retried.
         let newer = request_for(&source, 2000, ThumbSize::Normal, "image/png");
         assert!(generate_blocking(&registry, Some(&cache_root), &newer).is_ok());
-        cleanup(dir);
     }
 
     #[test]
@@ -1840,7 +1801,6 @@ mod tests {
             generate_blocking(&Registry::with_defaults(), Some(&cache_root), &request).is_err()
         );
         assert!(!cache_root.join("fail").exists());
-        cleanup(dir);
     }
 
     #[test]
@@ -1858,7 +1818,6 @@ mod tests {
         let as_text = request_for(&source, 1, ThumbSize::Normal, "text/plain");
         assert!(generate_blocking(&registry, None, &as_text).is_err());
         assert!(registry.handles("image/webp") && !registry.handles("text/plain"));
-        cleanup(dir);
     }
 
     // ── review follow-ups: URI encoding, 0700, limits, error split ──────
@@ -1916,7 +1875,6 @@ mod tests {
         assert_eq!(mode(root.join("fail")), 0o700);
         assert_eq!(mode(root.join("fail/midgard-files")), 0o700);
         assert_eq!(mode(root.join("large")), 0o700);
-        cleanup(dir);
     }
 
     /// CRC-32 (IEEE), only to forge a PNG header in the limits test below.
@@ -1966,7 +1924,6 @@ mod tests {
             generate_blocking(&Registry::with_defaults(), Some(&cache_root), &request).is_err()
         );
         assert!(fail_path(&cache_root, &canonical_uri(&source)).exists());
-        cleanup(dir);
     }
 
     #[test]
@@ -1983,7 +1940,6 @@ mod tests {
             generate_blocking(&Registry::with_defaults(), Some(&cache_root), &request).is_err()
         );
         assert!(!cache_root.join("fail").exists());
-        cleanup(dir);
     }
 
     // ── a file that changes while it is read ────────────────────────────
@@ -2026,7 +1982,6 @@ mod tests {
 
             assert_eq!(made.err(), Some(NoThumb::Changed), "fails: {fails}");
             assert!(!cache_root.exists(), "no thumbnail, no fail marker");
-            cleanup(dir);
         }
     }
 
@@ -2060,7 +2015,6 @@ mod tests {
         assert_eq!(made.err(), Some(NoThumb::Changed));
         assert_eq!(decodes.load(std::sync::atomic::Ordering::Relaxed), 0);
         assert!(!cache_root.exists());
-        cleanup(dir);
     }
 
     /// The listing that names a version may be older than the file: a cached
@@ -2079,7 +2033,6 @@ mod tests {
         let made = generate_blocking(&registry, Some(&cache_root), &old);
 
         assert_eq!(made.err(), Some(NoThumb::Changed));
-        cleanup(dir);
     }
 
     /// A change within one second of the last one: `Thumb::MTime` is the
@@ -2114,7 +2067,6 @@ mod tests {
             let made = generate_blocking(&registry, Some(&cache_root), &new).unwrap();
 
             assert_eq!(made.get_pixel(0, 0).0, NEW, "side {side}, nanos {nanos}");
-            cleanup(dir);
         }
     }
 

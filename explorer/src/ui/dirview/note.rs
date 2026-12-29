@@ -8,7 +8,6 @@
 //! it: nothing moves when it comes or goes. It takes no events.
 
 use std::cell::RefCell;
-use std::ffi::OsStr;
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::renderer::{self, Renderer as _};
@@ -38,7 +37,7 @@ pub(super) struct Note {
 impl Note {
     pub(super) fn new(text: &str, long: [String; 2]) -> Self {
         // A server words some reasons itself, and names can hold anything.
-        let readable = |text: &str| display_name::readable(OsStr::new(text));
+        let readable = display_name::readable_words;
         Note {
             text: readable(text),
             long: long.map(|part| readable(&part)),
@@ -139,7 +138,12 @@ impl<'a, Message> NoteBeside<'a, Message> {
         Size::new(self.theme.sizes.pill_gap, self.theme.sizes.pill_gap / 4.0)
     }
 
-    fn words<'t>(&self, content: &'t str, width: f32) -> core_text::Text<&'t str, Font> {
+    fn words<'t>(
+        &self,
+        content: &'t str,
+        width: f32,
+        wrapping: Wrapping,
+    ) -> core_text::Text<&'t str, Font> {
         core_text::Text {
             content,
             bounds: Size::new(width, f32::INFINITY),
@@ -149,18 +153,44 @@ impl<'a, Message> NoteBeside<'a, Message> {
             align_x: core_text::Alignment::Default,
             align_y: iced::alignment::Vertical::Top,
             shaping: Shaping::Advanced,
-            wrapping: Wrapping::WordOrGlyph,
+            wrapping,
         }
     }
 
-    fn measure(&self, content: &str, width: f32) -> Size {
+    fn measure(&self, content: &str, width: f32, wrapping: Wrapping) -> Size {
         type Paragraph = <iced::Renderer as core_text::Renderer>::Paragraph;
-        Paragraph::with_text(self.words(content, width)).min_bounds()
+        Paragraph::with_text(self.words(content, width, wrapping)).min_bounds()
+    }
+
+    /// How `content` is wrapped to stay within `width`, the width of the box
+    /// that takes, and the room the words then need. Words stay together where they can. A line that holds both
+    /// directions of writing can come out too wide that way; it is broken
+    /// anywhere instead, and in a narrower box if even that is not enough.
+    ///
+    /// It has to be drawn in that same box: such a line is not laid out the
+    /// same again in a box only as wide as the words came out.
+    fn wrapped(&self, content: &str, width: f32) -> (Wrapping, f32, Size) {
+        let fits = |size: Size| size.width <= width + 0.5;
+        let usual = self.measure(content, width, Wrapping::WordOrGlyph);
+        if fits(usual) {
+            return (Wrapping::WordOrGlyph, width, usual);
+        }
+        let step = self.theme.typography.roles.secondary.size / 2.0;
+        std::iter::successors(Some(width), |w| Some(w - step).filter(|w| *w > step))
+            .map(|w| (w, self.measure(content, w, Wrapping::Glyph)))
+            .find(|(_, size)| fits(*size))
+            .map_or((Wrapping::WordOrGlyph, width, usual), |(w, size)| {
+                (Wrapping::Glyph, w, size)
+            })
     }
 
     /// Where the card goes and what it says: `(the part of the listing it is
-    /// drawn in, the card, the text)`. `None` while `anchor` is out of sight.
-    fn place(&self, anchor: Rectangle, view: Rectangle) -> Option<(Rectangle, Rectangle, String)> {
+    /// drawn in, the card, the text, how it wraps and in what width)`. `None` while `anchor` is out of sight.
+    fn place(
+        &self,
+        anchor: Rectangle,
+        view: Rectangle,
+    ) -> Option<(Rectangle, Rectangle, String, (Wrapping, f32))> {
         let note = self.note.as_ref()?;
         if anchor.y >= view.y + view.height || anchor.y + anchor.height <= view.y {
             return None;
@@ -176,18 +206,22 @@ impl<'a, Message> NoteBeside<'a, Message> {
         let right = sizes.grid_tile_gap;
         let widest = (view.width - gap - right - 2.0 * pad.width).max(1.0);
         let usual = widest.min(sizes.menu_width);
-        let card_height = |text: &str, width| self.measure(text, width).height + 2.0 * pad.height;
-
         // More than any card needs picks the larger side.
         let room = side(anchor, view, f32::INFINITY, gap).0.height;
+        // A line that holds both directions of writing can be laid out wider
+        // than the width, so the height alone doesn't tell.
+        let fits = |text: &str, width: f32| {
+            let words = self.measure(text, width, Wrapping::WordOrGlyph);
+            words.height + 2.0 * pad.height <= room && words.width <= width + 0.5
+        };
         // Wider than usual only if that is what it takes.
-        let width = if card_height(&note.text, usual) <= room {
+        let width = if fits(&note.text, usual) {
             usual
         } else {
             widest
         };
-        let text = note.fitted(|text| card_height(text, width) <= room);
-        let words = self.measure(&text, width);
+        let text = note.fitted(|text| fits(text, width));
+        let (wrapping, wrap_width, words) = self.wrapped(&text, width);
         let size = Size::new(
             words.width + 2.0 * pad.width,
             words.height + 2.0 * pad.height,
@@ -207,7 +241,8 @@ impl<'a, Message> NoteBeside<'a, Message> {
             // Too tall for the room: its start is what has to be seen.
             (part.y + part.height - size.height).max(part.y)
         };
-        Some((part, Rectangle::new(Point::new(x, y), size), text))
+        let card = Rectangle::new(Point::new(x, y), size);
+        Some((part, card, text, (wrapping, wrap_width)))
     }
 }
 
@@ -320,12 +355,11 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for NoteBeside<'_, Me
         }
         let placed = self.place(layout.bounds(), *viewport);
         let drawn = &tree.state.downcast_ref::<Drawn>().0;
-        let Some((part, card, text)) = placed else {
+        let Some((part, card, text, (wrapping, width))) = placed else {
             drawn.replace(None);
             return;
         };
         let pad = self.padding();
-        let width = card.width - 2.0 * pad.width;
         let at = Point::new(card.x + pad.width, card.y + pad.height);
         let looks = style::container::tooltip(self.theme, Chrome::Window)(theme);
         let color = looks.text_color.unwrap_or(defaults.text_color);
@@ -343,9 +377,8 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for NoteBeside<'_, Me
                     .background
                     .unwrap_or(iced::Background::Color(iced::Color::TRANSPARENT)),
             );
-            // Half a pixel to spare, so that rounding wraps no earlier than
-            // it did when measured.
-            let words = self.words(&text, width + 0.5);
+            // The box it was measured in, so that it wraps as it did then.
+            let words = self.words(&text, width, wrapping);
             renderer.fill_text(
                 core_text::Text {
                     content: text.clone(),
@@ -367,7 +400,7 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for NoteBeside<'_, Me
                 part.expand(1.0),
             );
         });
-        let words = self.measure(&text, width + 0.5);
+        let words = self.measure(&text, width, wrapping);
         drawn.replace(Some((Rectangle::new(at, words), text)));
     }
 
@@ -426,6 +459,40 @@ mod tests {
         // Room nowhere: the larger side.
         assert!(side(anchor(150.0), VIEW, 500.0, 4.0).1);
         assert!(!side(anchor(230.0), VIEW, 500.0, 4.0).1);
+    }
+
+    /// The path to a temporary folder and a name read right to left, as a
+    /// server words them, at every width a small listing leaves the card.
+    #[test]
+    fn a_reason_read_both_ways_is_never_wrapped_wider_than_the_card() {
+        let theme = Theme::classic(midgard::theme::Mode::Light);
+        let beside: NoteBeside<'_, ()> = NoteBeside::new(iced::widget::Space::new(), None, &theme);
+        let names = [
+            "משפחה 2026.docx",
+            "משפחה שלום עולם דוח 2026.docx",
+            "تقرير المبيعات السنوي 2026.docx",
+        ];
+        for name in names {
+            for folder in ["/tmp/a", "/tmp/reason-3461418-18f55ab642a3e5b5-10"] {
+                for text in [
+                    format!("{folder}/{name} doesn't exist"),
+                    format!("You don't have permission to open {folder}/{name}"),
+                    format!("/tmp/skid…e5b5-10/{name} doesn't exist"),
+                ] {
+                    for width in (100..=320).step_by(3) {
+                        let width = width as f32;
+                        let (wrapping, wrap, size) = beside.wrapped(&text, width);
+                        // As the card draws it.
+                        assert_eq!(beside.measure(&text, wrap, wrapping), size);
+                        assert!(
+                            size.width <= width + 0.5,
+                            "{} of {width}: {text:?}",
+                            size.width
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

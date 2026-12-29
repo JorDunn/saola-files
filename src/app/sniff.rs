@@ -185,6 +185,7 @@ async fn read_head(location: &Location) -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use skidbladnir::ui::dirview::ThumbCandidate;
     use std::time::Duration;
 
@@ -249,17 +250,8 @@ mod tests {
         assert!(again.is_empty());
     }
 
-    fn scratch_dir() -> std::path::PathBuf {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let dir = std::env::temp_dir().join(format!(
-            "skidbladnir-sniff-test-{}-{nanos}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn scratch_dir() -> TestDir {
+        TestDir::new("sniff")
     }
 
     #[tokio::test]
@@ -270,7 +262,6 @@ mod tests {
 
         let head = read_head(&Location::local(&path)).await;
         assert_eq!(head.map(|bytes| bytes.len()), Some(SNIFF_BYTES));
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[tokio::test]
@@ -283,6 +274,5 @@ mod tests {
         assert_eq!(whole, Some(b"abc".to_vec()));
         let missing = read_head(&Location::local(dir.join("missing"))).await;
         assert_eq!(missing, None);
-        let _ = std::fs::remove_dir_all(dir);
     }
 }

@@ -1,6 +1,7 @@
 //! Items picked from several folders, and paths that come to mean something
 //! else while the operation runs (issue #233).
 
+use crate::test_dir::TestDir;
 use std::os::unix::fs::PermissionsExt;
 
 use super::*;
@@ -20,8 +21,8 @@ fn assert_left_out(went: &Went, left: &Path, what: &str) {
     assert_eq!((at.path.as_path(), err), (left, &replaced), "{what}");
 }
 
-fn new_root(folders: &[&str]) -> PathBuf {
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+fn new_root(folders: &[&str]) -> TestDir {
+    let root = tempdir().canonical();
     folders.iter().for_each(|name| folder(root.join(name)));
     root
 }
@@ -48,7 +49,6 @@ async fn a_path_through_a_name_that_something_else_took_is_left_out() {
         assert_eq!(read(root.join("a/z/f")), NEW, "{what}");
         assert_eq!(target_of(root.join("a/x/z")), root.join("q"), "{what}");
         assert!(!present(root.join("a/f")), "{what}");
-        cleanup(root);
     }
 }
 
@@ -72,7 +72,6 @@ async fn a_file_that_took_the_name_of_a_moved_one_is_left_out() {
             assert_eq!(read(root.join("a/x/z")), NEW, "{what}");
             let moved = kind == OpKind::Move;
             assert_eq!(present(root.join("a/z")), moved, "{what}");
-            cleanup(root);
         }
     }
 }
@@ -101,7 +100,6 @@ async fn a_path_through_a_link_that_another_took_the_place_of_means_the_same_ite
         assert_eq!(read(root.join("two/f")), OLD, "{what}");
         assert_eq!(read(root.join("a/f")), NEW, "{what}");
         assert!(!present(root.join("one/f")), "{what}");
-        cleanup(root);
     }
 }
 
@@ -127,7 +125,6 @@ async fn items_from_several_folders_and_through_links_all_arrive() {
             assert_eq!(read(root.join("dst/x/f")), OLD, "{what}");
             assert_eq!(read(root.join("dst/x/g")), NEW, "{what}");
             assert_eq!(read(root.join("dst/h")), OLD, "{what}");
-            cleanup(root);
         }
     }
 }
@@ -173,7 +170,6 @@ async fn a_link_that_leads_to_a_file_by_now_still_has_the_paths_made_real() {
             assert!(at.path.ends_with("behind/z"), "{what}");
             assert_eq!(read(root.join("other/z")), OLD, "{what}");
             assert_eq!(read(root.join("dst/z")), OLD, "{what}");
-            cleanup(root);
         }
     }
 }
@@ -206,7 +202,6 @@ async fn the_folders_being_filled_are_made_real_too() {
             assert!(went.errors.is_empty(), "{what}");
             assert_eq!(read(root.join("a/f/l")), NEW, "{what}");
             assert_eq!(read(root.join("a/f/z")), NEW, "{what}");
-            cleanup(root);
         }
     }
 }
@@ -264,7 +259,6 @@ async fn a_folder_that_cannot_be_opened_refuses_only_its_own_item() {
                 assert_eq!(read(root.join("dst/z")), NEW, "{what}");
                 assert_eq!(read(root.join("dst/f")), OLD, "{what}");
                 assert_eq!(read(root.join("locked/sub/f")), NEW, "{what}");
-                cleanup(root);
             }
         }
     }
@@ -311,7 +305,6 @@ async fn an_old_file_left_aside_on_a_server_is_always_named() {
                         said_moved_aside += usize::from(said.contains(&moved));
                     }
                 }
-                cleanup(root);
                 if !trip.tripped() {
                     break;
                 }

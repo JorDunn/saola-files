@@ -538,6 +538,7 @@ where
 
 #[cfg(test)]
 mod tests {
+    use crate::test_dir::TestDir;
     use std::ffi::OsStr;
     use std::os::unix::ffi::OsStrExt as _;
 
@@ -831,12 +832,8 @@ mod tests {
     // ── names that are not UTF-8, on real files ─────────────────────────
 
     /// A new folder that holds one file whose name is not UTF-8.
-    fn odd_file(test: &str) -> (std::path::PathBuf, std::path::PathBuf) {
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-clipboard-{test}-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+    fn odd_file(test: &str) -> (TestDir, std::path::PathBuf) {
+        let root = TestDir::new(&format!("clipboard-{test}"));
         let path = root.join(OsStr::from_bytes(b"caf\xe9 \xff.txt"));
         std::fs::write(&path, b"body").unwrap();
         (root, path)
@@ -849,31 +846,29 @@ mod tests {
 
     #[test]
     fn unescaped_bytes_in_a_uri_list_are_kept() {
-        let (root, path) = odd_file("uri-list");
+        let (_root, path) = odd_file("uri-list");
         let buf = [raw_uri(&path), b"\r\n".to_vec()].concat();
 
         let locations = parse_uri_list(&buf);
 
         assert_eq!(locations, [Location::local(&path)]);
         assert_eq!(std::fs::read(&locations[0].path).unwrap(), b"body");
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn unescaped_bytes_in_gnome_copied_files_are_kept() {
-        let (root, path) = odd_file("gnome");
+        let (_root, path) = odd_file("gnome");
         let buf = [b"cut\n".to_vec(), raw_uri(&path)].concat();
 
         let parsed = parse_gnome_copied_files(&buf);
 
         assert_eq!(parsed.0, ClipboardOp::Cut);
         assert_eq!(parsed.1, [Location::local(&path)]);
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
     async fn another_programs_files_keep_their_bytes_escaped_or_not() {
-        let (root, path) = odd_file("foreign");
+        let (_root, path) = odd_file("foreign");
         let escaped = file_uri(&Location::local(&path)).unwrap().into_bytes();
         for body in [escaped, raw_uri(&path)] {
             let (clipboard, desktop) = clipboard();
@@ -884,6 +879,5 @@ mod tests {
 
             assert_eq!(read.locations, [Location::local(&path)]);
         }
-        let _ = std::fs::remove_dir_all(root);
     }
 }

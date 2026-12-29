@@ -55,7 +55,7 @@
 //! another program, has no folder to watch yet and shows at the next read.
 
 use std::collections::HashSet;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -73,8 +73,9 @@ use crate::core::fs::trash::{self, DiskTrash, TrashId, TrashedItem, Undeleted, W
 use crate::core::udisks::Mount;
 use crate::core::vfs::{Location, VfsError};
 use crate::ui::dirview::debounced;
-use crate::ui::display_name;
+use crate::ui::display_name::{self, readable, readable_words};
 use crate::ui::fitted_line::FittedLine;
+use crate::ui::fitted_sentence::{Cut, FittedSentence};
 use crate::{tr, tr_static};
 
 /// The two fixed cells at the tail of a trash row. Layout-specific to this
@@ -200,6 +201,13 @@ const PATIENCE: Duration = Duration::from_secs(3);
 /// The longest disk name shown, in width units, so that a question with two
 /// of them still fits beside its buttons.
 const DISK_NAME_UNITS: usize = 24;
+
+/// A disk's name as the question before emptying and the notes show it. A
+/// long one is cut between whole characters, as a file's name is.
+/// Whoever formats a disk chooses its label.
+fn disk_name(name: &OsStr) -> String {
+    display_name::elide_end(&readable(name), DISK_NAME_UNITS)
+}
 
 #[derive(Debug, Clone)]
 pub enum Message {
@@ -384,7 +392,7 @@ impl TrashView {
                 unread.push(disk.topdir.clone());
             }
             disk.mounted = true;
-            disk.name = midgard::overflow::truncate(&mount.label, DISK_NAME_UNITS);
+            disk.name = disk_name(OsStr::new(&mount.label));
             self.disks.push(disk);
         }
         // Never reported by UDisks: only reading it tells whether it is
@@ -408,7 +416,7 @@ impl TrashView {
         };
         if self.disks.iter().all(|disk| disk.topdir != topdir) {
             let name = topdir.file_name().unwrap_or(topdir.as_os_str());
-            let name = midgard::overflow::truncate(&name.to_string_lossy(), DISK_NAME_UNITS);
+            let name = disk_name(name);
             self.disks
                 .push(Disk::new(topdir.to_path_buf(), name, false));
         }
@@ -565,7 +573,8 @@ impl TrashView {
     }
 
     /// The question before emptying: what [`Self::asked`] holds, in words.
-    fn empty_question(&self) -> String {
+    /// `cut` shortens a disk's name where the question has no room for it.
+    fn empty_question(&self, cut: &Cut<'_>) -> String {
         let on = |topdir: &Path| {
             self.asked
                 .iter()
@@ -582,9 +591,9 @@ impl TrashView {
             // Something else is there or may be, or a disk was unplugged while
             // the question is open. Only what was listed is deleted.
             [] => return tr!("trash-confirm-empty-listed", count = self.asked.len()),
-            [name] => tr!("trash-disks-one", name = *name),
-            [name, other] => tr!("trash-disks-two", name = *name, other = *other),
-            [name, others @ ..] => tr!("trash-disks-many", name = *name, count = others.len()),
+            [name] => tr!("trash-disks-one", name = cut(name)),
+            [name, other] => tr!("trash-disks-two", name = cut(name), other = cut(other)),
+            [name, others @ ..] => tr!("trash-disks-many", name = cut(name), count = others.len()),
         };
         tr!(
             "trash-confirm-empty-disks",
@@ -604,7 +613,8 @@ impl TrashView {
                     }
                     Err(err) => {
                         self.home_items.clear();
-                        self.error = Some(err.to_string());
+                        // A server words it: cleaned like a name before it is shown.
+                        self.error = Some(readable_words(&err.to_string()));
                     }
                 }
                 self.merge();
@@ -645,7 +655,11 @@ impl TrashView {
                 });
                 disk.items = found.items;
                 disk.partly = found.partly;
-                disk.problems = found.problems.iter().map(VfsError::to_string).collect();
+                disk.problems = found
+                    .problems
+                    .iter()
+                    .map(|problem| readable_words(&problem.to_string()))
+                    .collect();
                 disk.watch = found.watch;
                 self.merge();
                 // Something changed while it was being read. What was found is
@@ -749,7 +763,7 @@ impl TrashView {
 
     pub fn view<'a>(&'a self, t: &'a Theme) -> Element<'a, Message> {
         let toolbar_row = if self.confirming_empty {
-            confirm_strip(t, self.empty_question())
+            confirm_strip(t, |cut| self.empty_question(cut))
         } else {
             toolbar(t, !self.items.is_empty() && !self.emptying)
         };
@@ -985,15 +999,16 @@ fn toolbar<'a>(t: &'a Theme, can_empty: bool) -> Element<'a, Message> {
 /// per-conflict data). `App` never sees this state at all — it's entirely
 /// local to `TrashView`, the same "self-contained per-surface state"
 /// posture `DirectoryView`'s own inline-rename state takes.
-fn confirm_strip<'a>(t: &'a Theme, question: String) -> Element<'a, Message> {
-    // Takes the width the buttons leave and wraps there, so a question that
-    // names disks never pushes them out of a narrow window.
-    let label = text(question)
-        .width(Fill)
-        .wrapping(text::Wrapping::WordOrGlyph)
-        .size(t.typography.roles.body.size)
-        .font(convert::ui_font(t))
-        .color(t.ground(Chrome::Window).text.primary.into_iced());
+fn confirm_strip<'a>(
+    t: &'a Theme,
+    question: impl Fn(&Cut<'_>) -> String + 'a,
+) -> Element<'a, Message> {
+    // Takes the width the buttons leave and stays in it, so a question that
+    // names disks never pushes them out of a narrow window. It takes as many
+    // lines as it needs.
+    let label = FittedSentence::new(question, t.typography.roles.body.size, convert::ui_font(t))
+        .color(t.ground(Chrome::Window).text.primary.into_iced())
+        .lines(u8::MAX);
 
     let cancel = button(
         text(tr!("action-cancel"))
@@ -1472,26 +1487,16 @@ mod tests {
         trash::list_disk(topdir).unwrap()
     }
 
-    struct Scratch(PathBuf);
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// A view whose home trash is in a folder of the test's own, that folder,
     /// and two "disks" in it.
-    fn with_disks(name: &str) -> (TrashView, Scratch, PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-trashview-{name}-{}",
-            std::process::id()
-        ));
+    fn with_disks(name: &str) -> (TrashView, crate::test_dir::TestDir, PathBuf, PathBuf) {
+        let root = crate::test_dir::TestDir::new(&format!("trashview-{name}"));
         let (usb, nas) = (root.join("usb"), root.join("nas"));
         for disk in [&usb, &nas] {
             std::fs::create_dir_all(disk).unwrap();
         }
         let view = TrashView::new(true).with_home_trash(root.join("Trash"));
-        (view, Scratch(root), usb, nas)
+        (view, root, usb, nas)
     }
 
     /// Answers the read of `topdir` that is running.
@@ -1533,9 +1538,9 @@ mod tests {
         let (mut view, root, usb, nas) = with_disks("all");
         items_on(&usb, &["a", "b"]);
         items_on(&nas, &["c"]);
-        let home = root.0.join("h");
+        let home = root.join("h");
         std::fs::write(&home, b"x").unwrap();
-        trash::trash_into(&home, &root.0.join("Trash")).unwrap();
+        trash::trash_into(&home, &root.join("Trash")).unwrap();
 
         let task = view.load();
         run(&mut view, task).await;
@@ -1556,7 +1561,7 @@ mod tests {
         run(&mut view, task).await;
         let _ = view.update(Message::EmptyRequested);
         assert_eq!(
-            view.empty_question(),
+            view.empty_question(&str::to_owned),
             "Permanently delete 3 items in the trash? \
              This includes the disks “USB” and “NAS”."
         );
@@ -1647,10 +1652,10 @@ mod tests {
         const ALL: &str = "Permanently delete everything in the trash?";
         const LISTED: &str = "Permanently delete the 1 item that was listed?";
         let (mut view, root, usb, _) = with_disks("everything");
-        let trash = root.0.join("Trash");
+        let trash = root.join("Trash");
         let throw_away = |name: &str| {
-            std::fs::write(root.0.join(name), b"x").unwrap();
-            trash::trash_into(&root.0.join(name), &trash).unwrap();
+            std::fs::write(root.join(name), b"x").unwrap();
+            trash::trash_into(&root.join(name), &trash).unwrap();
         };
         throw_away("h");
         let home = || Message::Loaded(trash::list_from(&trash));
@@ -1660,26 +1665,46 @@ mod tests {
         let _ = view.load();
         let _ = view.update(home());
         let _ = view.update(Message::EmptyRequested);
-        assert_eq!(view.empty_question(), ALL);
+        assert_eq!(view.empty_question(&str::to_owned), ALL);
 
         let _ = view.set_disks(&[mount(&usb, "USB")], true);
-        assert_eq!(view.empty_question(), LISTED, "being read");
+        assert_eq!(view.empty_question(&str::to_owned), LISTED, "being read");
         let _ = view.update(Message::PatienceOver(view.reads));
-        assert_eq!(view.empty_question(), LISTED, "did not answer");
+        assert_eq!(
+            view.empty_question(&str::to_owned),
+            LISTED,
+            "did not answer"
+        );
         answer(&mut view, &usb, Err(denied()));
-        assert_eq!(view.empty_question(), LISTED, "can't be read");
+        assert_eq!(view.empty_question(&str::to_owned), LISTED, "can't be read");
         let _ = view.load();
         answer(&mut view, &usb, Ok(DiskTrash::default()));
-        assert_eq!(view.empty_question(), LISTED, "home is being read");
+        assert_eq!(
+            view.empty_question(&str::to_owned),
+            LISTED,
+            "home is being read"
+        );
         let _ = view.update(home());
-        assert_eq!(view.empty_question(), ALL, "all answered");
+        assert_eq!(view.empty_question(&str::to_owned), ALL, "all answered");
         throw_away("late");
         let _ = view.update(home());
-        assert_eq!(view.empty_question(), LISTED, "one came later");
+        assert_eq!(
+            view.empty_question(&str::to_owned),
+            LISTED,
+            "one came later"
+        );
         let _ = view.update(Message::Loaded(Err(denied())));
-        assert_eq!(view.empty_question(), LISTED, "home can't be read");
+        assert_eq!(
+            view.empty_question(&str::to_owned),
+            LISTED,
+            "home can't be read"
+        );
         let _ = view.update(Message::EmptyRequested);
-        assert_ne!(view.empty_question(), ALL, "nor when that is asked about");
+        assert_ne!(
+            view.empty_question(&str::to_owned),
+            ALL,
+            "nor when that is asked about"
+        );
     }
 
     #[test]
@@ -1697,7 +1722,7 @@ mod tests {
         assert_eq!(view.set_disks(&both[1..], true).units(), 0);
         assert_eq!(names(&view.items), ["b"]);
         // The question is still about both; nothing happens to the one away.
-        assert!(view.empty_question().contains("2 items"));
+        assert!(view.empty_question(&str::to_owned).contains("2 items"));
 
         // Plugged in, out and in again while a read is running: only the
         // answer to the last read counts.
@@ -1715,7 +1740,7 @@ mod tests {
     fn a_disk_mounted_twice_shows_its_items_once() {
         let (mut view, root, usb, _) = with_disks("twice");
         // A link to the top folder plays the second mount point.
-        let again = root.0.join("again");
+        let again = root.join("again");
         std::os::unix::fs::symlink(&usb, &again).unwrap();
         items_on(&usb, &["a"]);
         let _ = view.set_disks(&[mount(&usb, "USB"), mount(&again, "USB")], true);
@@ -1741,7 +1766,7 @@ mod tests {
         assert_eq!(names(&view.items), ["a"]);
         let _ = view.update(Message::EmptyRequested);
         assert_eq!(
-            view.empty_question(),
+            view.empty_question(&str::to_owned),
             "Permanently delete 1 item in the trash? This includes the disk “nas”."
         );
     }
@@ -1751,7 +1776,7 @@ mod tests {
         let (mut view, root, ..) = with_disks("many");
         let mut mounts = Vec::new();
         for n in 0..3 {
-            let topdir = root.0.join(format!("disk{n}"));
+            let topdir = root.join(format!("disk{n}"));
             items_on(&topdir, &["x"]);
             mounts.push(mount(&topdir, &format!("D{n}")));
         }
@@ -1762,9 +1787,99 @@ mod tests {
         }
         let _ = view.update(Message::EmptyRequested);
         assert_eq!(
-            view.empty_question(),
+            view.empty_question(&str::to_owned),
             "Permanently delete 3 items in the trash? This includes the disk “D0” and 2 others."
         );
+    }
+
+    #[test]
+    fn a_disk_name_cannot_disguise_the_question() {
+        let (mut view, root, usb, _) = with_disks("disguised");
+        let found = items_on(&usb, &["x"]);
+        let _ = view.set_disks(&[mount(&usb, "a\u{202e}b\nc")], true);
+        answer(&mut view, &usb, Ok(found));
+        let _ = view.update(Message::EmptyRequested);
+        let question = view.empty_question(&str::to_owned);
+        assert!(question.contains("“a\u{fffd}b\u{fffd}c”"), "{question}");
+
+        // A disk only a delete told about is named after its folder.
+        let topdir = root.join("d\u{202e}e");
+        let found = items_on(&topdir, &["y"]);
+        view.note_trashed(&found.items[0].id);
+        let noted = view.disks.iter().find(|disk| disk.topdir == topdir);
+        assert_eq!(noted.map(|disk| disk.name.as_str()), Some("d\u{fffd}e"));
+    }
+
+    #[test]
+    fn a_long_disk_name_is_cut_between_whole_characters() {
+        // A joined emoji and a letter with an accent of its own, wherever
+        // in the name the cut falls.
+        for part in [
+            "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}",
+            "e\u{301}\u{302}",
+        ] {
+            for before in 0..40 {
+                let label = format!("{}{part}{}", "a".repeat(before), "b".repeat(39 - before));
+                let shown = disk_name(OsStr::new(&label));
+                assert!(shown.contains('\u{2026}'), "{shown:?} is not cut");
+                let pieces = |c: char| shown.matches(c).count();
+                let whole = shown.matches(part).count();
+                for c in part.chars().filter(|c| *c != '\u{200d}') {
+                    assert_eq!(pieces(c), whole, "{before}: {shown:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_reason_in_a_note_cannot_disguise_it() {
+        let (mut view, _root, usb, _) = with_disks("reason");
+        let (usb_disk, nas) = (mount(&usb, "USB"), _root.join("nas"));
+        let _ = view.set_disks(&[usb_disk, mount(&nas, "NAS")], true);
+        // The home trash's note shows only above a list with something in it.
+        answer(&mut view, &nas, Ok(items_on(&nas, &["y"])));
+        let hostile = || VfsError::Other {
+            message: "no\u{202e}gpj\nhere".to_owned(),
+        };
+        answer(&mut view, &usb, Err(hostile()));
+        let _ = view.update(Message::Loaded(Err(hostile())));
+        let notes = view.notes();
+        assert_eq!(notes.len(), 2);
+        for note in notes {
+            assert!(note.contains("no\u{fffd}gpj\u{fffd}here"), "{note:?}");
+        }
+    }
+
+    /// The question as drawn, names and all, beside its buttons. At widths
+    /// where it can be read: narrower ones are a matter of the layout (#278).
+    #[test]
+    fn the_empty_question_shows_unusual_disk_names_in_a_narrow_window() {
+        let (mut view, _root, usb, nas) = with_disks("narrow-question");
+        let flag = "\u{1f3f4}\u{e0067}\u{e0062}\u{e0073}\u{e0063}\u{e0074}\u{e007f}";
+        let mounts = [mount(&usb, flag), mount(&nas, "a\u{202e}b\nc")];
+        let found = [items_on(&usb, &["x"]), items_on(&nas, &["y"])];
+        let _ = view.set_disks(&mounts, true);
+        for (disk, found) in [&usb, &nas].into_iter().zip(found) {
+            answer(&mut view, disk, Ok(found));
+        }
+        let _ = view.update(Message::EmptyRequested);
+        let question = view.empty_question(&str::to_owned);
+        for name in [flag, "a\u{fffd}b\u{fffd}c"] {
+            assert!(question.contains(&format!("“{name}”")), "{question:?}");
+        }
+        let theme = Theme::classic(midgard::theme::Mode::Light);
+        for width in [600.0, 700.0, 900.0] {
+            let size = iced::Size::new(width, 400.0);
+            let mut ui =
+                iced_test::Simulator::with_size(iced::Settings::default(), size, view.view(&theme));
+            let words = ui.find(question.as_str()).expect("the question, whole");
+            let cancel = ui.find(tr!("action-cancel").as_str()).expect("Cancel");
+            let (words, cancel) = (words.bounds(), cancel.bounds());
+            assert!(words.width > 200.0, "{width}: {words:?}");
+            assert!(words.x >= 0.0 && words.y >= 0.0, "{width}: {words:?}");
+            assert!(words.x + words.width <= cancel.x, "{width}: {words:?}");
+            assert!(words.y + words.height <= size.height, "{width}: {words:?}");
+        }
     }
 
     /// The "really empty the trash?" strip replaces the toolbar above the
@@ -1795,11 +1910,7 @@ mod tests {
         }
 
         // One real item, trashed into a folder of the test's own.
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-trashview-scroll-{}",
-            std::process::id()
-        ));
-        std::fs::create_dir_all(&root).expect("a scratch folder");
+        let root = crate::test_dir::TestDir::new("trashview-scroll");
         std::fs::write(root.join("a.txt"), b"x").expect("a file");
         let id = trash::trash_into(&root.join("a.txt"), &root.join("Trash")).expect("trashed");
         let item = TrashedItem {
@@ -1812,7 +1923,6 @@ mod tests {
         };
         let mut view = TrashView::new(true);
         let _ = view.update(Message::Loaded(Ok(vec![item; 100])));
-        let _ = std::fs::remove_dir_all(&root);
 
         let theme = Theme::classic(midgard::theme::Mode::Light);
         let font = midgard::convert::ui_font(&theme);
@@ -1867,10 +1977,10 @@ mod tests {
     #[tokio::test]
     async fn what_another_program_does_to_the_trash_shows_in_the_list() {
         let (mut view, root, usb, _) = with_disks("watched");
-        let trash = root.0.join("Trash");
+        let trash = root.join("Trash");
         let throw_away = |name: &str| {
-            std::fs::write(root.0.join(name), b"x").unwrap();
-            trash::trash_into(&root.0.join(name), &trash).unwrap()
+            std::fs::write(root.join(name), b"x").unwrap();
+            trash::trash_into(&root.join(name), &trash).unwrap()
         };
         throw_away("first");
         items_on(&usb, &["a"]);
@@ -1927,7 +2037,7 @@ mod tests {
         // Empty folders: removing them reports no file, only the end.
         let make = || {
             for half in ["files", "info"] {
-                std::fs::create_dir_all(root.0.join("Trash").join(half)).unwrap();
+                std::fs::create_dir_all(root.join("Trash").join(half)).unwrap();
             }
         };
         make();
@@ -1939,7 +2049,7 @@ mod tests {
             let _ = next_change(changes).await;
         }
 
-        std::fs::remove_dir_all(root.0.join("Trash")).unwrap();
+        std::fs::remove_dir_all(root.join("Trash")).unwrap();
         for mut changes in changes {
             // However many messages, the last one is followed by the end.
             assert!(next_change(&mut changes).await.is_some());
@@ -2029,7 +2139,7 @@ mod tests {
         assert_eq!(view.items.len(), 2);
         assert_eq!(names(&view.asked), ["a"]);
         assert_eq!(
-            view.empty_question(),
+            view.empty_question(&str::to_owned),
             "Permanently delete 1 item in the trash? This includes the disk “USB”."
         );
     }

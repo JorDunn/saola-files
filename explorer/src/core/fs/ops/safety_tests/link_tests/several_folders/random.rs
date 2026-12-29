@@ -7,6 +7,7 @@
 //! server that doesn't say where a link leads, an item picked through one is
 //! whatever its path leads to at its turn, unless something arrived on it.
 
+use crate::test_dir::TestDir;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashSet, VecDeque};
 
@@ -641,8 +642,8 @@ fn name_of(path: &Path) -> &str {
 
 /// Three folders with a random tree each: files that all differ, and links to
 /// folders and to files.
-fn tree(dice: &mut Dice) -> PathBuf {
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+fn tree(dice: &mut Dice) -> TestDir {
+    let root = tempdir().canonical();
     let mut folders: Vec<PathBuf> = PICKED_FROM.iter().map(|name| root.join(name)).collect();
     folders.iter().for_each(folder);
     for _ in 0..2 {
@@ -780,7 +781,6 @@ async fn random_operations_from_several_folders_match_a_model_of_the_disk() {
         assert_eq!(model.items(), before, "{run:?}");
         model.run(&picks, &dest);
         if model.void {
-            cleanup(root);
             continue;
         }
 
@@ -808,7 +808,7 @@ async fn random_operations_from_several_folders_match_a_model_of_the_disk() {
         let after = all_items(&root);
         let expected = model.items();
         if after != expected {
-            let short = |path: &Path| path.strip_prefix(&root).unwrap_or(path).to_path_buf();
+            let short = |path: &Path| path.strip_prefix(&*root).unwrap_or(path).to_path_buf();
             let listed = |items: &BTreeMap<PathBuf, Item>, other: &BTreeMap<PathBuf, Item>| {
                 items
                     .iter()
@@ -834,7 +834,6 @@ async fn random_operations_from_several_folders_match_a_model_of_the_disk() {
         copies += usize::from(run.kind == OpKind::Copy);
         blind += usize::from(model.untold > 0);
         linked += usize::from(std::fs::canonicalize(&dest).is_ok_and(|real| real != dest));
-        cleanup(root);
     }
     let reached = [
         left,

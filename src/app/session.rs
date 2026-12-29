@@ -327,31 +327,14 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::path::{Path, PathBuf};
+    use crate::test_dir::TestDir;
+    use std::path::Path;
 
     use skidbladnir::config::{Config, SortKey, View};
     use skidbladnir::ui::dirview::Message as ViewMessage;
     use skidbladnir::ui::explorer::ViewIdSource;
 
     use super::*;
-
-    /// A scratch directory removed on drop (see `core::state`'s tests).
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir()
-                .join(format!("skidbladnir-session-{}-{name}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("create scratch dir");
-            Scratch(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
 
     fn grid_by_size() -> FolderPrefs {
         FolderPrefs {
@@ -406,8 +389,8 @@ mod tests {
 
     #[test]
     fn a_saved_folder_restores_after_leaving_returning_and_relaunching() {
-        let scratch = Scratch::new("roundtrip");
-        let path = scratch.0.join("state.toml");
+        let scratch = TestDir::new("roundtrip");
+        let path = scratch.join("state.toml");
         let (mut session, id, mut view) = launch(&path, "/a");
         assert_eq!(view.prefs(), defaults());
 
@@ -431,8 +414,8 @@ mod tests {
 
     #[test]
     fn an_unsaved_folder_inherits_the_carried_settings_and_writes_no_row() {
-        let scratch = Scratch::new("carry");
-        let path = scratch.0.join("state.toml");
+        let scratch = TestDir::new("carry");
+        let path = scratch.join("state.toml");
         let (mut session, id, mut view) = launch(&path, "/a");
         view.set_prefs(grid_by_size());
         session.view_updated(id, &mut view);
@@ -447,8 +430,8 @@ mod tests {
 
     #[test]
     fn changing_a_setting_in_an_unsaved_folder_writes_its_row() {
-        let scratch = Scratch::new("change");
-        let path = scratch.0.join("state.toml");
+        let scratch = TestDir::new("change");
+        let path = scratch.join("state.toml");
         let (mut session, id, mut view) = launch(&path, "/a");
         view.set_prefs(grid_by_size());
         session.view_updated(id, &mut view);
@@ -466,8 +449,8 @@ mod tests {
 
     #[test]
     fn last_location_is_recorded_only_once_the_folder_has_listed() {
-        let scratch = Scratch::new("last");
-        let path = scratch.0.join("state.toml");
+        let scratch = TestDir::new("last");
+        let path = scratch.join("state.toml");
         let mut session = session_at(&path);
         let id = ViewIdSource::default().alloc();
         // A view the way `open_target` builds it: not loading, not listed.
@@ -493,8 +476,8 @@ mod tests {
 
     #[test]
     fn a_failed_listing_never_becomes_the_last_location() {
-        let scratch = Scratch::new("failed");
-        let path = scratch.0.join("state.toml");
+        let scratch = TestDir::new("failed");
+        let path = scratch.join("state.toml");
         let mut session = session_at(&path);
         let id = ViewIdSource::default().alloc();
         let mut view =
@@ -526,8 +509,8 @@ mod tests {
 
     #[test]
     fn a_dead_last_location_falls_back_home_and_is_forgotten() {
-        let scratch = Scratch::new("dead");
-        let path = scratch.0.join("state.toml");
+        let scratch = TestDir::new("dead");
+        let path = scratch.join("state.toml");
         let mut store = Store::load(Some(path.clone()));
         store.state.last_location = Some("file:///gone/forever".to_owned());
         store.save().expect("saves");
@@ -553,8 +536,8 @@ mod tests {
 
     #[test]
     fn resizes_cause_no_writes_until_a_flush_signal() {
-        let scratch = Scratch::new("resize");
-        let path = scratch.0.join("state.toml");
+        let scratch = TestDir::new("resize");
+        let path = scratch.join("state.toml");
         let (mut session, _, _) = launch(&path, "/a");
         let before = session.attempts;
         for n in 0..50_u8 {
@@ -576,8 +559,8 @@ mod tests {
 
     #[test]
     fn a_flush_with_nothing_dirty_writes_nothing() {
-        let scratch = Scratch::new("clean");
-        let path = scratch.0.join("state.toml");
+        let scratch = TestDir::new("clean");
+        let path = scratch.join("state.toml");
         let (mut session, id, mut view) = launch(&path, "/a");
         std::fs::remove_file(&path).expect("remove the file written at launch");
         let before = session.attempts;
@@ -597,8 +580,8 @@ mod tests {
     #[test]
     fn a_failing_write_is_attempted_once_per_flush_signal_and_warned_once() {
         // The state file's parent is a regular file, so the write fails.
-        let scratch = Scratch::new("unwritable");
-        let blocker = scratch.0.join("blocker");
+        let scratch = TestDir::new("unwritable");
+        let blocker = scratch.join("blocker");
         std::fs::write(&blocker, "x").expect("write");
         let path = blocker.join("state.toml");
         let (mut session, _, _) = launch(&path, "/a");

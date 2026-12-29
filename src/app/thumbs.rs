@@ -462,8 +462,8 @@ mod tests {
 /// thumbnail cache is a temporary directory.
 #[cfg(test)]
 mod on_screen_tests {
+    use crate::test_dir::TestDir;
     use std::collections::BTreeSet;
-    use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
 
     use iced::keyboard::{Modifiers, key::Named};
@@ -481,32 +481,12 @@ mod on_screen_tests {
 
     const NONE: Modifiers = Modifiers::empty();
 
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "skidbladnir-onscreen-{}-{label}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("a temporary directory");
-            Scratch(path)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     fn name(n: usize) -> String {
         format!("p{n:04}.png")
     }
 
     /// A window on a local folder of `count` images, `p0000.png` onwards.
-    fn screen(scratch: &Scratch, count: usize, grid: bool, height: f32) -> Screen {
+    fn screen(scratch: &TestDir, count: usize, grid: bool, height: f32) -> Screen {
         let contents = if grid { "view = \"grid\"" } else { "" };
         let mut app = App::new(
             config::Config::parse(contents).expect("valid TOML"),
@@ -514,7 +494,7 @@ mod on_screen_tests {
             core::state::Store::default(),
         )
         .0;
-        app.thumb_cache_root = Some(scratch.0.join("cache"));
+        app.thumb_cache_root = Some(scratch.join("cache"));
         let entries = (0..count)
             .map(|n| FileEntry {
                 name: name(n).into(),
@@ -525,7 +505,7 @@ mod on_screen_tests {
                 mode: None,
             })
             .collect();
-        let dir = Location::local(scratch.0.join("pictures"));
+        let dir = Location::local(scratch.join("pictures"));
         let mut screen = Screen::new(app, 1100.0, height);
         let id = screen.app.focused;
         screen.update(directory_message((
@@ -574,7 +554,7 @@ mod on_screen_tests {
     #[tokio::test]
     async fn end_page_keys_and_the_wheel_ask_for_the_tiles_on_screen() {
         for grid in [true, false] {
-            let scratch = Scratch::new(&format!("keys-{grid}"));
+            let scratch = TestDir::new(&format!("keys-{grid}"));
             let mut screen = screen(&scratch, 1000, grid, 720.0);
             assert_on_screen_requested(&mut screen, "at the top");
             assert!(requested(&screen.app).len() < 100, "bounded at the top");
@@ -604,7 +584,7 @@ mod on_screen_tests {
 
     #[tokio::test]
     async fn resizing_a_window_asks_for_the_newly_drawn_tiles() {
-        let scratch = Scratch::new("resize");
+        let scratch = TestDir::new("resize");
         let mut screen = screen(&scratch, 60, true, 500.0);
         // Tall enough that everything fits and nothing scrolls.
         screen.resize(1100.0, 3000.0);
@@ -614,7 +594,7 @@ mod on_screen_tests {
 
     #[tokio::test]
     async fn a_tall_window_is_filled_from_the_first_frame() {
-        let scratch = Scratch::new("tall");
+        let scratch = TestDir::new("tall");
         let mut screen = screen(&scratch, 60, true, 3000.0);
         let shown = assert_on_screen_requested(&mut screen, "first frame");
         assert_eq!(shown.len(), 60);
@@ -650,7 +630,7 @@ mod on_screen_tests {
 
     #[tokio::test]
     async fn switching_view_asks_for_what_the_new_view_draws() {
-        let scratch = Scratch::new("fits");
+        let scratch = TestDir::new("fits");
         // 60 files overflow this window as a list and fit it as a grid.
         let mut screen = screen(&scratch, 60, false, 1500.0);
         screen.press(Named::End, NONE);
@@ -665,7 +645,7 @@ mod on_screen_tests {
 
     #[tokio::test]
     async fn files_scrolled_away_give_up_their_place_in_the_queue() {
-        let scratch = Scratch::new("queue");
+        let scratch = TestDir::new("queue");
         let mut screen = screen(&scratch, 1000, true, 720.0);
         assert_eq!(screen.app.thumb_inflight.len(), super::THUMB_MAX_CONCURRENT);
         screen.press(Named::End, NONE);
@@ -692,7 +672,7 @@ mod on_screen_tests {
 
     #[tokio::test]
     async fn sorting_asks_for_what_moved_into_view() {
-        let scratch = Scratch::new("sort");
+        let scratch = TestDir::new("sort");
         let mut screen = screen(&scratch, 1000, true, 720.0);
         screen.press(Named::End, NONE);
         screen.resize(1100.0, 720.0);
@@ -703,7 +683,7 @@ mod on_screen_tests {
 
     #[tokio::test]
     async fn a_removed_file_asks_for_the_one_it_pulls_into_view() {
-        let scratch = Scratch::new("removed");
+        let scratch = TestDir::new("removed");
         let mut screen = screen(&scratch, 1000, true, 720.0);
         assert!(!requested(&screen.app).contains(&name(56)));
         // The number of rows stays the same, so nothing scrolls or resizes.
@@ -714,7 +694,7 @@ mod on_screen_tests {
 
     #[tokio::test]
     async fn a_refreshed_listing_asks_for_what_it_draws() {
-        let scratch = Scratch::new("refresh");
+        let scratch = TestDir::new("refresh");
         let mut screen = screen(&scratch, 1000, true, 720.0);
         screen.press(Named::End, NONE);
         screen.resize(1100.0, 720.0);
@@ -727,7 +707,7 @@ mod on_screen_tests {
 
     #[tokio::test]
     async fn a_file_added_by_the_watcher_is_asked_for() {
-        let scratch = Scratch::new("added");
+        let scratch = TestDir::new("added");
         let mut screen = screen(&scratch, 1000, true, 720.0);
         screen.press(Named::End, NONE);
         screen.resize(1100.0, 720.0);
@@ -743,7 +723,7 @@ mod on_screen_tests {
 
     #[tokio::test]
     async fn leaving_a_folder_empties_the_queue() {
-        let scratch = Scratch::new("leave");
+        let scratch = TestDir::new("leave");
         let mut screen = screen(&scratch, 1000, true, 720.0);
         assert!(!screen.app.thumb_queue.is_empty());
         // One more, waiting to hear what kind of file it is.
@@ -756,7 +736,7 @@ mod on_screen_tests {
             .app
             .thumb_awaiting_sniff
             .insert(parked.location.clone(), parked);
-        let next = Location::local(scratch.0.join("elsewhere"));
+        let next = Location::local(scratch.join("elsewhere"));
         send(
             &mut screen,
             dirview::Message::BreadcrumbClicked(next.clone()),
@@ -783,7 +763,7 @@ mod on_screen_tests {
 /// the task that makes it until the test says so.
 #[cfg(test)]
 mod changing_file_tests {
-    use std::path::PathBuf;
+    use crate::test_dir::TestDir;
     use std::time::{Duration, SystemTime};
 
     use iced::Task;
@@ -797,23 +777,11 @@ mod changing_file_tests {
     use super::{App, FIRST_HOLD, FileStamp, Message, THUMB_MAX_CONCURRENT, Thumbnail};
     use crate::app::directory_message;
 
-    struct Scratch(PathBuf);
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    struct Scratch(TestDir);
 
     impl Scratch {
         fn new(label: &str) -> Self {
-            let path = std::env::temp_dir().join(format!(
-                "skidbladnir-changing-{}-{label}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&path);
-            std::fs::create_dir_all(&path).expect("a temporary directory");
-            Scratch(path)
+            Scratch(TestDir::new(&format!("changing-{label}")))
         }
 
         /// Writes a plain picture `name`, `side` pixels square, dated `secs`.

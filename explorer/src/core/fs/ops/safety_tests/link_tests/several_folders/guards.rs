@@ -67,7 +67,6 @@ async fn a_folder_that_holds_the_destination_is_refused_however_it_is_reached() 
             );
             assert_eq!(read(root.join("p/r/f")), NEW, "{what}");
             assert!(!present(root.join("p/r/d/r")), "{what}");
-            cleanup(root);
         }
     }
 }
@@ -96,7 +95,6 @@ async fn what_is_reached_through_a_moved_link_is_still_counted() {
         // Across two disks the link is one of them.
         let counted = 1 + usize::from(places == Places::TwoDisks);
         assert_eq!(went.files_total, counted, "{what}");
-        cleanup(root);
     }
 }
 
@@ -123,7 +121,6 @@ async fn every_item_reached_through_a_link_goes_where_no_real_path_can_be_told()
             for name in names {
                 assert_eq!(read(root.join("dst").join(name)), NEW, "{what}");
             }
-            cleanup(root);
         }
     }
 }
@@ -148,7 +145,6 @@ async fn what_arrives_through_a_linked_destination_is_not_taken_for_a_picked_ite
             assert_left_out(&went, &root.join("d/l/z"), &what);
             assert_eq!(read(root.join("a/x/z")), NEW, "{what}");
             assert_eq!(present(root.join("a/z")), kind == OpKind::Move, "{what}");
-            cleanup(root);
         }
     }
 }
@@ -234,7 +230,6 @@ async fn a_name_filled_again_inside_a_merged_folder_is_not_the_picked_item() {
                 assert_eq!(read(&up), OLD, "{what}");
                 assert_eq!(read(&old), NEW, "{what}");
             }
-            cleanup(root);
         }
     }
 }
@@ -262,7 +257,6 @@ async fn a_folder_that_took_a_picked_links_place_is_not_moved_for_it() {
         assert_left_out(&went, &root.join("dst/m/l"), &what);
         assert_eq!(read(root.join("dst/m/l/new")), NEW, "{what}");
         assert!(!present(root.join("dst/l/new")), "{what}");
-        cleanup(root);
     }
 }
 
@@ -286,7 +280,6 @@ async fn a_half_done_swap_does_not_get_the_new_folder_moved() {
                 let went = run(places, backend, OpKind::Move, &sources, &root.join("dst")).await;
                 let what = format!("{places:?} {wrong:?} at {at}: {:?}", went.errors);
                 assert!(!present(root.join("dst/l/new")), "{what}");
-                cleanup(root);
                 if !trip.tripped() {
                     break;
                 }
@@ -328,7 +321,6 @@ async fn a_write_that_failed_and_changed_nothing_leaves_nothing_out() {
         };
         assert_eq!(at, &places.at(&sources[0], true), "{what}");
         assert_eq!(read(root.join("dst/f")), OLD, "{what}");
-        cleanup(root);
     }
     // A folder never replaces a file, also when the answer is Overwrite.
     for places in TOGETHER {
@@ -349,7 +341,6 @@ async fn a_write_that_failed_and_changed_nothing_leaves_nothing_out() {
             panic!("{what}");
         };
         assert_eq!(read(root.join("dst/f")), OLD, "{what}");
-        cleanup(root);
     }
     // The freed name stays free: the last pick is gone, not replaced.
     let places = Places::TwoDisks;
@@ -374,7 +365,6 @@ async fn a_write_that_failed_and_changed_nothing_leaves_nothing_out() {
         "{:?}",
         went.errors
     );
-    cleanup(root);
 }
 
 /// An error from deep inside a picked folder names it by the path that was
@@ -407,7 +397,6 @@ async fn errors_name_the_paths_as_they_were_picked() {
             "{what}"
         );
         assert!(named.iter().all(|at| at.starts_with(&sources[0])), "{what}");
-        cleanup(root);
     }
 }
 
@@ -453,7 +442,6 @@ async fn a_lost_answer_does_not_hide_that_something_arrived() {
                         assert!(!holds_new, "{what}");
                     }
                 }
-                cleanup(root);
                 if !trip.tripped() {
                     break;
                 }
@@ -490,7 +478,6 @@ async fn a_link_stays_while_a_waiting_path_that_cannot_be_told_may_go_through_it
         assert_eq!(err, &unknown, "{what}");
         assert_eq!(target_of(root.join("dst/l")), root.join("home"), "{what}");
         assert_eq!(read(root.join("dst/z")), OLD, "{what}");
-        cleanup(root);
     }
 }
 
@@ -519,7 +506,6 @@ async fn a_file_that_overwrote_a_picked_one_is_not_moved_for_it() {
                 assert_left_out(&went, &sources[1], &what);
                 assert_eq!(read(root.join("dst/m/f")), NEW, "{what}");
             }
-            cleanup(root);
             if at > 0 && !trip.tripped() {
                 break;
             }
@@ -551,7 +537,6 @@ async fn a_local_link_to_a_file_is_replaced_from_a_server_that_hides_its_links()
         assert!(replaced.is_file(), "{what}");
         assert_eq!(read(root.join("dst/f")), NEW, "{what}");
         assert_eq!(read(root.join("home/z")), OLD, "{what}");
-        cleanup(root);
     }
 }
 
@@ -576,7 +561,6 @@ async fn a_server_that_hides_its_links_has_an_item_taken_by_its_path() {
     assert_eq!(read(root.join("a/f")), OLD);
     assert!(!present(root.join("q/f")));
     assert_eq!(read(root.join("a/z/f")), NEW);
-    cleanup(root);
 }
 
 /// The names are free, so the link and the file behind it are both moved with
@@ -601,7 +585,6 @@ async fn an_item_behind_a_link_that_was_renamed_first_is_still_moved() {
         assert_eq!(read(root.join("x/f")), NEW, "{what}");
         assert!(!present(root.join("p/f")), "{what}");
         assert_eq!(went.files_total, 0, "{what}");
-        cleanup(root);
     }
 }
 
@@ -621,7 +604,6 @@ async fn a_question_names_the_source_as_it_was_picked() {
             let asked: Vec<_> = went.names.iter().map(|c| c.source.clone()).collect();
             let picked = places.at(&root.join("via/folder/f"), true);
             assert_eq!(asked.last(), Some(&picked), "{what}");
-            cleanup(root);
         }
     }
 }
@@ -666,7 +648,6 @@ async fn a_link_to_a_file_stays_while_a_path_on_its_server_may_go_through_the_ne
         assert_eq!(target_of(root.join("dst/l")), behind, "{what}");
         assert_eq!(read(root.join("other/z")), OLD, "{what}");
         assert_eq!(read(root.join("dst/z")), b"theirs", "{what}");
-        cleanup(root);
     }
 }
 
@@ -695,6 +676,5 @@ async fn a_local_link_to_a_folder_stays_under_a_file_from_such_a_server() {
         };
         assert_eq!(err, &unknown, "{what}");
         assert_eq!(target_of(root.join("dst/f")), root.join("home"), "{what}");
-        cleanup(root);
     }
 }

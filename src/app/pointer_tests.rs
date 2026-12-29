@@ -3,6 +3,7 @@
 //! The tests walk [`Modal::all`], and `open` and `close` match every variant,
 //! so a new dialog cannot be left out.
 
+use crate::test_dir::TestDir;
 use std::path::PathBuf;
 
 use iced::{Event, Point, Rectangle, Vector, mouse, touch};
@@ -25,22 +26,11 @@ use super::view::Modal;
 use super::{App, Message, directory_message};
 
 /// Removed when the test ends. Holds the injected trash of the Trash rows.
-struct Scratch(PathBuf);
+struct Scratch(TestDir);
 
 impl Scratch {
     fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let dir =
-            std::env::temp_dir().join(format!("skidbladnir-pointer-{}-{n}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("scratch folder");
-        Scratch(dir)
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        Scratch(TestDir::new("pointer"))
     }
 }
 

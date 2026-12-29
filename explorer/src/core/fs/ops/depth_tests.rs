@@ -4,6 +4,7 @@
 use super::*;
 use crate::core::vfs::{DirEvent, ReadStream, WriteSink};
 use crate::modules::local::LocalBackend;
+use crate::test_dir::TestDir;
 use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::SystemTime;
@@ -13,19 +14,11 @@ use std::time::SystemTime;
 pub(in crate::core::fs) const STACK: usize = 256 * 1024;
 
 /// A folder for one test, removed again also when the test fails.
-pub(in crate::core::fs) struct DeepDir(PathBuf);
+pub(in crate::core::fs) struct DeepDir(TestDir);
 
 impl DeepDir {
     pub(in crate::core::fs) fn new() -> Self {
-        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let nanos = SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |elapsed| elapsed.as_nanos());
-        let dir =
-            std::env::temp_dir().join(format!("skid-deep-{}-{nanos:x}-{n}", std::process::id()));
-        std::fs::create_dir(&dir).unwrap();
-        DeepDir(dir)
+        DeepDir(TestDir::new("deep"))
     }
 
     pub(in crate::core::fs) fn at(&self, path: &str) -> PathBuf {
@@ -63,9 +56,10 @@ impl DeepDir {
 impl Drop for DeepDir {
     /// `remove_dir_all` keeps every folder on the way down open, and tests
     /// running side by side could run out of open files. So the folders go
-    /// one at a time, and it only does the rest: paths too long to name.
+    /// one at a time here, and `TestDir`, dropped after this, only removes
+    /// the rest: paths too long to name.
     fn drop(&mut self) {
-        let mut folders = vec![self.0.clone()];
+        let mut folders = vec![self.0.to_path_buf()];
         let mut next = 0;
         while let Some(folder) = folders.get(next).cloned() {
             next += 1;
@@ -80,7 +74,6 @@ impl Drop for DeepDir {
         for folder in folders.iter().rev() {
             let _ = std::fs::remove_dir(folder);
         }
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 
@@ -259,7 +252,7 @@ fn a_tree_as_deep_as_the_limit_is_copied_moved_and_deleted() {
     let dir = DeepDir::new();
     let (t, out) = (dir.at("t"), dir.dir("out"));
     let end = dir.chain("t", "d", MAX_WALK_DEPTH).join("end");
-    let copied_end = out.join(end.strip_prefix(&dir.0).unwrap());
+    let copied_end = out.join(end.strip_prefix(&*dir.0).unwrap());
     let disk = OtherDisk::plain();
 
     let copied = run_on(&disk, request(OpKind::Copy, &t, &out));
@@ -309,7 +302,7 @@ fn a_move_on_one_disk_takes_a_tree_of_any_depth_in_one_step() {
         .block_on(execute(request, tx, resolve));
     assert!(matches!(rx.try_recv(), Ok(OpEvent::Moved(_))));
     assert_eq!(errors(rx.try_recv().unwrap()), []);
-    assert!(out.join(end.strip_prefix(&dir.0).unwrap()).exists());
+    assert!(out.join(end.strip_prefix(&*dir.0).unwrap()).exists());
     assert!(!dir.at("t").exists());
 }
 

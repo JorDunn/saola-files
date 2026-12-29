@@ -17,14 +17,21 @@
 //! Cancel. Escape cancels from anywhere, Tab and Left/Right move the focus,
 //! Enter presses the focused button. Every other key does nothing, and so
 //! does a key that is merely still held down ([`key_message`]).
+//!
+//! # Small windows
+//!
+//! The delete button is offered only while the name and "cannot be undone"
+//! are drawn whole beside it. A window too small for that gets Cancel alone,
+//! and the keyboard follows: the view reports what it shows
+//! ([`Message::Offered`]), and until it has, the focus can't leave Cancel.
 
 use std::ffi::OsStr;
 
 use iced::keyboard;
 use iced::keyboard::key::Named;
 use iced::widget::text::Wrapping;
-use iced::widget::{Space, button, container, row, text};
-use iced::{Center, Element, Fill, Length};
+use iced::widget::{button, column, container, row, text};
+use iced::{Center, Element, Fill, Length, Padding, Pixels};
 use midgard::icon::{self, Icon};
 use midgard::theme::PADDINGS;
 use midgard::{Chrome, ColorExt, Theme, convert, overflow, style, widget};
@@ -34,11 +41,17 @@ use crate::tr;
 use crate::ui::display_name;
 use crate::ui::fresh_pointer::FreshPointer;
 use crate::ui::pinned_footer::PinnedFooter;
+use crate::ui::short_window::{Ends, Fit, FittedLine, ShortWindow, WholeLines, WrappedName};
 
 /// Roughly how many lines of the title the name may take, so that the whole
 /// question can normally be read in a small window. The buttons don't rely
-/// on it; see [`PinnedFooter`].
+/// on it: a window too short for the question gets the short one, see
+/// [`ShortWindow`].
 const NAME_LINES: f32 = 1.5;
+
+/// The same for a window too short for that: about half a line, so that the
+/// widest letters still fit one.
+const SHORT_NAME_LINES: f32 = 0.6;
 
 /// Which button Enter presses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -60,6 +73,9 @@ pub enum Message {
     /// Tab and friends. There are two buttons, so "the other one" is the
     /// answer in either direction.
     FocusMoved,
+    /// From the view: whether the delete button is on screen, with the whole
+    /// question above it.
+    Offered(bool),
 }
 
 /// What the person decided.
@@ -74,6 +90,8 @@ pub enum Outcome {
 pub struct ConfirmDelete {
     locations: Vec<Location>,
     focus: Focus,
+    /// See [`Message::Offered`]. Only the drawn dialog sets it.
+    offered: bool,
 }
 
 impl ConfirmDelete {
@@ -81,6 +99,7 @@ impl ConfirmDelete {
         ConfirmDelete {
             locations,
             focus: Focus::default(),
+            offered: false,
         }
     }
 
@@ -109,32 +128,46 @@ impl ConfirmDelete {
             }),
             Message::FocusMoved => {
                 self.focus = match self.focus {
-                    Focus::Cancel => Focus::Delete,
-                    Focus::Delete => Focus::Cancel,
+                    Focus::Cancel if self.offered => Focus::Delete,
+                    _ => Focus::Cancel,
                 };
+                None
+            }
+            Message::Offered(offered) => {
+                self.offered = offered;
+                if !offered {
+                    self.focus = Focus::Cancel;
+                }
                 None
             }
         }
     }
 
-    /// "Delete “a.txt” permanently?" for one item, a count for more.
-    /// The name is made readable and cut in the middle to `name_units`, so
-    /// no name can garble the question or push the buttons out of view.
-    fn title(&self, name_units: usize) -> String {
-        let name = self
-            .locations
+    /// The first item's name, made safe to read.
+    fn name(&self) -> String {
+        self.locations
             .first()
             .map(|location| match location.path.file_name() {
                 Some(name) => display_name::readable(name),
                 None => display_name::readable(OsStr::new(&location.to_string())),
             })
-            .unwrap_or_default();
-        let name = display_name::elide_middle(&name, name_units);
+            .unwrap_or_default()
+    }
+
+    /// "Delete “a.txt” permanently?" for one item, a count for more, with
+    /// `name` as it is to be shown.
+    fn sentence(&self, name: &str) -> String {
         tr!(
             "confirm-delete-title",
             count = self.locations.len(),
             name = name
         )
+    }
+
+    /// The sentence with the name cut in the middle to `name_units`, so no
+    /// name can push the buttons out of view.
+    fn title(&self, name_units: usize) -> String {
+        self.sentence(&display_name::elide_middle(&self.name(), name_units))
     }
 }
 
@@ -167,53 +200,165 @@ pub fn key_message(event: &keyboard::Event) -> Option<Message> {
     }
 }
 
-pub fn view<'a>(t: &'a Theme, dialog: &'a ConfirmDelete) -> Element<'a, Message> {
-    // `WordOrGlyph`: a long name without spaces wraps instead of running out
-    // of the card.
-    let name_units = overflow::unit_budget(
-        t.sizes.dialog_width * NAME_LINES,
-        t.typography.roles.dialog_title.size,
-    );
-    let title = text(dialog.title(name_units))
-        .size(t.typography.roles.dialog_title.size)
-        .font(convert::display_font(t))
-        .color(t.ground(Chrome::Window).text.primary.into_iced())
-        .wrapping(Wrapping::WordOrGlyph)
-        .width(Fill);
-    let body = text(tr!("confirm-delete-body"))
-        .size(t.typography.roles.secondary.size)
-        .font(convert::ui_font_regular(t))
-        .color(t.ground(Chrome::Window).text.secondary.into_iced())
-        .width(Fill);
+/// How many of the view's versions, from the first, have the delete button.
+const WITH_DELETE: usize = 6;
 
-    // If the window is too small for all of it, the title gives way first,
-    // then the warning, and the buttons never do. How tall the text is
-    // depends on the installed fonts, so this can't be settled by limiting
-    // the name alone.
-    let spacing = t.sizes.popover_padding / 2.0;
-    let words = PinnedFooter::new(
-        container(title).clip(true),
-        container(body).clip(true),
-        spacing,
-    );
-    let content = PinnedFooter::new(words, footer(t, dialog.focus), spacing);
+pub fn view<'a>(t: &'a Theme, dialog: &'a ConfirmDelete) -> Element<'a, Message> {
+    let gap = t.sizes.popover_padding / 2.0;
+    let edge = t.sizes.pill_gap / 2.0;
+    let around_a_small_one = Padding::from([edge, t.sizes.popover_padding]);
+
+    // `WordOrGlyph`: a long name without spaces wraps instead of running out
+    // of the card. The buttons sit side by side in the usual strip, or, where
+    // a font makes them too wide for that, one under the other without it.
+    let roomy = |name_lines: f32, stacked: bool| {
+        let fit = Fit::default();
+        let size = t.typography.roles.dialog_title.size;
+        let name_units = overflow::unit_budget(t.sizes.dialog_width * name_lines, size);
+        let title = WrappedName::new(
+            dialog.title(name_units),
+            size,
+            convert::display_font(t),
+            t.ground(Chrome::Window).text.primary.into_iced(),
+            fit.clone(),
+        );
+        let words = words(t, title.into(), size, tr!("confirm-delete-body"), gap);
+        let pair = buttons(
+            t,
+            dialog.focus,
+            PADDINGS.dialog_button,
+            fit.clone(),
+            stacked,
+        );
+        let footer = if stacked {
+            pair
+        } else {
+            widget::footer_strip(t, Chrome::Window, pair)
+        };
+        let card = card(t, words, footer, gap, t.sizes.popover_padding.into());
+        (card, fit)
+    };
+    // For a window too small even for that: the name on one smaller line, cut
+    // to the width there really is, over smaller buttons.
+    let cramped = |body: String| {
+        let fit = Fit::default();
+        let size = t.typography.roles.body.size;
+        let title = FittedLine::new(
+            dialog.name(),
+            |name| dialog.sentence(name),
+            size,
+            convert::display_font(t),
+            t.ground(Chrome::Window).text.primary.into_iced(),
+            fit.clone(),
+        );
+        let words = words(t, title.into(), size, body, 0.0);
+        let footer = buttons(t, dialog.focus, PADDINGS.pill_button, fit.clone(), true);
+        (card(t, words, footer, edge, around_a_small_one), fit)
+    };
+    // Where the question can't be shown whole it isn't asked: Cancel alone,
+    // under a line saying why if there is room for one.
+    let too_small = |said: bool| {
+        let why: Element<'a, Message> = if said {
+            body_text(t, tr!("confirm-delete-too-small"))
+        } else {
+            column![].into()
+        };
+        let cancel = cancel_button(t, true, PADDINGS.pill_button);
+        let card = card(t, why, cancel, edge, around_a_small_one);
+        (card, Fit::default())
+    };
+
+    let offered = dialog.offered;
+    ShortWindow::new(vec![
+        roomy(NAME_LINES, false),
+        roomy(SHORT_NAME_LINES, false),
+        roomy(NAME_LINES, true),
+        roomy(SHORT_NAME_LINES, true),
+        cramped(tr!("confirm-delete-body")),
+        cramped(tr!("confirm-delete-body-short")),
+        too_small(true),
+        too_small(false),
+    ])
+    .on_chosen(move |chosen| {
+        let now = chosen < WITH_DELETE;
+        (now != offered).then_some(Message::Offered(now))
+    })
+    .into()
+}
+
+/// The dialog's surface with `words` over `footer`, `spacing` apart.
+///
+/// The buttons are pinned: if even this doesn't fit, the words give way.
+fn card<'a>(
+    t: &'a Theme,
+    words: Element<'a, Message>,
+    footer: Element<'a, Message>,
+    spacing: f32,
+    padding: Padding,
+) -> Element<'a, Message> {
+    let content = PinnedFooter::new(words, footer, spacing);
     container(container(content).width(Length::Fixed(t.sizes.dialog_width)))
         .style(style::dialog::surface(t, Chrome::Window))
-        .padding(t.sizes.popover_padding)
+        .padding(padding)
         .into()
 }
 
-fn footer<'a>(t: &'a Theme, focus: Focus) -> Element<'a, Message> {
-    let label = |words: String| {
-        text(words)
-            .size(t.typography.roles.body.size)
-            .font(convert::ui_font(t))
+fn body_text<'a>(t: &'a Theme, words: String) -> Element<'a, Message> {
+    text(words)
+        .size(t.typography.roles.secondary.size)
+        .font(convert::ui_font_regular(t))
+        .color(t.ground(Chrome::Window).text.secondary.into_iced())
+        .wrapping(Wrapping::WordOrGlyph)
+        .width(Fill)
+        .into()
+}
+
+/// The title and the warning under it, `gap` apart. Only whole lines are
+/// drawn.
+fn words<'a>(
+    t: &'a Theme,
+    title: Element<'a, Message>,
+    size: f32,
+    body: String,
+    gap: f32,
+) -> Element<'a, Message> {
+    let line = |size: f32| {
+        iced::widget::text::LineHeight::default()
+            .to_absolute(Pixels(size))
+            .0
     };
+    column![
+        WholeLines::new(title, line(size)),
+        WholeLines::new(body_text(t, body), line(t.typography.roles.secondary.size)),
+    ]
+    .spacing(gap)
+    .into()
+}
+
+fn button_label<'a>(t: &'a Theme, words: String) -> iced::widget::Text<'a> {
+    text(words)
+        .size(t.typography.roles.body.size)
+        .font(convert::ui_font(t))
+}
+
+fn cancel_button<'a>(t: &'a Theme, focused: bool, padding: [f32; 2]) -> Element<'a, Message> {
+    button(button_label(t, tr!("action-cancel")))
+        .style(style::button::emphasis(t, Chrome::Window, focused))
+        .padding(padding)
+        .on_press(Message::CancelRequested)
+        .into()
+}
+
+/// Cancel at one end, delete at the other.
+fn buttons<'a>(
+    t: &'a Theme,
+    focus: Focus,
+    padding: [f32; 2],
+    fit: Fit,
+    stacked: bool,
+) -> Element<'a, Message> {
     let on_delete = focus == Focus::Delete;
-    let cancel = button(label(tr!("action-cancel")))
-        .style(style::button::emphasis(t, Chrome::Window, !on_delete))
-        .padding(PADDINGS.dialog_button)
-        .on_press(Message::CancelRequested);
+    let cancel = cancel_button(t, !on_delete, padding);
 
     // The glyph is tinted here, not by the button, so it follows the label:
     // the label of a filled control, or of one at rest.
@@ -226,28 +371,24 @@ fn footer<'a>(t: &'a Theme, focus: Focus) -> Element<'a, Message> {
     let delete = button(
         row![
             icon::icon(t, Icon::Trash2, t.sizes.icon_row, glyph),
-            label(tr!("confirm-delete-button")),
+            button_label(t, tr!("confirm-delete-button")),
         ]
         .spacing(t.sizes.pill_gap)
         .align_y(Center),
     )
     .style(style::button::emphasis(t, Chrome::Window, on_delete))
-    .padding(PADDINGS.dialog_button)
+    .padding(padding)
     .on_press(Message::DeleteRequested);
 
-    widget::footer_strip(
-        t,
-        Chrome::Window,
-        row![
-            cancel,
-            Space::new().width(Fill),
-            // The second half of a double-click on the menu's Delete row must
-            // not land here unseen.
-            FreshPointer::new(delete)
-        ]
-        .width(Fill)
-        .align_y(Center),
-    )
+    // The second half of a double-click on the menu's Delete row must not
+    // land on the delete button unseen.
+    let delete = FreshPointer::new(delete).clear_of_surroundings();
+    let ends = Ends::new(cancel, delete, t.sizes.pill_gap, fit);
+    if stacked {
+        ends.or_stacked().into()
+    } else {
+        ends.into()
+    }
 }
 
 #[cfg(test)]
@@ -308,6 +449,10 @@ mod tests {
     fn enter_cancels_until_the_focus_is_moved_to_delete() {
         let mut dialog = question(&["a"]);
         assert_eq!(dialog.focus(), Focus::Cancel);
+        // Nothing has drawn the delete button yet, so it can't be focused.
+        assert_eq!(dialog.update(Message::FocusMoved), None);
+        assert_eq!(dialog.focus(), Focus::Cancel);
+        dialog.update(Message::Offered(true));
         assert_eq!(
             dialog.update(Message::FocusedPressed),
             Some(Outcome::Cancel)
@@ -319,6 +464,13 @@ mod tests {
         );
         assert_eq!(dialog.update(Message::FocusMoved), None);
         assert_eq!(dialog.focus(), Focus::Cancel);
+        // The window shrinks under a focused delete button.
+        dialog.update(Message::FocusMoved);
+        dialog.update(Message::Offered(false));
+        assert_eq!(
+            dialog.update(Message::FocusedPressed),
+            Some(Outcome::Cancel)
+        );
     }
 
     #[test]
@@ -365,6 +517,7 @@ mod tests {
         let t = Theme::classic(midgard::theme::Mode::Light);
         let mut dialog = question(&["a"]);
         let _ = view(&t, &dialog);
+        dialog.update(Message::Offered(true));
         dialog.update(Message::FocusMoved);
         let _ = view(&t, &dialog);
     }

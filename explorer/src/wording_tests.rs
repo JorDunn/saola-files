@@ -3,6 +3,7 @@
 //! Sentences that only a private function can produce are pinned next to
 //! that function or in `i18n`'s catalogue tests.
 
+use crate::test_dir::TestDir;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
@@ -70,7 +71,7 @@ fn undo_labels() {
         original: Location::local(name),
     };
     let label = deleted.label();
-    std::fs::remove_dir_all(&dir).expect("clean up");
+    std::fs::remove_dir_all(&*dir).expect("clean up");
     assert_eq!(label, "Deleted “b\u{fffd}”");
 
     let created = UndoEntry::New { created: at("/") };
@@ -184,7 +185,7 @@ fn a_trash_record_that_cannot_be_read() {
     let info_path = trash_dir.join("info/x.trashinfo");
     std::fs::write(&info_path, "nonsense").expect("write");
     let error = trash::restore(&id);
-    std::fs::remove_dir_all(&dir).expect("clean up");
+    std::fs::remove_dir_all(&*dir).expect("clean up");
     assert_eq!(
         error.map_err(|error| error.to_string()),
         Err(format!(
@@ -195,9 +196,6 @@ fn a_trash_record_that_cannot_be_read() {
 }
 
 /// An empty temporary directory, removed by the test that asked for it.
-fn scratch(tag: &str) -> PathBuf {
-    let dir =
-        std::env::temp_dir().join(format!("skidbladnir-wording-{tag}-{}", std::process::id()));
-    std::fs::create_dir_all(&dir).expect("temp dir");
-    dir
+fn scratch(tag: &str) -> TestDir {
+    TestDir::new(tag)
 }

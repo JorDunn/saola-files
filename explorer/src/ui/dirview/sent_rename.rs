@@ -597,7 +597,7 @@ impl DirectoryView {
 mod tests {
     use std::ffi::{OsStr, OsString};
     use std::os::unix::ffi::OsStringExt;
-    use std::path::{Path, PathBuf};
+    use std::path::Path;
 
     use iced::Task;
 
@@ -607,23 +607,11 @@ mod tests {
     use crate::core::vfs::{DirEvent, Location};
 
     /// A folder on disk holding empty files, removed on drop.
-    struct Folder(PathBuf);
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    struct Folder(crate::test_dir::TestDir);
 
     impl Folder {
         fn new(names: &[&OsStr]) -> Folder {
-            static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let root = std::env::temp_dir().join(format!(
-                "skidbladnir-sent-rename-{}-{n}",
-                std::process::id()
-            ));
-            std::fs::create_dir(&root).unwrap();
+            let root = crate::test_dir::TestDir::new("sent-rename");
             for name in names {
                 std::fs::write(root.join(name), b"").unwrap();
             }

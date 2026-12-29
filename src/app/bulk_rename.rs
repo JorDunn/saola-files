@@ -325,6 +325,7 @@ async fn run(dir: Location, moves: Vec<(OsString, OsString)>) -> ApplyReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use skidbladnir::core::fs::bulk_rename::StepFailure;
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
     use skidbladnir::ui::dirview;
@@ -546,14 +547,8 @@ mod tests {
     /// over too: the names of the folder can be picked again.
     #[tokio::test]
     async fn an_undo_in_a_folder_that_is_gone_lets_names_be_picked_again() {
-        let place = std::env::temp_dir().join(format!(
-            "skidbladnir-bulk-gone-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let scratch = TestDir::new("bulk-gone");
+        let place = scratch.join("folder");
         let dir = place.to_str().expect("a plain path");
         for is_file in [false, true] {
             if is_file {

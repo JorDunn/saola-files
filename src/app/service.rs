@@ -228,6 +228,7 @@ mod private_bus;
 
 #[cfg(test)]
 mod tests {
+    use crate::test_dir::TestDir;
     use std::ffi::OsString;
     use std::path::PathBuf;
 
@@ -312,10 +313,7 @@ mod tests {
     /// a file must still show.
     #[tokio::test]
     async fn a_window_opened_to_browse_shows_a_file_that_grows() {
-        let folder =
-            std::env::temp_dir().join(format!("skidbladnir-service-grows-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&folder);
-        std::fs::create_dir(&folder).expect("a temporary directory");
+        let folder = TestDir::new("service-grows");
         std::fs::write(folder.join("a"), b"x").expect("written");
         let mut service = service();
         let opened = service.update(Message::Dbus(Event::Browse(Location::local(&folder))));
@@ -335,7 +333,6 @@ mod tests {
             .iter()
             .map(|entry| entry.size)
             .collect();
-        let _ = std::fs::remove_dir_all(&folder);
         assert_eq!(sizes, [5]);
     }
 
@@ -428,7 +425,8 @@ mod tests {
     #[tokio::test]
     async fn a_start_for_an_item_that_does_not_exist_says_so() {
         let mut service = service();
-        let gone = std::env::temp_dir().join("skid-service-no-such-item");
+        let folder = TestDir::new("service-gone");
+        let gone = folder.join("no-such-item");
         let task = service.update(Message::Dbus(Event::Reveal(Location::local(gone))));
         settle(&mut service, task).await;
         assert!(app(&service).error_notice.is_showing());
@@ -570,8 +568,8 @@ mod tests {
 
     #[tokio::test]
     async fn the_window_waits_for_an_accepted_request_and_then_closes() {
-        for (n, close) in closings().into_iter().enumerate() {
-            let Some(bus) = PrivateBus::start(&format!("close-{n}")) else {
+        for close in closings() {
+            let Some(bus) = PrivateBus::start() else {
                 eprintln!("skipped: dbus-daemon is not installed");
                 return;
             };
@@ -597,8 +595,8 @@ mod tests {
 
     #[tokio::test]
     async fn a_window_opened_by_dbus_waits_for_an_accepted_request_too() {
-        for (n, close) in closings().into_iter().enumerate() {
-            let Some(bus) = PrivateBus::start(&format!("service-{n}")) else {
+        for close in closings() {
+            let Some(bus) = PrivateBus::start() else {
                 eprintln!("skipped: dbus-daemon is not installed");
                 return;
             };
@@ -623,7 +621,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_end_of_the_wait_shows_a_request_that_is_on_its_way() {
-        let Some(bus) = PrivateBus::start("overdue") else {
+        let Some(bus) = PrivateBus::start() else {
             eprintln!("skipped: dbus-daemon is not installed");
             return;
         };
@@ -640,7 +638,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_end_of_the_wait_gives_up_the_names_before_it_exits() {
-        let Some(bus) = PrivateBus::start("idle") else {
+        let Some(bus) = PrivateBus::start() else {
             eprintln!("skipped: dbus-daemon is not installed");
             return;
         };

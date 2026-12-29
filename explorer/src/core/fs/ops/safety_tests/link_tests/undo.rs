@@ -53,7 +53,6 @@ async fn undoing_a_merge_through_a_link_takes_back_only_what_was_moved() {
             let undone = undo(went.record.expect("it moved something")).await;
             assert_eq!(undone.result, Ok(Undone::Reverted), "{at} {choice:?}");
             assert_eq!(all_items(&root), before, "{at} {choice:?}");
-            cleanup(root);
         }
     }
 }
@@ -92,7 +91,6 @@ async fn a_folder_in_the_place_of_a_link_stays_and_the_undo_says_so() {
             } else {
                 assert_eq!(all_items(&root), after, "{what}");
             }
-            cleanup(root);
         }
     }
 }
@@ -145,7 +143,6 @@ async fn an_older_undo_leaves_what_took_the_place_of_a_link_alone() {
                     assert!(undone.result.is_err(), "{what}");
                     assert_eq!(all_items(&root), after, "{what}");
                 }
-                cleanup(root);
             }
         }
     }
@@ -183,7 +180,6 @@ async fn steps_through_a_link_that_is_replaced_later_are_undone_where_they_were(
             assert_eq!(read(root.join("home/late/a")), b"a");
         }
         assert_eq!(read(root.join("home/late/skipped")), b"mine");
-        cleanup(root);
     }
 }
 
@@ -217,7 +213,6 @@ async fn an_item_that_the_same_move_replaced_is_not_mixed_up_with_the_other() {
         let undone = undo(went.record.expect("it moved something")).await;
         assert!(undone.result.is_err(), "{thing}");
         assert_eq!(all_items(&root), after, "{thing}");
-        cleanup(root);
     }
 }
 
@@ -258,7 +253,6 @@ async fn folders_of_one_name_come_back_together_or_not_at_all() {
             assert_eq!(undone.result, Ok(Undone::Reverted));
             assert_eq!(all_items(&root), before);
         }
-        cleanup(root);
     }
 }
 
@@ -306,7 +300,6 @@ async fn a_doubt_reaches_a_step_that_spells_the_folder_in_another_way() {
             assert!(undone.result.is_err(), "{refused_first}");
             assert_eq!(all_items(&root), after, "{refused_first}");
         }
-        cleanup(root);
     }
 }
 
@@ -354,7 +347,6 @@ async fn what_waits_for_its_removal_follows_to_the_real_paths() {
             !present(root.join("dst/x/pack")),
             "{place}: not in the new folder"
         );
-        cleanup(root);
     }
 }
 
@@ -398,7 +390,6 @@ async fn a_tangled_move_with_something_that_stays_is_not_undone_in_part() {
         assert!(record.plan().tangled, "{case}: {record:?}");
         assert!(undo(record).await.result.is_err(), "{case}");
         assert_eq!(all_items(&root), after, "{case}");
-        cleanup(root);
     }
 }
 
@@ -413,7 +404,7 @@ async fn a_folder_that_changed_during_a_question_is_not_taken_for_the_one_before
         "there and back",
     ];
     for change in changes {
-        let root = std::fs::canonicalize(tempdir()).unwrap();
+        let root = tempdir().canonical();
         for at in ["x", "y", "src", "src2"] {
             folder(root.join(at));
         }
@@ -476,7 +467,6 @@ async fn a_folder_that_changed_during_a_question_is_not_taken_for_the_one_before
         let told = undo(record).await.result.expect_err("it says so");
         assert!(told.contains("nothing was put back"), "{change}: {told}");
         assert_eq!(all_items(&root), after, "{change}");
-        cleanup(root);
     }
 }
 
@@ -484,7 +474,7 @@ async fn a_folder_that_changed_during_a_question_is_not_taken_for_the_one_before
 #[tokio::test]
 async fn an_undo_that_fails_puts_nothing_into_another_folder() {
     for taken in ["two/p", "two/p/second", "nested", "nothing"] {
-        let root = std::fs::canonicalize(tempdir()).unwrap();
+        let root = tempdir().canonical();
         for at in ["one/p", "two/p", "out", "foreign"] {
             folder(root.join(at));
         }
@@ -522,7 +512,6 @@ async fn an_undo_that_fails_puts_nothing_into_another_folder() {
         let undone = undo(went.record.expect("it moved something")).await;
         assert!(undone.result.is_err(), "{taken}");
         assert_eq!(all_items(&root), before, "{taken}");
-        cleanup(root);
     }
 }
 
@@ -531,7 +520,7 @@ async fn an_undo_that_fails_puts_nothing_into_another_folder() {
 #[tokio::test]
 async fn older_steps_know_a_folder_that_an_undo_made_again() {
     for older in ["rename", "move", "paste", "new"] {
-        let root = std::fs::canonicalize(tempdir()).unwrap();
+        let root = tempdir().canonical();
         for at in ["work", "elsewhere", "out/q"] {
             folder(root.join(at));
         }
@@ -596,14 +585,13 @@ async fn older_steps_know_a_folder_that_an_undo_made_again() {
             std::fs::remove_dir_all(root.join(from)).unwrap();
         }
         assert_eq!(all_items(&root), start, "{older}");
-        cleanup(root);
     }
 }
 
 /// Nothing goes through a link that took the place of a source folder.
 #[tokio::test]
 async fn nothing_goes_back_through_a_link_in_the_place_of_its_folder() {
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let root = tempdir().canonical();
     for at in ["src/in", "out", "foreign/in"] {
         folder(root.join(at));
     }
@@ -623,14 +611,13 @@ async fn nothing_goes_back_through_a_link_in_the_place_of_its_folder() {
     let before = all_items(&root);
     assert!(undo(went.record.unwrap()).await.result.is_err());
     assert_eq!(all_items(&root), before);
-    cleanup(root);
 }
 
 /// An item that was moved already is changed for another one, while the Move
 /// still asks about the next. The undo leaves that one alone.
 #[tokio::test]
 async fn an_item_changed_while_the_move_still_ran_is_not_taken_for_ours() {
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let root = tempdir().canonical();
     for at in ["src/first", "out"] {
         folder(root.join(at));
     }
@@ -658,7 +645,6 @@ async fn an_item_changed_while_the_move_still_ran_is_not_taken_for_ours() {
     assert!(undone.result.unwrap_err().contains("“first”"));
     assert!(!undone.partly);
     assert_eq!(all_items(&root), before);
-    cleanup(root);
 }
 
 /// The same for an item inside a folder that is merged into another one. A
@@ -667,7 +653,7 @@ async fn an_item_changed_while_the_move_still_ran_is_not_taken_for_ours() {
 #[tokio::test]
 async fn an_inner_item_changed_while_the_move_still_ran_is_not_taken_for_ours() {
     for theirs in ["folder", "file"] {
-        let root = std::fs::canonicalize(tempdir()).unwrap();
+        let root = tempdir().canonical();
         for at in ["src/pack", "out/pack"] {
             folder(root.join(at));
         }
@@ -707,7 +693,6 @@ async fn an_inner_item_changed_while_the_move_still_ran_is_not_taken_for_ours() 
         push(&mut stack, UndoEntry::Move(went.record.unwrap())).await;
         assert!(undo_newest(&mut stack).await.result.is_err(), "{theirs}");
         assert_eq!(all_items(&root), before, "{theirs}");
-        cleanup(root);
     }
 }
 
@@ -716,7 +701,7 @@ async fn an_inner_item_changed_while_the_move_still_ran_is_not_taken_for_ours() 
 #[tokio::test]
 async fn an_undo_that_only_made_a_folder_again_went_in_part() {
     let places = Places::TwoDisks;
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let root = tempdir().canonical();
     for at in ["src/empty", "src/full", "out"] {
         folder(root.join(at));
     }
@@ -735,13 +720,12 @@ async fn an_undo_that_only_made_a_folder_again_went_in_part() {
     let undone = undo(went.record.unwrap()).await;
     assert!(undone.result.is_err() && undone.partly);
     assert!(present(root.join("src/empty")));
-    cleanup(root);
 }
 
 /// Looked up for the last time at the end, also where nothing was asked.
 #[tokio::test]
 async fn a_link_pointed_elsewhere_by_the_end_of_a_move_leaves_nothing_to_undo() {
-    let root = std::fs::canonicalize(tempdir()).unwrap();
+    let root = tempdir().canonical();
     for at in ["x", "y", "src"] {
         folder(root.join(at));
     }
@@ -758,14 +742,13 @@ async fn a_link_pointed_elsewhere_by_the_end_of_a_move_leaves_nothing_to_undo() 
         names.settle(&mut record, &resolve, false).await;
         assert_eq!(record.can_be_undone(), !changed);
     }
-    cleanup(root);
 }
 
 /// One of three items can't go back: the notice doesn't say that none did.
 #[tokio::test]
 async fn an_undo_that_went_only_in_part_says_so() {
     for taken in [1, 2] {
-        let root = std::fs::canonicalize(tempdir()).unwrap();
+        let root = tempdir().canonical();
         for at in ["src", "out"] {
             folder(root.join(at));
         }
@@ -792,7 +775,6 @@ async fn an_undo_that_went_only_in_part_says_so() {
         let told = undone.result.unwrap_err();
         let says = told.contains("2 items in all were not put back");
         assert_eq!(says, taken == 2, "{told}");
-        cleanup(root);
     }
 }
 
@@ -920,7 +902,6 @@ async fn undoing_random_operations_brings_back_all_that_it_does_not_name() {
             assert_eq!(after, done, "{}", what());
             assert!(undone.is_some_and(|undone| undone.result.is_err()));
             tangled += 1;
-            cleanup(root);
             continue;
         }
         // The error says where to look for these, and no undo touches them.
@@ -941,7 +922,6 @@ async fn undoing_random_operations_brings_back_all_that_it_does_not_name() {
                     what()
                 );
             }
-            cleanup(root);
             continue;
         };
 
@@ -1007,7 +987,6 @@ async fn undoing_random_operations_brings_back_all_that_it_does_not_name() {
                 what()
             );
         }
-        cleanup(root);
     }
     let seen = format!(
         "{exact} exact, {named} named, {tangled} tangled, {links} links, {troubled} in trouble"
@@ -1192,7 +1171,6 @@ async fn every_undo_of_several_moves_touches_only_what_its_own_move_did() {
                 );
             }
         }
-        cleanup(root);
     }
     let seen = format!("{clean} whole, {met} items back after a change, {refused} refused");
     assert!(clean > 100 && met > 50 && refused > 50, "{seen}");
