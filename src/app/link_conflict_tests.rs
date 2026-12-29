@@ -7,6 +7,7 @@ use iced::futures::StreamExt;
 use iced::futures::channel::mpsc;
 use iced::keyboard::{Modifiers, key::Named};
 use iced::{Rectangle, Size};
+use midgard::overflow;
 use skidbladnir::core::fs::ops::{self, LinkChoice, LinkConflict, LinkDecision, MergeOffer};
 use skidbladnir::core::fs::undo;
 use skidbladnir::core::vfs::Location;
@@ -156,24 +157,61 @@ fn all_of_the_question_can_be_read_in_a_small_window() {
                 for text in about.into_iter().chain([about_overwrite]) {
                     screen.assert_readable(text, ground, &when);
                 }
-                for start in [TITLE, "You are pasting"] {
-                    let shown = screen.find_starting(start).expect("there");
-                    screen.resize(size.0, 2000.0);
-                    let whole = screen.find_starting(start).expect("there");
-                    screen.resize(size.0, size.1);
-                    let missing = whole.height - shown.height;
-                    assert!(missing < 0.1, "{when}: {start} is cut off");
-                }
+                // How much of the name is seen depends on the fonts. What
+                // the title says about it is seen with any of them.
+                assert_title_says_it(&mut screen, size, &when);
+                let start = "You are pasting";
+                let shown = screen.find_starting(start).expect("there");
+                screen.resize(size.0, 2000.0);
+                let whole = screen.find_starting(start).expect("there");
+                screen.resize(size.0, size.1);
+                let missing = whole.height - shown.height;
+                assert!(missing < 0.1, "{when}: {start} is cut off");
             }
         }
     }
 }
 
+/// Fails unless all of the title up to the name can be seen. How many lines
+/// that takes depends on the fonts, so it is measured: by the same title
+/// without a name. Where no text is drawn there is nothing to see.
+fn assert_title_says_it(screen: &mut Screen, size: (f32, f32), when: &str) {
+    if !screen.draws_text() {
+        return;
+    }
+    let mut unnamed = conflict(MergeOffer::Possible);
+    unnamed.dest = Location::local("/");
+    let (mut without, _answers) = asking(unnamed, (size.0, 2000.0));
+    let needed = without.find_starting(TITLE).expect("there").height;
+    let title = screen.find_starting(TITLE).expect("there");
+    let window = Rectangle::with_size(Size::new(size.0, size.1));
+    assert!(title.is_within(&window), "{when}: {title:?}");
+    assert!(
+        title.height > needed - 0.1,
+        "{when}: {title:?}, needs {needed}"
+    );
+    assert_name_is_cut(screen, when);
+}
+
+/// Fails unless the name in the title was cut to about a line of the dialog.
+/// A name left long runs over more lines than a small window has.
+fn assert_name_is_cut(screen: &mut Screen, when: &str) {
+    let sizes = &screen.app.theme.sizes;
+    let size = screen.app.theme.typography.roles.dialog_title.size;
+    let units = overflow::unit_budget(sizes.dialog_width, size);
+    let whole = skidbladnir::tr!("link-conflict-title", name = "\0");
+    let (before, after) = whole.split_once('\0').expect("the name is in it");
+    let title = screen.content_starting(TITLE).expect("there");
+    let name = title
+        .strip_prefix(before)
+        .and_then(|rest| rest.strip_suffix(after))
+        .expect("the title around the name");
+    assert_eq!(overflow::truncate(name, units), name, "{when}");
+}
+
 /// The name may be cut off when its letters are wide, but not what it is.
 #[test]
 fn the_widest_name_leaves_the_title_readable() {
-    let (mut screen, _answers) = asking(conflict(MergeOffer::Possible), (1100.0, 720.0));
-    let line = screen.find_starting(TITLE).expect("there").height;
     let name = "W".repeat(255);
     let path = format!("/{name}/{name}");
     for size in [(480.0, 360.0), (420.0, 360.0)] {
@@ -189,9 +227,7 @@ fn the_widest_name_leaves_the_title_readable() {
             let (mut screen, _answers) = asking(conflict, size);
             let when = format!("{size:?} {merge:?}");
             let window = Rectangle::with_size(Size::new(size.0, size.1));
-            let title = screen.find_starting(TITLE).expect("there");
-            assert!(title.is_within(&window), "{when}: {title:?}");
-            assert!(title.height > line - 0.1, "{when}: {title:?}, line {line}");
+            assert_title_says_it(&mut screen, size, &when);
             for button in ["Overwrite", "Cancel"] {
                 let bounds = screen.text_bounds(button).expect("there");
                 assert!(bounds.is_within(&window), "{when}: {button} {bounds:?}");
