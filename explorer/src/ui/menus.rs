@@ -227,12 +227,12 @@ fn context_menu<'a>(
     mime_db: &'a MimeDb,
     clipboard_has_contents: bool,
 ) -> Element<'a, Message> {
-    let selected = state.selected_entries();
+    let selected = state.menu_item_count();
     let ctx = MenuContext {
-        selected: selected.len(),
+        selected,
         clipboard_has_contents,
         // `caps()` resolves a backend, so only ask when a row needs it.
-        can_trash: !selected.is_empty() && state.caps().contains(Caps::TRASH),
+        can_trash: selected > 0 && state.caps().contains(Caps::TRASH),
     };
 
     let mut items: Vec<Element<'a, Message>> = visible_entries(&ctx)
@@ -246,17 +246,26 @@ fn context_menu<'a>(
         })
         .collect();
 
-    if !selected.is_empty() {
-        let scheme = state.location().scheme.clone();
-        let mimetypes: Vec<String> = selected
-            .iter()
-            .map(|entry| entry_mimetype(state.location(), entry, mime_db))
-            .collect();
-        for (index, action) in state.actions().iter().enumerate() {
-            let applies = mimetypes
+    if selected > 0 && !state.actions().is_empty() {
+        let applicable = state.menu_actions(|entries| {
+            let scheme = &state.location().scheme;
+            let mimetypes: Vec<String> = entries
                 .iter()
-                .all(|mime| action_applies(action, mime, &scheme));
-            if applies {
+                .map(|entry| entry_mimetype(state.location(), entry, mime_db))
+                .collect();
+            let applies = |action: &MenuAction| {
+                mimetypes
+                    .iter()
+                    .all(|mime| action_applies(action, mime, scheme))
+            };
+            let actions = state.actions().iter().enumerate();
+            actions
+                .filter(|(_, action)| applies(action))
+                .map(|(index, _)| index)
+                .collect()
+        });
+        for index in applicable {
+            if let Some(action) = state.actions().get(index) {
                 items.push(menu_row(
                     t,
                     Icon::ChevronRight,
@@ -276,8 +285,7 @@ fn open_with_popover<'a>(
     mime_db: &'a MimeDb,
     apps_db: &'a AppsDb,
 ) -> Element<'a, Message> {
-    let selected = state.selected_entries();
-    let Some(first) = selected.first() else {
+    let Some(first) = state.first_selected() else {
         return popover_container(t, empty_note(t, tr_static!("menu-nothing-selected")));
     };
     let mimetype = entry_mimetype(state.location(), first, mime_db);

@@ -486,6 +486,9 @@ pub struct DirectoryView {
     /// outlasted its timer.
     hold_timed: u64,
     hold_noticed: u64,
+    /// The New File and New Folder results and reports still to come
+    /// (`menu_items.rs`).
+    own_creates: menu_items::OwnCreates,
     /// The host's shortcuts, shared with its other views.
     shortcuts: Arc<dyn Shortcuts>,
     /// Whether the rows shown are not all there is: the listing left out
@@ -500,6 +503,9 @@ pub struct DirectoryView {
     menu_anchor: Option<context::MenuAnchor>,
     /// What the last popover was opened for; see `menu_items.rs`.
     menu_items: Option<menu_items::MenuItems>,
+    /// Where the cursor row was when a menu was opened beside it, so that
+    /// the menu stays there while rows come and go.
+    menu_row: Option<context::CursorPlace>,
     /// Where the latest right button press landed, held between the
     /// position message and the row/empty message that follows it.
     last_press: Option<iced::Point>,
@@ -512,6 +518,9 @@ pub struct DirectoryView {
     /// The folder a request was last met in, while the view stays there: a
     /// further item of that request can still arrive.
     revealed: Option<Location>,
+    /// Counts the changes to the rows, so that an open menu knows when to
+    /// look at its items again (`menu_items.rs`).
+    rows_revision: u64,
     /// The rows of the folder just left, for drawing only.
     old_rows: Option<old_rows::OldRows>,
     /// Whether `entries` is a listing of `location`: false from leaving a
@@ -599,15 +608,18 @@ impl DirectoryView {
             hold_notice_after: sent_rename::HOLD_NOTICE_AFTER,
             hold_timed: 0,
             hold_noticed: 0,
+            own_creates: menu_items::OwnCreates::default(),
             shortcuts: Arc::clone(&options.shortcuts),
             left_out: false,
             listed: false,
             menu_anchor: None,
             menu_items: None,
+            menu_row: None,
             last_press: None,
             awaited_target: old_rows::AwaitedTarget::default(),
             old_rows: None,
             rows_ready: false,
+            rows_revision: 0,
             readings: 0,
             newest_landed: 0,
             listings: Vec::new(),
@@ -734,10 +746,21 @@ impl DirectoryView {
     /// "act on the current directory" for the entries that make sense
     /// without a selection, e.g. "Open in terminal").
     pub fn selected_entries(&self) -> Vec<&FileEntry> {
-        self.selection
-            .selected_names()
-            .filter_map(|name| self.entries.iter().find(|entry| &entry.name == name))
+        // One pass, in the order of the listing, which ends at the last one.
+        self.entries
+            .iter()
+            .inspect(|_| watch::visited(1))
+            .filter(|entry| self.selection.is_selected(&entry.name))
+            .take(self.selection.len())
             .collect()
+    }
+
+    /// The first of [`Self::selected_entries`], without collecting the rest.
+    pub(crate) fn first_selected(&self) -> Option<&FileEntry> {
+        self.entries
+            .iter()
+            .inspect(|_| watch::visited(1))
+            .find(|entry| self.selection.is_selected(&entry.name))
     }
 
     /// The modification time of the entry named `name` in this directory,
@@ -768,7 +791,6 @@ impl DirectoryView {
     pub fn update(&mut self, message: Message) -> (Task<Message>, Option<Event>) {
         let entries_may_change = summary::may_change_entries(&message);
         let refresh_signal = summary::is_refresh_signal(&message);
-        self.note_replaced_menu_items(&message);
         let (task, event) = self.dispatch(message);
         // A batch can leave names unsure; no message may leave one picked.
         self.drop_unsure_picks();

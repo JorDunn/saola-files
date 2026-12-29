@@ -11,17 +11,26 @@
 //! coming and going, the same rows listed again, a new sort order, a file
 //! that grows.
 //!
+//! Another file under an item's name looks the same in the rows, so the
+//! watcher's reports of a name being taken close the popover too. The view's
+//! own rename, New File and New Folder are reported the same way, sometimes
+//! seconds later. Those reports are told apart by what the view did, never
+//! by how long ago: each is expected once (`sent_rename.rs`, [`OwnCreates`]),
+//! and only a report that is expected is let through.
+//!
 //! A click can already be on its way when the popover closes. It is ignored
 //! ([`DirectoryView::menu_is_outdated`]), so what was opened for is
 //! remembered until the next popover opens.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
+use std::sync::OnceLock;
 
 use iced::Task;
 
+use crate::core::failure::Incident;
 use crate::core::fs::entry::{EntryKind, FileEntry};
-use crate::core::vfs::{DirEvent, Location};
+use crate::core::vfs::Location;
 
 use super::{DirectoryView, Message};
 
@@ -37,6 +46,73 @@ pub(super) struct MenuItems {
     items: HashMap<OsString, Traits>,
     /// The watcher said that another file has taken the name of one of them.
     replaced: bool,
+    /// The selection and rows revisions the items were last found unchanged
+    /// at. While both stand, there is nothing to look at again.
+    seen: (u64, u64),
+    /// Which of the host's menu rows apply to the items, found the first
+    /// time the menu is drawn. A `OnceLock` can be filled from `view`,
+    /// which only has `&self`.
+    actions: OnceLock<Vec<usize>>,
+}
+
+/// New File and New Folder, as far as the watcher still has to report them.
+///
+/// Reports come in the order of the changes, so the first one that a new name
+/// is created is the view's own, whenever it arrives.
+#[derive(Debug, Default)]
+pub(super) struct OwnCreates {
+    /// Asked for, not answered, and watched all along.
+    asked: Vec<Incident>,
+    /// Names reported as created while one of those was unanswered. Its
+    /// report can come before its result.
+    early: HashSet<OsString>,
+    /// Made, and the report is still to come. A name is here twice when it
+    /// was made twice.
+    awaited: Vec<OsString>,
+}
+
+impl OwnCreates {
+    pub(super) fn asked(&mut self, incident: Incident) {
+        self.asked.push(incident);
+    }
+
+    /// The result of `incident` has come; `made` is the name it made.
+    pub(super) fn ended(&mut self, incident: Incident, made: Option<&OsStr>) {
+        let asked = self.asked.len();
+        self.asked.retain(|known| *known != incident);
+        // Not found: reports have been lost since, so none may be awaited.
+        let watched = self.asked.len() != asked;
+        if let Some(name) = made.filter(|name| watched && !self.early.contains(*name)) {
+            self.awaited.push(name.to_owned());
+        }
+        if self.asked.is_empty() {
+            self.early.clear();
+        }
+    }
+
+    /// The watcher reports that `name` was created. Whether that is the
+    /// report awaited for one of the view's own.
+    pub(super) fn reported(&mut self, name: &OsStr) -> bool {
+        if let Some(at) = self.awaited.iter().position(|known| known == name) {
+            self.awaited.swap_remove(at);
+            return true;
+        }
+        if !self.asked.is_empty() {
+            self.early.insert(name.to_owned());
+        }
+        false
+    }
+
+    /// The watcher was off or lost reports: what has not come may never
+    /// come, and a later report under the same name is another file's.
+    pub(super) fn reports_lost(&mut self) {
+        *self = OwnCreates::default();
+    }
+
+    #[cfg(test)]
+    fn last_asked(&self) -> Option<Incident> {
+        self.asked.last().copied()
+    }
 }
 
 impl DirectoryView {
@@ -50,35 +126,36 @@ impl DirectoryView {
             folder: self.location.clone(),
             items,
             replaced: false,
+            seen: self.menu_stamp(),
+            actions: OnceLock::new(),
         });
     }
 
-    /// Looks at the watcher's reports for a file that takes the name of an
-    /// item: the row may look the same as before. Called before `message` is
-    /// handled.
-    pub(super) fn note_replaced_menu_items(&mut self, message: &Message) {
-        let events = match message {
-            Message::Watch(events) => events,
-            Message::WatchedIn(folder, events) if *folder == self.location => events,
-            _ => return,
-        };
-        let Some(menu) = self.menu_items.as_mut() else {
-            return;
-        };
-        let taken = |name: &OsStr| menu.items.contains_key(name);
-        let replaced = events.iter().any(|event| match event {
-            DirEvent::Created(name) | DirEvent::Renamed { to: name, .. } => taken(name),
-            _ => false,
-        });
-        menu.replaced |= replaced;
+    fn menu_stamp(&self) -> (u64, u64) {
+        (self.selection.revision(), self.rows_revision)
+    }
+
+    /// The watcher says that a file has taken `name`, and it is not the
+    /// report of something the view did.
+    pub(super) fn note_name_taken(&mut self, name: &OsStr) {
+        if let Some(menu) = self.menu_items.as_mut() {
+            menu.replaced |= menu.items.contains_key(name);
+        }
     }
 
     /// Closes the open popover if it is outdated.
     pub(super) fn close_outdated_menu(&mut self) -> Task<Message> {
-        if !self.menu_is_outdated() {
+        if !(self.menu_open || self.open_with_open) {
             return Task::none();
         }
-        self.close_popover()
+        if self.menu_is_outdated() {
+            return self.close_popover();
+        }
+        let stamp = self.menu_stamp();
+        if let Some(menu) = self.menu_items.as_mut() {
+            menu.seen = stamp;
+        }
+        Task::none()
     }
 
     /// Closes the open popover, if any, and gives a name or path field that
@@ -105,6 +182,11 @@ impl DirectoryView {
         if menu.replaced || menu.folder != self.location {
             return true;
         }
+        // Neither the selection nor the rows have changed. A menu for many
+        // items must not cost a walk of them at every message.
+        if menu.seen == self.menu_stamp() {
+            return false;
+        }
         // Names are unique in a folder, so the same number of rows, each of
         // them known, are the same items.
         let mut count = 0;
@@ -117,10 +199,32 @@ impl DirectoryView {
         count != menu.items.len()
     }
 
+    /// How many items the open menu acts on. Known since it opened, so that
+    /// drawing it does not count them again.
+    pub(crate) fn menu_item_count(&self) -> usize {
+        self.menu_items
+            .as_ref()
+            .map_or_else(|| self.selected_entries().len(), |menu| menu.items.len())
+    }
+
+    /// The host's menu rows that apply to the items, by index. `find` is
+    /// given the items once for each menu that is opened.
+    pub(crate) fn menu_actions(
+        &self,
+        find: impl FnOnce(&[&FileEntry]) -> Vec<usize>,
+    ) -> Vec<usize> {
+        let find = || find(&self.selected_entries());
+        match &self.menu_items {
+            Some(menu) => menu.actions.get_or_init(find).clone(),
+            None => find(),
+        }
+    }
+
     /// The rows every action on the selection works on.
     fn selected_rows(&self) -> impl Iterator<Item = &FileEntry> {
         self.entries
             .iter()
+            .inspect(|_| super::watch::visited(1))
             .filter(|entry| self.selection.is_selected(&entry.name))
     }
 }
@@ -132,12 +236,18 @@ fn traits(entry: &FileEntry) -> Traits {
 #[cfg(test)]
 mod tests {
     use super::super::test_support::*;
+    use super::super::watch::ROWS_VISITED;
     use super::super::{Event, context, menu};
     use super::*;
     use crate::action::Action;
+    use crate::core::apps::AppsDb;
+    use crate::core::fs::create::NewKind;
     use crate::core::fs::entry::FileEntry;
-    use crate::core::vfs::VfsError;
+    use crate::core::mime::MimeDb;
+    use crate::core::thumbs::ThumbCache;
+    use crate::core::vfs::{DirEvent, VfsError};
     use crate::options::{MenuAction, SortKey, View};
+    use midgard::Theme;
 
     type Step = fn(&mut DirectoryView);
 
@@ -527,5 +637,391 @@ mod tests {
             panic!("expected CutRequested, got {event:?}");
         };
         assert_eq!(targets, [here().join("b")]);
+    }
+
+    // ── the view's own rename, New File and New Folder ──────────────────
+
+    /// `a` renamed to `z` here, and the result is in the rows. The
+    /// watcher's report has not come yet.
+    fn renamed_here() -> DirectoryView {
+        let mut view = listed_view(rows());
+        let _ = view.update(Message::RowClicked(0));
+        let _ = view.update(Message::Action(Action::Rename));
+        let sent = send_rename(&mut view, "z");
+        let _ = view.update(Message::RenameResult(sent, Ok(())));
+        view
+    }
+
+    /// The listing after a New File or New Folder, which opens the name
+    /// field on it; the field is left with Escape.
+    fn list_the_new(view: &mut DirectoryView, new: FileEntry) {
+        let mut with_new = rows();
+        with_new.push(new);
+        list(view, with_new);
+        let _ = view.update(Message::RenameCancelled);
+    }
+
+    fn ask_for(view: &mut DirectoryView, kind: NewKind) -> Incident {
+        let _ = view.create_new(kind);
+        view.own_creates.last_asked().expect("a create was asked")
+    }
+
+    fn created(view: &mut DirectoryView, asked: Incident, kind: NewKind, name: &str) {
+        let result = Message::CreateResult(asked, here(), kind, name.into(), Ok(()));
+        let _ = view.update(result);
+    }
+
+    /// `n` made here and listed, with the watcher's report still to come.
+    fn made_here(kind: NewKind) -> DirectoryView {
+        let mut view = listed_view(rows());
+        let asked = ask_for(&mut view, kind);
+        created(&mut view, asked, kind, "n");
+        list_the_new(&mut view, new_entry(kind));
+        view
+    }
+
+    fn new_entry(kind: NewKind) -> FileEntry {
+        match kind {
+            NewKind::Folder => dir("n"),
+            NewKind::File => file("n"),
+        }
+    }
+
+    fn menu_on(view: &mut DirectoryView, name: &str) {
+        let row = view.row_of(OsStr::new(name)).expect("a row");
+        let _ = view.update(Message::Context(context::Message::RowPressed(row)));
+        assert!(view.menu_open());
+    }
+
+    /// The menu is still open and its click reaches `name`.
+    fn assert_menu_works(view: &mut DirectoryView, name: &str, case: &str) {
+        assert!(view.menu_open(), "{case}: closed");
+        let (_, event) = view.update(Message::Menu(menu::Message::DeleteRequested));
+        let Some(Event::DeleteRequested(targets, _)) = event else {
+            panic!("{case}: {event:?}");
+        };
+        assert_eq!(targets, [here().join(name)], "{case}");
+    }
+
+    fn watch_all(view: &mut DirectoryView, events: Vec<DirEvent>) {
+        let _ = view.update(Message::WatchedIn(here(), events));
+    }
+
+    #[test]
+    fn the_late_report_of_an_own_rename_leaves_the_menu_open() {
+        let changed = || DirEvent::Changed("b".into());
+        let other = || DirEvent::Created("q".into());
+        let own = || renamed("a", "z");
+        let cases: [(&str, Vec<Vec<DirEvent>>); 4] = [
+            ("alone", vec![vec![own()]]),
+            (
+                "after other reports",
+                vec![vec![changed(), other()], vec![own()]],
+            ),
+            (
+                "before other reports",
+                vec![vec![own(), changed(), other()]],
+            ),
+            (
+                "between other reports",
+                vec![vec![changed(), own(), other()]],
+            ),
+        ];
+        for (case, batches) in cases {
+            let mut view = renamed_here();
+            menu_on(&mut view, "z");
+            for events in batches {
+                watch_all(&mut view, events);
+            }
+            assert_menu_works(&mut view, "z", case);
+        }
+    }
+
+    #[test]
+    fn two_own_renames_reported_late_leave_the_menu_open() {
+        let mut view = renamed_here();
+        menu_on(&mut view, "b");
+        let _ = view.update(Message::Menu(menu::Message::RenameRequested));
+        let sent = send_rename(&mut view, "a");
+        let _ = view.update(Message::RenameResult(sent, Ok(())));
+        menu_on(&mut view, "a");
+        watch_all(&mut view, vec![renamed("a", "z")]);
+        watch_all(&mut view, vec![renamed("b", "a")]);
+        assert_menu_works(&mut view, "a", "two renames");
+    }
+
+    #[test]
+    fn a_second_report_of_the_same_rename_closes_the_menu() {
+        let mut view = renamed_here();
+        menu_on(&mut view, "z");
+        watch_all(&mut view, vec![renamed("a", "z")]);
+        assert!(view.menu_open());
+        watch_all(&mut view, vec![renamed("a", "z")]);
+        assert!(!view.menu_open());
+    }
+
+    #[test]
+    fn a_real_replacement_around_the_late_report_closes_the_menu() {
+        let own = || renamed("a", "z");
+        let theirs = || renamed("b", "z");
+        let moved_in = || DirEvent::Created("z".into());
+        let cases: [(&str, Vec<Vec<DirEvent>>); 5] = [
+            ("renamed onto it after", vec![vec![own()], vec![theirs()]]),
+            ("renamed onto it, one batch", vec![vec![own(), theirs()]]),
+            ("moved in after", vec![vec![own()], vec![moved_in()]]),
+            ("renamed onto it before", vec![vec![theirs()], vec![own()]]),
+            ("moved in before", vec![vec![moved_in(), own()]]),
+        ];
+        for (case, batches) in cases {
+            let mut view = renamed_here();
+            menu_on(&mut view, "z");
+            for events in batches {
+                watch_all(&mut view, events);
+            }
+            assert!(!view.menu_open(), "{case}");
+        }
+    }
+
+    #[test]
+    fn the_late_report_of_an_own_new_item_leaves_the_menu_open() {
+        for kind in [NewKind::Folder, NewKind::File] {
+            let own = || DirEvent::Created("n".into());
+            let other = || DirEvent::Created("q".into());
+            for events in [
+                vec![own()],
+                vec![other(), own(), DirEvent::Changed("n".into())],
+            ] {
+                let mut view = made_here(kind);
+                menu_on(&mut view, "n");
+                watch_all(&mut view, events);
+                assert_menu_works(&mut view, "n", &format!("{kind:?}"));
+            }
+        }
+    }
+
+    /// The old `n` was removed before the new one was made, and both reports
+    /// are late.
+    #[test]
+    fn a_late_removal_before_the_report_of_a_new_item_is_not_a_replacement() {
+        let mut view = listed_view(rows());
+        for _ in 0..2 {
+            let asked = ask_for(&mut view, NewKind::File);
+            created(&mut view, asked, NewKind::File, "n");
+        }
+        list_the_new(&mut view, file("n"));
+        menu_on(&mut view, "n");
+        watch_all(&mut view, vec![DirEvent::Created("n".into())]);
+        watch_all(&mut view, vec![DirEvent::Created("n".into())]);
+        assert_menu_works(&mut view, "n", "made twice");
+    }
+
+    #[test]
+    fn a_real_replacement_of_a_new_item_closes_the_menu() {
+        let own = || DirEvent::Created("n".into());
+        let cases: [(&str, Vec<DirEvent>); 3] = [
+            ("moved in over it", vec![own(), own()]),
+            ("renamed onto it", vec![own(), renamed("b", "n")]),
+            ("renamed onto it first", vec![renamed("b", "n"), own()]),
+        ];
+        for (case, events) in cases {
+            let mut view = made_here(NewKind::File);
+            menu_on(&mut view, "n");
+            watch_all(&mut view, events);
+            assert!(!view.menu_open(), "{case}");
+        }
+    }
+
+    /// Nothing is left to come that could be taken for a later file.
+    #[test]
+    fn no_report_is_awaited_for_an_item_that_was_reported_first_or_not_watched() {
+        type Gap = fn(&mut DirectoryView);
+        let gaps: [(&str, Gap); 3] = [
+            ("reported before the result", |view| {
+                watch(view, DirEvent::Created("n".into()));
+            }),
+            ("reports lost", |view| watch(view, DirEvent::Overflow)),
+            ("the folder was left", |view| {
+                show(view, Location::local("/other"), "a");
+                show(view, here(), "a");
+            }),
+        ];
+        for (case, gap) in gaps {
+            let mut view = listed_view(rows());
+            let asked = ask_for(&mut view, NewKind::File);
+            gap(&mut view);
+            created(&mut view, asked, NewKind::File, "n");
+            list_the_new(&mut view, file("n"));
+            menu_on(&mut view, "n");
+            watch(&mut view, DirEvent::Created("n".into()));
+            assert!(!view.menu_open(), "{case}");
+        }
+        for (case, gap) in &gaps[1..] {
+            let mut view = made_here(NewKind::File);
+            gap(&mut view);
+            list_the_new(&mut view, file("n"));
+            menu_on(&mut view, "n");
+            watch(&mut view, DirEvent::Created("n".into()));
+            assert!(!view.menu_open(), "after the result, {case}");
+        }
+    }
+
+    // ── a menu that closes behind a dialog ──────────────────────────────
+
+    #[test]
+    fn a_menu_closing_behind_a_dialog_leaves_the_focus_alone() {
+        for covered in [false, true] {
+            let mut view = listed_view(rows());
+            let _ = view.update(Message::RowClicked(0));
+            view.path_edit = Some("/ho".to_owned());
+            let _ = view.update(Message::Menu(menu::Message::Open));
+            view.set_covered(covered);
+            let gone = DirEvent::Removed("a".into());
+            let (task, _) = view.update(Message::WatchedIn(here(), vec![gone]));
+            assert!(!view.menu_open());
+            assert_eq!(task.units() == 0, covered, "covered: {covered}");
+        }
+    }
+
+    // ── where a Menu-key menu hangs ─────────────────────────────────────
+
+    fn menu_key_on(mode: View, name: &str) -> DirectoryView {
+        let mut view = listed_view(vec![file("b"), file("c"), file("d")]);
+        view.view_mode = mode;
+        let row = view.row_of(OsStr::new(name));
+        view.selection.set_cursor(row);
+        let _ = view.update(Message::Action(Action::OpenContextMenu));
+        assert!(view.menu_open());
+        view
+    }
+
+    fn anchor(view: &DirectoryView) -> Option<iced::Rectangle> {
+        view.menu_anchor_rect(&midgard::theme::SIZES)
+    }
+
+    #[test]
+    fn a_menu_key_menu_stays_in_place_while_the_rows_move() {
+        let moves: [(&str, Step); 5] = [
+            ("a file added above", |view| {
+                let added = vec![("a".into(), Some(file("a")))];
+                let _ = view.update(Message::WatchRefreshed(here(), added));
+            }),
+            ("a file removed above", |view| {
+                watch(view, DirEvent::Removed("b".into()));
+            }),
+            ("another sort order", |view| {
+                let _ = view.update(Message::HeaderClicked(SortKey::Name));
+            }),
+            ("Open with", |view| {
+                let _ = view.update(Message::Menu(menu::Message::OpenWithRequested));
+                watch(view, DirEvent::Removed("b".into()));
+            }),
+            ("the other presentation", |view| {
+                let mut prefs = view.prefs();
+                prefs.view = match prefs.view {
+                    View::List => View::Grid,
+                    View::Grid => View::List,
+                };
+                view.set_prefs(prefs);
+            }),
+        ];
+        for mode in [View::List, View::Grid] {
+            for (change, apply) in moves {
+                let mut view = menu_key_on(mode, "c");
+                let before = anchor(&view);
+                apply(&mut view);
+                assert!(popover_open(&view), "{change}, {mode:?}");
+                assert_eq!(anchor(&view), before, "{change}, {mode:?}");
+            }
+            let mut view = menu_key_on(mode, "c");
+            watch(&mut view, DirEvent::Removed("c".into()));
+            assert!(!view.menu_open(), "its item is removed, {mode:?}");
+        }
+    }
+
+    #[test]
+    fn a_menu_key_menu_opened_again_is_beside_its_row() {
+        let mut view = menu_key_on(View::List, "c");
+        let before = anchor(&view).expect("an anchor");
+        let _ = view.update(Message::Menu(menu::Message::Close));
+        watch(&mut view, DirEvent::Removed("b".into()));
+        let _ = view.update(Message::Action(Action::OpenContextMenu));
+        let after = anchor(&view).expect("an anchor");
+        assert_eq!(after.y, before.y - midgard::theme::SIZES.list_row);
+    }
+
+    // ── what an open menu costs ─────────────────────────────────────────
+
+    fn visits(work: impl FnOnce()) -> usize {
+        ROWS_VISITED.with(|count| count.set(0));
+        work();
+        ROWS_VISITED.with(|count| count.get())
+    }
+
+    fn draw(view: &DirectoryView) {
+        let theme = Theme::classic(midgard::theme::Mode::Light);
+        let (mime, apps) = (MimeDb::default(), AppsDb::build(&[], &[]));
+        let thumbs = ThumbCache::new(1);
+        drop(view.view(&theme, &mime, &thumbs, &apps, false));
+    }
+
+    const MANY: usize = 500;
+
+    fn menu_on_many() -> DirectoryView {
+        let rows = (0..MANY).map(|i| file(&format!("f{i:04}"))).collect();
+        let mut view = listed_view(rows);
+        view.actions = vec![MenuAction {
+            name: "Act".to_owned(),
+            token: "act %F".to_owned(),
+            mimetypes: Vec::new(),
+            schemes: Vec::new(),
+        }];
+        let _ = view.update(Message::Action(Action::SelectAll));
+        let _ = view.update(Message::Context(context::Message::RowPressed(0)));
+        assert!(view.menu_open());
+        view
+    }
+
+    #[test]
+    fn a_message_that_changes_no_row_does_not_walk_the_selected_items() {
+        let mut view = menu_on_many();
+        let walked = visits(|| {
+            for _ in 0..3 {
+                let _ = view.update(Message::Menu(menu::Message::Swallow));
+                let at = iced::Point::ORIGIN;
+                let _ = view.update(Message::Context(context::Message::PointerPressed(at)));
+            }
+        });
+        assert_eq!(walked, 0);
+        assert!(view.menu_open());
+    }
+
+    #[test]
+    fn drawing_an_open_menu_again_does_not_walk_the_selected_items() {
+        let view = menu_on_many();
+        let first = visits(|| draw(&view));
+        assert!(first <= 2 * MANY, "{first} rows looked at");
+        assert_eq!(visits(|| draw(&view)), 0);
+        let mut view = view;
+        let _ = view.update(Message::Menu(menu::Message::OpenWithRequested));
+        let walked = visits(|| draw(&view));
+        assert!(walked <= 1, "Open with: {walked} rows looked at");
+    }
+
+    #[test]
+    fn a_menu_choice_looks_at_each_row_a_few_times() {
+        let mut view = menu_on_many();
+        let walked = visits(|| {
+            let _ = view.update(Message::Menu(menu::Message::DeleteRequested));
+        });
+        assert!(walked <= 4 * MANY, "{walked} rows looked at");
+    }
+
+    /// The items are looked at again when the rows do change.
+    #[test]
+    fn a_menu_for_many_items_still_closes_when_one_of_them_goes() {
+        let mut view = menu_on_many();
+        let _ = view.update(Message::Menu(menu::Message::Swallow));
+        watch(&mut view, DirEvent::Removed("f0007".into()));
+        assert!(!view.menu_open());
     }
 }

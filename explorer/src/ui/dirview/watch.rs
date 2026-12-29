@@ -34,7 +34,7 @@ use super::{DirectoryView, Event, Message};
 #[cfg(test)]
 thread_local! {
     /// Rows looked at by name lookups, so a test can bound the work.
-    static ROWS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    pub(super) static ROWS_VISITED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// Counts `rows` looked at, in tests.
@@ -180,6 +180,14 @@ impl DirectoryView {
             .iter()
             .any(|event| matches!(event, DirEvent::Overflow))
         {
+            // The listing that follows can't say which file a name is, so
+            // what the batch still says about taken names counts.
+            for event in &events {
+                if let DirEvent::Created(name) | DirEvent::Renamed { to: name, .. } = event {
+                    self.note_name_taken(name);
+                }
+            }
+            self.own_creates.reports_lost();
             self.sent_renames.reports_lost();
             self.details.forget_removed();
             return self.load();
@@ -216,6 +224,8 @@ impl DirectoryView {
                         continue;
                     }
                 }
+                // Not the view's own, so another file may have the name now.
+                self.note_name_taken(to);
                 // Possibly a step of a bulk rename, or older than one: it says
                 // nothing certain about the rows, so only look at both
                 // names, and pick neither.
@@ -228,6 +238,11 @@ impl DirectoryView {
                     self.details.present(to);
                     continue;
                 }
+            }
+            if let DirEvent::Created(name) = &event
+                && !self.own_creates.reported(name)
+            {
+                self.note_name_taken(name);
             }
             match event {
                 DirEvent::Created(name) | DirEvent::Changed(name) => {
