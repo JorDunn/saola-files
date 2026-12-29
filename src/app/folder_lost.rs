@@ -2,6 +2,9 @@
 //! replaced (`dirview::Event::FolderLost`). The view has let go of its own
 //! state; this lets go of what `App` holds about the items that were there,
 //! so that none of it acts on whatever has the same path now.
+//!
+//! What is dropped or stopped is reported as a failure, not as a refusal:
+//! several come at once, and a later refusal would replace a refusal.
 
 use std::ffi::OsString;
 
@@ -43,7 +46,7 @@ impl App {
                 .iter()
                 .map(|location| Failure::at(location, reason()))
                 .collect();
-            self.report_refusal(Operation::Delete, failures);
+            self.report_new(Operation::Delete, failures);
         }
 
         if self
@@ -52,7 +55,7 @@ impl App {
             .is_some_and(|pending| is_within(pending.dialog.dir(), &folder))
         {
             self.pending_bulk_rename = None;
-            self.report_refusal(Operation::Rename, vec![Failure::at(&folder, reason())]);
+            self.report_new(Operation::Rename, vec![Failure::at(&folder, reason())]);
         }
 
         let shown_in_properties = self.pending_properties.as_ref().is_some_and(|pending| {
@@ -80,7 +83,7 @@ impl App {
                 OpKind::Trash => Operation::Trash,
                 OpKind::Delete => Operation::Delete,
             };
-            self.report_refusal(operation, vec![Failure::at(&folder, reason())]);
+            self.report_new(operation, vec![Failure::at(&folder, reason())]);
         }
 
         if let Some((old, typed)) = unsent {
@@ -89,7 +92,7 @@ impl App {
                 name = display_name::readable_words(&typed)
             );
             let failure = Failure::at(&folder.join(&old), VfsError::Other { message });
-            self.report_refusal(Operation::Rename, vec![failure]);
+            self.report_new(Operation::Rename, vec![failure]);
         }
         Task::none()
     }
@@ -114,6 +117,7 @@ mod tests {
 
     use iced::futures::StreamExt;
 
+    use skidbladnir::core::failure::Operation;
     use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
     use skidbladnir::core::fs::ops::{self, OpEvent, OpKind};
     use skidbladnir::core::vfs::Location;
@@ -193,6 +197,32 @@ mod tests {
         let mut app = app();
         lose(&mut app, &gone(), Some(("a".into(), "new name".to_owned())));
         assert!(app.error_notice.is_showing());
+    }
+
+    /// What each notice is about, sorted by name, and how many items it has.
+    fn notices(app: &App) -> Vec<String> {
+        let mut notices: Vec<String> = app
+            .error_notice
+            .notices()
+            .map(|notice| format!("{:?} {}", notice.operation(), notice.total()))
+            .collect();
+        notices.sort();
+        notices
+    }
+
+    #[test]
+    fn every_loss_is_said_and_stays_when_more_come_and_a_key_is_refused() {
+        let root = TestDir::new("lost-all");
+        std::fs::write(root.join("a"), b"x").unwrap();
+        let mut app = app();
+        let folder = Location::local(&root);
+        app.submit_removal(OpKind::Trash, vec![folder.join("a")]);
+        let _ = app.ask_to_delete(vec![folder.join("b")]);
+        lose(&mut app, &folder, Some(("c".into(), "new name".to_owned())));
+        // The cancelled operation has not ended, so this is turned down.
+        app.refuse_busy(Operation::Copy, &[folder.join("d")]);
+
+        assert_eq!(notices(&app), ["Copy 1", "Delete 1", "Rename 1", "Trash 1"]);
     }
 
     /// Whether the running operation was told to stop.

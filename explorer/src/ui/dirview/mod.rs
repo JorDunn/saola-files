@@ -89,6 +89,7 @@ pub use reread::Replaced;
 
 use std::collections::HashMap;
 use std::ffi::OsString;
+use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime};
 
@@ -102,6 +103,7 @@ use crate::core::failure::{Failure, Incident, Operation};
 use crate::core::fs::create::NewKind;
 use crate::core::fs::entry::FileEntry;
 use crate::core::mime::MimeDb;
+use crate::core::mounts;
 use crate::core::thumbs::ThumbCache;
 use crate::core::vfs::{Caps, DirEvent, Location, VfsError};
 use crate::options::{MenuAction, SortKey, View, ViewOptions};
@@ -553,6 +555,11 @@ pub struct DirectoryView {
     /// The rows are from a reading that a newer one had already passed,
     /// applied while a rename ran.
     older_rows: bool,
+    /// The mount table this view reads; a test names its own.
+    mount_table: PathBuf,
+    /// The folder was left unread, so as not to mount its disk again
+    /// (`folder_lost.rs`).
+    unmounted: bool,
     /// Which watch of the folder is running: a new number starts a new one.
     watches: u64,
     /// How many listings have landed, and how many had when the last file
@@ -639,6 +646,8 @@ impl DirectoryView {
             details: details::DetailsReads::default(),
             oldest_wanted: 0,
             older_rows: false,
+            mount_table: PathBuf::from(mounts::TABLE),
+            unmounted: false,
             watches: 0,
             landed: 0,
             landed_before_work: 0,
@@ -659,6 +668,12 @@ impl DirectoryView {
 
     pub fn location(&self) -> &Location {
         &self.location
+    }
+
+    /// Whether the folder's disk is not mounted and nothing is read there
+    /// until the person asks, because reading would mount it.
+    pub fn unmounted(&self) -> bool {
+        self.unmounted
     }
 
     pub fn is_loading(&self) -> bool {

@@ -11,10 +11,17 @@
 //! (`Backend::watch`). While the location can't be read, the mount table is
 //! listened to (`watch.rs`), so that a disk mounted there again shows by
 //! itself. A folder made again by other means shows at the next visit or F5.
+//!
+//! An automounted disk (`fstab`'s `x-systemd.automount`, autofs) is the
+//! exception: reading its folder mounts it, which would undo the unmount that
+//! was just asked for. Such a folder is left unread and says that it is not
+//! mounted, until the person reloads it or something else mounts it.
 
 use iced::Task;
 
-use crate::core::vfs::Location;
+use crate::core::mounts::Mounts;
+use crate::core::vfs::{Location, VfsError};
+use crate::tr;
 
 use super::{DirectoryView, Event, Message};
 
@@ -38,16 +45,45 @@ impl DirectoryView {
         self.ignore_readings(self.readings);
         // A path that is being typed is not about this folder.
         let path_edit = self.path_edit.take();
-        let task = self.enter(location.clone());
+        let task = if self.would_automount() {
+            self.leave_unread(location.clone())
+        } else {
+            self.enter(location.clone())
+        };
         self.path_edit = path_edit;
         (task, Some(Event::FolderLost(location, unsent)))
     }
 
     pub(super) fn on_mounts_changed(&mut self, location: Location) -> Task<Message> {
-        if location != self.location || self.error.is_none() {
+        if location != self.location || self.error.is_none() || self.would_automount() {
             return Task::none();
         }
         self.load()
+    }
+
+    /// Whether reading the folder would mount a disk that is not mounted now.
+    fn would_automount(&self) -> bool {
+        self.location.is_local()
+            && Mounts::read(&self.mount_table).would_automount(&self.location.path)
+    }
+
+    /// Forgets the old folder as [`Self::enter`] does, but reads nothing:
+    /// an unmount or an idle automounter has just let the disk go.
+    fn leave_unread(&mut self, location: Location) -> Task<Message> {
+        // No timer for the old rows: they go at once.
+        let _ = self.forget_folder(location);
+        self.old_rows = None;
+        self.loading = false;
+        self.listed = false;
+        self.unmounted = true;
+        self.error = Some(VfsError::Other {
+            message: tr!(
+                "folder-lost-unmounted",
+                location = self.location.to_string()
+            ),
+        });
+        self.recompute_visible();
+        Task::none()
     }
 }
 
@@ -62,7 +98,6 @@ mod tests {
     use super::super::test_support::*;
     use super::*;
     use crate::action::Action;
-    use crate::core::vfs::VfsError;
     use crate::test_dir::TestDir;
 
     /// A view of `folder` as it is on disk.
@@ -218,6 +253,57 @@ mod tests {
         let mut view = shown(&path);
         let _ = view.update(Message::MountsChanged(Location::local(&path)));
         assert!(!view.is_loading());
+    }
+
+    /// A mount table with `path` as an automount point, and `over` it, if
+    /// any, what has been mounted there.
+    fn table(view: &mut DirectoryView, root: &Path, path: &Path, over: &str) {
+        let file = root.join("table");
+        let at = path.display();
+        let mut lines = format!("60 25 0:40 / {at} rw - autofs systemd-1 rw\n");
+        if !over.is_empty() {
+            lines.push_str(&format!("61 60 8:17 / {at} rw - {over} /dev/sdb1 rw\n"));
+        }
+        std::fs::write(&file, lines).unwrap();
+        view.mount_table = file;
+    }
+
+    /// Reading it would mount again what has just been unmounted.
+    #[test]
+    fn an_automounted_folder_that_was_unmounted_is_not_read_by_itself() {
+        let root = TestDir::new("automount");
+        let path = folder(&root, "a");
+        let mut view = shown(&path);
+        table(&mut view, &root, &path, "");
+
+        let event = lose(&mut view);
+        assert!(matches!(event, Some(Event::FolderLost(..))), "{event:?}");
+        assert!(!view.is_loading());
+        assert!(view.entries.is_empty() && view.old_rows.is_none());
+        assert!(view.error.is_some());
+        assert!(view.unmounted());
+
+        // Nor does a change of the mount table read it.
+        let _ = view.update(Message::MountsChanged(Location::local(&path)));
+        assert!(!view.is_loading());
+
+        // Once something else has mounted it, it shows.
+        table(&mut view, &root, &path, "vfat");
+        let _ = view.update(Message::MountsChanged(Location::local(&path)));
+        assert!(view.is_loading());
+        assert!(!view.unmounted());
+    }
+
+    /// Reloading is the person asking for the disk.
+    #[test]
+    fn a_reload_reads_an_unmounted_automount() {
+        let root = TestDir::new("automount-reload");
+        let path = folder(&root, "a");
+        let mut view = shown(&path);
+        table(&mut view, &root, &path, "");
+        lose(&mut view);
+        act(&mut view, Action::Refresh);
+        assert!(view.is_loading() && !view.unmounted());
     }
 
     /// The stream iced runs, from the folder going to the view being told.
