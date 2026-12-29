@@ -16,25 +16,25 @@ use crate::modules::local::LocalBackend;
 use crate::test_dir::TestDir;
 
 /// A [`TestDir`] to put files and folders with chosen modes in.
-struct Scratch(TestDir);
+pub(super) struct Scratch(pub(super) TestDir);
 
 impl Scratch {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         Scratch(TestDir::new("modes"))
     }
 
-    fn at(&self, path: &str) -> PathBuf {
+    pub(super) fn at(&self, path: &str) -> PathBuf {
         self.0.join(path)
     }
 
-    fn dir(&self, path: &str, mode: u32) -> PathBuf {
+    pub(super) fn dir(&self, path: &str, mode: u32) -> PathBuf {
         let dir = self.at(path);
         std::fs::create_dir_all(&dir).unwrap();
         chmod(&dir, mode);
         dir
     }
 
-    fn file(&self, path: &str, mode: u32) -> PathBuf {
+    pub(super) fn file(&self, path: &str, mode: u32) -> PathBuf {
         let file = self.at(path);
         std::fs::write(&file, path).unwrap();
         chmod(&file, mode);
@@ -42,7 +42,7 @@ impl Scratch {
     }
 }
 
-fn chmod(path: &Path, mode: u32) {
+pub(super) fn chmod(path: &Path, mode: u32) {
     std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
 }
 
@@ -58,7 +58,7 @@ fn umask() -> u32 {
 }
 
 /// `kind` of `sources` into `dest`, every question answered with `choice`.
-async fn paste(
+pub(super) async fn paste(
     kind: OpKind,
     sources: &[&Path],
     dest: &Path,
@@ -103,7 +103,7 @@ async fn finish(
 
 /// A source folder in the temporary folder and a destination on another
 /// filesystem. `None` where the machine has no second one.
-fn two_disks() -> Option<(Scratch, Scratch)> {
+pub(super) fn two_disks() -> Option<(Scratch, Scratch)> {
     let here = Scratch::new();
     let away = TestDir::on_another_disk(&here.0, "modes-away");
     if away.is_none() {
@@ -325,27 +325,45 @@ async fn keeping_both_gives_the_new_copy_the_mode_of_the_original() {
 
 /// The local backend as another disk (nothing can be renamed), with faults.
 #[derive(Clone, Default)]
-struct Dest {
+pub(super) struct Dest {
     /// Like FAT: what is made is open to others, and no mode can be set.
-    no_permissions: bool,
+    pub(super) no_permissions: bool,
     /// Like a server that refuses to set a mode.
-    refuses: bool,
+    pub(super) refuses: bool,
     /// Like a server that reports no modes.
-    hides_modes: bool,
+    pub(super) hides_modes: bool,
     /// The same for what is under one folder only.
-    hides_modes_in: Option<PathBuf>,
+    pub(super) hides_modes_in: Option<PathBuf>,
     /// Cancels the operation as soon as a file was opened for writing.
-    cancel: Option<Arc<AtomicBool>>,
+    pub(super) cancel: Option<Arc<AtomicBool>>,
     /// The name of the one file whose opening cancels; any if `None`.
-    cancel_at: Option<&'static str>,
+    pub(super) cancel_at: Option<&'static str>,
     /// Like a server that leaves new folders open to others.
-    open_folders: bool,
+    pub(super) open_folders: bool,
     /// Like a server that ignores the mode a file is to be created with.
-    open_files: bool,
+    pub(super) open_files: bool,
     /// Changes a mode as soon as a file was opened for writing.
-    meanwhile: Option<(PathBuf, u32)>,
+    pub(super) meanwhile: Option<(PathBuf, u32)>,
     /// Each file opened for writing: its mode and its folder's, then.
-    seen: Arc<Mutex<Vec<(PathBuf, u32, u32)>>>,
+    pub(super) seen: Arc<Mutex<Vec<(PathBuf, u32, u32)>>>,
+    /// Like a disk or server that refuses to set a time.
+    pub(super) no_times: bool,
+    /// Writes to a file, and gives it this time, as soon as one was opened
+    /// for writing.
+    pub(super) grows: Option<(PathBuf, SystemTime)>,
+    /// A rename that may replace is done, also into another folder, and its
+    /// answer lost.
+    pub(super) loses_renames: bool,
+    /// Like a server reached under a second name: two paths to one file are
+    /// not known to be that.
+    pub(super) blind: bool,
+    /// The time this file is shown with until one is set on it, as when it is
+    /// written again within the same second.
+    pub(super) clock: Option<(PathBuf, SystemTime)>,
+    /// A time was set on the file of [`Self::clock`].
+    pub(super) stamped: Arc<AtomicBool>,
+    /// Written to a file, with its time, while a question is open.
+    pub(super) asked: Option<(PathBuf, &'static str, SystemTime)>,
 }
 
 fn denied(at: &Location) -> VfsError {
@@ -375,6 +393,12 @@ impl Backend for Dest {
         let hidden = self.hides_modes_in.as_ref();
         if self.hides_modes || hidden.is_some_and(|folder| l.path.starts_with(folder)) {
             entry.mode = None;
+        }
+        if let Some((path, time)) = &self.clock
+            && !self.stamped.load(Ordering::Relaxed)
+            && std::fs::canonicalize(&l.path).is_ok_and(|real| real == *path)
+        {
+            entry.modified = Some(*time);
         }
         Ok(entry)
     }
@@ -406,16 +430,32 @@ impl Backend for Dest {
         if let Some((path, mode)) = &self.meanwhile {
             chmod(path, *mode);
         }
+        if let Some((path, time)) = &self.grows {
+            let mut file = std::fs::OpenOptions::new().append(true).open(path).unwrap();
+            std::io::Write::write_all(&mut file, b" and more").unwrap();
+            file.set_modified(*time).unwrap();
+        }
         Ok(sink)
     }
     async fn same_file(&self, a: &Location, b: &Location) -> Result<bool, VfsError> {
-        LocalBackend::new().same_file(a, b).await
+        match self.blind {
+            true => Ok(a == b),
+            false => LocalBackend::new().same_file(a, b).await,
+        }
     }
     async fn is_inside(&self, l: &Location, folder: &Location) -> Result<bool, VfsError> {
-        LocalBackend::new().is_inside(l, folder).await
+        match self.blind {
+            true => Ok(l.path.starts_with(&folder.path)),
+            false => LocalBackend::new().is_inside(l, folder).await,
+        }
     }
     async fn real_path(&self, l: &Location) -> Result<Location, VfsError> {
-        LocalBackend::new().real_path(l).await
+        match self.blind {
+            true => Err(VfsError::Unsupported {
+                operation: String::new(),
+            }),
+            false => LocalBackend::new().real_path(l).await,
+        }
     }
     async fn mkdir(&self, l: &Location) -> Result<(), VfsError> {
         LocalBackend::new().mkdir(l).await
@@ -428,8 +468,12 @@ impl Backend for Dest {
     }
     // Within one folder a rename works: that is how a link is replaced.
     async fn rename(&self, from: &Location, to: &Location) -> Result<(), VfsError> {
-        if from.path.parent() == to.path.parent() {
-            return LocalBackend::new().rename(from, to).await;
+        if from.path.parent() == to.path.parent() || self.loses_renames {
+            LocalBackend::new().rename(from, to).await?;
+            return match self.loses_renames {
+                true => Err(denied(from)),
+                false => Ok(()),
+            };
         }
         Err(VfsError::CrossDevice {
             message: from.to_string(),
@@ -439,7 +483,9 @@ impl Backend for Dest {
         if from.path.parent() == to.path.parent() {
             return LocalBackend::new().rename_noreplace(from, to).await;
         }
-        self.rename(from, to).await
+        Err(VfsError::CrossDevice {
+            message: from.to_string(),
+        })
     }
     async fn symlink(&self, target: &Path, link: &Location) -> Result<(), VfsError> {
         LocalBackend::new().symlink(target, link).await
@@ -456,7 +502,17 @@ impl Backend for Dest {
         accessed: Option<SystemTime>,
         modified: Option<SystemTime>,
     ) -> Result<(), VfsError> {
-        LocalBackend::new().set_times(l, accessed, modified).await
+        match self.no_times {
+            true => Err(denied(l)),
+            false => {
+                if let Some((path, _)) = &self.clock
+                    && std::fs::canonicalize(&l.path).is_ok_and(|real| real == *path)
+                {
+                    self.stamped.store(true, Ordering::Relaxed);
+                }
+                LocalBackend::new().set_times(l, accessed, modified).await
+            }
+        }
     }
     async fn set_permissions(&self, l: &Location, mode: u32) -> Result<(), VfsError> {
         match self.no_permissions || self.refuses {
@@ -476,7 +532,7 @@ impl Backend for Dest {
 }
 
 /// [`paste`] onto `disk`, with what the Move wrote down.
-async fn paste_on(
+pub(super) async fn paste_on(
     disk: Dest,
     kind: OpKind,
     sources: &[&Path],
@@ -493,6 +549,7 @@ async fn paste_on(
         cancel: cancel.unwrap_or_else(|| request.cancel.clone()),
         ..request
     };
+    let asked = disk.asked.clone();
     let resolve = move |_: &Location| Some(Box::new(disk.clone()) as Box<dyn Backend>);
     let (tx, mut rx) = mpsc::channel(EVENT_CHANNEL_CAPACITY);
     tokio::spawn(execute(request, tx, Arc::new(resolve)));
@@ -507,6 +564,11 @@ async fn paste_on(
                 reply.try_send(decision).unwrap();
             }
             OpEvent::Conflict { mut reply, .. } => {
+                if let Some((path, contents, time)) = &asked {
+                    std::fs::write(path, contents).unwrap();
+                    let file = std::fs::File::open(path).unwrap();
+                    file.set_modified(*time).unwrap();
+                }
                 let decision = ConflictDecision {
                     choice: ConflictChoice::Overwrite,
                     apply_to_all: false,

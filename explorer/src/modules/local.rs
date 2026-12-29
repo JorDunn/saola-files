@@ -59,7 +59,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
 use std::pin::{Pin, pin};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use async_trait::async_trait;
 use futures::SinkExt;
@@ -420,26 +420,53 @@ fn remove_blocking(location: &Location) -> Result<(), VfsError> {
     }
 }
 
+/// The times of the item that has the name, never of what a link there leads
+/// to. A time that is `None` stays as it is.
+///
+/// The item is opened as for [`set_permissions_nofollow_blocking`]. Setting
+/// its times then takes only its ownership, not permission to read or write it.
 fn set_times_blocking(
     location: &Location,
     accessed: Option<SystemTime>,
     modified: Option<SystemTime>,
 ) -> Result<(), VfsError> {
-    // A folder can't be opened for writing, and doesn't need to be.
-    let is_folder = fs::metadata(&location.path).is_ok_and(|meta| meta.is_dir());
-    let file = fs::OpenOptions::new()
-        .read(is_folder)
-        .write(!is_folder)
-        .open(&location.path)
-        .map_err(|err| io_error(location, err))?;
-    let mut times = fs::FileTimes::new();
-    if let Some(accessed) = accessed {
-        times = times.set_accessed(accessed);
+    use rustix::fs::{AtFlags, CWD, Timestamps};
+    let (_item, opened) = open_nofollow(location)?;
+    let times = Timestamps {
+        last_access: timespec(accessed),
+        last_modification: timespec(modified),
+    };
+    rustix::fs::utimensat(CWD, &opened, &times, AtFlags::empty())
+        .map_err(|errno| io_error(location, errno.into()))
+}
+
+/// `time` as the kernel takes it; `None` as "leave this one". Before 1970 the
+/// seconds are negative and the nanoseconds count forward from them.
+fn timespec(time: Option<SystemTime>) -> rustix::fs::Timespec {
+    let Some(time) = time else {
+        return rustix::fs::Timespec {
+            tv_sec: 0,
+            tv_nsec: rustix::fs::UTIME_OMIT,
+        };
+    };
+    let (mut seconds, mut nanos) = match time.duration_since(UNIX_EPOCH) {
+        Ok(after) => (after.as_secs() as i64, i64::from(after.subsec_nanos())),
+        Err(before) => {
+            let before = before.duration();
+            (
+                -(before.as_secs() as i64),
+                -i64::from(before.subsec_nanos()),
+            )
+        }
+    };
+    if nanos < 0 {
+        seconds -= 1;
+        nanos += 1_000_000_000;
     }
-    if let Some(modified) = modified {
-        times = times.set_modified(modified);
+    rustix::fs::Timespec {
+        tv_sec: seconds,
+        tv_nsec: nanos as _,
     }
-    file.set_times(times).map_err(|err| io_error(location, err))
 }
 
 /// Create a symlink. `std::os::unix::fs::symlink` takes the target as a
@@ -487,14 +514,14 @@ fn mkdir_private_blocking(location: &Location) -> Result<(), VfsError> {
         .map_err(|err| io_error(location, err))
 }
 
-/// chmod of the item that has the name, never of what a link there leads to.
+/// Opens the item that has the name, without following it
+/// (`O_PATH | O_NOFOLLOW` opens a link itself), and refuses a link.
 ///
-/// The name is opened once, without following it (`O_PATH | O_NOFOLLOW`
-/// opens a link itself), and what was opened is looked at and changed, so a
-/// link put there meanwhile changes nothing. `chmod` of
-/// `/proc/self/fd/<n>` reaches exactly that open item, which `fchmod` can't
-/// do for one opened with `O_PATH`.
-fn set_permissions_nofollow_blocking(location: &Location, mode: u32) -> Result<(), VfsError> {
+/// The path that comes with it, `/proc/self/fd/<n>`, reaches exactly that open
+/// item as long as the file is held, so a link put at the name meanwhile
+/// changes nothing. Calls such as `fchmod` can't work on one opened with
+/// `O_PATH` directly.
+fn open_nofollow(location: &Location) -> Result<(fs::File, String), VfsError> {
     use rustix::fs::{Mode, OFlags};
     use std::os::fd::AsRawFd;
     let flags = OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC;
@@ -506,6 +533,12 @@ fn set_permissions_nofollow_blocking(location: &Location, mode: u32) -> Result<(
         return Err(VfsError::link_at_name(location));
     }
     let opened = format!("/proc/self/fd/{}", item.as_raw_fd());
+    Ok((item, opened))
+}
+
+/// chmod of the item that has the name, never of what a link there leads to.
+fn set_permissions_nofollow_blocking(location: &Location, mode: u32) -> Result<(), VfsError> {
+    let (_item, opened) = open_nofollow(location)?;
     fs::set_permissions(opened, fs::Permissions::from_mode(mode & 0o7777))
         .map_err(|err| io_error(location, err))
 }
