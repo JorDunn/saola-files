@@ -40,6 +40,7 @@ dirview-column-modified = Date modified
 dirview-rename-placeholder = Name
 dirview-rename-invalid = Enter a valid name
 dirview-rename-taken = That name is taken
+dirview-rename-hidden = This name holds characters that can’t be seen, shown here as marks. They are kept unless you delete them.
 dirview-rename-inexact = This name can’t be shown exactly. If you change it, its unusual characters will be replaced by “�”.
 
 # The names a new folder / file is created with, before the user renames it.

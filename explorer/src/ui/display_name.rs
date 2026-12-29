@@ -35,11 +35,19 @@ const fn tag_flag([a, b, c]: [char; 3]) -> [char; 7] {
 
 /// `name` with every control, text-direction override and invisible
 /// character replaced by U+FFFD. Ordinary right-to-left letters are kept,
-/// and so are the zero-width joiners that emoji and several scripts need and
-/// the three flags spelled with tag characters.
+/// and so are the three flags spelled with tag characters.
 ///
-/// The zero-width space and the two direction marks are left out without a
-/// mark: Khmer, Thai, Burmese, Arabic and Hebrew names use them ordinarily.
+/// Some invisible characters are part of ordinary writing, and are only
+/// marked where they can't be (see [`judge`]): a joiner or a variation
+/// selector after a letter or a sign that takes none, a zero-width space
+/// with no Thai, Lao, Khmer, Burmese or Tibetan letter beside it, and a
+/// direction mark in a name without right-to-left letters or between two
+/// Latin letters or digits. Where they belong, joiners and selectors are
+/// kept, and the space and the direction marks are left out, which also
+/// keeps a mark from moving the punctuation around the name.
+///
+/// Each name is judged by itself, never against the others in its folder:
+/// two Hebrew names that differ only in a direction mark still look the same.
 ///
 /// Three things are marked so that a name can't mislead: a space or another
 /// blank character at either end; every character of a name in which nothing
@@ -78,19 +86,152 @@ pub fn readable_words(text: &str) -> String {
 /// `text` with the characters that change or hide what is around them marked
 /// or left out.
 fn cleaned(text: &str) -> String {
-    let mut rest = text;
-    let mut out = String::with_capacity(rest.len());
-    while let Some(c) = rest.chars().next() {
-        let mut taken = c.len_utf8();
-        if let Some(flag) = TAG_FLAGS.iter().find(|flag| starts_with(rest, *flag)) {
-            out.extend(flag);
-            taken = flag.iter().map(|c| c.len_utf8()).sum();
-        } else if !is_dropped(c) {
-            out.push(if is_disruptive(c) { REPLACEMENT } else { c });
+    judged(text)
+        .filter_map(|(c, verdict)| match verdict {
+            Verdict::Keep => Some(c),
+            Verdict::Mark => Some(REPLACEMENT),
+            Verdict::LeaveOut => None,
+        })
+        .collect()
+}
+
+/// What [`readable`] does with one character.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Verdict {
+    Keep,
+    LeaveOut,
+    Mark,
+}
+
+/// Each character of `text` with what is done with it.
+fn judged(text: &str) -> impl Iterator<Item = (char, Verdict)> {
+    let mut chars = text.char_indices().peekable();
+    // Looked for only when a direction mark is met.
+    let mut right_to_left = None;
+    let mut previous = None;
+    // The characters of a tag flag still to be passed on.
+    let mut flag_left = 0;
+    std::iter::from_fn(move || {
+        let (at, c) = chars.next()?;
+        if flag_left == 0 {
+            let rest = text.get(at..).unwrap_or_default();
+            if let Some(flag) = TAG_FLAGS.iter().find(|flag| starts_with(rest, *flag)) {
+                flag_left = flag.len();
+            }
         }
-        rest = rest.get(taken..).unwrap_or_default();
+        let verdict = if flag_left > 0 {
+            flag_left -= 1;
+            Verdict::Keep
+        } else {
+            let right_to_left = is_direction_mark(c)
+                && *right_to_left.get_or_insert_with(|| text.chars().any(is_right_to_left));
+            let next = chars.peek().map(|(_, c)| *c);
+            judge(previous, c, next, right_to_left)
+        };
+        previous = Some(c);
+        Some((c, verdict))
+    })
+}
+
+/// The characters of `text` that [`readable`] marks one by one, each with
+/// `true`, among all the others. For a field that has to show them too.
+pub fn marked(text: &str) -> impl Iterator<Item = (char, bool)> {
+    judged(text).map(|(c, verdict)| (c, verdict == Verdict::Mark))
+}
+
+/// The one rule for what is done with `c`, between `previous` and `next`.
+/// `right_to_left` says whether the whole text has a right-to-left letter; it
+/// is read for direction marks only.
+fn judge(previous: Option<char>, c: char, next: Option<char>, right_to_left: bool) -> Verdict {
+    let after = |test: fn(char) -> bool| previous.is_some_and(test);
+    let kept = |belongs: bool| {
+        if belongs {
+            Verdict::Keep
+        } else {
+            Verdict::Mark
+        }
+    };
+    match c {
+        _ if is_direction_mark(c) => {
+            // Between two Latin letters or digits a mark turns nothing round,
+            // and a second mark in a row adds nothing.
+            let latin = |c: Option<char>| c.is_some_and(|c| c.is_ascii_alphanumeric());
+            if right_to_left && !(latin(previous) && latin(next)) && !after(is_direction_mark) {
+                Verdict::LeaveOut
+            } else {
+                Verdict::Mark
+            }
+        }
+        // The zero-width space: where words are not set apart by spaces.
+        '\u{200B}' => {
+            if after(takes_break) || next.is_some_and(takes_break) {
+                Verdict::LeaveOut
+            } else {
+                Verdict::Mark
+            }
+        }
+        // The joiners.
+        '\u{200C}' | '\u{200D}' => kept(after(takes_joiner)),
+        // Variation selectors.
+        '\u{FE00}'..='\u{FE0F}' | '\u{E0100}'..='\u{E01EF}' => {
+            // A keycap: "1", the selector, the key around it.
+            let keycap =
+                next == Some('\u{20E3}') && after(|c| c.is_ascii_digit() || matches!(c, '#' | '*'));
+            kept(keycap || after(takes_selector))
+        }
+        // Mongolian selectors and vowel separator.
+        '\u{180B}'..='\u{180F}' => kept(after(|c| matches!(c, '\u{1800}'..='\u{18AF}'))),
+        // The grapheme joiner, between combining marks.
+        '\u{034F}' => kept(after(|c| c != '\u{034F}' && is_zero_width(c))),
+        // Khmer inherent vowels.
+        '\u{17B4}' | '\u{17B5}' => kept(after(|c| matches!(c, '\u{1780}'..='\u{17FF}'))),
+        // Shorthand and musical controls.
+        '\u{1BCA0}'..='\u{1BCA3}' => kept(after(|c| matches!(c, '\u{1BC00}'..='\u{1BCA3}'))),
+        '\u{1D173}'..='\u{1D17A}' => kept(after(|c| matches!(c, '\u{1D100}'..='\u{1D1FF}'))),
+        _ => kept(!is_disruptive(c)),
     }
-    out
+}
+
+/// The left-to-right, right-to-left and Arabic letter marks.
+fn is_direction_mark(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}')
+}
+
+/// A letter written from right to left.
+fn is_right_to_left(c: char) -> bool {
+    c.is_alphabetic()
+        && matches!(c,
+            '\u{0590}'..='\u{08FF}' | '\u{FB1D}'..='\u{FDFF}' | '\u{FE70}'..='\u{FEFC}'
+            | '\u{10800}'..='\u{10FFF}' | '\u{1E800}'..='\u{1EFFF}')
+}
+
+/// A letter of Thai, Lao, Tibetan, Burmese or Khmer.
+fn takes_break(c: char) -> bool {
+    matches!(c,
+        '\u{0E00}'..='\u{0FFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}'
+        | '\u{1980}'..='\u{19DF}' | '\u{1A20}'..='\u{1AAF}' | '\u{AA60}'..='\u{AA7F}')
+}
+
+/// What a joiner may follow: the letters of the scripts that join (Arabic
+/// and its neighbours, the Indic and South-East Asian ones, Mongolian) and
+/// emoji with their selector.
+fn takes_joiner(c: char) -> bool {
+    matches!(c,
+        '\u{0600}'..='\u{08FF}' | '\u{0900}'..='\u{0DFF}' | '\u{0F00}'..='\u{109F}'
+        | '\u{1780}'..='\u{18AF}' | '\u{1900}'..='\u{1CFF}' | '\u{2600}'..='\u{27BF}'
+        | '\u{2B00}'..='\u{2BFF}' | '\u{A800}'..='\u{ABFF}' | '\u{FB50}'..='\u{FDFF}'
+        | '\u{FE0F}' | '\u{FE70}'..='\u{FEFC}' | '\u{10A00}'..='\u{11FFF}'
+        | '\u{1F000}'..='\u{1FAFF}')
+}
+
+/// What has other looks for a variation selector to choose between: signs
+/// and emoji, ideographs, Burmese, Mongolian and Phags-pa letters.
+fn takes_selector(c: char) -> bool {
+    matches!(c,
+        '\u{00A9}' | '\u{00AE}' | '\u{203C}' | '\u{2049}' | '\u{2100}'..='\u{2BFF}'
+        | '\u{3000}'..='\u{33FF}' | '\u{3400}'..='\u{9FFF}' | '\u{F900}'..='\u{FAFF}'
+        | '\u{1000}'..='\u{109F}' | '\u{1800}'..='\u{18AF}' | '\u{A840}'..='\u{A87F}'
+        | '\u{1F000}'..='\u{1FAFF}' | '\u{20000}'..='\u{3FFFF}')
 }
 
 /// How many characters that take no room of their own may follow one another.
@@ -171,26 +312,20 @@ fn starts_with(text: &str, prefix: &[char]) -> bool {
     prefix.iter().all(|c| chars.next() == Some(*c))
 }
 
-/// The zero-width space and the left-to-right and right-to-left marks. They
-/// draw nothing, and leaving them out also keeps a mark from moving the
-/// punctuation around the name.
-fn is_dropped(c: char) -> bool {
-    matches!(c, '\u{200B}' | '\u{200E}' | '\u{200F}')
-}
-
+/// What is marked wherever it is.
 fn is_disruptive(c: char) -> bool {
     c.is_control()
         || matches!(c,
-            // The Arabic letter mark, and the embeddings, overrides and
-            // isolates that set direction.
-            '\u{061C}' | '\u{202A}'..='\u{202E}'
-            | '\u{2066}'..='\u{2069}'
+            // The embeddings, overrides and isolates that set direction.
+            '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
             // Line and paragraph separators.
             | '\u{2028}' | '\u{2029}'
             // Drawn as nothing: soft hyphen, word joiner and its kin, byte
-            // order mark, tags.
+            // order mark, annotation controls, tags and the rest of their
+            // block.
             | '\u{00AD}' | '\u{2060}'..='\u{2065}'
-            | '\u{206A}'..='\u{206F}' | '\u{FEFF}' | '\u{E0000}'..='\u{E007F}')
+            | '\u{206A}'..='\u{206F}' | '\u{FEFF}' | '\u{FFF0}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E00FF}' | '\u{E01F0}'..='\u{E0FFF}')
 }
 
 /// How many graphemes from the end of a name [`shorten_until`] looks in for
@@ -324,7 +459,7 @@ mod tests {
         assert_eq!(readable_words(""), "");
         assert_eq!(
             readable_words("a\nb\u{202E}c\u{200F}"),
-            "a\u{FFFD}b\u{FFFD}c"
+            "a\u{FFFD}b\u{FFFD}c\u{FFFD}"
         );
     }
 
@@ -393,12 +528,83 @@ mod tests {
     }
 
     #[test]
-    fn the_zero_width_space_and_direction_marks_are_dropped() {
-        for c in ['\u{200B}', '\u{200E}', '\u{200F}'] {
-            assert_eq!(read(&format!("a{c}b")), "ab", "{c:?}");
+    fn an_invisible_character_that_does_not_belong_is_marked() {
+        for c in [
+            '\u{200B}',
+            '\u{200C}',
+            '\u{200D}',
+            '\u{200E}',
+            '\u{200F}',
+            '\u{061C}',
+            '\u{FE0F}',
+            '\u{FE00}',
+            '\u{E0100}',
+            '\u{180E}',
+            '\u{034F}',
+            '\u{17B4}',
+            '\u{1D173}',
+            '\u{FFF9}',
+            '\u{E01F0}',
+        ] {
+            let name = format!("in{c}voice.pdf");
+            assert_eq!(read(&name), "in\u{FFFD}voice.pdf", "{c:?}");
         }
-        // Nothing but dropped characters must not read as no name at all.
+        assert_eq!(read("invoice.pdf\u{200F}"), "invoice.pdf\u{FFFD}");
+        // Nothing but invisible characters must not read as no name at all.
         assert_eq!(read("\u{200B}\u{200F}"), "\u{FFFD}\u{FFFD}");
+        // Another script elsewhere in the name excuses nothing here.
+        assert_eq!(read("in\u{200B}voice ไทย"), "in\u{FFFD}voice ไทย");
+        assert_eq!(read("in\u{200F}voice דוח"), "in\u{FFFD}voice דוח");
+        assert_eq!(
+            read("דוח\u{200F}\u{200F}.pdf"),
+            "דוח\u{FFFD}.pdf",
+            "a second mark adds nothing"
+        );
+    }
+
+    #[test]
+    fn right_to_left_names_with_direction_marks_read_as_before() {
+        for c in ['\u{200E}', '\u{200F}', '\u{061C}'] {
+            for (name, shown) in [
+                (format!("דוח{c}.pdf"), "דוח.pdf"),
+                (format!("تقرير {c}2026{c}.pdf"), "تقرير 2026.pdf"),
+                (format!("{c}דוח abc{c} (1).txt"), "דוח abc (1).txt"),
+            ] {
+                assert_eq!(read(&name), shown, "{c:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn invisible_characters_of_ordinary_writing_stay_unmarked() {
+        // A zero-width space between words that no space sets apart.
+        for name in [
+            "ภาษา\u{200B}ไทย",
+            "ខ្មែរ\u{200B}ខ្មែរ",
+            "မြန်\u{200B}မာ",
+            "PDF\u{200B}ไทย",
+        ] {
+            assert_eq!(read(name), name.replace('\u{200B}', ""), "{name:?}");
+        }
+        for name in [
+            // Persian, Devanagari, Sinhala, Malayalam.
+            "می\u{200C}خواهم",
+            "क\u{94D}\u{200D}ष",
+            "ක\u{DCA}\u{200D}ර",
+            "ന\u{D4D}\u{200D}",
+            // Emoji.
+            "👨\u{200D}👩\u{200D}👧",
+            "🏳\u{FE0F}\u{200D}🌈",
+            "🏃🏽\u{200D}♀\u{FE0F}",
+            "❤\u{FE0F}",
+            "©\u{FE0F}",
+            "1\u{FE0F}\u{20E3}",
+            "葛\u{E0100}",
+            "ᠠ\u{180B}",
+            "a\u{301}\u{34F}\u{323}",
+        ] {
+            assert_eq!(read(name), name);
+        }
     }
 
     #[test]

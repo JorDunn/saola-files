@@ -78,6 +78,7 @@ mod rows;
 mod selection;
 mod sent_rename;
 mod show;
+mod stand_ins;
 pub mod summary;
 #[cfg(test)]
 mod test_support;

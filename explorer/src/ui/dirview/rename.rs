@@ -38,6 +38,7 @@ use crate::{tr, tr_static};
 use super::note::Note;
 use super::rename;
 use super::sent_rename::SentRename;
+use super::stand_ins::StandIns;
 use super::{DirectoryView, Event, Message};
 
 /// Widget id for the inline rename `text_input`. Shared between "who
@@ -58,8 +59,13 @@ pub struct RenameState {
     /// that could shift under a concurrent watch event. It changes only when
     /// an earlier rename of the same item ends while the field is open.
     pub original: OsString,
-    /// The live `text_input` buffer.
+    /// The live `text_input` buffer. Where the name has a character that
+    /// can't be seen, or would break the field, it holds a stand-in for it
+    /// (`stand_ins.rs`), so it is not always the name: see
+    /// [`Self::typed_text`].
     pub buffer: String,
+    /// What the stand-ins in `buffer` stand for.
+    stand_ins: StandIns,
     /// Set after a failed rename (a name collision, permission
     /// denial, …) — the row stays in edit mode so the typed name isn't
     /// lost, and the message is worded inline rather than in a modal
@@ -83,10 +89,12 @@ pub struct RenameState {
 
 impl RenameState {
     pub fn new(original: OsString) -> Self {
-        let buffer = original.to_string_lossy().into_owned();
+        let mut stand_ins = StandIns::default();
+        let buffer = stand_ins.show(&original.to_string_lossy());
         RenameState {
             original,
             buffer,
+            stand_ins,
             error: None,
             sent: None,
             blocked: false,
@@ -96,14 +104,32 @@ impl RenameState {
     }
 
     /// The name that Enter would give the item.
-    pub(super) fn typed(&self) -> &OsStr {
-        OsStr::new(self.buffer.trim())
+    pub(super) fn typed(&self) -> OsString {
+        OsString::from(self.stand_ins.real(self.buffer.trim()))
+    }
+
+    /// What has been typed, with the characters the stand-ins stand for.
+    pub(super) fn typed_text(&self) -> String {
+        self.stand_ins.real(&self.buffer)
+    }
+
+    /// Takes what the field now holds. A character that can't be seen, such
+    /// as a pasted one, gets its stand-in at once.
+    fn set_text(&mut self, value: &str) {
+        let real = self.stand_ins.real(value);
+        self.buffer = self.stand_ins.show(&real);
+    }
+
+    /// Shows `name` in the field instead, for an item that has been renamed.
+    pub(super) fn show_name(&mut self, name: &OsStr) {
+        self.stand_ins = StandIns::default();
+        self.buffer = self.stand_ins.show(&name.to_string_lossy());
     }
 
     /// Whether the field still reads as the item's name does. Compared as
     /// shown, because a name that is not valid text can't be typed back.
     pub(super) fn is_untouched(&self) -> bool {
-        self.buffer == self.original.to_string_lossy()
+        self.typed_text() == self.original.to_string_lossy()
     }
 }
 
@@ -151,15 +177,22 @@ async fn rename_item(from: &Location, to: &Location) -> Result<(), VfsError> {
 }
 
 impl DirectoryView {
-    /// What the open rename field must say before Enter: the name of its
+    /// What the open rename field must say before Enter. The name of its
     /// item is not text, so the field shows “�” where it has other bytes, and
-    /// a changed name is saved as it is shown.
+    /// a changed name is saved as it is shown. Or the field holds stand-ins
+    /// for characters that can't be seen.
     ///
-    /// Not for a server item, whose rename is refused with its own reason.
+    /// The first is not for a server item, whose rename is refused with its
+    /// own reason.
     pub(super) fn rename_warning(&self) -> Option<&'static str> {
         let state = self.rename.as_ref()?;
-        (self.location.is_local() && state.original.to_str().is_none())
-            .then(|| tr_static!("dirview-rename-inexact"))
+        if self.location.is_local() && state.original.to_str().is_none() {
+            return Some(tr_static!("dirview-rename-inexact"));
+        }
+        state
+            .stand_ins
+            .are_in(&state.buffer)
+            .then(|| tr_static!("dirview-rename-hidden"))
     }
 
     /// What is said beside the open name field, wherever it is (`note.rs`).
@@ -178,7 +211,7 @@ impl DirectoryView {
         // The widget takes no text while its rename runs; this is for a
         // change made before it was drawn that way.
         if let Some(state) = self.rename.as_mut().filter(|state| state.sent.is_none()) {
-            state.buffer = value;
+            state.set_text(&value);
             state.error = None;
         }
         // It has the focus.
@@ -283,7 +316,7 @@ impl DirectoryView {
         if state.is_untouched() {
             return (Task::none(), None);
         }
-        let trimmed = state.buffer.trim().to_owned();
+        let trimmed = state.stand_ins.real(state.buffer.trim());
         if trimmed.is_empty() || trimmed == "." || trimmed == ".." || trimmed.contains('/') {
             state.error = Some(tr!("dirview-rename-invalid"));
             self.rename = Some(state);
@@ -310,7 +343,7 @@ impl DirectoryView {
             id: Incident::mint(),
             dir: self.location.clone(),
             old_name: state.original.clone(),
-            new_name: state.typed().to_owned(),
+            new_name: state.typed(),
         };
         state.sent = Some(sent.clone());
         state.blocked = false;
@@ -426,6 +459,52 @@ mod tests {
         assert_eq!(state.buffer, "report.txt");
         assert_eq!(state.original, OsString::from("report.txt"));
         assert!(state.error.is_none());
+    }
+
+    #[test]
+    fn a_hidden_character_is_kept_through_an_edit_and_goes_when_deleted() {
+        for (typed, expected) in [
+            // The stand-in stays where it was; the extension changes.
+            ("c \u{FFFD}gnp.zip", "c \u{202E}gnp.zip"),
+            ("\u{FFFD}c gnp.exe", "\u{202E}c gnp.exe"),
+            ("c gnp.exe", "c gnp.exe"),
+            // A pasted one is shown at once, and saved.
+            ("a\u{202D}b", "a\u{202D}b"),
+        ] {
+            let mut view = listed_view(vec![file("c \u{202E}gnp.exe")]);
+            let _ = view.start_rename_named(OsString::from("c \u{202E}gnp.exe"));
+            let _ = view.on_rename_changed(typed.to_owned());
+            let state = view.rename_state().unwrap();
+            assert_eq!(state.typed(), OsString::from(expected), "{typed:?}");
+            assert!(
+                !state.buffer.contains(['\u{202D}', '\u{202E}']),
+                "{typed:?}"
+            );
+            let (_, event) = view.on_rename_submitted();
+            assert!(matches!(event, Some(Event::RenameRequested)), "{typed:?}");
+        }
+    }
+
+    #[test]
+    fn a_line_break_at_the_end_of_a_name_survives_an_edit() {
+        let mut view = listed_view(vec![file("a.txt\n")]);
+        let _ = view.start_rename_named(OsString::from("a.txt\n"));
+        let _ = view.on_rename_changed("b.txt\u{FFFD}".to_owned());
+        assert_eq!(
+            view.rename_state().unwrap().typed(),
+            OsString::from("b.txt\n")
+        );
+    }
+
+    #[test]
+    fn enter_on_an_unedited_name_with_hidden_characters_renames_nothing() {
+        let name = "line\nbreak\u{202E}";
+        let mut view = listed_view(vec![file(name)]);
+        let _ = view.start_rename_named(OsString::from(name));
+        assert!(view.rename_state().unwrap().is_untouched());
+        let (_, event) = view.on_rename_submitted();
+        assert!(event.is_none());
+        assert!(view.rename_state().is_none());
     }
 
     #[test]

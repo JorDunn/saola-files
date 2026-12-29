@@ -352,13 +352,12 @@ fn tile<'a>(
     ))
     .size(t.typography.roles.secondary.size)
     .font(convert::ui_font_regular(t))
-    .wrapping(iced::widget::text::Wrapping::None)
-    .align_x(iced::alignment::Horizontal::Center);
+    .wrapping(iced::widget::text::Wrapping::None);
 
-    // `align_x(Center)` on the column, not just on the `name` text: a
-    // `text` widget's own `align_x` only positions the glyphs inside the
-    // text's own box, and that box is `Shrink`-wide — so without this the
-    // label hugs the tile's left edge instead of sitting under the icon.
+    // The column centres the label under the icon. The `text` gets no
+    // `align_x` of its own: its box is only as wide as the words, and with
+    // one set iced draws a right-to-left name at the right edge of the room
+    // it was offered instead of inside that box.
     let content = column![
         container(glyph)
             .width(Fill)
