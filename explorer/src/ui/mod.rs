@@ -17,3 +17,4 @@ pub mod menu_placement;
 pub mod menus;
 pub mod right_click;
 pub mod sidebar;
+mod toolbar_layout;

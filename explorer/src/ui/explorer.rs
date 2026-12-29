@@ -38,6 +38,8 @@ use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::ui::dirview::{self, DirectoryView};
 use crate::ui::header;
+use crate::ui::layers;
+use crate::ui::menus;
 use crate::ui::sidebar::{self, Sidebar};
 
 /// This seam's message type — the app nests it as
@@ -181,6 +183,10 @@ pub fn view<'a, M: 'a>(
         .width(Fill)
         .height(Fill)
         .into();
+    // The menu of the header's button lies over all of it (`ui::menus`).
+    let popover = menus::header_layer(theme, active, mime_db, apps_db, clipboard_has_contents)
+        .map(|layer| layer.map(move |message| Message::Directory(active_id, message)));
+    let content = layers::over(content, popover);
     content.map(map)
 }
 

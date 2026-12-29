@@ -79,6 +79,16 @@ menu-new-folder = New Folder
 menu-new-file = New File
 menu-properties = Properties
 menu-folder-properties = Folder properties
+# Buttons of the toolbar, offered in its menu where a narrow window has no room
+# for them.
+menu-back = Back
+menu-forward = Forward
+menu-up = Up
+menu-list-view = List view
+menu-grid-view = Grid view
+menu-show-hidden = Show hidden files
+menu-hide-hidden = Hide hidden files
+menu-refresh = Refresh
 menu-nothing-selected = Nothing selected
 menu-no-known-app = No known app for this file type
 
