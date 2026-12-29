@@ -27,6 +27,7 @@ use crate::core::fs::format::{format_system_time, human_size};
 use crate::core::mime::MimeDb;
 use crate::core::thumbs::ThumbCache;
 use crate::options::SortKey;
+use crate::ui::display_name;
 use crate::ui::fitted_line::{FittedLine, natural_width};
 use crate::{tr, tr_static};
 
@@ -171,7 +172,7 @@ pub(super) fn view<'a>(
         // can consume into a `text` widget directly — a `&str` borrowing
         // this temporary can't outlive this function, but the returned
         // `Element<'a, _>` must.
-        return empty_state_owned(t, err.to_string());
+        return empty_state_owned(t, display_name::readable_words(&err.to_string()));
     }
     let drawn = state.drawn();
     if drawn.entries.is_empty() {
@@ -500,13 +501,13 @@ fn entry_row<'a>(
     // bug, not a cosmetic one. A few pixels of horizontal lean into the
     // size column's left margin is the cost, and it is the cheap one.
     //
-    // Only the *rendering* is shortened: `entry.name` is untouched, so
+    // Only the *rendering* is marked and shortened: `entry.name` is untouched, so
     // selection, the rename target match, and the sort all still key off
     // the real `OsString`. Nothing downstream ever sees the elided string.
     // `FittedLine` measures what the count only estimates, so a name of wide
     // letters ends in its `…` too and not under the next column.
     let name = FittedLine::new(
-        midgard::overflow::truncate(&entry.display_name(), units),
+        midgard::overflow::truncate(&display_name::readable(&entry.name), units),
         t.typography.roles.body.size,
         convert::ui_font(t),
     );

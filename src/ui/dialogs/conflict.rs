@@ -9,6 +9,8 @@
 //! only ever renders it and emits [`Message`]; the reply send itself
 //! happens in `App::update`, the one place that also owns the channel.
 
+use std::ffi::OsStr;
+
 use iced::widget::{button, checkbox, column, container, row, scrollable, text};
 use iced::{Center, Element, Fill, Length};
 use midgard::icon::{self, Icon};
@@ -16,6 +18,8 @@ use midgard::theme::PADDINGS;
 use midgard::{Chrome, ColorExt, Theme, convert, style};
 
 use crate::core::fs::ops::{Conflict, ConflictChoice};
+use crate::core::vfs::Location;
+use crate::ui::display_name::readable;
 use crate::{tr, tr_static};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -37,8 +41,8 @@ pub fn view<'a>(t: &'a Theme, conflict: &'a Conflict, apply_to_all: bool) -> Ele
         .dest
         .path
         .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_else(|| conflict.dest.to_string());
+        .map(readable)
+        .unwrap_or_else(|| place(&conflict.dest));
 
     let title = text(tr!("conflict-title", name = dest_name.as_str()))
         .size(t.typography.roles.dialog_title.size)
@@ -47,8 +51,8 @@ pub fn view<'a>(t: &'a Theme, conflict: &'a Conflict, apply_to_all: bool) -> Ele
 
     let body = text(tr!(
         "conflict-body",
-        dest = conflict.dest.to_string(),
-        source = conflict.source.to_string()
+        dest = place(&conflict.dest),
+        source = place(&conflict.source)
     ))
     .size(t.typography.roles.secondary.size)
     .font(convert::ui_font_regular(t))
@@ -98,6 +102,11 @@ pub fn view<'a>(t: &'a Theme, conflict: &'a Conflict, apply_to_all: bool) -> Ele
     container(content)
         .style(style::dialog::surface(t, Chrome::Window))
         .into()
+}
+
+/// A whole location as the question words it.
+fn place(location: &Location) -> String {
+    readable(OsStr::new(&location.to_string()))
 }
 
 fn choice_button<'a>(

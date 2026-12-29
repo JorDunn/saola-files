@@ -84,7 +84,7 @@ fn pills<'a>(t: &'a Theme, location: &'a Location) -> Element<'a, dirview::Messa
     // root, same as the plain "/" pill below.
     if let Some(authority) = &location.authority {
         crumbs.push((
-            format!("{}://{authority}", location.scheme),
+            display_name::readable_words(&format!("{}://{authority}", location.scheme)),
             Some(dirview::Message::BreadcrumbClicked(root.clone())),
         ));
     }
@@ -113,7 +113,7 @@ fn pills<'a>(t: &'a Theme, location: &'a Location) -> Element<'a, dirview::Messa
             authority: location.authority.clone(),
             path: cumulative.clone(),
         };
-        // The label is display text only; the path itself stays in
+        // Only the label is made readable: the path identity stays in
         // `target.path` as a real `PathBuf`.
         crumbs.push((
             display_name::readable(part),

@@ -14,7 +14,7 @@
 //! what is wrong in a sentence.
 
 use std::collections::HashSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 
 use iced::widget::text::Wrapping;
 use iced::widget::{Space, button, checkbox, column, container, row, scrollable, text, text_input};
@@ -27,6 +27,7 @@ use crate::core::fs::bulk_rename::{
     self, CaseKind, Invalid, Plan, Scope, Settings, SettingsError, Status, Transform,
 };
 use crate::ui::dirview::BulkRenameRequest;
+use crate::ui::display_name::readable;
 use crate::ui::pinned_footer::PinnedFooter;
 use crate::{tr, tr_static};
 
@@ -237,17 +238,13 @@ impl BulkRename {
 
 // ── Wording ────────────────────────────────────────────────────────────────
 
-fn lossy(name: &OsStr) -> String {
-    name.to_string_lossy().into_owned()
-}
-
 /// The sentence for a row's problem, or `None` for a row without one.
 fn problem_text(row: &bulk_rename::Row) -> Option<String> {
-    let name = lossy(&row.new);
+    let name = readable(&row.new);
     match row.status {
         Status::Unchanged | Status::Ready => None,
         Status::Invalid(Invalid::Empty) => {
-            Some(tr!("bulk-rename-problem-empty", name = lossy(&row.old)))
+            Some(tr!("bulk-rename-problem-empty", name = readable(&row.old)))
         }
         Status::Invalid(Invalid::DotName) => Some(tr!("bulk-rename-problem-dot", name = name)),
         Status::Invalid(Invalid::BadCharacter) => {
@@ -576,14 +573,14 @@ fn preview<'a>(t: &'a Theme, dialog: &'a BulkRename) -> Element<'a, Message> {
 }
 
 fn preview_row<'a>(t: &'a Theme, data: &'a bulk_rename::Row) -> Element<'a, Message> {
-    let old = text(lossy(&data.old))
+    let old = text(readable(&data.old))
         .size(t.typography.roles.secondary.size)
         .font(convert::ui_font_regular(t))
         .color(t.ground(Chrome::Window).text.secondary.into_iced());
 
     let new_text = match data.status {
         Status::Unchanged => tr!("bulk-rename-unchanged"),
-        _ => lossy(&data.new),
+        _ => readable(&data.new),
     };
     let new_color = match data.status {
         Status::Unchanged => t.ground(Chrome::Window).text.secondary.into_iced(),
