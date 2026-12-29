@@ -116,14 +116,25 @@ impl App {
     }
 
     /// Puts the keyboard where the dialog's current phase starts: its first
-    /// control, or nowhere while it is only waiting. Asked for at every change
-    /// of phase, or a control of the next phase could inherit the focus of one
+    /// control, or nowhere while it is only waiting, and after a failure, so
+    /// that one more Enter can't close the reason unread. Asked for at every
+    /// change of phase, or a control of the next phase could inherit the focus of one
     /// drawn in the same place. Not while another dialog is drawn above.
     fn focus_connect_dialog(&self) -> Task<Message> {
         if !self.connect_dialog_is_on_top() {
             return Task::none();
         }
-        focus_cycle::step(ui::dialogs::connect::CARD_ID, focus_cycle::Step::First)
+        let failed = self.pending_connect.as_ref().is_some_and(|pending| {
+            matches!(
+                pending.connect.phase,
+                ui::dialogs::connect::Phase::Failed(_)
+            )
+        });
+        if failed {
+            focus_cycle::release()
+        } else {
+            focus_cycle::step(ui::dialogs::connect::CARD_ID, focus_cycle::Step::First)
+        }
     }
 
     /// The dialog took the focus from a name or path being typed behind it:
@@ -341,8 +352,9 @@ impl App {
         message: ui::dialogs::connect::Message,
     ) -> Task<Message> {
         use ui::dialogs::connect::{Message as ConnectMessage, Phase};
-        // A control under another dialog can still have the focus and hear
-        // Enter. Only the text of a field is taken from there.
+        // `ui::layers::modal` already keeps key presses from a dialog that has
+        // another drawn over it. This is a second line: only the text of a
+        // field is taken from a covered one.
         let typed = matches!(
             message,
             ConnectMessage::UriChanged(_) | ConnectMessage::AuthInputChanged(_)
@@ -406,6 +418,10 @@ impl App {
             ConnectMessage::AuthSubmitted => {
                 if let Some(pending) = self.pending_connect.as_mut() {
                     let answer = match &pending.connect.phase {
+                        // Nothing typed is no answer. A server would count it
+                        // as a failed sign-in, and a key would be passed over,
+                        // which is what "Skip this key" is for.
+                        Phase::Auth(_, buffer) if buffer.is_empty() => return Task::none(),
                         Phase::Auth(_, buffer) => Some(buffer.clone()),
                         _ => None,
                     };
@@ -425,6 +441,9 @@ impl App {
                 }
                 self.focus_connect_dialog()
             }
+            // Back to "Don't Trust". A click on "Trust" still trusts: its
+            // answer is sent when the button is let go.
+            ConnectMessage::PressedAtHostKey => self.focus_connect_dialog(),
         }
     }
 

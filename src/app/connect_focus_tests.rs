@@ -2,8 +2,9 @@
 //! window that gets the click or the key, then text.
 
 use iced::futures::channel::mpsc;
-use iced::keyboard::{Modifiers, key::Named};
-use iced::{Event, window};
+use iced::keyboard::{self, Modifiers, key::Named};
+use iced::{Event, Point, mouse, window};
+use skidbladnir::core::fs::ops;
 use skidbladnir::core::remote::{AuthStage, ConnectEvent, HostKeyPrompt};
 use skidbladnir::core::vfs::{Location, VfsError};
 use skidbladnir::keymap::Action;
@@ -12,7 +13,7 @@ use skidbladnir::ui::dirview;
 use skidbladnir::{cli, config, core, tr};
 
 use super::test_support::Screen;
-use super::{App, KeyboardTarget, Message};
+use super::{App, Message};
 
 const SERVERS: &str = "[[server]]\nname = \"Alpha\"\nuri = \"sftp://me@alpha.invalid/\"\n";
 
@@ -54,6 +55,30 @@ fn phase(screen: &Screen) -> &Phase {
         .expect("open")
         .connect
         .phase
+}
+
+/// The repeat of a key that is still down.
+fn held(screen: &mut Screen, named: Named) {
+    screen.event(Event::Keyboard(keyboard::Event::KeyPressed {
+        key: keyboard::Key::Named(named),
+        modified_key: keyboard::Key::Named(named),
+        physical_key: keyboard::key::Physical::Unidentified(
+            keyboard::key::NativeCode::Unidentified,
+        ),
+        location: keyboard::Location::Standard,
+        modifiers: Modifiers::empty(),
+        text: None,
+        repeat: true,
+    }));
+}
+
+fn ask_passphrase(screen: &mut Screen) -> mpsc::Receiver<Option<String>> {
+    let (reply, answer) = mpsc::channel(1);
+    let stage = AuthStage::KeyPassphrase {
+        key_path: "/nonexistent/id_ed25519".into(),
+    };
+    from_server(screen, ConnectEvent::AuthPrompt { stage, reply });
+    answer
 }
 
 fn enter(screen: &mut Screen) {
@@ -248,8 +273,21 @@ fn the_password_can_be_typed_as_soon_as_it_is_asked_for() {
     assert_eq!(answer.try_recv().ok(), Some(Some("secret".to_owned())));
 }
 
+/// The reason has to stay up: only a deliberate key or a click closes it.
 #[test]
-fn a_failed_attempt_has_close_focused() {
+fn a_failed_attempt_is_not_closed_by_another_enter() {
+    // An address that is no server fails at once.
+    let mut screen = opened("");
+    screen.type_text("myhost");
+    enter(&mut screen);
+    held(&mut screen, Named::Enter);
+    enter(&mut screen);
+    assert!(matches!(phase(&screen), Phase::Failed(_)));
+    assert_eq!(screen.focused_bounds(), None);
+    tab(&mut screen);
+    enter(&mut screen);
+    assert!(screen.app.pending_connect.is_none(), "Close");
+
     let mut screen = connecting("sftp://h/");
     let _answer = ask_password(&mut screen);
     screen.type_text("wrong");
@@ -260,20 +298,106 @@ fn a_failed_attempt_has_close_focused() {
             location: "h".to_owned(),
         }),
     );
-    assert!(screen.focused_bounds().is_some());
     enter(&mut screen);
+    assert!(matches!(phase(&screen), Phase::Failed(_)));
+    screen.press(Named::Escape, Modifiers::empty());
     assert!(screen.app.pending_connect.is_none());
 }
 
 #[test]
-fn an_address_that_is_no_server_leaves_close_focused() {
-    let mut screen = opened("");
-    screen.type_text("myhost");
+fn an_empty_password_is_never_sent() {
+    let mut screen = connecting("sftp://h/");
+    let mut answer = ask_password(&mut screen);
+    // The Enter that sent the address, still held, then pressed again, then
+    // the button.
+    held(&mut screen, Named::Enter);
     enter(&mut screen);
-    assert!(matches!(phase(&screen), Phase::Failed(_)));
-    assert!(screen.focused_bounds().is_some());
     enter(&mut screen);
-    assert!(screen.app.pending_connect.is_none());
+    screen.click(&tr!("connect-submit"));
+    assert!(answer.try_recv().is_err(), "nothing was answered");
+    assert!(matches!(phase(&screen), Phase::Auth(..)));
+
+    screen.click(&tr!("connect-password-placeholder"));
+    screen.type_text("secret");
+    enter(&mut screen);
+    assert_eq!(answer.try_recv().ok(), Some(Some("secret".to_owned())));
+    enter(&mut screen);
+    assert!(answer.try_recv().ok().flatten().is_none(), "once");
+}
+
+#[test]
+fn an_empty_passphrase_is_never_sent_and_skip_still_skips() {
+    let mut screen = connecting("sftp://h/");
+    let mut answer = ask_passphrase(&mut screen);
+    held(&mut screen, Named::Enter);
+    enter(&mut screen);
+    screen.click(&tr!("connect-submit"));
+    assert!(answer.try_recv().is_err());
+    assert!(matches!(phase(&screen), Phase::Auth(..)));
+    screen.click(&tr!("connect-skip-key"));
+    assert_eq!(answer.try_recv().ok(), Some(None));
+}
+
+#[test]
+fn a_held_enter_sends_nothing_that_was_typed() {
+    let mut screen = connecting("sftp://h/");
+    let mut answer = ask_password(&mut screen);
+    screen.type_text("half");
+    held(&mut screen, Named::Enter);
+    assert!(answer.try_recv().is_err());
+    assert!(matches!(phase(&screen), Phase::Auth(..)));
+}
+
+#[test]
+fn a_held_enter_on_a_saved_server_only_picks_it() {
+    let mut screen = opened(SERVERS);
+    tab(&mut screen);
+    enter(&mut screen);
+    held(&mut screen, Named::Enter);
+    assert!(matches!(phase(&screen), Phase::Entering));
+    enter(&mut screen);
+    assert!(matches!(phase(&screen), Phase::Connecting));
+}
+
+#[test]
+fn a_held_tab_does_not_move_to_trust() {
+    let mut screen = connecting("sftp://h/");
+    let mut answer = ask_host_key(&mut screen);
+    held(&mut screen, Named::Tab);
+    enter(&mut screen);
+    assert_eq!(answer.try_recv().ok(), Some(false));
+}
+
+#[test]
+fn a_press_let_go_beside_trust_leaves_dont_trust_focused() {
+    for touch in [false, true] {
+        let mut screen = connecting("sftp://h/");
+        let mut answer = ask_host_key(&mut screen);
+        let trust = screen.find(&tr!("connect-trust")).expect("Trust").center();
+        let beside = Point::new(trust.x, trust.y - 200.0);
+        if touch {
+            let id = iced::touch::Finger(0);
+            let position = trust;
+            screen.touch(iced::touch::Event::FingerPressed { id, position });
+            let position = beside;
+            screen.touch(iced::touch::Event::FingerMoved { id, position });
+            screen.touch(iced::touch::Event::FingerLifted { id, position });
+        } else {
+            screen.move_to(trust);
+            let button = mouse::Button::Left;
+            screen.event(Event::Mouse(mouse::Event::ButtonPressed(button)));
+            screen.move_to(beside);
+            screen.event(Event::Mouse(mouse::Event::ButtonReleased(button)));
+        }
+        assert!(answer.try_recv().is_err(), "touch: {touch}");
+        enter(&mut screen);
+        assert_eq!(answer.try_recv().ok(), Some(false), "touch: {touch}");
+    }
+
+    let mut screen = connecting("sftp://h/");
+    let mut answer = ask_host_key(&mut screen);
+    screen.click(&tr!("connect-trust"));
+    assert_eq!(answer.try_recv().ok(), Some(true), "a click still trusts");
 }
 
 #[test]
@@ -319,14 +443,21 @@ fn cancel_gives_a_field_behind_its_focus_back() {
 fn a_covered_dialog_sends_nothing() {
     let mut screen = opened("");
     screen.type_text("sftp://h/");
-    let task = screen
-        .app
-        .ask_to_delete(vec![Location::local("/nonexistent/srv/b.txt")]);
-    screen.run(task);
+    let (reply, _answer) = mpsc::channel(1);
+    screen.update(Message::OpEvent(ops::OpEvent::Conflict {
+        conflict: ops::Conflict {
+            source: Location::local("/src/report.pdf"),
+            dest: Location::local("/dst/report.pdf"),
+        },
+        reply,
+    }));
+    screen.draw_again();
+    enter(&mut screen);
+    assert!(matches!(phase(&screen), Phase::Entering), "a key press");
+    // And if one got through, the app would still turn it down.
     screen.update(Message::Connect(
         skidbladnir::ui::dialogs::connect::Message::ConnectRequested,
     ));
-    assert_eq!(screen.app.keyboard_target(), KeyboardTarget::ConfirmDelete);
     assert!(matches!(phase(&screen), Phase::Entering));
 }
 

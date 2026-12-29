@@ -966,6 +966,9 @@ impl App {
             // what was under the thing it just closed.
             _ if escape && is_repeat(event) => KeyRoute::Drop,
             KeyboardTarget::Dialog(dialog) if escape => KeyRoute::CloseDialog(dialog),
+            // A held Tab does not move on: it could have been down before the
+            // step that is now showing, and end on "Trust".
+            KeyboardTarget::Dialog(Dialog::Connect) if is_repeat(event) => KeyRoute::Drop,
             KeyboardTarget::Dialog(Dialog::Connect) => {
                 ui::focus_cycle::tab_step(event).map_or(KeyRoute::Drop, KeyRoute::ConnectFocus)
             }

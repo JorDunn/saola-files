@@ -42,10 +42,9 @@ pub fn tab_step(event: &keyboard::Event) -> Option<Step> {
 /// Moves the focus among the stops inside the container with id `scope`. With
 /// no stop there, `First` leaves nothing focused and the others do nothing.
 pub fn step<M: Send + 'static>(scope: &'static str, step: Step) -> Task<M> {
-    // Two operations, because the second sees only what is in the scope. An id
-    // no widget has takes the focus from all of them.
+    // Two operations, because the second sees only what is in the scope.
     let release = match step {
-        Step::First => iced::widget::operation::focus(Id::new("focus-cycle-nothing")),
+        Step::First => release(),
         Step::Next | Step::Previous => Task::none(),
     };
     // Counted first, then moved: the count says where the ends are. `then`
@@ -57,6 +56,11 @@ pub fn step<M: Send + 'static>(scope: &'static str, step: Step) -> Task<M> {
     };
     let moved = operation::then(focusable::count(), build);
     release.chain(operate(operation::scope(Id::new(scope), moved)))
+}
+
+/// Takes the focus from whatever has it: an id that no widget has.
+pub fn release<M: Send + 'static>() -> Task<M> {
+    iced::widget::operation::focus(Id::new("focus-cycle-nothing"))
 }
 
 /// The index of the stop to focus, out of `total`.

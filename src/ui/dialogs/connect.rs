@@ -34,6 +34,7 @@ use midgard::{Chrome, ColorExt, Theme, convert, style, widget};
 
 use crate::config::SavedServer;
 use crate::core::remote::{AuthStage, ConnectEvent, ConnectRequest, HostKeyPrompt};
+use crate::ui::card_input;
 use crate::ui::display_name::{readable, readable_words};
 use crate::{tr, tr_static};
 
@@ -79,6 +80,8 @@ pub enum Message {
     /// reads as "move on to the next candidate" rather than a hard
     /// failure.
     AuthSkipped,
+    /// The pointer went down somewhere while a host key is asked about.
+    PressedAtHostKey,
 }
 
 /// Which stage of the handshake the dialog is currently showing.
@@ -203,10 +206,13 @@ pub fn view<'a>(t: &'a Theme, connect: &'a Connect) -> Element<'a, Message> {
     let content = widget::keep_focus_in_view(content);
 
     // Same card `ui::dialogs::conflict::view`/`properties::view` use.
-    container(content)
+    let card = container(content)
         .id(CARD_ID)
-        .style(style::dialog::surface(t, Chrome::Window))
-        .into()
+        .style(style::dialog::surface(t, Chrome::Window));
+    // Trusting a key takes a click or a Tab to it, so a press that only
+    // moved the focus to the button is undone.
+    let on_press = matches!(connect.phase, Phase::HostKey(_)).then_some(Message::PressedAtHostKey);
+    card_input::card(card, on_press)
 }
 
 /// Which server is asking: the host on lines of its own, wrapped by
