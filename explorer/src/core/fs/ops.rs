@@ -172,6 +172,7 @@ use futures::channel::mpsc;
 use futures::sink::SinkExt;
 use futures::stream::{BoxStream, StreamExt};
 
+use self::modes::{NewMode, UnsetModes, is_more_open, new_mode};
 use crate::core::fs::entry::{EntryKind, FileEntry};
 use crate::core::fs::move_record::{MoveRecord, MoveStep, RemovedFolder};
 use crate::core::fs::trash::{self, TrashId};
@@ -180,6 +181,7 @@ use crate::core::vfs::{Backend, Caps, FileId, LinkTarget, Location, VfsError, Wr
 
 mod chain;
 mod links;
+pub(in crate::core::fs) mod modes;
 mod picked;
 
 use chain::{Chain, Holders, folder_moved};
@@ -758,6 +760,9 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         real_names,
         picked,
         spelled: None,
+        umask: modes::umask(),
+        unset_modes: UnsetModes::default(),
+        deferred_modes: Vec::new(),
     };
 
     while !ctx.cancelled
@@ -778,6 +783,8 @@ async fn execute(request: OpRequest, mut tx: mpsc::Sender<OpEvent>, resolve: Res
         .settle(&mut ctx.record, &ctx.resolve, ctx.settled)
         .await;
     send_record(&mut ctx.tx, std::mem::take(&mut ctx.record)).await;
+    ctx.errors
+        .extend(std::mem::take(&mut ctx.unset_modes).into_errors(is_move));
 
     if ctx.cancelled && ctx.errors.is_empty() {
         send_event(&mut ctx.tx, OpEvent::Cancelled).await;
@@ -1401,6 +1408,21 @@ struct ExecContext {
     picked: Picked,
     /// Where the item being walked really is, and the path it was picked by.
     spelled: Option<(Location, Location)>,
+    /// This process's umask, which cuts the modes of what is copied.
+    umask: u32,
+    /// What could not be given its mode, told once when the operation ends.
+    unset_modes: UnsetModes,
+    /// Folders in one that is being built to replace a link. They get their
+    /// modes once it has: until then it may have to be removed again, which
+    /// takes write permission all the way down.
+    deferred_modes: Vec<DeferredMode>,
+}
+
+/// A folder that is filled and still to be given its mode.
+struct DeferredMode {
+    source: Location,
+    dest: Location,
+    mode: NewMode,
 }
 
 /// A folder a copy or move is inside.
@@ -1416,6 +1438,9 @@ struct OpenFolder {
     /// Not everything in `source` could be read, so a Move takes nothing out
     /// of it, or out of the folders inside it.
     partly_read: bool,
+    /// Whether this operation made `dest`, which then gets a mode once it is
+    /// filled. One that was there keeps its own.
+    made: bool,
 }
 
 /// What a file was when a Move read it.
@@ -1440,6 +1465,8 @@ struct Moved {
     before: Option<Seen>,
     /// Why it is not to be removed, if that was plain right after the copy.
     stays: Option<VfsError>,
+    /// For a folder: the mode its copy was made from.
+    copied_mode: Option<u32>,
     /// What to write down once it is removed.
     step: Option<MoveStep>,
 }
@@ -1529,10 +1556,13 @@ impl ExecContext {
                 {
                     self.kept.insert(holder.source.clone());
                 }
-            } else if let Some(done) = self.open.pop()
+            } else if let Some(mut done) = self.open.pop()
                 && self.finish_swap(&done).await
-                && self.is_move
             {
+                self.finish_folder(&mut done).await;
+                if !self.is_move {
+                    continue;
+                }
                 if done.partly_read || self.in_partly_read() {
                     // It stays, and so does the folder around it, without
                     // a word: the reason was given when it was listed.
@@ -1555,12 +1585,70 @@ impl ExecContext {
                     source: done.source,
                     before: None,
                     stays: None,
+                    copied_mode: done.made.then_some(done.before.mode).flatten(),
                     step: Some(step),
                 });
             }
         }
         self.leave_open_folders().await;
         self.remove_moved(errors_before).await;
+    }
+
+    /// Gives a folder that this operation made and has now filled its mode.
+    /// Last, so that one without write permission can be filled. In a folder
+    /// that is being built to replace a link, only when that is in place
+    /// ([`Self::deferred_modes`]).
+    async fn finish_folder(&mut self, folder: &mut OpenFolder) {
+        // As it is now: it may have been made more private during the walk.
+        if folder.made
+            && let Some(backend) = (self.resolve)(&folder.source)
+            && let Ok(now) = backend.metadata(&folder.source).await
+            && is_real_directory(&now)
+            && now.mode.is_some()
+        {
+            folder.before.mode = now.mode;
+        }
+        let dest = folder.landed_at().clone();
+        // Those that were waiting for this folder to take a link's place.
+        let mut ready = match &folder.swap {
+            Some(swap) => self.deferred_modes.split_off(swap.deferred_before),
+            None => Vec::new(),
+        };
+        for waiting in &mut ready {
+            if let Ok(rest) = waiting.dest.path.strip_prefix(&folder.dest.path) {
+                waiting.dest = dest.join(rest);
+            }
+        }
+        if folder.made
+            && let Some(mode) = new_mode(folder.before.mode, self.is_move, self.umask)
+        {
+            ready.push(DeferredMode {
+                source: folder.source.clone(),
+                dest,
+                mode,
+            });
+        }
+        if self.open.iter().any(|outer| outer.swap.is_some()) {
+            self.deferred_modes.append(&mut ready);
+            return;
+        }
+        // Innermost first: one without search permission shuts off the rest.
+        for DeferredMode {
+            source,
+            dest,
+            mut mode,
+        } in ready
+        {
+            let backend = self.dest_backend.as_ref();
+            // A folder made in a set-group-ID folder has the bit from there;
+            // it is not the original's to take away.
+            if let Ok(made) = backend.metadata(&dest).await {
+                mode.set |= made.mode.unwrap_or(0) & 0o2000;
+            }
+            self.unset_modes
+                .set(backend, &source, &dest, Some(mode))
+                .await;
+        }
     }
 
     /// Holds the folder that the picked item `source` is in ([`Holders`]).
@@ -1607,6 +1695,7 @@ impl ExecContext {
         &mut self,
         source: &Location,
         before: Option<Seen>,
+        copied_mode: Option<u32>,
     ) -> Result<(), VfsError> {
         let backend = (self.resolve)(source).ok_or_else(|| no_backend(source))?;
         let (parent, name) = parent_and_name(source)?;
@@ -1621,6 +1710,7 @@ impl ExecContext {
         };
         let now = chain.metadata(backend.as_ref(), &name).await?;
         compare(before.as_ref(), id, &now)?;
+        check_not_made_private(copied_mode, &now)?;
         chain.remove(backend.as_ref(), &name).await
     }
 
@@ -1682,17 +1772,18 @@ impl ExecContext {
                 source,
                 before,
                 stays,
+                copied_mode,
                 step,
             } = moved;
             let more = self.more_sources;
             try_send_event(&mut self.tx, OpEvent::Removing { done, total, more });
-            if kept.contains(&source) {
+            if kept.contains(&source) || self.unset_modes.holds_back(&source) {
                 kept.extend(source.parent());
                 continue;
             }
             let removed = match stays {
                 Some(err) => Err(err),
-                None => self.remove_original(&source, before).await,
+                None => self.remove_original(&source, before, copied_mode).await,
             };
             match removed {
                 Ok(()) => step.into_iter().for_each(|step| self.record.push(step)),
@@ -1783,10 +1874,14 @@ impl ExecContext {
         let existing = self.dest_backend.metadata(&dest).await.ok();
         let is_link = existing.as_ref().is_some_and(|entry| entry.is_symlink);
         let existing_kind = existing.map(|entry| entry.kind);
+        let mut made_beside = false;
         let final_dest = match existing_kind {
             Some(EntryKind::Directory) if self.is_copy_onto_itself(&source, &dest).await => {
                 match self.make_folder_beside(&dest).await {
-                    Ok(made) => made,
+                    Ok(made) => {
+                        made_beside = true;
+                        made
+                    }
                     Err(err) => {
                         self.errors.push((source, err));
                         return;
@@ -1837,9 +1932,11 @@ impl ExecContext {
             }
         }
 
+        let mut made = made_beside;
         match self.real_folder_at(&final_dest).await {
             Ok(false) => {}
             Ok(true) => {
+                made = true;
                 self.picked.arrive(&final_dest);
                 let id = self.identity_there(&final_dest).await;
                 self.record.push(MoveStep::FolderMade {
@@ -1876,6 +1973,7 @@ impl ExecContext {
             children: children.into_iter(),
             swap: None,
             partly_read,
+            made,
         });
     }
 
@@ -1897,7 +1995,7 @@ impl ExecContext {
         let backend = self.dest_backend.as_ref();
         for _ in 0..FREE_NAME_ATTEMPTS {
             let candidate = unique_rename_dest(backend, folder, true).await?;
-            match backend.mkdir(&candidate).await {
+            match backend.mkdir_private(&candidate).await {
                 Ok(()) => return Ok(candidate),
                 Err(VfsError::AlreadyExists { .. }) => {}
                 Err(err) => return Err(err),
@@ -1918,7 +2016,7 @@ impl ExecContext {
             Ok(_) => Err(VfsError::NotADirectory {
                 location: dest.to_string(),
             }),
-            Err(_) => self.dest_backend.mkdir(dest).await.map(|()| true),
+            Err(_) => self.dest_backend.mkdir_private(dest).await.map(|()| true),
         }
     }
 
@@ -1980,12 +2078,12 @@ impl ExecContext {
             let options = WriteOptions {
                 create_new: true,
                 sync: self.is_move,
-                owner_only: false,
+                owner_only: true,
             };
             let outcome = match &link {
                 Some(link) => self.make_link(&link.path, &dest, size).await,
                 None => match self.look_before_reading(source_backend, &source).await {
-                    Ok(()) => {
+                    Ok(mode) => {
                         copy_bytes(
                             source_backend,
                             self.dest_backend.as_ref(),
@@ -1996,6 +2094,8 @@ impl ExecContext {
                                 cancel: &self.cancel,
                                 bytes_done: &mut self.bytes_done,
                                 tx: &mut self.tx,
+                                mode,
+                                unset_modes: &mut self.unset_modes,
                             },
                         )
                         .await
@@ -2108,7 +2208,22 @@ impl ExecContext {
                         placed
                     }
                     None => match self.look_before_reading(source_backend, &source).await {
-                        Ok(()) => {
+                        Ok(mode) => {
+                            // A Copy onto a file leaves that file's mode, as
+                            // `cp` does; a Move brings its own, as a rename
+                            // does. Set-ID bits are dropped: the kernel clears
+                            // them when a file is written in place, so keeping
+                            // them on new content would grant more than before.
+                            let keeps_old = !self.is_move
+                                && existing.kind == EntryKind::File
+                                && !existing.is_symlink;
+                            let mode = match keeps_old {
+                                true => existing.mode.map(|old| NewMode {
+                                    set: old & 0o777,
+                                    original: mode.map_or(old, |new| new.original),
+                                }),
+                                false => mode,
+                            };
                             replace_file(
                                 source_backend,
                                 self.dest_backend.as_ref(),
@@ -2119,6 +2234,8 @@ impl ExecContext {
                                     cancel: &self.cancel,
                                     bytes_done: &mut self.bytes_done,
                                     tx: &mut self.tx,
+                                    mode,
+                                    unset_modes: &mut self.unset_modes,
                                 },
                             )
                             .await
@@ -2154,12 +2271,12 @@ impl ExecContext {
                 let options = WriteOptions {
                     create_new: true,
                     sync: self.is_move && !same,
-                    owner_only: false,
+                    owner_only: true,
                 };
                 let outcome = match &link {
                     Some(link) => self.make_link(&link.path, &target, size).await,
                     None => match self.look_before_reading(source_backend, &source).await {
-                        Ok(()) => {
+                        Ok(mode) => {
                             copy_bytes(
                                 source_backend,
                                 self.dest_backend.as_ref(),
@@ -2170,6 +2287,8 @@ impl ExecContext {
                                     cancel: &self.cancel,
                                     bytes_done: &mut self.bytes_done,
                                     tx: &mut self.tx,
+                                    mode,
+                                    unset_modes: &mut self.unset_modes,
                                 },
                             )
                             .await
@@ -2186,21 +2305,35 @@ impl ExecContext {
         }
     }
 
-    /// Takes the look at `source` that its removal is checked against, for a
-    /// Move. Right before the file is read: it may have waited for an answer
-    /// since it was first looked at, and what changed by then is in the copy.
-    /// (A link copied as a link keeps the first look, from before its target
-    /// was read.)
+    /// Looks at `source` right before the file is read: it may have waited
+    /// for an answer since it was first looked at. Returns the mode that the
+    /// copy gets, `None` where that can't be told.
+    ///
+    /// For a Move this is also the look that the removal is checked against,
+    /// so that what changed by then is in the copy. (A link copied as a link
+    /// keeps the first look, from before its target was read.)
     async fn look_before_reading(
         &mut self,
         backend: &dyn Backend,
         source: &Location,
-    ) -> Result<(), VfsError> {
-        if self.is_move {
-            let entry = backend.metadata(source).await?;
+    ) -> Result<Option<NewMode>, VfsError> {
+        let entry = match backend.metadata(source).await {
+            Ok(entry) => Some(entry),
+            Err(err) if self.is_move => return Err(err),
+            // The read says what is wrong.
+            Err(_) => None,
+        };
+        let mode = match &entry {
+            Some(entry) if entry.is_symlink => mode_behind_link(backend, source).await,
+            Some(entry) => entry.mode,
+            None => None,
+        };
+        if self.is_move
+            && let Some(entry) = entry
+        {
             self.before = Some(Seen::new(backend, source, entry).await);
         }
-        Ok(())
+        Ok(new_mode(mode, self.is_move, self.umask))
     }
 
     /// Creates a link to `target` at `dest`, which must be free: anything
@@ -2359,12 +2492,17 @@ impl ExecContext {
                 source,
                 before,
                 stays: by_path.err(),
+                copied_mode: None,
                 step,
             });
             return;
         }
+        // Its copy is open to more people; that is told at the end.
+        if self.unset_modes.holds_back(&source) {
+            return;
+        }
         let removed = match by_path {
-            Ok(()) => self.remove_original(&source, before).await,
+            Ok(()) => self.remove_original(&source, before, None).await,
             Err(err) => Err(err),
         };
         match removed {
@@ -2478,6 +2616,9 @@ fn compare(before: Option<&Seen>, id: Option<FileId>, now: &FileEntry) -> Result
         Some(Seen { entry, id: then }) => {
             let same = id == *then
                 && (now.kind, now.size, now.modified) == (entry.kind, entry.size, entry.modified);
+            if same {
+                check_not_made_private(entry.mode, now)?;
+            }
             (!same).then(|| crate::tr!("move-file-changed"))
         }
         // `remove` takes a file or link as readily as an empty folder.
@@ -2486,6 +2627,18 @@ fn compare(before: Option<&Seen>, id: Option<FileId>, now: &FileEntry) -> Result
     match changed {
         Some(message) => Err(VfsError::Other { message }),
         None => Ok(()),
+    }
+}
+
+/// Fails if access for group or others was taken from the original `now` since
+/// its copy was made with the mode `copied`: the copy would still allow it, so
+/// the original stays.
+fn check_not_made_private(copied: Option<u32>, now: &FileEntry) -> Result<(), VfsError> {
+    match (copied, now.mode) {
+        (Some(copied), Some(mode)) if is_more_open(copied, mode) => Err(VfsError::Other {
+            message: crate::tr!("move-made-private"),
+        }),
+        _ => Ok(()),
     }
 }
 
@@ -2513,6 +2666,13 @@ fn identity_unknown(err: &VfsError) -> VfsError {
     VfsError::Other {
         message: crate::tr!("copy-identity-unknown", reason = err.to_string()),
     }
+}
+
+/// The mode of the file that the link `source` is copied as. The link's own
+/// says nothing.
+async fn mode_behind_link(backend: &dyn Backend, source: &Location) -> Option<u32> {
+    let real = backend.real_path(source).await.ok()?;
+    backend.metadata(&real).await.ok()?.mode
 }
 
 /// The link to make as a copy of the symlink `source`, or `None` to copy what
@@ -2672,6 +2832,10 @@ struct Transfer<'a> {
     cancel: &'a AtomicBool,
     bytes_done: &'a mut u64,
     tx: &'a mut mpsc::Sender<OpEvent>,
+    /// The mode the new file gets when it is complete; `None` leaves it as
+    /// it was created, for its owner only.
+    mode: Option<NewMode>,
+    unset_modes: &'a mut UnsetModes,
 }
 
 /// Copies `source` to a new file at `dest`, opened with `options`.
@@ -2688,7 +2852,14 @@ async fn copy_bytes(
     // particular, an exclusive create that finds the name taken leaves the
     // file there alone (nothing below runs, so nothing removes it).
     let write = dest_backend.write_with(dest, options).await?;
-    stream_into(read, write, dest_backend, dest, transfer).await
+    let outcome = stream_into(read, write, dest_backend, dest, transfer).await?;
+    if let CopyOutcome::Done = outcome {
+        transfer
+            .unset_modes
+            .set(dest_backend, source, dest, transfer.mode)
+            .await;
+    }
+    Ok(outcome)
 }
 
 /// Streams `read` into `write` (which is `dest`, already opened by the
@@ -2861,16 +3032,12 @@ async fn open_temp_sibling(
 /// symlink at `dest` is replaced by the new file; its target is untouched.
 ///
 /// `existing` is what `dest` held (from `metadata`, which does not follow
-/// symlinks): a folder is refused, as the old in-place write refused it;
-/// a regular file's permission bits are carried over to the new file,
-/// which the old in-place write kept implicitly (it reused the inode).
+/// symlinks): a folder is refused, as the old in-place write refused it.
 ///
-/// Permissions never widen: the temporary file is created owner-only
-/// (`0o600`), and the old file's mode is set on it before it is put in
-/// place. If that fails, the Overwrite fails (temporary removed, original
-/// intact) rather than placing a file with different permissions. When the
-/// old mode is unknown (a symlink was there, or the backend reports no
-/// mode or can't chmod), the new file stays owner-only.
+/// Permissions never widen early: the temporary file is created owner-only
+/// (`0o600`), and gets its mode (`transfer.mode`) when it is complete, before
+/// it is put in place. Where that can't be set, the new file stays owner-only,
+/// which is reported ([`UnsetModes`]).
 async fn replace_file(
     source_backend: &dyn Backend,
     dest_backend: &dyn Backend,
@@ -2891,18 +3058,10 @@ async fn replace_file(
     if let CopyOutcome::Cancelled(_) = streamed {
         return Ok(streamed);
     }
-    // Set-id bits are dropped (`0o777`): the kernel clears them when a
-    // file is written in place, so carrying them onto new content would
-    // grant more than before.
-    if existing.kind == EntryKind::File
-        && !existing.is_symlink
-        && dest_backend.caps().contains(Caps::SET_PERMISSIONS)
-        && let Some(mode) = existing.mode
-        && let Err(err) = dest_backend.set_permissions(&temp, mode & 0o777).await
-    {
-        let _ = dest_backend.remove(&temp).await;
-        return Err(err);
-    }
+    transfer
+        .unset_modes
+        .set(dest_backend, source, &temp, transfer.mode)
+        .await;
     place_over(dest_backend, &temp, dest).await
 }
 
@@ -3268,6 +3427,8 @@ mod cancel_tests;
 mod changed_tests;
 #[cfg(test)]
 pub(in crate::core::fs) mod depth_tests;
+#[cfg(test)]
+mod mode_tests;
 #[cfg(test)]
 mod undo_tests;
 
@@ -3711,6 +3872,9 @@ mod safety_tests {
             real_names: links::RealNames::default(),
             picked: Default::default(),
             spelled: None,
+            umask: 0o022,
+            unset_modes: UnsetModes::default(),
+            deferred_modes: Vec::new(),
         };
         (ctx, rx)
     }
@@ -4283,6 +4447,8 @@ mod safety_tests {
                 cancel: &cancel,
                 bytes_done: &mut bytes_done,
                 tx: &mut tx,
+                mode: None,
+                unset_modes: &mut UnsetModes::default(),
             },
         )
         .await;
@@ -6356,6 +6522,8 @@ mod tests {
                 cancel: &cancel,
                 bytes_done: &mut bytes_done,
                 tx: &mut tx,
+                mode: None,
+                unset_modes: &mut UnsetModes::default(),
             },
         )
         .await;

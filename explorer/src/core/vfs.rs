@@ -289,6 +289,20 @@ pub enum VfsError {
     },
 }
 
+impl VfsError {
+    /// The refusal to set the mode of a name that a link has now. Not
+    /// [`VfsError::Unsupported`], which says that the place has no modes.
+    pub(crate) fn link_at_name(location: &Location) -> VfsError {
+        let name = location.path.file_name().unwrap_or_default();
+        VfsError::Other {
+            message: tr!(
+                "link-in-the-way",
+                name = name.to_string_lossy().into_owned()
+            ),
+        }
+    }
+}
+
 /// What a person reads, from the message catalogue. A log line that includes
 /// an error therefore shows the same words; the rest of the line stays
 /// literal (`docs/decisions/i18n.md`).
@@ -432,7 +446,8 @@ pub struct WriteOptions {
     pub sync: bool,
     /// A newly created file starts readable and writable by its owner only
     /// (mode `0o600`), so nobody else can read it while it is written; the
-    /// caller sets the final permissions afterwards. Has no effect on an
+    /// caller sets the final permissions afterwards
+    /// ([`Backend::set_permissions_nofollow`]). Has no effect on an
     /// existing file that is truncated.
     pub owner_only: bool,
 }
@@ -668,6 +683,16 @@ pub trait Backend: Send + Sync {
         modified: Option<SystemTime>,
     ) -> Result<(), VfsError>;
 
+    /// [`Self::mkdir`] for a folder that nobody but its owner can read or
+    /// enter (mode `0o700`), so that it can be filled before it gets the
+    /// mode it is meant to have.
+    ///
+    /// The default body makes it as `mkdir` does; both real backends
+    /// override it.
+    async fn mkdir_private(&self, location: &Location) -> Result<(), VfsError> {
+        self.mkdir(location).await
+    }
+
     /// Create a symbolic link at `link` that points at `target`.
     ///
     /// `target` is stored verbatim, exactly as given (it may be relative
@@ -701,6 +726,22 @@ pub trait Backend: Send + Sync {
         Err(VfsError::Unsupported {
             operation: tr!("vfs-operation-permissions"),
         })
+    }
+
+    /// [`Self::set_permissions`] for a file or folder that the caller made:
+    /// refused, and nothing changed, if `location` is a link now.
+    ///
+    /// The default body looks first and then sets, so a link that appears in
+    /// between is followed. Local overrides it with one that can't be.
+    async fn set_permissions_nofollow(
+        &self,
+        location: &Location,
+        mode: u32,
+    ) -> Result<(), VfsError> {
+        if self.metadata(location).await?.is_symlink {
+            return Err(VfsError::link_at_name(location));
+        }
+        self.set_permissions(location, mode).await
     }
 
     /// Total, free and available bytes on the filesystem holding
@@ -825,6 +866,18 @@ impl Backend for std::sync::Arc<dyn Backend> {
 
     async fn set_permissions(&self, location: &Location, mode: u32) -> Result<(), VfsError> {
         self.as_ref().set_permissions(location, mode).await
+    }
+
+    async fn mkdir_private(&self, location: &Location) -> Result<(), VfsError> {
+        self.as_ref().mkdir_private(location).await
+    }
+
+    async fn set_permissions_nofollow(
+        &self,
+        location: &Location,
+        mode: u32,
+    ) -> Result<(), VfsError> {
+        self.as_ref().set_permissions_nofollow(location, mode).await
     }
 
     async fn statfs(&self, location: &Location) -> Result<FsStats, VfsError> {
