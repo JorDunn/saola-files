@@ -772,8 +772,9 @@ mod tests {
                     (layer.open)(&mut screen);
                     draw(&mut screen);
                     assert_eq!(composing(&mut screen), None, "{name}: over the dialog");
-                    // Bulk rename has a field of its own to compose in.
-                    if layer.name != "bulk rename" {
+                    // Bulk rename and connect have a field of their own to
+                    // compose in.
+                    if !["bulk rename", "connect"].contains(&layer.name) {
                         assert_eq!(screen.input_method(), InputMethod::Disabled, "{name}");
                     }
                     if says_so {
@@ -941,8 +942,6 @@ mod tests {
         let mut screen = scrolled(false);
         let task = screen.app.open_connect_dialog(None, false);
         screen.run(task);
-        // The dialog does not focus its field itself; do what Tab would.
-        screen.focus_first_field();
         let typed = |screen: &mut Screen| {
             type_char(screen, "x");
             let pending = screen.app.pending_connect.as_ref().expect("the dialog");
