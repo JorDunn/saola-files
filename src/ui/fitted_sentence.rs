@@ -156,7 +156,12 @@ struct Drawn {
     paragraph: core_text::paragraph::Plain<Paragraph>,
     whole: String,
     width: f32,
+    size: f32,
+    font: Font,
     shown: String,
+    /// How often the words were measured for drawing.
+    #[cfg(test)]
+    measured: usize,
 }
 
 impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedSentence<'_> {
@@ -182,14 +187,25 @@ impl<Message> Widget<Message, iced::Theme, iced::Renderer> for FittedSentence<'_
         let (size, font) = (self.size, self.font);
         let whole = self.with_names_of(MOST_NAME);
         let drawn = tree.state.downcast_mut::<Drawn>();
-        if drawn.shown.is_empty() || drawn.whole != whole || drawn.width != width {
+        if drawn.shown.is_empty()
+            || drawn.whole != whole
+            || drawn.width != width
+            || drawn.size != size
+            || drawn.font != font
+        {
             drawn.shown = self.fit(&whole, width);
             drawn.whole = whole;
-            drawn.width = width;
+            (drawn.width, drawn.size, drawn.font) = (width, size, font);
+            // `held` shapes the text to measure it, so only here.
+            let _ = drawn
+                .paragraph
+                .update(held(&drawn.shown, size, font, width));
+            #[cfg(test)]
+            {
+                drawn.measured += 1;
+            }
         }
         self.shown.clone_from(&drawn.shown);
-
-        let _ = drawn.paragraph.update(held(&self.shown, size, font, width));
         let height = drawn.paragraph.min_bounds().height;
         layout::Node::new(limits.resolve(Length::Fill, Length::Shrink, Size::new(width, height)))
     }
@@ -233,6 +249,8 @@ impl<'a, Message: 'a> From<FittedSentence<'a>> for Element<'a, Message> {
 
 #[cfg(test)]
 mod tests {
+    use iced::futures::FutureExt;
+
     use super::*;
 
     /// A line that holds both directions of writing can be laid out wider
@@ -265,6 +283,31 @@ mod tests {
     }
 
     /// Two names read the other way, too wide even at their shortest.
+    /// A view is laid out again on every event: nothing is measured again
+    /// unless the words or the room changed.
+    #[test]
+    fn the_same_sentence_in_the_same_room_is_measured_once() {
+        type Words<'a> = dyn Widget<(), iced::Theme, iced::Renderer> + 'a;
+        let renderer = <iced::Renderer as iced::advanced::renderer::Headless>::new(
+            Font::DEFAULT,
+            Pixels(16.0),
+            Some("tiny-skia"),
+        )
+        .now_or_never()
+        .flatten()
+        .expect("the software renderer needs no device");
+        let mut words = FittedSentence::new(|_| "Renamed it".to_owned(), 13.0, Font::DEFAULT);
+        let mut tree = Tree::new(&words as &Words<'_>);
+        let mut lay_out = |width: f32| {
+            let limits = layout::Limits::new(Size::ZERO, Size::new(width, 600.0));
+            let _ = (&mut words as &mut Words<'_>).layout(&mut tree, &renderer, &limits);
+            tree.state.downcast_ref::<Drawn>().measured
+        };
+        assert_eq!(lay_out(200.0), 1);
+        assert_eq!(lay_out(200.0), 1);
+        assert_eq!(lay_out(150.0), 2);
+    }
+
     #[test]
     fn a_sentence_no_shortening_brings_inside_is_broken_until_it_is() {
         let (size, font) = (13.0, Font::DEFAULT);
