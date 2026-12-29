@@ -32,7 +32,7 @@ use crate::ui::fitted_line::{FittedLine, natural_width};
 use crate::{tr, tr_static};
 
 use super::note::NoteBeside;
-use super::rename::RENAME_INPUT_ID;
+use super::rename::{RENAME_INPUT_ID, holding_presses};
 use super::rows::drawn_rows;
 use super::{DirectoryView, Message, row_icon, thumbnail_for};
 
@@ -586,6 +586,8 @@ fn renaming_row<'a>(
         .font(convert::ui_font(t))
         .size(t.typography.roles.body.size)
         .width(Fill);
+
+    let field = holding_presses(field, rename.sent.is_some());
 
     let name_row = row![icon, field]
         .spacing(t.sizes.pill_gap)

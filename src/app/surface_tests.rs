@@ -1,15 +1,18 @@
-//! What the theme crate's surfaces look like in this app.
+//! What the theme crate's surfaces and disabled fields look like and do in
+//! this app.
 
-use iced::keyboard::{Modifiers, key::Named};
-use iced::{Color, Rectangle, mouse};
+use iced::keyboard::{self, Modifiers, key::Named};
+use iced::{Color, Event, Point, Rectangle, mouse, touch, window};
 use midgard::ColorExt;
 use skidbladnir::core::fs::entry::{EntryKind, FileEntry};
 use skidbladnir::core::vfs::Location;
-use skidbladnir::ui::dirview;
+use skidbladnir::keymap::Action;
+use skidbladnir::ui::dirview::{self, context, menu};
+use skidbladnir::ui::explorer;
 use skidbladnir::{cli, config, core};
 
 use super::test_support::Screen;
-use super::{App, directory_message};
+use super::{App, Message, directory_message};
 
 const SIZE: (f32, f32) = (900.0, 600.0);
 /// A colour no theme has, so that a see-through pixel cannot pass for a fill.
@@ -126,4 +129,68 @@ fn window_menu_and_dialog_are_filled_to_their_edges() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Whether `message` only notes where the pointer is, or is the one that
+/// does nothing.
+fn acts_on_nothing(message: &Message) -> bool {
+    matches!(
+        message,
+        Message::Explorer(explorer::Message::Directory(
+            _,
+            dirview::Message::Context(context::Message::PointerPressed(_))
+                | dirview::Message::Menu(menu::Message::Swallow),
+        ))
+    )
+}
+
+/// Every press that could act on something under the pointer.
+fn presses(at: Point) -> [Event; 4] {
+    [
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Left)),
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Right)),
+        Event::Mouse(mouse::Event::ButtonPressed(mouse::Button::Middle)),
+        Event::Touch(touch::Event::FingerPressed {
+            id: touch::Finger(0),
+            position: at,
+        }),
+    ]
+}
+
+/// The one field of this app that can be disabled: the rename field while the
+/// rename runs.
+#[test]
+fn a_press_on_the_rename_field_of_a_running_rename_does_nothing_under_it() {
+    for view in ["list", "grid"] {
+        let mut screen = Screen::new(app(&format!("view = \"{view}\"")), SIZE.0, SIZE.1);
+        let name = screen.find("a.txt").expect("a.txt").center();
+        screen.move_to(name);
+        screen.click_here(mouse::Button::Left);
+        let id = screen.app.focused;
+        screen.update(directory_message((
+            id,
+            dirview::Message::Action(Action::Rename),
+        )));
+        screen.event(Event::Window(window::Event::Focused));
+        screen.type_text("n");
+        // The answer never comes: nothing carries the request out.
+        screen.press(Named::Enter, keyboard::Modifiers::empty());
+        let state = |screen: &Screen| {
+            let view = screen.app.focused_view().expect("a view");
+            let rename = view.rename_state().expect("the field is open");
+            assert!(rename.sent.is_some(), "the rename runs");
+            (rename.buffer.clone(), view.selected_entries().len())
+        };
+        let before = state(&screen);
+
+        screen.move_to(name);
+        for press in presses(name) {
+            for message in screen.send(press.clone()) {
+                assert!(acts_on_nothing(&message), "{view} {press:?}: {message:?}");
+                screen.update(message);
+            }
+        }
+        assert_eq!(state(&screen), before, "{view}");
+        assert!(!screen.app.focused_view().expect("a view").menu_open());
+    }
 }
