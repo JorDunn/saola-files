@@ -233,7 +233,6 @@ impl App {
 
 #[cfg(test)]
 mod tests {
-    use std::path::PathBuf;
     use std::pin::pin;
     use std::sync::Arc;
 
@@ -243,6 +242,7 @@ mod tests {
 
     use super::super::test_support::{Screen, other_work};
     use super::super::{App, Message, directory_message};
+    use crate::test_dir::TestDir;
     use skidbladnir::core::clipboard_interop::ForeignClipboard;
     use skidbladnir::core::failure::Operation;
     use skidbladnir::core::fs::create::NewKind;
@@ -257,6 +257,7 @@ mod tests {
     use skidbladnir::ui::trashview::{Message as Trash, TrashView};
     use skidbladnir::ui::{explorer, sidebar};
     use skidbladnir::{cli, config, core};
+    use std::path::PathBuf;
 
     mod renames;
 
@@ -385,7 +386,7 @@ mod tests {
         dir: Location,
         gate: Arc<tokio::sync::Semaphore>,
         /// Holds an injected trash; removed on drop.
-        scratch: PathBuf,
+        scratch: TestDir,
         /// The item in that trash.
         thrown_away: trash::TrashId,
     }
@@ -427,12 +428,6 @@ mod tests {
         .0
     }
 
-    impl Drop for Bench {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.scratch);
-        }
-    }
-
     impl Bench {
         fn new(ending: Ending) -> Bench {
             Self::with_config(ending, "")
@@ -452,9 +447,7 @@ mod tests {
             };
             app.remote.register(&dir, Arc::new(server));
 
-            let scratch = std::env::temp_dir()
-                .join(format!("skidbladnir-file-work-{}-{n}", std::process::id()));
-            std::fs::create_dir_all(&scratch).expect("scratch folder");
+            let scratch = TestDir::new("file-work");
             let thrown_away = scratch.join("thrown away");
             std::fs::write(&thrown_away, b"kept").expect("a file");
             let id = throw_away(&thrown_away, &scratch.join("Trash"));

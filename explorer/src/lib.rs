@@ -31,6 +31,8 @@ pub mod i18n;
 pub mod icons;
 pub mod modules;
 pub mod options;
+#[cfg(test)]
+mod test_dir;
 pub mod ui;
 #[cfg(test)]
 mod wording_tests;

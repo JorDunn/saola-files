@@ -270,6 +270,7 @@ async fn list_for_reveal(parent: Location, name: OsString) -> ui::dirview::Messa
 
 #[cfg(test)]
 mod tests {
+    use crate::test_dir::TestDir;
     use futures::StreamExt;
     use iced_test::runtime::{Action, task};
     use integration::dbus::Event;
@@ -297,11 +298,10 @@ mod tests {
 
     #[tokio::test]
     async fn a_newer_request_stops_the_listing_an_older_one_waits_for() {
-        let dir = std::env::temp_dir().join(format!("skid-dbus-listing-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).expect("a scratch directory");
+        let dir = TestDir::new("dbus-listing");
         let file = Location::local(dir.join("a.txt"));
         std::fs::write(&file.path, "a").expect("a scratch file");
-        let folder = Location::local(dir.clone());
+        let folder = Location::local(&dir);
         let args = skidbladnir::cli::Cli {
             target: Some(dir.as_os_str().to_owned()),
             ..Default::default()
@@ -321,16 +321,14 @@ mod tests {
 
         let last = app.handle_dbus_event(Event::Reveal(file));
         assert_eq!(listings(last).await, 1);
-        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// A scratch folder holding `names`, removed on drop.
-    struct Folder(std::path::PathBuf);
+    struct Folder(TestDir);
 
     impl Folder {
         fn new(test: &str, names: &[&str]) -> Self {
-            let dir = std::env::temp_dir().join(format!("skid-show-{test}-{}", std::process::id()));
-            std::fs::create_dir_all(&dir).expect("a scratch directory");
+            let dir = TestDir::new(&format!("show-{test}"));
             for name in names {
                 std::fs::write(dir.join(name), "x").expect("a scratch file");
             }
@@ -338,17 +336,11 @@ mod tests {
         }
 
         fn here(&self) -> Location {
-            Location::local(self.0.clone())
+            Location::local(&self.0)
         }
 
         fn item(&self, name: impl AsRef<std::path::Path>) -> Location {
             self.here().join(name)
-        }
-    }
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
@@ -606,7 +598,7 @@ mod tests {
         use std::os::unix::fs::PermissionsExt as _;
         let folder = Folder::new("shut", &["a"]);
         let mode = |bits| {
-            std::fs::set_permissions(&folder.0, std::fs::Permissions::from_mode(bits))
+            std::fs::set_permissions(&*folder.0, std::fs::Permissions::from_mode(bits))
                 .expect("a mode");
         };
         mode(0o444);

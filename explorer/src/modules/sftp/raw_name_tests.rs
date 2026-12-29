@@ -376,29 +376,16 @@ fn refused() -> VfsError {
 }
 
 /// A folder on this computer, gone again when the test ends.
-struct LocalDir(PathBuf);
+struct LocalDir(crate::test_dir::TestDir);
 
 impl LocalDir {
     fn new(label: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let name = format!("skidbladnir-raw-{label}-{}-{nanos}", std::process::id());
-        let dir = std::env::temp_dir().join(name);
-        std::fs::create_dir(&dir).unwrap();
-        LocalDir(dir)
+        LocalDir(crate::test_dir::TestDir::new(&format!("raw-{label}")))
     }
 
     fn names(&self) -> Vec<OsString> {
-        let entries = std::fs::read_dir(&self.0).unwrap();
+        let entries = std::fs::read_dir(&*self.0).unwrap();
         entries.map(|entry| entry.unwrap().file_name()).collect()
-    }
-}
-
-impl Drop for LocalDir {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

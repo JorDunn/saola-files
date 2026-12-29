@@ -1,6 +1,7 @@
 //! The question about a folder that meets a link, in the app's window: its
 //! buttons and keys, its layout, and what can be undone afterwards.
 
+use crate::test_dir::TestDir;
 use std::path::{Path, PathBuf};
 
 use iced::futures::StreamExt;
@@ -241,10 +242,7 @@ fn the_widest_name_leaves_the_title_readable() {
 async fn an_answered_question_is_carried_out_and_a_merge_can_be_undone() {
     for kind in [ops::OpKind::Copy, ops::OpKind::Move] {
         for button in ["Merge", "Overwrite", "Cancel"] {
-            let root = std::env::temp_dir().join(format!(
-                "skidbladnir-app-link-{}-{kind:?}-{button}",
-                std::process::id()
-            ));
+            let root = TestDir::new("app-link");
             let at = |path: &str| root.join(path);
             for folder in ["src/x", "dst", "home"] {
                 std::fs::create_dir_all(at(folder)).unwrap();
@@ -300,7 +298,6 @@ async fn an_answered_question_is_carried_out_and_a_merge_can_be_undone() {
                 assert!(told.contains("“x” replaced another item"), "{told}");
                 assert!(is("dst/x/new", b"new"), "{when}");
             }
-            let _ = std::fs::remove_dir_all(&root);
         }
     }
 }
@@ -310,10 +307,7 @@ async fn an_answered_question_is_carried_out_and_a_merge_can_be_undone() {
 #[tokio::test]
 async fn an_older_undo_step_leaves_the_folder_that_replaced_its_link() {
     for for_all in [false, true] {
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-app-link-older-{}-{for_all}",
-            std::process::id()
-        ));
+        let root = TestDir::new("app-link");
         let at = |path: &str| root.join(path);
         for folder in ["src/w", "src/x", "dst", "home"] {
             std::fs::create_dir_all(at(folder)).unwrap();
@@ -356,6 +350,5 @@ async fn an_older_undo_step_leaves_the_folder_that_replaced_its_link() {
         settle(&mut screen.app, task).await;
         assert!(is_folder() && !at("dst/before").exists(), "{for_all}");
         assert!(screen.app.error_notice.is_showing(), "it says why");
-        let _ = std::fs::remove_dir_all(&root);
     }
 }

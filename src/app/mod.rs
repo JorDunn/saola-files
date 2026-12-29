@@ -1010,6 +1010,7 @@ fn trash_task(task: Task<ui::trashview::Message>) -> Task<Message> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use skidbladnir::core::fs::move_record::MoveRecord;
 
     fn app() -> App {
@@ -1614,15 +1615,7 @@ mod tests {
     async fn trashed_events_become_undo_entries_that_restore_their_item() {
         use iced::futures::StreamExt;
 
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-app-trash-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = TestDir::new("app-trash");
         let sources = [root.join("a.txt"), root.join("b.txt")];
         std::fs::write(&sources[0], b"first").unwrap();
         std::fs::write(&sources[1], b"second").unwrap();
@@ -1663,7 +1656,6 @@ mod tests {
             assert_eq!(std::fs::read_to_string(path).unwrap(), content);
         }
         assert!(app.undo_stack.is_empty());
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// Copies are not undoable, so undo can never take the original for one.
@@ -1671,14 +1663,7 @@ mod tests {
     async fn a_folder_copied_beside_itself_leaves_nothing_to_undo() {
         use iced::futures::StreamExt;
 
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-app-beside-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = TestDir::new("app-beside");
         let folder = root.join("d");
         std::fs::create_dir_all(&folder).unwrap();
         let mut app = app();
@@ -1697,21 +1682,12 @@ mod tests {
         assert!(app.undo_stack.is_empty() && app.undo_toast.is_none());
         let _ = app.start_undo();
         assert!(folder.is_dir());
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// New File found "New File" taken on disk and made "New File (2)".
     #[tokio::test]
     async fn undoing_a_new_file_removes_the_one_created_not_the_one_in_the_way() {
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-undo-new-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir(&root).unwrap();
+        let root = TestDir::new("undo-new");
         std::fs::write(root.join("New File"), b"precious").unwrap();
         std::fs::write(root.join("New File (2)"), b"").unwrap();
 
@@ -1732,7 +1708,6 @@ mod tests {
         assert_eq!(undone, Ok(undo::Undone::Reverted));
         assert!(!root.join("New File (2)").exists());
         assert_eq!(std::fs::read(root.join("New File")).unwrap(), b"precious");
-        let _ = std::fs::remove_dir_all(root);
     }
 
     /// What a process writes to its log can only be read from outside it, so
@@ -1825,15 +1800,7 @@ mod tests {
     #[tokio::test]
     async fn after_a_refused_undo_the_next_one_leaves_another_item_of_that_name_alone() {
         for known in [true, false] {
-            let root = std::env::temp_dir().join(format!(
-                "skidbladnir-undo-refused-{known}-{}-{}",
-                std::process::id(),
-                std::time::SystemTime::now()
-                    .duration_since(std::time::UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-            std::fs::create_dir(&root).unwrap();
+            let root = TestDir::new("undo-refused");
             let (first, renamed) = (root.join("New Folder"), root.join("photos"));
             let mut app = app();
             let view = app.focused;
@@ -1876,7 +1843,6 @@ mod tests {
             };
             assert!(told.contains(why), "{told}");
             assert!(app.undo_stack.is_empty());
-            let _ = std::fs::remove_dir_all(root);
         }
     }
 
@@ -1886,14 +1852,7 @@ mod tests {
     async fn the_undo_before_knows_a_folder_that_was_made_again() {
         use skidbladnir::core::fs::move_record::{MoveStep, RemovedFolder};
         use skidbladnir::core::vfs::Backend;
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-undo-again-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = TestDir::new("undo-again");
         std::fs::create_dir_all(root.join("q")).unwrap();
         let at = |name: &str| Location::local(root.join(name));
         let mut app = app();
@@ -1926,7 +1885,6 @@ mod tests {
             assert!(!app.error_notice.is_showing());
         }
         assert!(root.join("p").is_dir() && root.join("item").is_file());
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
@@ -1971,14 +1929,7 @@ mod tests {
     /// anything older is.
     #[tokio::test]
     async fn a_merge_is_undone_exactly_and_a_replacing_move_says_it_cannot_be() {
-        let root = std::env::temp_dir().join(format!(
-            "skidbladnir-app-merge-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = TestDir::new("app-merge");
         let put = |path: &str, contents: &str| {
             let path = root.join(path);
             std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -2022,7 +1973,6 @@ mod tests {
         assert_eq!(read("src/p/mine").as_deref(), Some("mine"));
         assert_eq!(read("out/p/theirs").as_deref(), Some("theirs"));
         assert_eq!(read("out/p/mine"), None);
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

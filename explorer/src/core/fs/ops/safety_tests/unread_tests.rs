@@ -3,11 +3,12 @@
 
 use super::*;
 use crate::core::vfs::FileId;
+use crate::test_dir::TestDir;
 use crate::tr;
 
 /// A folder of the test's own, gone when the test ends. Folders that a test
 /// made unreadable are opened again first, also when the test fails.
-struct Scratch(PathBuf);
+struct Scratch(TestDir);
 
 impl Scratch {
     fn new() -> Self {
@@ -18,13 +19,11 @@ impl Scratch {
     fn on_another_disk(than: &Scratch) -> Option<Self> {
         use std::os::unix::fs::MetadataExt as _;
         let shm = Path::new("/dev/shm");
-        let here = std::fs::metadata(&than.0).ok()?.dev();
+        let here = std::fs::metadata(&*than.0).ok()?.dev();
         if std::fs::metadata(shm).ok()?.dev() == here {
             return None;
         }
-        let away = shm.join(than.0.file_name()?);
-        std::fs::create_dir(&away).ok()?;
-        Some(Scratch(away))
+        TestDir::on_another_disk(&than.0, "ops-away").map(Scratch)
     }
 
     fn file(&self, path: &str) -> PathBuf {
@@ -58,7 +57,7 @@ impl Scratch {
 impl Drop for Scratch {
     fn drop(&mut self) {
         open_up(&self.0);
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&*self.0);
     }
 }
 

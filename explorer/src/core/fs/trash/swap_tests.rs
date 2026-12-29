@@ -3,7 +3,7 @@
 
 use std::os::unix::fs::symlink;
 
-use super::tests::{cleanup, tempdir};
+use super::tests::tempdir;
 use super::*;
 
 fn make(root: &Path, names: &[&str]) {
@@ -85,7 +85,6 @@ fn emptying_stays_in_the_trash_when_a_parent_is_swapped_for_a_link() {
         }
         assert_eq!(undeleted, []);
         assert!(!root.join("aside").join(tree).exists(), "{swapped}");
-        cleanup(root);
     }
 }
 
@@ -103,7 +102,6 @@ fn emptying_removes_nothing_behind_a_link_swapped_in_inside_an_item() {
     for name in ["outside/a", "outside/b", "outside/c"] {
         assert!(root.join(name).exists(), "{name}");
     }
-    cleanup(root);
 }
 
 #[test]
@@ -125,7 +123,6 @@ fn emptying_stops_when_the_folder_it_is_in_has_been_moved_away() {
     // Where the folder went, nothing else is touched, and it stays itself.
     assert!(root.join("elsewhere/b").is_dir());
     assert!(root.join("elsewhere/kept").exists());
-    cleanup(root);
 }
 
 #[test]
@@ -146,7 +143,6 @@ fn emptying_removes_only_the_item_that_was_looked_at() {
         [other(tr!("trash-changed-since-listed"))]
     );
     assert!(home.join("files/tree/kept").exists());
-    cleanup(root);
 }
 
 #[test]
@@ -166,7 +162,6 @@ fn a_record_is_removed_from_the_folder_that_was_checked() {
     assert_eq!(undeleted, []);
     assert!(root.join("outside/tree.trashinfo").exists());
     assert!(!root.join("aside/tree.trashinfo").exists());
-    cleanup(root);
 }
 
 #[test]
@@ -187,7 +182,6 @@ fn emptying_takes_nothing_from_a_folder_it_could_not_read_completely() {
     for name in ["sub/b", "sub/c"] {
         assert!(home.join("files/tree").join(name).exists(), "{name}");
     }
-    cleanup(root);
 }
 
 #[test]
@@ -195,7 +189,7 @@ fn emptying_holds_few_folders_open_however_deep_the_item() {
     let root = tempdir();
     let deep = format!("{}file", "d/".repeat(60));
     let (home, listed) = trashed(&root, &[&deep, "d/beside"]);
-    let real = fs::canonicalize(&root).unwrap();
+    let real = fs::canonicalize(&*root).unwrap();
     let mut most = 0;
 
     let undeleted = empty_watched(Some(&home), listed, &mut |step| {
@@ -212,5 +206,4 @@ fn emptying_holds_few_folders_open_however_deep_the_item() {
 
     assert_eq!(undeleted, []);
     assert!((1..=3).contains(&most), "{most}");
-    cleanup(root);
 }

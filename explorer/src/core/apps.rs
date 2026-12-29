@@ -637,6 +637,7 @@ pub fn open_terminal_here(terminal: &OsStr, is_dir: bool, path: &Path) -> io::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use std::os::unix::ffi::OsStrExt as _;
 
     // ── `.desktop` parsing ───────────────────────────────────────────────
@@ -741,28 +742,9 @@ mod tests {
 
     // ── `AppsDb::build` over a tempdir fixture ──────────────────────────
 
-    fn tempdir() -> PathBuf {
-        // The clock alone can give two tests of one run the same name.
-        static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-        let mut dir = std::env::temp_dir();
-        let unique = format!(
-            "skidbladnir-apps-test-{}-{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        );
-        dir.push(unique);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
+    fn tempdir() -> TestDir {
+        TestDir::new("apps")
     }
-
-    fn cleanup(dir: PathBuf) {
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
     #[test]
     fn build_discovers_desktop_files_and_resolves_the_default() {
         let root = tempdir();
@@ -787,8 +769,6 @@ mod tests {
         let default = db.default_for("text/plain").expect("should resolve nvim");
         assert_eq!(default.name, "Neovim");
         assert_eq!(db.entry("nvim.desktop").unwrap().name, "Neovim");
-
-        cleanup(root);
     }
 
     #[test]
@@ -806,8 +786,6 @@ mod tests {
 
         let db = AppsDb::build(&[], &[data_dir]);
         assert_eq!(db.entry("vendor-tool.desktop").unwrap().name, "Vendor Tool");
-
-        cleanup(root);
     }
 
     #[test]
@@ -833,8 +811,6 @@ mod tests {
             db.entry("editor.desktop").unwrap().name,
             "High Priority Editor"
         );
-
-        cleanup(root);
     }
 
     #[test]
@@ -873,8 +849,6 @@ mod tests {
             .map(|e| e.name.as_str())
             .collect();
         assert_eq!(names, vec!["Neovim", "Gedit"]); // default first, then alphabetized, hidden excluded
-
-        cleanup(root);
     }
 
     #[test]
@@ -1067,6 +1041,5 @@ mod tests {
         let uri = argv[0][1].to_str().unwrap();
         let named = crate::core::places::parse_file_uri(uri).unwrap();
         assert_eq!(std::fs::read(named).unwrap(), b"body");
-        cleanup(root);
     }
 }

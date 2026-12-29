@@ -257,23 +257,11 @@ mod tests {
     use crate::core::vfs::{DirEvent, Location, VfsError};
 
     /// A folder on disk, removed on drop.
-    struct Folder(PathBuf);
-
-    impl Drop for Folder {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
+    struct Folder(crate::test_dir::TestDir);
 
     impl Folder {
         fn new(label: &str) -> Folder {
-            let root = std::env::temp_dir().join(format!(
-                "skidbladnir-details-{}-{label}",
-                std::process::id()
-            ));
-            let _ = std::fs::remove_dir_all(&root);
-            std::fs::create_dir(&root).expect("a temporary directory");
-            Folder(root)
+            Folder(crate::test_dir::TestDir::new(&format!("details-{label}")))
         }
 
         fn write(&self, name: &str, size: usize) {

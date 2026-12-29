@@ -9,7 +9,8 @@
 //! When everything fits, it looks exactly like a `column`. When it doesn't,
 //! the content is laid out in less height than it asked for; wrap it in a
 //! `container(..).clip(true)` so the rest is cut off, not drawn over the
-//! footer. Nest two of these to rank three parts.
+//! footer, or in a [`WholeLines`](crate::ui::short_window::WholeLines) for
+//! text. Nest two of these to rank three parts.
 
 use iced::advanced::layout::{self, Layout};
 use iced::advanced::overlay;

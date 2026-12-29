@@ -7,6 +7,8 @@
 //! (scroll offsets, keyboard focus, a half-finished click). This keeps
 //! iced's widget-state cache between steps, so it can.
 
+use std::any::Any;
+
 use iced::advanced::clipboard;
 use iced::advanced::input_method::InputMethod;
 use iced::advanced::renderer::Headless;
@@ -18,6 +20,8 @@ use iced_test::Selector;
 use iced_test::runtime::user_interface::{Cache, State, UserInterface};
 use iced_test::runtime::{Action, task};
 use iced_test::selector::{Bounded, Candidate};
+
+use skidbladnir::ui::short_window::Clip;
 
 use super::{App, Message};
 
@@ -413,6 +417,78 @@ impl Screen {
             })
             .map(|(_, text)| text)
             .collect()
+    }
+
+    /// The regions whose content is clipped to whole lines.
+    pub(super) fn clips(&mut self) -> Vec<Rectangle> {
+        struct Clips(Vec<Rectangle>);
+        impl Operation for Clips {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn custom(&mut self, _id: Option<&Id>, bounds: Rectangle, state: &mut dyn Any) {
+                if state.is::<Clip>() {
+                    self.0.push(bounds);
+                }
+            }
+        }
+        let mut clips = Clips(Vec::new());
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut clips));
+        clips.0
+    }
+
+    /// The first text starting with `prefix`: its box in the layout and all
+    /// of what it says.
+    pub(super) fn first_text(&mut self, prefix: &str) -> Option<(Rectangle, String)> {
+        struct First<'a>(&'a str, Option<(Rectangle, String)>);
+        impl Operation for First<'_> {
+            fn traverse(&mut self, operate: &mut dyn FnMut(&mut dyn Operation)) {
+                operate(self);
+            }
+            fn text(&mut self, _id: Option<&Id>, bounds: Rectangle, text: &str) {
+                if self.1.is_none() && text.starts_with(self.0) {
+                    self.1 = Some((bounds, text.to_owned()));
+                }
+            }
+        }
+        let mut first = First(prefix, None);
+        self.with_ui(|ui, renderer| ui.operate(renderer, &mut first));
+        first.1
+    }
+
+    /// The pointer's shape where it is now.
+    pub(super) fn pointer(&mut self) -> mouse::Interaction {
+        let cursor = self.cursor;
+        let event = Event::Window(window::Event::RedrawRequested(std::time::Instant::now()));
+        self.with_ui(|ui, renderer| {
+            let (state, _) = ui.update(
+                std::slice::from_ref(&event),
+                cursor,
+                renderer,
+                &mut clipboard::Null,
+                &mut Vec::new(),
+            );
+            match state {
+                State::Updated {
+                    mouse_interaction, ..
+                } => mouse_interaction,
+                State::Outdated => mouse::Interaction::None,
+            }
+        })
+    }
+
+    /// The window as the software renderer paints it: rows of RGBA pixels.
+    pub(super) fn screenshot(&mut self) -> Vec<u8> {
+        let (size, cursor) = (self.size, self.cursor);
+        let theme = self.app.theme();
+        let style = iced::advanced::renderer::Style {
+            text_color: iced::Color::BLACK,
+        };
+        self.with_ui(|ui, renderer| {
+            ui.draw(renderer, &theme, &style, cursor);
+        });
+        let size = Size::new(size.width as u32, size.height as u32);
+        self.renderer.screenshot(size, 1.0, iced::Color::WHITE)
     }
 
     /// Resizes the window and draws it.

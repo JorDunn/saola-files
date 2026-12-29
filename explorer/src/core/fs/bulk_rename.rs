@@ -1139,6 +1139,7 @@ mod tests {
     use super::*;
     use crate::core::fs::entry::{EntryKind, FileEntry};
     use crate::core::vfs::{Caps, DirEvent, ReadStream, WriteSink};
+    use crate::test_dir::TestDir;
     use async_trait::async_trait;
     use futures::stream::BoxStream;
     use std::sync::Mutex;
@@ -2145,18 +2146,8 @@ mod tests {
 
     // ── executing, against the real local backend in a temp directory ───
 
-    fn tempdir() -> std::path::PathBuf {
-        let mut dir = std::env::temp_dir();
-        dir.push(format!(
-            "skidbladnir-bulk-rename-test-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or_default()
-        ));
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        dir
+    fn tempdir() -> TestDir {
+        TestDir::new("bulk-rename")
     }
 
     #[tokio::test]
@@ -2177,7 +2168,7 @@ mod tests {
             std::fs::read_to_string(root.join("a")).expect("read a"),
             "contents of b"
         );
-        let present: HashSet<OsString> = std::fs::read_dir(&root)
+        let present: HashSet<OsString> = std::fs::read_dir(&*root)
             .expect("read dir")
             .filter_map(Result::ok)
             .map(|e| e.file_name())
@@ -2195,7 +2186,6 @@ mod tests {
             std::fs::read_to_string(root.join("b")).expect("read b"),
             "contents of b"
         );
-        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -2213,6 +2203,5 @@ mod tests {
         assert_eq!(report.failure, None);
         assert!(root.join(bytes_name(b"pic\xFF_1.jpg")).exists());
         assert!(!root.join(&old).exists());
-        let _ = std::fs::remove_dir_all(root);
     }
 }

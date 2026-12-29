@@ -7,7 +7,9 @@
 //! child until the pointer has been seen somewhere *else* since the wrapper
 //! appeared. Someone who aims at the button satisfies that by moving to it;
 //! someone still clicking in one place never does, however often or slowly
-//! they click and even if the hand shakes a little.
+//! they click and even if the hand shakes a little. A button that must also
+//! survive a first click just beside it asks for
+//! [`FreshPointer::clear_of_surroundings`].
 //!
 //! Why not a delay: any length is a guess about the person's double-click
 //! speed, a slow frame can use it up before the dialog is even visible, and
@@ -25,6 +27,8 @@ use iced::{Element, Event, Length, Rectangle, Size, mouse, touch};
 pub struct FreshPointer<'a, Message, Theme, Renderer> {
     content: Element<'a, Message, Theme, Renderer>,
     item: (u64, usize),
+    /// See [`Self::clear_of_surroundings`].
+    surroundings: bool,
 }
 
 impl<'a, Message, Theme, Renderer> FreshPointer<'a, Message, Theme, Renderer> {
@@ -32,7 +36,17 @@ impl<'a, Message, Theme, Renderer> FreshPointer<'a, Message, Theme, Renderer> {
         Self {
             content: content.into(),
             item: (0, 0),
+            surroundings: false,
         }
+    }
+
+    /// Also counts a pointer close to the child, within the child's own
+    /// height of it, as not yet "somewhere else": a double tap that starts
+    /// just outside the button and ends on it then presses nothing. For a
+    /// button whose press can't be undone.
+    pub fn clear_of_surroundings(mut self) -> Self {
+        self.surroundings = true;
+        self
     }
 
     /// Says which item of a changing list the child acts on, and its place
@@ -140,7 +154,13 @@ where
         viewport: &Rectangle,
     ) {
         let state = tree.state.downcast_mut::<State>();
-        if !state.armed && !is_over(cursor, layout.bounds()) {
+        let bounds = layout.bounds();
+        let guarded = if self.surroundings {
+            bounds.expand(bounds.height)
+        } else {
+            bounds
+        };
+        if !state.armed && !is_over(cursor, guarded) {
             state.armed = true;
         }
         let armed = state.armed;

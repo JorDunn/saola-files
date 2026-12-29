@@ -1048,7 +1048,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_running_app_answers_once_another_file_manager_quits() {
-        let Some(bus) = PrivateBus::start("queue") else {
+        let Some(bus) = PrivateBus::start() else {
             eprintln!("skipped: dbus-daemon is not installed");
             return;
         };
@@ -1087,7 +1087,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_second_instance_finds_the_app_name_taken() {
-        let Some(bus) = PrivateBus::start("second") else {
+        let Some(bus) = PrivateBus::start() else {
             eprintln!("skipped: dbus-daemon is not installed");
             return;
         };
@@ -1144,7 +1144,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_ending_app_gives_up_both_names_and_turns_calls_down() {
-        let Some(bus) = PrivateBus::start("retire") else {
+        let Some(bus) = PrivateBus::start() else {
             eprintln!("skipped: dbus-daemon is not installed");
             return;
         };
@@ -1167,7 +1167,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_the_app_has_not_taken_calls_the_end_off() {
-        let Some(bus) = PrivateBus::start("call-off") else {
+        let Some(bus) = PrivateBus::start() else {
             eprintln!("skipped: dbus-daemon is not installed");
             return;
         };
@@ -1186,7 +1186,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_request_taken_while_the_names_are_released_calls_the_end_off() {
-        let Some(bus) = PrivateBus::start("meanwhile") else {
+        let Some(bus) = PrivateBus::start() else {
             eprintln!("skipped: dbus-daemon is not installed");
             return;
         };
@@ -1253,7 +1253,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_launch_an_ending_instance_turns_down_takes_its_place() {
-        let Some(bus) = PrivateBus::start("take-over") else {
+        let Some(bus) = PrivateBus::start() else {
             eprintln!("skipped: dbus-daemon is not installed");
             return;
         };

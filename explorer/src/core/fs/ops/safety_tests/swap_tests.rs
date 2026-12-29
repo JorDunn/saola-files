@@ -8,10 +8,11 @@ use std::sync::atomic::AtomicUsize;
 
 use super::*;
 use crate::core::vfs::{FileId, Folder};
+use crate::test_dir::TestDir;
 use crate::tr;
 
 /// A folder of the test's own, gone when the test ends, failed or not.
-struct Scratch(PathBuf);
+struct Scratch(TestDir);
 
 impl Scratch {
     fn new() -> Self {
@@ -21,13 +22,11 @@ impl Scratch {
     /// One on another disk, or `None` where `/dev/shm` isn't one.
     fn on_another_disk(than: &Scratch) -> Option<Self> {
         let shm = Path::new("/dev/shm");
-        if std::fs::metadata(shm).ok()?.dev() == std::fs::metadata(&than.0).ok()?.dev() {
+        if std::fs::metadata(shm).ok()?.dev() == std::fs::metadata(&*than.0).ok()?.dev() {
             eprintln!("skipped: no second filesystem at /dev/shm");
             return None;
         }
-        let away = shm.join(than.0.file_name()?);
-        std::fs::create_dir(&away).ok()?;
-        Some(Scratch(away))
+        TestDir::on_another_disk(&than.0, "ops-away").map(Scratch)
     }
 
     fn path(&self, path: &str) -> PathBuf {
@@ -81,7 +80,7 @@ impl Scratch {
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        let _ = std::fs::remove_dir_all(&*self.0);
     }
 }
 

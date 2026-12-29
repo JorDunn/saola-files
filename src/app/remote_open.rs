@@ -710,6 +710,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_dir::TestDir;
     use skidbladnir::core::fs::entry::FileEntry;
     use skidbladnir::core::vfs::FakeBackend;
 
@@ -742,14 +743,12 @@ mod tests {
         )
     }
 
-    fn scratch_root(tag: &str) -> PathBuf {
-        std::env::temp_dir()
-            .join(format!(
-                "skidbladnir-remote-open-{tag}-{}",
-                std::process::id()
-            ))
-            .join("files")
-            .join("open")
+    /// An open root two levels down a folder of its own, which the caller
+    /// keeps for as long as the test needs it.
+    fn scratch_root(tag: &str) -> (TestDir, PathBuf) {
+        let dir = TestDir::new(&format!("remote-open-{tag}"));
+        let root = dir.join("files").join("open");
+        (dir, root)
     }
 
     #[test]
@@ -789,19 +788,11 @@ mod tests {
             .expect("runtime")
     }
 
-    /// The scratch tree's top (parent of `files`), for cleanup.
-    fn scratch_top(root: &Path) -> PathBuf {
-        root.parent()
-            .and_then(Path::parent)
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| root.to_path_buf())
-    }
-
     use std::path::Path;
 
     #[test]
     fn a_file_is_prepared_into_a_private_slot_with_its_reported_size() {
-        let root = scratch_root("ok");
+        let (_dir, root) = scratch_root("ok");
         let prepared = runtime()
             .block_on(prepare(
                 vec![remote("/srv/note.txt")],
@@ -811,12 +802,11 @@ mod tests {
             .expect("a slot");
         assert!(prepared.slot.starts_with(&root) && prepared.slot.is_dir());
         assert_eq!(prepared.sizes, vec![Some(3)]);
-        let _ = std::fs::remove_dir_all(scratch_top(&root));
     }
 
     #[test]
     fn a_folder_is_never_downloaded_and_nothing_is_created() {
-        let root = scratch_root("dir");
+        let (_dir, root) = scratch_root("dir");
         let failures = runtime()
             .block_on(prepare(
                 vec![remote("/srv/album")],
@@ -834,7 +824,7 @@ mod tests {
 
     #[test]
     fn a_missing_file_and_a_missing_backend_are_both_reported() {
-        let root = scratch_root("missing");
+        let (_dir, root) = scratch_root("missing");
         let rt = runtime();
         let missing = rt
             .block_on(prepare(
@@ -860,7 +850,7 @@ mod tests {
 
     #[test]
     fn every_failing_source_is_reported_under_one_call() {
-        let root = scratch_root("several");
+        let (_dir, root) = scratch_root("several");
         let failures = runtime()
             .block_on(prepare(
                 vec![
@@ -883,7 +873,7 @@ mod tests {
             vec![2]
         );
         assert!(duplicate_name_indices(&[remote("/a/x"), remote("/a/y")]).is_empty());
-        let root = scratch_root("dups");
+        let (_dir, root) = scratch_root("dups");
         let backend = FakeBackend::new().with_dir("/srv", vec![entry("note.txt", EntryKind::File)]);
         let two = vec![remote("/srv/note.txt"), remote("/srv/note.txt")];
         let failures = runtime()
@@ -911,7 +901,7 @@ mod tests {
 
     #[test]
     fn a_download_bigger_than_the_free_space_is_refused_before_it_starts() {
-        let root = scratch_root("space");
+        let (_dir, root) = scratch_root("space");
         let tight = |_: &Location| -> Option<Box<dyn Backend>> {
             Some(Box::new(
                 FakeBackend::new()
@@ -935,7 +925,6 @@ mod tests {
         assert!(sentence.contains("free space"), "{sentence}");
         let leftover = std::fs::read_dir(&root).map(|d| d.count()).unwrap_or(0);
         assert_eq!(leftover, 0, "the slot is removed again");
-        let _ = std::fs::remove_dir_all(scratch_top(&root));
     }
 
     #[test]
@@ -1029,7 +1018,7 @@ mod tests {
         assert!(app.active_op.is_some(), "the paste is untouched");
 
         // An open is pending, but the running op is a different one.
-        let slot = std::env::temp_dir();
+        let slot = TestDir::new("remote-open-slot");
         start_download(&mut app, &slot);
         let other = app.op_ids.alloc();
         app.active_op = Some(ops::OpRequest::new(
@@ -1053,7 +1042,7 @@ mod tests {
     #[tokio::test]
     async fn a_download_never_makes_a_link() {
         use iced::futures::StreamExt;
-        let root = scratch_root("links");
+        let (_dir, root) = scratch_root("links");
         let slot = root.join("slot");
         std::fs::create_dir_all(&slot).unwrap();
         for target in ["gone", "slot"] {
@@ -1081,16 +1070,12 @@ mod tests {
             assert_eq!(failed, 1, "{target}");
             assert_eq!(std::fs::read_dir(&slot).unwrap().count(), 0, "{target}");
         }
-        std::fs::remove_dir_all(scratch_top(&root)).unwrap();
     }
 
     #[test]
     fn a_cancel_as_the_download_ends_still_opens_nothing() {
         let mut app = app();
-        let slot = std::env::temp_dir().join(format!(
-            "skidbladnir-remote-open-late-cancel-{}",
-            std::process::id()
-        ));
+        let slot = TestDir::new("remote-open-slot");
         start_download(&mut app, &slot);
         if let Some(request) = &app.active_op {
             request.request_cancel();
@@ -1108,7 +1093,7 @@ mod tests {
     #[test]
     fn a_cancelled_download_with_errors_says_nothing_of_a_copy_of_its_own() {
         let mut app = app();
-        let slot = std::env::temp_dir();
+        let slot = TestDir::new("remote-open-slot");
         start_download(&mut app, &slot);
         let handled = app.remote_open_event(&ops::OpEvent::CancelledWithErrors);
         assert!(handled.is_some() && !app.error_notice.is_showing());
@@ -1118,10 +1103,7 @@ mod tests {
     #[test]
     fn a_cancelled_download_with_errors_also_names_the_files_that_will_not_open() {
         let mut app = app();
-        let slot = std::env::temp_dir().join(format!(
-            "skidbladnir-remote-open-cancel-errors-{}",
-            std::process::id()
-        ));
+        let slot = TestDir::new("remote-open-slot");
         start_download(&mut app, &slot);
         if let Some(pending) = app.pending_open.as_mut() {
             pending.request.sources.push(remote("/srv/other.txt"));
@@ -1142,7 +1124,7 @@ mod tests {
     #[test]
     fn a_conflict_during_an_open_is_skipped_and_fails_the_open_never_prompts() {
         let mut app = app();
-        let slot = std::env::temp_dir();
+        let slot = TestDir::new("remote-open-slot");
         start_download(&mut app, &slot);
         let (reply, mut answers) = futures::channel::mpsc::channel(1);
         let source = remote("/srv/note.txt");
@@ -1172,7 +1154,8 @@ mod tests {
     #[test]
     fn a_failed_download_launches_nothing_and_reports() {
         let mut app = app();
-        start_download(&mut app, &std::env::temp_dir());
+        let slot = TestDir::new("remote-open-slot");
+        start_download(&mut app, &slot);
         let err = VfsError::Other {
             message: "disk full (os error 28)".to_owned(),
         };
@@ -1224,7 +1207,7 @@ mod tests {
     async fn a_download_that_is_ready_during_other_work_is_refused_and_leaves_nothing() {
         use iced::futures::StreamExt;
 
-        let base = scratch_root("ready-while-busy");
+        let (_dir, base) = scratch_root("ready-while-busy");
         let slot = open_copy::create_slot(&base).expect("slot");
         std::fs::write(slot.join("note.txt"), b"abc").expect("file");
         let mut app = app();
@@ -1261,7 +1244,6 @@ mod tests {
         drop(work);
         let _ = app.update(ready(&slot));
         assert!(app.active_op.is_some() && app.pending_open.is_some());
-        let _ = std::fs::remove_dir_all(scratch_top(&base));
     }
 
     /// One open of two files: one can't be opened at all, the other only has
@@ -1280,7 +1262,7 @@ mod tests {
 
     #[test]
     fn a_failed_launch_removes_the_slot() {
-        let base = scratch_root("launch-fail");
+        let (_dir, base) = scratch_root("launch-fail");
         let slot = open_copy::create_slot(&base).expect("slot");
         std::fs::write(slot.join("note.txt"), b"abc").expect("file");
         let sealed =
@@ -1300,12 +1282,11 @@ mod tests {
         assert_eq!(unused.as_deref(), Some(slot.as_path()));
         open_copy::remove_slot(&slot);
         assert!(!slot.exists(), "nothing holds the copy, so it is deleted");
-        let _ = std::fs::remove_dir_all(scratch_top(&base));
     }
 
     #[test]
     fn a_file_no_app_opens_does_not_hide_the_read_only_warning_of_another() {
-        let base = scratch_root("one-of-two");
+        let (dir, base) = scratch_root("one-of-two");
         let slot = open_copy::create_slot(&base).expect("slot");
         let names = [OsString::from("a.txt"), OsString::from("b.html")];
         for name in &names {
@@ -1317,7 +1298,7 @@ mod tests {
         let mut app = app();
         let opens = app.mime_db.guess(&names[0], None);
         assert_ne!(opens, app.mime_db.guess(&names[1], None));
-        let data = scratch_top(&base).join("data");
+        let data = dir.join("data");
         std::fs::create_dir_all(data.join("applications")).expect("dir");
         std::fs::write(
             data.join("applications/viewer.desktop"),
@@ -1350,12 +1331,11 @@ mod tests {
         assert!(failure.contains("“b.html”"), "{failure}");
         assert!(caveat.contains("“a.txt”"), "{caveat}");
         open_copy::remove_slot(&slot);
-        let _ = std::fs::remove_dir_all(scratch_top(&base));
     }
 
     #[test]
     fn a_truncated_seal_failure_is_reported_and_the_slot_removed() {
-        let base = scratch_root("seal-fail");
+        let (_dir, base) = scratch_root("seal-fail");
         let slot = open_copy::create_slot(&base).expect("slot");
         std::fs::write(slot.join("note.txt"), b"ab").expect("file");
         let result = open_copy::seal(&slot, &[OsString::from("note.txt")], &[Some(3)])
@@ -1372,12 +1352,11 @@ mod tests {
         assert_eq!(unused.as_deref(), Some(slot.as_path()));
         open_copy::remove_slot(&slot);
         assert!(!slot.exists());
-        let _ = std::fs::remove_dir_all(scratch_top(&base));
     }
 
     #[test]
     fn huge_reported_sizes_do_not_overflow_the_space_check() {
-        let root = scratch_root("huge");
+        let (_dir, root) = scratch_root("huge");
         let huge = |_: &Location| -> Option<Box<dyn Backend>> {
             let mut big = entry("a.bin", EntryKind::File);
             big.size = u64::MAX;
@@ -1403,6 +1382,5 @@ mod tests {
             .expect_err("two u64::MAX files cannot fit");
         let sentence = core::failure::describe(Operation::Open, &failures[0]);
         assert!(sentence.contains("free space"), "{sentence}");
-        let _ = std::fs::remove_dir_all(scratch_top(&root));
     }
 }

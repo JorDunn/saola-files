@@ -88,6 +88,7 @@ impl App {
 
 #[cfg(test)]
 mod tests {
+    use crate::test_dir::TestDir;
     use std::path::{Path, PathBuf};
 
     use iced::futures::StreamExt;
@@ -440,6 +441,8 @@ mod tests {
     fn the_keyboard_can_confirm_deliberately() {
         let mut app = app();
         ask(&mut app);
+        // What the drawn dialog reports.
+        answer(&mut app, dialog::Message::Offered(true));
         press(&mut app, Named::Tab, NONE);
         assert!(app.active_op.is_none());
         press(&mut app, Named::Enter, NONE);
@@ -500,30 +503,6 @@ mod tests {
         assert_eq!(app.keyboard_target(), KeyboardTarget::Nobody);
     }
 
-    /// A temp folder removed when the test ends, pass or fail.
-    struct Scratch(PathBuf);
-
-    impl Scratch {
-        fn new() -> Self {
-            let nanos = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos();
-            let dir = std::env::temp_dir().join(format!(
-                "skidbladnir-confirm-delete-{}-{nanos}",
-                std::process::id()
-            ));
-            std::fs::create_dir(&dir).unwrap();
-            Scratch(dir)
-        }
-    }
-
-    impl Drop for Scratch {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
     /// Runs whatever op the app started, as its subscription would.
     async fn run_started_op(app: &mut App) {
         if let Some(request) = app.active_op.clone() {
@@ -538,13 +517,13 @@ mod tests {
     /// keeps everything, and confirming takes the named items and no others.
     #[tokio::test]
     async fn real_files_go_only_after_the_answer_and_only_the_named_ones() {
-        let scratch = Scratch::new();
-        let path = |name: &str| -> PathBuf { Path::new(&scratch.0).join(name) };
+        let scratch = TestDir::new("confirm-delete");
+        let path = |name: &str| -> PathBuf { Path::new(&scratch).join(name) };
         std::fs::write(path("keep.txt"), b"k").unwrap();
         std::fs::write(path("a.txt"), b"a").unwrap();
         std::fs::create_dir(path("tree")).unwrap();
         std::fs::write(path("tree/inner.txt"), b"i").unwrap();
-        let dir = Location::local(&scratch.0);
+        let dir = Location::local(&scratch);
 
         let mut app = app();
         show_selected(&mut app, &dir, &["a.txt", "tree"]);
@@ -578,7 +557,7 @@ mod tests {
 
     // --- the real window, clicked and typed into ---
 
-    use iced::{Point, mouse};
+    use iced::{Point, Rectangle, mouse};
 
     use crate::app::test_support::Screen;
 
@@ -602,6 +581,9 @@ mod tests {
         assert!(screen.app.active_op.is_none(), "Cancel deletes nothing");
 
         screen.press(Named::Delete, NONE);
+        // Off both buttons first, as `FreshPointer` asks: with a wide font
+        // they are one under the other, and Cancel is right beside Delete.
+        screen.move_to(Point::ORIGIN);
         screen.click(DELETE_BUTTON);
         assert!(screen.app.pending_delete.is_none());
         let request = screen.app.active_op.as_ref().expect("the delete started");
@@ -846,12 +828,466 @@ mod tests {
     }
 
     /// Which fonts are installed decides how many lines the title takes, so
-    /// this makes it far too tall for the window with any of them.
+    /// this makes it far too tall for the window with any of them: the
+    /// shortest wording takes over.
     #[test]
     fn a_title_too_tall_for_the_window_gives_way_to_the_rest() {
         let title = check_small_window(&["some name.txt"], |app| {
             app.theme.typography.roles.dialog_title.size *= 4.0;
         });
-        assert!(title > 0.0, "some of it still shows");
+        assert!(title > 0.0, "the name still shows");
+    }
+
+    /// The title and warning drawn in a window of `size`, each with whether
+    /// it lies in a region that is clipped to whole lines.
+    fn words_in(names: &[&str], size: (f32, f32)) -> (Vec<(String, Rectangle, bool)>, Screen) {
+        let mut app = app();
+        show_selected(&mut app, &remote("/srv"), names);
+        let mut screen = Screen::new(app, size.0, size.1);
+        screen.press(Named::Delete, NONE);
+        let title = screen.find_starting("Delete “").expect("the title");
+        let body = screen
+            .find(BODY)
+            .or_else(|| screen.find(SHORT_BODY))
+            .expect("the warning");
+        let clips = screen.clips();
+        let words = [("title", title), ("body", body)]
+            .map(|(what, bounds)| {
+                (
+                    what.to_owned(),
+                    bounds,
+                    clips.iter().any(|clip| {
+                        (clip.y - bounds.y).abs() < 0.1 && (clip.height - bounds.height).abs() < 0.1
+                    }),
+                )
+            })
+            .into();
+        (words, screen)
+    }
+
+    #[test]
+    fn the_name_and_the_warning_show_in_any_window_and_stay_clipped() {
+        let t = app().theme;
+        let line = |size: f32| {
+            iced::widget::text::LineHeight::default()
+                .to_absolute(size.into())
+                .0
+        };
+        let long = "a long file name ".repeat(15);
+        let wide = "W".repeat(255);
+        for name in ["a.txt", long.as_str(), wide.as_str()] {
+            for size in [
+                (500.0, 170.0),
+                (360.0, 300.0),
+                (500.0, 320.0),
+                (1100.0, 720.0),
+            ] {
+                let (words, mut screen) = words_in(&[name], size);
+                for (what, bounds, clipped) in &words {
+                    assert!(clipped, "{what} is not clipped at {size:?}: {bounds:?}");
+                }
+                let (title, body) = (words[0].1, words[1].1);
+                // Whole lines only, and at least one of each.
+                let lines = [
+                    t.typography.roles.dialog_title.size,
+                    t.typography.roles.body.size,
+                ]
+                .map(|size| title.height / line(size));
+                assert!(
+                    lines
+                        .iter()
+                        .any(|n| *n > 0.9 && (n - n.round()).abs() < 0.01),
+                    "{size:?}: {title:?}"
+                );
+                assert!(
+                    body.height + 0.1 >= line(t.typography.roles.secondary.size),
+                    "{size:?}: {body:?}"
+                );
+                assert!(title.y + title.height <= body.y, "{size:?}");
+                for button in ["Cancel", DELETE_BUTTON] {
+                    let bounds = screen.find(button).expect("a button");
+                    assert!(body.y + body.height <= bounds.y, "{size:?}: {button}");
+                    assert!(bounds.y + bounds.height <= size.1, "{size:?}: {button}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_very_short_window_puts_the_name_on_one_line() {
+        let name = format!("start-{}-end.txt", "x".repeat(200));
+        let (words, mut screen) = words_in(&[&name], (500.0, 170.0));
+        let title = screen.find_starting("Delete “start").expect("the name");
+        assert_eq!(words[0].1, title);
+        let size = screen.app.theme.typography.roles.body.size;
+        let one = iced::widget::text::LineHeight::default()
+            .to_absolute(size.into())
+            .0;
+        assert!((title.height - one).abs() < 0.1, "{title:?}");
+    }
+
+    /// The delete button itself, worked out from where its label is.
+    fn button_bounds(screen: &mut Screen) -> Rectangle {
+        let label = screen.find(DELETE_BUTTON).expect("the button");
+        let [vertical, side] = midgard::theme::PADDINGS.dialog_button;
+        let glyph = screen.app.theme.sizes.icon_row + screen.app.theme.sizes.pill_gap;
+        Rectangle {
+            x: label.x - glyph - side,
+            y: label.y - vertical,
+            width: label.width + glyph + 2.0 * side,
+            height: label.height + 2.0 * vertical,
+        }
+    }
+
+    /// The double tap that opened the question, a hair off.
+    #[test]
+    fn a_tap_just_beside_the_button_does_not_arm_it() {
+        let mut screen = screen(&["a"]);
+        screen.press(Named::Delete, NONE);
+        let button = button_bounds(&mut screen);
+        screen.press(Named::Escape, NONE);
+
+        let y = button.center_y();
+        let x = button.center_x();
+        let bottom = button.y + button.height;
+        for (beside, on) in [
+            (Point::new(button.x - 3.0, y), Point::new(button.x + 3.0, y)),
+            (Point::new(x, button.y - 3.0), Point::new(x, button.y + 3.0)),
+            (Point::new(x, bottom + 3.0), Point::new(x, bottom - 3.0)),
+        ] {
+            // The first tap is where the question appears from.
+            screen.move_to(beside);
+            screen.press(Named::Delete, NONE);
+            screen.click_here(mouse::Button::Left);
+            screen.move_to(on);
+            screen.click_here(mouse::Button::Left);
+            assert!(screen.app.active_op.is_none(), "{beside:?}");
+            assert!(screen.app.pending_delete.is_some(), "{beside:?}: asking");
+            screen.press(Named::Escape, NONE);
+        }
+
+        // From well away it is a deliberate click, right up to the edge.
+        screen.press(Named::Delete, NONE);
+        screen.move_to(Point::new(5.0, 5.0));
+        screen.move_to(Point::new(button.x + 3.0, y));
+        screen.click_here(mouse::Button::Left);
+        assert!(screen.app.active_op.is_some(), "that is the button");
+    }
+
+    // --- every window size ---
+
+    const SHORT_BODY: &str = "This cannot be undone.";
+
+    /// How much room `content` takes, `width` wide, the way the dialog's
+    /// text widgets lay it out.
+    fn measure(
+        content: &str,
+        size: f32,
+        font: iced::Font,
+        wrapping: iced::widget::text::Wrapping,
+        width: f32,
+    ) -> iced::Size {
+        use iced::advanced::text::{self, Paragraph as _};
+        // The one-line title shapes in full; wrapped text does what the text
+        // widget does by default.
+        let (width, shaping) = match wrapping {
+            iced::widget::text::Wrapping::None => (f32::INFINITY, text::Shaping::Advanced),
+            _ => (width, text::Shaping::default()),
+        };
+        <iced::Renderer as text::Renderer>::Paragraph::with_text(text::Text {
+            content,
+            bounds: iced::Size::new(width, f32::INFINITY),
+            size: size.into(),
+            line_height: Default::default(),
+            font,
+            align_x: text::Alignment::Default,
+            align_y: iced::alignment::Vertical::Top,
+            shaping,
+            wrapping,
+        })
+        .min_bounds()
+    }
+
+    /// The delete button is on screen only with the whole question: fails
+    /// with what is missing otherwise. Returns whether it is offered.
+    fn check_offered(screen: &mut Screen, size: (f32, f32), ending: &str) -> bool {
+        use iced::widget::text::Wrapping;
+        use midgard::convert;
+
+        let Some(delete) = screen.find(DELETE_BUTTON) else {
+            return false;
+        };
+        let t = screen.app.theme.clone();
+        let at = format!("at {size:?}, name ending {ending:?}");
+        let inside = |b: Rectangle| {
+            b.x >= 0.0 && b.y >= 0.0 && b.x + b.width <= size.0 && b.y + b.height <= size.1
+        };
+        let cancel = screen
+            .find("Cancel")
+            .unwrap_or_else(|| panic!("Cancel {at}"));
+        for (label, bounds) in [(DELETE_BUTTON, delete), ("Cancel", cancel)] {
+            let whole = measure(
+                label,
+                t.typography.roles.body.size,
+                convert::ui_font(&t),
+                Wrapping::None,
+                size.0,
+            );
+            assert!(inside(bounds), "{label} {at}: {bounds:?}");
+            assert!(
+                bounds.width + 0.5 >= whole.width && bounds.height + 0.5 >= whole.height,
+                "{label} is squeezed {at}: {bounds:?}, whole {whole:?}"
+            );
+        }
+        // Side by side, or one under the other where the font is too wide.
+        assert!(
+            cancel.x + cancel.width < delete.x || cancel.y + cancel.height < delete.y,
+            "{at}"
+        );
+
+        let find =
+            |screen: &mut Screen, text: &str| screen.find(text).map(|b| (text.to_owned(), b));
+        let (body, bounds) = find(screen, BODY)
+            .or_else(|| find(screen, SHORT_BODY))
+            .unwrap_or_else(|| panic!("no warning {at}"));
+        let whole = measure(
+            &body,
+            t.typography.roles.secondary.size,
+            convert::ui_font_regular(&t),
+            Wrapping::WordOrGlyph,
+            bounds.width,
+        );
+        assert!(inside(bounds), "warning {at}: {bounds:?}");
+        assert!(
+            (bounds.height - whole.height).abs() < 0.5,
+            "the warning is cut {at}: {bounds:?}, whole {whole:?}"
+        );
+        assert!(bounds.y + bounds.height <= delete.y, "{at}");
+
+        let (title, shown) = screen
+            .first_text("Delete “")
+            .or_else(|| screen.first_text("Delete 3"))
+            .unwrap_or_else(|| panic!("no title {at}"));
+        let visible = screen
+            .find(&shown)
+            .unwrap_or_else(|| panic!("title hidden {at}"));
+        assert!(
+            inside(visible) && (visible.height - title.height).abs() < 0.1,
+            "title {at}: {visible:?} of {title:?}"
+        );
+        assert!(
+            shown.ends_with(&format!("{ending} permanently?")),
+            "{at}: {shown:?}"
+        );
+        // It is drawn either wrapped in the large size or as one line in the
+        // small one, and must be whole that way.
+        let font = convert::display_font(&t);
+        let wrapped = measure(
+            &shown,
+            t.typography.roles.dialog_title.size,
+            font,
+            Wrapping::WordOrGlyph,
+            title.width,
+        );
+        let line = measure(
+            &shown,
+            t.typography.roles.body.size,
+            font,
+            Wrapping::None,
+            title.width,
+        );
+        let whole = [wrapped, line].into_iter().any(|natural| {
+            (natural.height - title.height).abs() < 0.5 && natural.width <= title.width + 0.5
+        });
+        assert!(
+            whole,
+            "the title is cut {at}: {shown:?} in {title:?}, wrapped {wrapped:?}, one line {line:?}"
+        );
+        assert!(title.y + title.height <= bounds.y, "{at}");
+        true
+    }
+
+    /// Asks about `names` once and resizes the window through `sizes`: at
+    /// each one the question is whole or there is no delete button, and the
+    /// keyboard can reach the button exactly when it is there.
+    fn sweep(names: &[&str], ending: &str, sizes: impl Iterator<Item = (u16, u16)>) {
+        let mut app = app();
+        show_selected(&mut app, &remote("/srv"), names);
+        let mut screen = Screen::new(app, 1100.0, 720.0);
+        screen.press(Named::Delete, NONE);
+        for (width, height) in sizes {
+            // With the widest fallback font the buttons go one under the
+            // other, which takes a little more height.
+            let needed = width >= 360 && height >= 170;
+            let size = (f32::from(width), f32::from(height));
+            screen.resize(size.0, size.1);
+            let offered = check_offered(&mut screen, size, ending);
+            screen.press(Named::Tab, NONE);
+            let focus = screen.app.pending_delete.as_ref().expect("asking").focus();
+            assert_eq!(
+                focus == dialog::Focus::Delete,
+                offered,
+                "{size:?} {names:?}"
+            );
+            if offered {
+                screen.press(Named::Tab, NONE);
+            }
+            assert!(offered || !needed, "not offered at {size:?} {names:?}");
+        }
+    }
+
+    /// Every height from 40 to 400, at a few widths, then every second width
+    /// at a short and a tall height. One test per name, so that they run side
+    /// by side.
+    fn sweep_every_size(names: &[&str], ending: &str) {
+        let heights = [200, 360, 500]
+            .into_iter()
+            .flat_map(|width| (40..=400).map(move |height| (width, height)));
+        let widths = [150, 400]
+            .into_iter()
+            .flat_map(|height| (150..=600).step_by(5).map(move |width| (width, height)));
+        sweep(names, ending, heights.chain(widths));
+    }
+
+    #[test]
+    fn a_short_name_is_whole_or_cannot_be_deleted_at_any_size() {
+        sweep_every_size(&["a.txt"], "a.txt”");
+    }
+
+    #[test]
+    fn very_wide_letters_are_whole_or_cannot_be_deleted_at_any_size() {
+        sweep_every_size(&["\u{FDFD}\u{FDFD}\u{FDFD}\u{FDFD}.exe"], ".exe”");
+    }
+
+    #[test]
+    fn a_double_extension_is_whole_or_cannot_be_deleted_at_any_size() {
+        let name = format!("{}.pdf.exe", "W".repeat(24));
+        sweep_every_size(&[&name], ".pdf.exe”");
+    }
+
+    #[test]
+    fn the_longest_name_is_whole_or_cannot_be_deleted_at_any_size() {
+        let name = format!("{}.exe", "W".repeat(251));
+        sweep_every_size(&[&name], ".exe”");
+    }
+
+    #[test]
+    fn an_ordinary_long_name_is_whole_or_cannot_be_deleted_at_any_size() {
+        sweep_every_size(&["WHATSAPP_BACKUP_MARCH_2026.PDF"], ".PDF”");
+    }
+
+    /// A line that holds both directions of writing can be laid out wider
+    /// than its box. Which lengths do that depends on the font, so this
+    /// takes names of one to seven words, at the widths the card can have.
+    fn sweep_mixed_directions(words: &str) {
+        let words: Vec<&str> = words.split(' ').collect();
+        for count in 1..=words.len() {
+            for ending in [".docx", ".pdf", ".pdf.exe", ".jpg"] {
+                let name = format!("{} 2026{ending}", words[..count].join(" "));
+                let sizes = [(1100, 720), (500, 320), (360, 400), (240, 400)];
+                sweep(&[&name], &format!("{ending}”"), sizes.into_iter());
+            }
+        }
+    }
+
+    #[test]
+    fn a_hebrew_name_is_whole_or_cannot_be_deleted() {
+        sweep_mixed_directions("משפחה שלום עולם דוח שנתי סיכום הנהלה");
+    }
+
+    #[test]
+    fn an_arabic_name_is_whole_or_cannot_be_deleted() {
+        sweep_mixed_directions("تقرير المبيعات السنوي فاتورة العملاء الشهرية النهائية");
+    }
+
+    #[test]
+    fn a_persian_name_is_whole_or_cannot_be_deleted() {
+        sweep_mixed_directions("گزارش فروش سالانه شرکت خانواده پرونده نهایی");
+    }
+
+    /// One letter wider than a narrow card.
+    #[test]
+    fn one_very_wide_letter_is_whole_or_cannot_be_deleted() {
+        let sizes = (220..=280)
+            .step_by(5)
+            .flat_map(|width| [(width, 400), (width, 500)]);
+        sweep(&["\u{FDFD}"], "\u{FDFD}”", sizes);
+    }
+
+    #[test]
+    fn a_count_is_whole_or_cannot_be_deleted_at_any_size() {
+        sweep_every_size(&["a", "b", "c"], "3 items");
+    }
+
+    #[test]
+    fn in_a_window_too_small_for_the_question_enter_only_cancels() {
+        // Too small from the start, and shrunk under a focused delete button.
+        for shrink in [false, true] {
+            let mut app = app();
+            show_selected(&mut app, &remote("/srv"), &["a.txt"]);
+            let height = if shrink { 720.0 } else { 100.0 };
+            let mut screen = Screen::new(app, 500.0, height);
+            screen.press(Named::Delete, NONE);
+            screen.press(Named::Tab, NONE);
+            screen.resize(500.0, 100.0);
+            assert_eq!(screen.find(DELETE_BUTTON), None);
+            screen.press(Named::Enter, NONE);
+            assert!(screen.app.pending_delete.is_none(), "{shrink}: closed");
+            assert!(screen.app.active_op.is_none(), "{shrink}: nothing deleted");
+        }
+    }
+
+    #[test]
+    fn a_window_too_small_for_the_question_says_so_and_can_cancel() {
+        let mut app = app();
+        show_selected(&mut app, &remote("/srv"), &["a.txt"]);
+        let mut screen = Screen::new(app, 500.0, 720.0);
+        screen.press(Named::Delete, NONE);
+        let why = "The window is too small to ask this.";
+        assert_eq!(screen.find(why), None);
+        screen.resize(200.0, 400.0);
+        assert!(screen.find(why).is_some());
+        assert_eq!(screen.find(DELETE_BUTTON), None);
+        screen.click("Cancel");
+        assert!(screen.app.pending_delete.is_none());
+        assert!(screen.app.active_op.is_none());
+    }
+
+    #[test]
+    fn the_pointer_is_a_hand_over_the_buttons() {
+        let mut screen = screen(&["a"]);
+        screen.press(Named::Delete, NONE);
+        for label in ["Cancel", DELETE_BUTTON] {
+            let button = screen.find(label).expect("a button").center();
+            screen.move_to(button);
+            assert_eq!(screen.pointer(), mouse::Interaction::Pointer, "{label}");
+        }
+    }
+
+    /// Marks piled under a letter reach far below its line. Nothing under the
+    /// title may change with them. (With no fonts installed there is no text
+    /// to compare, and `WholeLines`'s own test holds the clip.)
+    #[test]
+    fn marks_under_a_letter_are_not_drawn_over_the_warning() {
+        for height in [170_u16, 400] {
+            let below_title = |name: &str| {
+                let mut app = app();
+                show_selected(&mut app, &remote("/srv"), &[name]);
+                let mut screen = Screen::new(app, 500.0, f32::from(height));
+                screen.press(Named::Delete, NONE);
+                let (title, _) = screen.first_text("Delete “").expect("the title");
+                let from = (title.y + title.height).ceil() as usize;
+                // Down to the buttons: further on is the window behind the
+                // dialog, which shows the name too.
+                let cancel = screen.find("Cancel").expect("a button");
+                let to = (cancel.y + cancel.height) as usize;
+                let pixels = screen.screenshot();
+                (from, pixels[from * 500 * 4..to * 500 * 4].to_vec())
+            };
+            let plain = below_title("a.txt");
+            let piled = below_title(&format!("a{}.txt", "\u{316}".repeat(120)));
+            assert_eq!(plain.0, piled.0, "{height}: the same layout");
+            assert!(plain.1 == piled.1, "{height}: something was drawn below");
+        }
     }
 }
